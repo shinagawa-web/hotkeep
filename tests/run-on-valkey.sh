@@ -17,6 +17,7 @@ WRAPPER
 EOF
 
 docker run --rm --init --network none --user 65534:65534 \
+  --memory 1g --memory-swap 1g \
   --read-only --tmpfs /tmp:exec --volume "$root:/hotkeep:ro" --workdir /hotkeep \
   --env CARGO_TARGET_DIR=/tmp/target --env SERVER_BIN=/usr/local/bin/valkey-for-tests \
   hotkeep-tests timeout -k 5 120 \
