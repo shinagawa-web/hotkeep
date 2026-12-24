@@ -157,7 +157,7 @@ def print_all(results, environment):
     print("| Environment | |\n| :- | :- |")
     for key, value in environment.items():
         print(f"| {key.replace('_', ' ')} | {value} |")
-    for count, cases in {"1": list(CASES), "2": ["base"]}.items():
+    for count, cases in {"1": list(CASES), "2": ["pipeline"]}.items():
         for case in cases:
             same = [r for r in runs if (r["case"], r["core_count"]) == (case, count)]
             if same:

@@ -325,7 +325,7 @@ measure_on_1() {
 
 measure_on_2() {
   start_servers 64
-  run_case base "$rounds" "$seconds"
+  run_case pipeline "$rounds" "$seconds"
   stop_servers
 }
 
