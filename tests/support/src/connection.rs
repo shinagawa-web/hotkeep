@@ -1,13 +1,16 @@
 use crate::server::{Server, TIMEOUT, shared};
 use std::io::{ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
+use std::thread::scope;
 use std::time::{Duration, Instant};
 
 const SILENCE: Duration = Duration::from_millis(100);
+const BLOCKED: Duration = Duration::from_millis(500);
 const SHORT: usize = 1024;
 const AROUND: usize = 16;
 
 pub struct Connection {
+    name: String,
     server: &'static Server,
     stream: TcpStream,
 }
@@ -20,15 +23,36 @@ enum End {
 }
 
 pub fn on_connection(exchanges: impl FnOnce(&mut Connection)) {
-    let mut connection = connect();
+    let mut connection = connect("");
     exchanges(&mut connection);
     connection.expect_nothing_more();
 }
 
+pub fn on_connections(count: usize, exchanges: impl FnOnce(&mut [Connection])) {
+    let mut connections: Vec<_> = (0..count)
+        .map(|number| connect(&format!("connection {number}: ")))
+        .collect();
+    exchanges(&mut connections);
+    for connection in &mut connections {
+        connection.finish_sending();
+        connection.expect_closed();
+    }
+}
+
 pub fn until_closed(exchanges: impl FnOnce(&mut Connection)) {
-    let mut connection = connect();
+    let mut connection = connect("");
     exchanges(&mut connection);
     connection.expect_closed();
+}
+
+pub fn then_disconnect(exchanges: impl FnOnce(&mut Connection)) {
+    exchanges(&mut connect(""));
+}
+
+pub fn then_reset(exchanges: impl FnOnce(&mut Connection)) {
+    let mut connection = connect("");
+    connection.leave_a_reply_unread();
+    exchanges(&mut connection);
 }
 
 fn first_difference(expected: &[u8], received: &[u8]) -> usize {
@@ -49,19 +73,66 @@ fn shown(bytes: &[u8], position: usize) -> String {
     )
 }
 
-fn connect() -> Connection {
+fn connect(name: &str) -> Connection {
     let server = shared();
     match server.connect() {
-        Ok(stream) => Connection { server, stream },
-        Err(error) => panic!("cannot connect: {error}; {}", server.condition()),
+        Ok(stream) => Connection {
+            name: name.into(),
+            server,
+            stream,
+        },
+        Err(error) => panic!("{name}cannot connect: {error}; {}", server.condition()),
     }
 }
 
 impl Connection {
     pub fn send(&mut self, bytes: &[u8]) {
         if let Err(error) = self.stream.write_all(bytes) {
-            panic!("cannot send: {error}; {}", self.server.condition());
+            self.fail(&format!("cannot send: {error}"));
         }
+    }
+
+    pub fn send_if_taken(&mut self, bytes: &[u8]) -> bool {
+        self.stream.set_write_timeout(Some(BLOCKED)).unwrap();
+        match self.stream.write_all(bytes) {
+            Ok(()) => true,
+            Err(error) => match error.kind() {
+                ErrorKind::WouldBlock
+                | ErrorKind::TimedOut
+                | ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionReset => false,
+                _ => self.fail(&format!("cannot send: {error}")),
+            },
+        }
+    }
+
+    pub fn while_sending(&mut self, bytes: &[u8], exchanges: impl FnOnce(&mut Connection)) {
+        let mut sender = Connection {
+            name: self.name.clone(),
+            server: self.server,
+            stream: self.stream.try_clone().unwrap(),
+        };
+        scope(|scope| {
+            scope.spawn(move || sender.send(bytes));
+            exchanges(self);
+        });
+    }
+
+    pub fn finish_sending(&mut self) {
+        if let Err(error) = self.stream.shutdown(Shutdown::Write) {
+            self.fail(&format!("cannot finish sending: {error}"));
+        }
+    }
+
+    pub fn receive_exactly(&mut self, length: usize) -> Vec<u8> {
+        let (received, end) = self.receive(length, TIMEOUT);
+        if end != End::Full {
+            self.fail(&format!(
+                "expected {length} bytes, received {} ({end:?})",
+                shown(&received, received.len())
+            ));
+        }
+        received
     }
 
     pub fn expect_reply(&mut self, expected: &[u8]) {
@@ -72,6 +143,18 @@ impl Connection {
         self.expect(b"", End::TimedOut, 1, SILENCE);
     }
 
+    fn leave_a_reply_unread(&mut self) {
+        self.send(b"*1\r\n$4\r\nPING\r\n");
+        match self.stream.peek(&mut [0]) {
+            Ok(1) => {}
+            other => self.fail(&format!("no reply to leave unread: {other:?}")),
+        }
+    }
+
+    fn fail(&self, problem: &str) -> ! {
+        panic!("{}{problem}; {}", self.name, self.server.condition());
+    }
+
     fn expect_closed(&mut self) {
         self.expect(b"", End::Closed, 1, TIMEOUT);
     }
@@ -80,12 +163,11 @@ impl Connection {
         let (received, actual_end) = self.receive(limit, timeout);
         if received != bytes || actual_end != end {
             let position = first_difference(bytes, &received);
-            panic!(
-                "expected {} ({end:?}), received {} ({actual_end:?}); {}",
+            self.fail(&format!(
+                "expected {} ({end:?}), received {} ({actual_end:?})",
                 shown(bytes, position),
-                shown(&received, position),
-                self.server.condition()
-            );
+                shown(&received, position)
+            ));
         }
     }
 
@@ -108,7 +190,7 @@ impl Connection {
                 Err(error) => match error.kind() {
                     ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted => {}
                     ErrorKind::ConnectionReset => break End::Closed,
-                    _ => panic!("cannot receive: {error}; {}", self.server.condition()),
+                    _ => self.fail(&format!("cannot receive: {error}")),
                 },
             }
         };
