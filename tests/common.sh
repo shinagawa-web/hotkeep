@@ -1,0 +1,71 @@
+rust=rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+chmod 755 "$work"
+mkdir "$work/cargo" "$work/server"
+shopt -s nullglob
+
+build_image() {
+  { echo "FROM $rust" && cat; } | timeout -k 5 300 docker build --quiet --tag hotkeep-tests -
+  timeout -k 5 300 docker run --rm --init --user "$(id -u):$(id -g)" \
+    --volume "$root:/hotkeep:ro" --volume "$work/cargo:/cargo" --workdir /hotkeep \
+    --env CARGO_HOME=/cargo hotkeep-tests cargo fetch --locked
+}
+
+run_offline() {
+  docker run --rm --init --network none --memory 1g --memory-swap 1g \
+    --read-only --tmpfs /tmp:exec --volume "$root:/hotkeep:ro" --workdir /hotkeep \
+    --volume "$work/cargo:/cargo:ro" --env CARGO_HOME=/cargo --env CARGO_NET_OFFLINE=true \
+    --env CARGO_TARGET_DIR=/tmp/target "$@"
+}
+
+run_tests() {
+  run_offline --user 65534:65534 "$@"
+}
+
+nothing_to_run() {
+  local required=("$root"/tests/required/tests/*.rs)
+  [ ! -e "$root/src/main.rs" ] && [ "${#required[@]}" = 0 ] &&
+    echo "Nothing to run: there is no src/main.rs and no required test yet."
+}
+
+build_server() {
+  run_offline --user "$(id -u):$(id -g)" --volume "$work/server:/server" \
+    --env CARGO_TARGET_DIR=/server "$@" \
+    hotkeep-tests timeout -k 5 300 cargo build --locked --bin hotkeep
+}
+
+planned() {
+  local package file
+  for package in "$@"; do
+    for file in "$root/tests/$package"/tests/*.planned; do
+      echo "$(basename "$file" .planned) $(cat "$file")"
+    done
+  done | sort
+}
+
+compare_with_planned() {
+  local output=$1 planned passed
+  shift
+  planned=$(planned "$@")
+  passed=$(
+    awk '/^ *Running tests\// { file = $2; sub(/^tests\//, "", file); sub(/\.rs$/, "", file) }
+      /^test result:/ { print file, $4 ? $4 : "none" }' "$output" | sort
+  )
+  if [ -z "$passed" ] || [ "$planned" != "$passed" ]; then
+    printf 'planned tests:\n%s\npassed tests:\n%s\n' "$planned" "$passed" >&2
+    return 1
+  fi
+}
+
+run_required_tests() {
+  run_tests --volume "$work/server:/server:ro" --env SERVER_BIN=/server/debug/hotkeep "$@" \
+    hotkeep-tests timeout -k 5 120 \
+    sh -c 'exec cargo test --locked --package required --tests --no-fail-fast 2>&1' | tee "$work/required"
+  compare_with_planned "$work/required" required
+}
+
+report() {
+  tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+}
