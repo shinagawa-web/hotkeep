@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: bench/measure.sh full|short [1|2]"
+usage="usage: bench/measure.sh full|short [server cores: 1 or 2]"
 started_at=$SECONDS
 
 redis=redis:8.12.2@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71
@@ -23,9 +23,9 @@ case "${1:-}" in
   *) echo "$usage" >&2; exit 2 ;;
 esac
 mode=$1
-case "${2:-}" in
-  "") core_counts="1 2" ;;
-  1 | 2) core_counts=$2 ;;
+core_count=${2:-1}
+case "$core_count" in
+  1 | 2) ;;
   *) echo "$usage" >&2; exit 2 ;;
 esac
 warmup=1
@@ -33,7 +33,6 @@ warmup=1
 fail() { echo "$*" >&2; exit 1; }
 
 [ "$(uname -s)" = Linux ] || fail "this needs Linux"
-[ "$(id -u)" = 0 ] || fail "this needs root, to keep each busy thread on a core of its own"
 for tool in docker python3 lscpu taskset; do
   command -v "$tool" > /dev/null || fail "this needs $tool"
 done
@@ -152,23 +151,6 @@ pid_of() { docker inspect -f '{{.State.Pid}}' "$1" 2> /dev/null || echo 0; }
 server_pid_of() { docker top "$prefix-$1" -eo pid,rss 2> /dev/null | awk 'NR > 1 && $2 > most { most = $2; pid = $1 } END { print pid + 0 }' || true; }
 cpu_ticks() { awk '{ sub(/.*\) /, ""); print $12 + $13 }' "/proc/$1/stat" 2> /dev/null || echo 0; }
 
-thread_ticks() {
-  local task
-  for task in "/proc/$1/task"/*; do
-    echo "$(cpu_ticks "$1/task/${task##*/}") ${task##*/}"
-  done
-}
-
-pin_busiest() {
-  local pid=$1 pinned=0 tid
-  shift
-  while [ $# -gt 0 ] && read -r _ tid; do
-    ! taskset -cp "$1" "$tid" > /dev/null 2>&1 || pinned=$((pinned + 1))
-    shift
-  done < <(thread_ticks "$pid" | sort -rn)
-  echo "$pinned"
-}
-
 note() { echo "$1=$2" >> "$run.info"; }
 
 note_cores() {
@@ -188,8 +170,6 @@ run_load() {
     -d "$size" --json-out-file "/results/${run#"$results"/}.$name.json" "$@" > /dev/null
   if [ "$name" = measured ]; then
     pid=$(pid_of "$load")
-    sleep 0.3
-    note load_threads_pinned "$(pin_busiest "$pid" "${cores[2]}" "${cores[3]}")"
     while [ "$(docker inspect -f '{{.State.Running}}' "$load")" = true ]; do
       note_cores load "$pid"
       note_cores server "$server_pid"
@@ -220,9 +200,6 @@ start_servers() {
     for _ in $(seq 100); do ! in_use || break; sleep 0.1; done
     run_load load --ratio 1:0 --key-pattern P:P -n allkeys --pipeline 50
     pids[$name]=$(server_pid_of "$name")
-    if [ "$core_count" = 2 ]; then
-      note server_threads_pinned "$(pin_busiest "${pids[$name]}" "${cores[0]}" "${cores[1]}")"
-    fi
     note memory_kb "$(awk '/^VmRSS/ { print $2 }' "/proc/${pids[$name]}/status" 2> /dev/null || echo 0)"
   done
 }
@@ -295,7 +272,7 @@ memcached_image=$memcached
 memtier_image=$memtier
 redis_and_valkey_options=${no_snapshots[*]@Q}
 connections=$((threads * clients)) in $threads threads
-core_counts=$core_counts
+core_count=$core_count
 servers_on_1=$servers_on_1
 servers_on_2=$servers_on_2
 rounds=$rounds
@@ -330,7 +307,7 @@ measure_on_2() {
 }
 
 rate=0
-for core_count in $core_counts; do "measure_on_$core_count"; done
+"measure_on_$core_count"
 
 echo "total_seconds=$((SECONDS - started_at))" >> "$results/environment"
 python3 bench/tables.py "$results" | tee "$results/tables.md"

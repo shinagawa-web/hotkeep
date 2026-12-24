@@ -33,7 +33,7 @@ def off_core(run, environment):
     for line in run["cores"]:
         role, on, allowed = line.split()
         seen.add(role)
-        if int(on) not in wanted[role] or not expand(allowed) <= wanted[role]:
+        if int(on) not in wanted[role] or expand(allowed) != wanted[role]:
             return f"{role} was on core {on}, allowed {allowed}"
     return None if seen == set(wanted) else "the cores were not seen"
 
@@ -71,10 +71,6 @@ def reasons(run, environment):
         found.append("memtier was interrupted or got no answer")
     if result["Totals"]["Connection Errors"]:
         found.append(f"connection errors: {result['Totals']['Connection Errors']}")
-    if run.get("load_threads_pinned") != "2":
-        found.append("the threads of memtier were not kept on cores of their own")
-    if run["core_count"] == "2" and run.get("server_threads_pinned") != "2":
-        found.append("the threads of the server were not kept on cores of their own")
     moved = off_core(run, environment)
     if moved:
         found.append(moved)
