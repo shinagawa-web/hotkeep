@@ -67,3 +67,4 @@ fn inline_too_many_arguments() {
 fn inline_mixed_case() {
     check(b"PiNg\r\n", b"+PONG\r\n");
 }
+
