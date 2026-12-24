@@ -1,3 +1,8 @@
+[package]
+name = "hotkeep"
+version = "0.0.0"
+edition = "2024"
+
 [workspace]
 members = ["tests/support", "tests/pending", "tests/required"]
 resolver = "3"
