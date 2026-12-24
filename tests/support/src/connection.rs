@@ -1,9 +1,11 @@
 use crate::server::{Server, TIMEOUT, shared};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::thread::scope;
 use std::time::{Duration, Instant};
 
 const SILENCE: Duration = Duration::from_millis(100);
+const BLOCKED: Duration = Duration::from_millis(500);
 const SHORT: usize = 1024;
 const AROUND: usize = 16;
 
@@ -88,6 +90,32 @@ impl Connection {
         if let Err(error) = self.stream.write_all(bytes) {
             self.fail(&format!("cannot send: {error}"));
         }
+    }
+
+    pub fn send_if_taken(&mut self, bytes: &[u8]) -> bool {
+        self.stream.set_write_timeout(Some(BLOCKED)).unwrap();
+        match self.stream.write_all(bytes) {
+            Ok(()) => true,
+            Err(error) => match error.kind() {
+                ErrorKind::WouldBlock
+                | ErrorKind::TimedOut
+                | ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionReset => false,
+                _ => self.fail(&format!("cannot send: {error}")),
+            },
+        }
+    }
+
+    pub fn while_sending(&mut self, bytes: &[u8], exchanges: impl FnOnce(&mut Connection)) {
+        let mut sender = Connection {
+            name: self.name.clone(),
+            server: self.server,
+            stream: self.stream.try_clone().unwrap(),
+        };
+        scope(|scope| {
+            scope.spawn(move || sender.send(bytes));
+            exchanges(self);
+        });
     }
 
     pub fn finish_sending(&mut self) {

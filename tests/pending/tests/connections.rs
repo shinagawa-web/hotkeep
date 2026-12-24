@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread::{Builder, Scope, scope};
+use std::thread::{Builder, Scope, scope, sleep};
 use std::time::{Duration, Instant};
 use support::{
     Connection, MISSING, bulk, exchange, get, on_connection, on_connections, request, set,
@@ -319,6 +319,47 @@ fn reader_never_sees_an_older_value() {
                     oldest = number;
                 }
             });
+        });
+    });
+}
+
+#[test]
+fn client_that_never_reads() {
+    on_connection(|connection| set(connection, b"never-read", &[b'x'; 10_000]));
+    let requests = request(&[b"GET", b"never-read"]).repeat(1000);
+    then_disconnect(|connection| {
+        for _ in 0..500 {
+            if !connection.send_if_taken(&requests) {
+                break;
+            }
+        }
+        check_others_are_served("during-never-read");
+    });
+    check_others_are_served("after-never-read");
+}
+
+#[test]
+fn long_pipeline_read_late() {
+    let key = [b'k'; 200];
+    let reply = bulk(&[b'x'; 10_000]);
+    let numbers = || (0..3000).map(|number| number.to_string());
+    let requests: Vec<u8> = numbers()
+        .flat_map(|number| {
+            [
+                request(&[b"GET", &key]),
+                request(&[b"PING", number.as_bytes()]),
+            ]
+        })
+        .flatten()
+        .collect();
+    on_connection(|connection| {
+        set(connection, &key, &[b'x'; 10_000]);
+        connection.while_sending(&requests, |connection| {
+            sleep(Duration::from_millis(200));
+            for number in numbers() {
+                connection.expect_reply(&reply);
+                connection.expect_reply(&bulk(number.as_bytes()));
+            }
         });
     });
 }
