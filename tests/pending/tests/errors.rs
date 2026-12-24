@@ -97,6 +97,101 @@ fn unknown_with_zero_byte_in_argument() {
 }
 
 #[test]
+fn unknown_name_not_utf8() {
+    check(
+        &request(&[b"NO\xffPE", b"one"]),
+        b"-ERR unknown command 'NO\xffPE', with args beginning with: 'one' \r\n",
+    );
+}
+
+#[test]
+fn unknown_with_argument_not_utf8() {
+    check(
+        &request(&[b"NOPE", b"a\xfeb", b"c"]),
+        b"-ERR unknown command 'NOPE', with args beginning with: 'a\xfeb' 'c' \r\n",
+    );
+}
+
+#[test]
+fn long_name() {
+    let reply = [
+        b"-ERR unknown command '".as_slice(),
+        &[b'N'; 128],
+        b"', with args beginning with: \r\n",
+    ]
+    .concat();
+    check(&request(&[&[b'N'; 128]]), &reply);
+    check(&request(&[&[b'N'; 129]]), &reply);
+}
+
+#[test]
+fn long_argument() {
+    let reply = [
+        b"-ERR unknown command 'NOPE', with args beginning with: '".as_slice(),
+        &[b'a'; 128],
+        b"' \r\n",
+    ]
+    .concat();
+    check(&request(&[b"NOPE", &[b'a'; 128]]), &reply);
+    check(&request(&[b"NOPE", &[b'a'; 129]]), &reply);
+}
+
+#[test]
+fn long_name_and_long_argument() {
+    check(
+        &request(&[&[b'N'; 129], &[b'a'; 129]]),
+        &[
+            b"-ERR unknown command '".as_slice(),
+            &[b'N'; 128],
+            b"', with args beginning with: '",
+            &[b'a'; 128],
+            b"' \r\n",
+        ]
+        .concat(),
+    );
+}
+
+#[test]
+fn last_argument_is_cut() {
+    let reply = [
+        b"-ERR unknown command 'NOPE', with args beginning with: '".as_slice(),
+        &[b'a'; 60],
+        b"' '",
+        &[b'b'; 65],
+        b"' \r\n",
+    ]
+    .concat();
+    check(&request(&[b"NOPE", &[b'a'; 60], &[b'b'; 65]]), &reply);
+    check(&request(&[b"NOPE", &[b'a'; 60], &[b'b'; 66]]), &reply);
+}
+
+#[test]
+fn arguments_after_the_limit_are_left_out() {
+    check(
+        &request(&[b"NOPE", &[b'a'; 60], &[b'b'; 61], b"c", b"d"]),
+        &[
+            b"-ERR unknown command 'NOPE', with args beginning with: '".as_slice(),
+            &[b'a'; 60],
+            b"' '",
+            &[b'b'; 61],
+            b"' 'c' \r\n",
+        ]
+        .concat(),
+    );
+    check(
+        &request(&[b"NOPE", &[b'a'; 60], &[b'b'; 62], b"c", b"d"]),
+        &[
+            b"-ERR unknown command 'NOPE', with args beginning with: '".as_slice(),
+            &[b'a'; 60],
+            b"' '",
+            &[b'b'; 62],
+            b"' \r\n",
+        ]
+        .concat(),
+    );
+}
+
+#[test]
 fn name_longer_than_a_real_one() {
     check(
         &request(&[b"GETT", b"key"]),
