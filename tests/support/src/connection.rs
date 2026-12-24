@@ -1,0 +1,85 @@
+use crate::server::{Server, TIMEOUT, shared};
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+const SILENCE: Duration = Duration::from_millis(100);
+
+pub struct Connection {
+    server: &'static Server,
+    stream: TcpStream,
+}
+
+#[derive(Debug, PartialEq)]
+enum End {
+    Full,
+    Closed,
+    TimedOut,
+}
+
+pub fn connect() -> Connection {
+    let server = shared();
+    match server.connect() {
+        Ok(stream) => Connection { server, stream },
+        Err(error) => panic!("cannot connect: {error}; {}", server.condition()),
+    }
+}
+
+impl Connection {
+    pub fn send(&mut self, bytes: &[u8]) {
+        if let Err(error) = self.stream.write_all(bytes) {
+            panic!("cannot send: {error}; {}", self.server.condition());
+        }
+    }
+
+    pub fn expect_reply(&mut self, expected: &[u8]) {
+        self.expect(expected, End::Full, expected.len(), TIMEOUT);
+    }
+
+    pub fn expect_nothing_more(&mut self) {
+        self.expect(b"", End::TimedOut, 1, SILENCE);
+    }
+
+    pub fn expect_closed(&mut self) {
+        self.expect(b"", End::Closed, 1, TIMEOUT);
+    }
+
+    fn expect(&mut self, bytes: &[u8], end: End, limit: usize, timeout: Duration) {
+        let (received, actual_end) = self.receive(limit, timeout);
+        if received != bytes || actual_end != end {
+            panic!(
+                "expected \"{}\" ({end:?}), received \"{}\" ({actual_end:?}); {}",
+                bytes.escape_ascii(),
+                received.escape_ascii(),
+                self.server.condition()
+            );
+        }
+    }
+
+    fn receive(&mut self, limit: usize, timeout: Duration) -> (Vec<u8>, End) {
+        let deadline = Instant::now() + timeout;
+        let mut received = vec![0; limit];
+        let mut length = 0;
+        let end = loop {
+            if length == limit {
+                break End::Full;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break End::TimedOut;
+            }
+            self.stream.set_read_timeout(Some(left)).unwrap();
+            match self.stream.read(&mut received[length..]) {
+                Ok(0) => break End::Closed,
+                Ok(count) => length += count,
+                Err(error) => match error.kind() {
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted => {}
+                    ErrorKind::ConnectionReset => break End::Closed,
+                    _ => panic!("cannot receive: {error}; {}", self.server.condition()),
+                },
+            }
+        };
+        received.truncate(length);
+        (received, end)
+    }
+}
