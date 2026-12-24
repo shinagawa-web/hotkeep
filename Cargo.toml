@@ -1,0 +1,3 @@
+[workspace]
+members = ["tests/support", "tests/pending"]
+resolver = "3"
