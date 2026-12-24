@@ -23,7 +23,7 @@ run_tests --volume "$work/server:/server:ro" --volume "$work/profile:/profile" h
 jq --raw-output '
   [.data[].functions[] | .filenames as $files | .regions[] | select(.[7] == 0)
     | {file: $files[.[5]], place: .[:4], count: .[4]}
-    | select(.file | startswith("/hotkeep/src/"))]
+    | select(.file | startswith("/hotkeep/"))]
   | group_by([.file, .place])[]
   | select(all(.count == 0))
   | [.[0].file[9:], .[0].place[]] | @tsv
