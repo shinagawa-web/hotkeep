@@ -1,4 +1,4 @@
-use support::{Connection, connect};
+use support::Connection;
 
 const OK: &[u8] = b"+OK\r\n";
 const MISSING: &[u8] = b"$-1\r\n";
@@ -19,6 +19,11 @@ fn request(arguments: &[&[u8]]) -> Vec<u8> {
 fn exchange(connection: &mut Connection, request: &[u8], reply: &[u8]) {
     connection.send(request);
     connection.expect_reply(reply);
+}
+
+fn on_connection(exchanges: impl FnOnce(&mut Connection)) {
+    let mut connection = support::connect();
+    exchanges(&mut connection);
     connection.expect_nothing_more();
 }
 
@@ -31,32 +36,35 @@ fn get(connection: &mut Connection, key: &[u8], reply: &[u8]) {
 }
 
 fn check_round_trip(key: &[u8], value: &[u8]) {
-    let mut connection = connect();
-    set(&mut connection, key, value);
-    get(&mut connection, key, &bulk(value));
+    on_connection(|connection| {
+        set(connection, key, value);
+        get(connection, key, &bulk(value));
+    });
 }
 
 fn check_overwrite(key: &[u8], first: &[u8], second: &[u8]) {
-    let mut connection = connect();
-    set(&mut connection, key, first);
-    get(&mut connection, key, &bulk(first));
-    set(&mut connection, key, second);
-    get(&mut connection, key, &bulk(second));
+    on_connection(|connection| {
+        set(connection, key, first);
+        get(connection, key, &bulk(first));
+        set(connection, key, second);
+        get(connection, key, &bulk(second));
+    });
 }
 
 #[test]
 fn set_then_get() {
-    let mut connection = connect();
-    exchange(
-        &mut connection,
-        b"*3\r\n$3\r\nSET\r\n$5\r\nplain\r\n$5\r\nvalue\r\n",
-        b"+OK\r\n",
-    );
-    exchange(
-        &mut connection,
-        b"*2\r\n$3\r\nGET\r\n$5\r\nplain\r\n",
-        b"$5\r\nvalue\r\n",
-    );
+    on_connection(|connection| {
+        exchange(
+            connection,
+            b"*3\r\n$3\r\nSET\r\n$5\r\nplain\r\n$5\r\nvalue\r\n",
+            b"+OK\r\n",
+        );
+        exchange(
+            connection,
+            b"*2\r\n$3\r\nGET\r\n$5\r\nplain\r\n",
+            b"$5\r\nvalue\r\n",
+        );
+    });
 }
 
 #[test]
@@ -76,15 +84,16 @@ fn overwrite_with_longer_value() {
 
 #[test]
 fn missing_key() {
-    get(&mut connect(), b"never-set", b"$-1\r\n");
+    on_connection(|connection| get(connection, b"never-set", b"$-1\r\n"));
 }
 
 #[test]
 fn empty_value() {
-    let mut connection = connect();
-    get(&mut connection, b"empty-value", MISSING);
-    set(&mut connection, b"empty-value", b"");
-    get(&mut connection, b"empty-value", b"$0\r\n\r\n");
+    on_connection(|connection| {
+        get(connection, b"empty-value", MISSING);
+        set(connection, b"empty-value", b"");
+        get(connection, b"empty-value", b"$0\r\n\r\n");
+    });
 }
 
 #[test]
@@ -130,113 +139,111 @@ fn value_like_request() {
 
 #[test]
 fn keys_that_differ_in_case() {
-    let mut connection = connect();
-    set(&mut connection, b"case", b"lower");
-    set(&mut connection, b"CASE", b"upper");
-    get(&mut connection, b"case", b"$5\r\nlower\r\n");
-    get(&mut connection, b"CASE", b"$5\r\nupper\r\n");
-    get(&mut connection, b"Case", MISSING);
+    on_connection(|connection| {
+        set(connection, b"case", b"lower");
+        set(connection, b"CASE", b"upper");
+        get(connection, b"case", b"$5\r\nlower\r\n");
+        get(connection, b"CASE", b"$5\r\nupper\r\n");
+        get(connection, b"Case", MISSING);
+    });
 }
 
 #[test]
 fn keys_that_differ_after_zero_byte() {
-    let mut connection = connect();
-    set(&mut connection, b"zero", b"none");
-    set(&mut connection, b"zero\0a", b"a");
-    set(&mut connection, b"zero\0b", b"b");
-    get(&mut connection, b"zero", b"$4\r\nnone\r\n");
-    get(&mut connection, b"zero\0a", b"$1\r\na\r\n");
-    get(&mut connection, b"zero\0b", b"$1\r\nb\r\n");
-    get(&mut connection, b"zero\0c", MISSING);
+    on_connection(|connection| {
+        set(connection, b"zero", b"none");
+        set(connection, b"zero\0a", b"a");
+        set(connection, b"zero\0b", b"b");
+        get(connection, b"zero", b"$4\r\nnone\r\n");
+        get(connection, b"zero\0a", b"$1\r\na\r\n");
+        get(connection, b"zero\0b", b"$1\r\nb\r\n");
+        get(connection, b"zero\0c", MISSING);
+    });
 }
 
 #[test]
 fn keys_that_differ_after_line_break() {
-    let mut connection = connect();
-    set(&mut connection, b"line", b"none");
-    set(&mut connection, b"line\r\na", b"a");
-    set(&mut connection, b"line\r\nb", b"b");
-    get(&mut connection, b"line", b"$4\r\nnone\r\n");
-    get(&mut connection, b"line\r\na", b"$1\r\na\r\n");
-    get(&mut connection, b"line\r\nb", b"$1\r\nb\r\n");
-    get(&mut connection, b"line\r\nc", MISSING);
+    on_connection(|connection| {
+        set(connection, b"line", b"none");
+        set(connection, b"line\r\na", b"a");
+        set(connection, b"line\r\nb", b"b");
+        get(connection, b"line", b"$4\r\nnone\r\n");
+        get(connection, b"line\r\na", b"$1\r\na\r\n");
+        get(connection, b"line\r\nb", b"$1\r\nb\r\n");
+        get(connection, b"line\r\nc", MISSING);
+    });
 }
 
 #[test]
 fn keys_that_differ_in_bytes_not_utf8() {
-    let mut connection = connect();
-    set(&mut connection, b"utf8\xef\xbf\xbd", b"replacement");
-    set(&mut connection, b"utf8\xff", b"ff");
-    set(&mut connection, b"utf8\xfe", b"fe");
-    get(
-        &mut connection,
-        b"utf8\xef\xbf\xbd",
-        b"$11\r\nreplacement\r\n",
-    );
-    get(&mut connection, b"utf8\xff", b"$2\r\nff\r\n");
-    get(&mut connection, b"utf8\xfe", b"$2\r\nfe\r\n");
-    get(&mut connection, b"utf8\xfd", MISSING);
+    on_connection(|connection| {
+        set(connection, b"utf8\xef\xbf\xbd", b"replacement");
+        set(connection, b"utf8\xff", b"ff");
+        set(connection, b"utf8\xfe", b"fe");
+        get(connection, b"utf8\xef\xbf\xbd", b"$11\r\nreplacement\r\n");
+        get(connection, b"utf8\xff", b"$2\r\nff\r\n");
+        get(connection, b"utf8\xfe", b"$2\r\nfe\r\n");
+        get(connection, b"utf8\xfd", MISSING);
+    });
 }
 
 #[test]
 fn value_on_another_connection() {
-    let mut first = connect();
-    let mut second = connect();
-    set(&mut first, b"shared", b"value");
-    get(&mut second, b"shared", b"$5\r\nvalue\r\n");
-    drop(first);
-    get(&mut second, b"shared", b"$5\r\nvalue\r\n");
-    get(&mut connect(), b"shared", b"$5\r\nvalue\r\n");
+    on_connection(|second| {
+        on_connection(|first| {
+            set(first, b"shared", b"value");
+            get(second, b"shared", b"$5\r\nvalue\r\n");
+        });
+        get(second, b"shared", b"$5\r\nvalue\r\n");
+    });
+    on_connection(|third| get(third, b"shared", b"$5\r\nvalue\r\n"));
 }
 
 #[test]
 fn lower_case() {
-    let mut connection = connect();
-    exchange(
-        &mut connection,
-        &request(&[b"set", b"lower-case", b"value"]),
-        OK,
-    );
-    exchange(
-        &mut connection,
-        &request(&[b"get", b"lower-case"]),
-        b"$5\r\nvalue\r\n",
-    );
+    on_connection(|connection| {
+        exchange(connection, &request(&[b"set", b"lower-case", b"value"]), OK);
+        exchange(
+            connection,
+            &request(&[b"get", b"lower-case"]),
+            b"$5\r\nvalue\r\n",
+        );
+    });
 }
 
 #[test]
 fn mixed_case() {
-    let mut connection = connect();
-    exchange(
-        &mut connection,
-        &request(&[b"SeT", b"mixed-case", b"value"]),
-        OK,
-    );
-    exchange(
-        &mut connection,
-        &request(&[b"gEt", b"mixed-case"]),
-        b"$5\r\nvalue\r\n",
-    );
+    on_connection(|connection| {
+        exchange(connection, &request(&[b"SeT", b"mixed-case", b"value"]), OK);
+        exchange(
+            connection,
+            &request(&[b"gEt", b"mixed-case"]),
+            b"$5\r\nvalue\r\n",
+        );
+    });
 }
 
 #[test]
 fn inline() {
-    let mut connection = connect();
-    exchange(&mut connection, b"GET inline\r\n", MISSING);
-    exchange(&mut connection, b"SET inline value\r\n", OK);
-    exchange(&mut connection, b"GET inline\r\n", b"$5\r\nvalue\r\n");
+    on_connection(|connection| {
+        exchange(connection, b"GET inline\r\n", MISSING);
+        exchange(connection, b"SET inline value\r\n", OK);
+        exchange(connection, b"GET inline\r\n", b"$5\r\nvalue\r\n");
+    });
 }
 
 #[test]
 fn inline_lower_case() {
-    let mut connection = connect();
-    exchange(&mut connection, b"set inline-lower value\r\n", OK);
-    exchange(&mut connection, b"get inline-lower\r\n", b"$5\r\nvalue\r\n");
+    on_connection(|connection| {
+        exchange(connection, b"set inline-lower value\r\n", OK);
+        exchange(connection, b"get inline-lower\r\n", b"$5\r\nvalue\r\n");
+    });
 }
 
 #[test]
 fn inline_mixed_case() {
-    let mut connection = connect();
-    exchange(&mut connection, b"SeT inline-mixed value\r\n", OK);
-    exchange(&mut connection, b"gEt inline-mixed\r\n", b"$5\r\nvalue\r\n");
+    on_connection(|connection| {
+        exchange(connection, b"SeT inline-mixed value\r\n", OK);
+        exchange(connection, b"gEt inline-mixed\r\n", b"$5\r\nvalue\r\n");
+    });
 }
