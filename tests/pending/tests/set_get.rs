@@ -93,21 +93,6 @@ fn empty_key() {
 }
 
 #[test]
-fn key_with_line_break() {
-    check_round_trip(b"key\r\nbreak", b"value");
-}
-
-#[test]
-fn key_with_zero_byte() {
-    check_round_trip(b"key\0zero", b"value");
-}
-
-#[test]
-fn key_not_utf8() {
-    check_round_trip(b"key\xff\xfe\x80", b"value");
-}
-
-#[test]
 fn value_with_line_break() {
     check_round_trip(b"value-line-break", b"a\r\nb");
 }
@@ -163,6 +148,34 @@ fn keys_that_differ_after_zero_byte() {
     get(&mut connection, b"zero\0a", b"$1\r\na\r\n");
     get(&mut connection, b"zero\0b", b"$1\r\nb\r\n");
     get(&mut connection, b"zero\0c", MISSING);
+}
+
+#[test]
+fn keys_that_differ_after_line_break() {
+    let mut connection = connect();
+    set(&mut connection, b"line", b"none");
+    set(&mut connection, b"line\r\na", b"a");
+    set(&mut connection, b"line\r\nb", b"b");
+    get(&mut connection, b"line", b"$4\r\nnone\r\n");
+    get(&mut connection, b"line\r\na", b"$1\r\na\r\n");
+    get(&mut connection, b"line\r\nb", b"$1\r\nb\r\n");
+    get(&mut connection, b"line\r\nc", MISSING);
+}
+
+#[test]
+fn keys_that_differ_in_bytes_not_utf8() {
+    let mut connection = connect();
+    set(&mut connection, b"utf8\xef\xbf\xbd", b"replacement");
+    set(&mut connection, b"utf8\xff", b"ff");
+    set(&mut connection, b"utf8\xfe", b"fe");
+    get(
+        &mut connection,
+        b"utf8\xef\xbf\xbd",
+        b"$11\r\nreplacement\r\n",
+    );
+    get(&mut connection, b"utf8\xff", b"$2\r\nff\r\n");
+    get(&mut connection, b"utf8\xfe", b"$2\r\nfe\r\n");
+    get(&mut connection, b"utf8\xfd", MISSING);
 }
 
 #[test]
