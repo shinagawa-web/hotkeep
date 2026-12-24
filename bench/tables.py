@@ -4,6 +4,8 @@ import sys
 from pathlib import Path
 
 LIMIT = 90
+ENOUGH_CORES = 1.5
+ONE_BUSY_THREAD = {"redis", "valkey"}
 CASES = {
     "base": "Base: 64 B values, pipeline 1, uniform keys",
     "large": "Larger value: 1 KB values, pipeline 1, uniform keys",
@@ -31,7 +33,7 @@ def off_core(run, environment):
     for line in run["cores"]:
         role, on, allowed = line.split()
         seen.add(role)
-        if int(on) not in wanted[role] or expand(allowed) != wanted[role]:
+        if int(on) not in wanted[role] or not expand(allowed) <= wanted[role]:
             return f"{role} was on core {on}, allowed {allowed}"
     return None if seen == set(wanted) else "the cores were not seen"
 
@@ -69,6 +71,10 @@ def reasons(run, environment):
         found.append("memtier was interrupted or got no answer")
     if result["Totals"]["Connection Errors"]:
         found.append(f"connection errors: {result['Totals']['Connection Errors']}")
+    if run.get("load_threads_pinned") != "2":
+        found.append("the threads of memtier were not kept on cores of their own")
+    if run["core_count"] == "2" and run.get("server_threads_pinned") != "2":
+        found.append("the threads of the server were not kept on cores of their own")
     moved = off_core(run, environment)
     if moved:
         found.append(moved)
@@ -91,6 +97,7 @@ def read_run(base, results, environment):
         total = result["Totals"]
         run["speed"] = total["Ops/sec"]
         run["cpu_us"] = int(run["cpu_ms"]) * 1000 / total["Count"]
+        run["cores_used"] = int(run["cpu_ms"]) / 1000 / int(run["seconds"])
         run["memory"] = int(run["memory_kb"]) / 1024
         run["latency"] = [total["Percentile Latencies"][p] for p in ("p50.00", "p99.00", "p99.90")]
         workers = result["CPU"]["Per Thread"].values()
@@ -113,15 +120,15 @@ def print_table(case, count, runs, environment):
     if case == "fixed":
         print("| Server | p50 | p99 | p99.9 |\n| :- | -: | -: | -: |")
     else:
-        print("| Server | Requests/s (lowest to highest) | Ratio to Redis | CPU time per request | Memory |")
-        print("| :- | -: | -: | -: | -: |")
+        print("| Server | Requests/s (lowest to highest) | Ratio to Redis | CPU time per request | Cores used | Memory |")
+        print("| :- | -: | -: | -: | -: | -: |")
     names = environment[f"servers_on_{count}"].split()
     counted = {n: [r for r in runs if r["server"] == n and not r["reasons"]] for n in names}
     for name in names:
         good = counted[name]
         label = name if len(good) == rounds else f"{name} ({len(good)} of {rounds} runs)"
         if not good:
-            print(f"| {label} |" + " - |" * (3 if case == "fixed" else 4))
+            print(f"| {label} |" + " - |" * (3 if case == "fixed" else 5))
             continue
         mark = " \\*" if any(r["busiest"] >= LIMIT for r in good) else ""
         if case == "fixed":
@@ -133,9 +140,12 @@ def print_table(case, count, runs, environment):
             redis = statistics.median(r["speed"] for r in counted["redis"])
             ratio = f"{statistics.median(r['speed'] for r in good) / redis:.2f}"
         cpu = statistics.median(r["cpu_us"] for r in good)
+        used = f"{statistics.median(r['cores_used'] for r in good):.2f}"
+        if count == "2" and name not in ONE_BUSY_THREAD and any(r["cores_used"] < ENOUGH_CORES for r in good):
+            used += " †"
         memory = statistics.median(r["memory"] for r in good)
         speeds = spread([r["speed"] for r in good], "{:,.0f}")
-        print(f"| {label} | {speeds}{mark} | {ratio} | {cpu:.2f} µs | {memory:,.0f} MB |")
+        print(f"| {label} | {speeds}{mark} | {ratio} | {cpu:.2f} µs | {used} | {memory:,.0f} MB |")
     busy = [f"{n} {spread([r['busiest'] for r in counted[n]], '{:.0f}')}" for n in names if counted[n]]
     print("\nCPU use of the busiest thread of the load generator, in percent: " + (", ".join(busy) or "-"))
 
@@ -150,9 +160,11 @@ def print_all(results, environment):
     for count, cases in {"1": list(CASES), "2": ["base"]}.items():
         for case in cases:
             same = [r for r in runs if (r["case"], r["core_count"]) == (case, count)]
-            print_table(case, count, same, environment)
+            if same:
+                print_table(case, count, same, environment)
     print(f"\n\\* The load generator was at its limit in at least one run: a thread of it used {LIMIT} % of a core or more.")
     print("The server may be faster than this.")
+    print(f"\n† The server used less than {ENOUGH_CORES} of its 2 cores in at least one run. This is not its speed on 2 cores.")
     print("\nredis-again is Redis a second time. Its difference from redis is the noise.")
     print("\n### Runs that do not count\n")
     bad = [r for r in runs if r["reasons"]]
