@@ -1,0 +1,108 @@
+use std::error::Error;
+use std::net::{Ipv4Addr, TcpListener};
+use std::num::NonZeroU16;
+use std::{env, thread};
+
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::runtime::Builder;
+
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+
+const REQUEST_LIMIT: u64 = 1024 * 1024;
+
+fn main() -> Result<()> {
+    let arguments = env::args().skip(1).collect::<Vec<_>>().join(" ");
+    let port = arguments
+        .strip_prefix("--port ")
+        .and_then(|port| port.parse::<NonZeroU16>().ok())
+        .ok_or("usage: hotkeep --port <port>")?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port.get()))?;
+    listener.set_nonblocking(true)?;
+
+    let mut workers = Vec::new();
+    for _ in 0..thread::available_parallelism()?.get() {
+        let runtime = Builder::new_current_thread().enable_io().build()?;
+        let listener = listener.try_clone()?;
+        let listener = runtime.block_on(async { tokio::net::TcpListener::from_std(listener) })?;
+        workers.push((runtime, listener));
+    }
+    thread::scope(|scope| {
+        for (runtime, listener) in workers {
+            scope.spawn(move || runtime.block_on(accept(listener)));
+        }
+        Ok(())
+    })
+}
+
+async fn accept(listener: tokio::net::TcpListener) {
+    loop {
+        if let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(serve(stream));
+        }
+    }
+}
+
+async fn serve(stream: TcpStream) -> Result<()> {
+    stream.set_nodelay(true)?;
+    let mut stream = BufReader::new(stream);
+    loop {
+        let request = read_request((&mut stream).take(REQUEST_LIMIT)).await?;
+        let reply = answer(&request).ok_or("unknown command")?;
+        stream.write_all(&reply).await?;
+    }
+}
+
+async fn read_request(mut input: impl AsyncBufRead + Unpin) -> Result<Vec<Vec<u8>>> {
+    let line = read_line(&mut input).await?;
+    let Some(count) = line.strip_prefix(b"*") else {
+        let words = line.split(u8::is_ascii_whitespace);
+        return Ok(words
+            .filter(|word| !word.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect());
+    };
+    let mut request = Vec::new();
+    for _ in 0..parse_number(count)? {
+        let line = read_line(&mut input).await?;
+        let length = parse_number(line.strip_prefix(b"$").ok_or("expected '$'")?)?;
+        let mut part = Vec::new();
+        (&mut input)
+            .take(u64::from(length) + 2)
+            .read_to_end(&mut part)
+            .await?;
+        let part = part
+            .strip_suffix(b"\r\n")
+            .filter(|part| part.len() == length as usize)
+            .ok_or("wrong length")?;
+        request.push(part.to_vec());
+    }
+    Ok(request)
+}
+
+async fn read_line(input: &mut (impl AsyncBufRead + Unpin)) -> Result<Vec<u8>> {
+    let mut line = Vec::new();
+    input.read_until(b'\n', &mut line).await?;
+    let line = line.strip_suffix(b"\n").ok_or("no end of line")?;
+    Ok(line.trim_ascii_end().to_vec())
+}
+
+fn parse_number(digits: &[u8]) -> Result<u32> {
+    Ok(str::from_utf8(digits)?.parse()?)
+}
+
+fn answer(request: &[Vec<u8>]) -> Option<Vec<u8>> {
+    let (_, arguments) = request
+        .split_first()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(b"PING"))?;
+    Some(match arguments {
+        [] => b"+PONG\r\n".to_vec(),
+        [message] => [
+            format!("${}\r\n", message.len()).as_bytes(),
+            message,
+            b"\r\n",
+        ]
+        .concat(),
+        _ => b"-ERR wrong number of arguments for 'ping' command\r\n".to_vec(),
+    })
+}

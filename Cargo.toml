@@ -1,3 +1,12 @@
+[package]
+name = "hotkeep"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
 [workspace]
 members = ["tests/support", "tests/pending", "tests/required"]
 resolver = "3"
+
+[dependencies]
+tokio = { version = "1.55.0", features = ["net", "rt", "io-util"] }
