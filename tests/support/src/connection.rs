@@ -4,6 +4,8 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 const SILENCE: Duration = Duration::from_millis(100);
+const SHORT: usize = 1024;
+const AROUND: usize = 16;
 
 pub struct Connection {
     server: &'static Server,
@@ -27,6 +29,24 @@ pub fn until_closed(exchanges: impl FnOnce(&mut Connection)) {
     let mut connection = connect();
     exchanges(&mut connection);
     connection.expect_closed();
+}
+
+fn first_difference(expected: &[u8], received: &[u8]) -> usize {
+    let same = expected.iter().zip(received).take_while(|(a, b)| a == b);
+    same.count()
+}
+
+fn shown(bytes: &[u8], position: usize) -> String {
+    let length = bytes.len();
+    if length <= SHORT {
+        return format!("\"{}\"", bytes.escape_ascii());
+    }
+    let start = position.saturating_sub(AROUND);
+    let end = length.min(position + AROUND);
+    format!(
+        "{length} bytes, first difference at {position}, bytes {start}..{end} \"{}\"",
+        bytes[start..end].escape_ascii()
+    )
 }
 
 fn connect() -> Connection {
@@ -59,10 +79,11 @@ impl Connection {
     fn expect(&mut self, bytes: &[u8], end: End, limit: usize, timeout: Duration) {
         let (received, actual_end) = self.receive(limit, timeout);
         if received != bytes || actual_end != end {
+            let position = first_difference(bytes, &received);
             panic!(
-                "expected \"{}\" ({end:?}), received \"{}\" ({actual_end:?}); {}",
-                bytes.escape_ascii(),
-                received.escape_ascii(),
+                "expected {} ({end:?}), received {} ({actual_end:?}); {}",
+                shown(bytes, position),
+                shown(&received, position),
                 self.server.condition()
             );
         }
