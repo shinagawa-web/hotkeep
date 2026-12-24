@@ -1,4 +1,6 @@
+mod commands;
 mod connection;
 mod server;
 
-pub use connection::{Connection, connect};
+pub use commands::{MISSING, OK, bulk, exchange, get, request, set};
+pub use connection::{Connection, on_connection};

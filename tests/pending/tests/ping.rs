@@ -1,10 +1,7 @@
-use support::connect;
+use support::{exchange, on_connection};
 
 fn check(request: &[u8], reply: &[u8]) {
-    let mut connection = connect();
-    connection.send(request);
-    connection.expect_reply(reply);
-    connection.expect_nothing_more();
+    on_connection(|connection| exchange(connection, request, reply));
 }
 
 #[test]

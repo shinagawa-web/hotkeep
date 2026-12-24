@@ -1,39 +1,4 @@
-use support::Connection;
-
-const OK: &[u8] = b"+OK\r\n";
-const MISSING: &[u8] = b"$-1\r\n";
-
-fn bulk(bytes: &[u8]) -> Vec<u8> {
-    let length = format!("${}\r\n", bytes.len());
-    [length.as_bytes(), bytes, b"\r\n"].concat()
-}
-
-fn request(arguments: &[&[u8]]) -> Vec<u8> {
-    let mut request = format!("*{}\r\n", arguments.len()).into_bytes();
-    for argument in arguments {
-        request.extend(bulk(argument));
-    }
-    request
-}
-
-fn exchange(connection: &mut Connection, request: &[u8], reply: &[u8]) {
-    connection.send(request);
-    connection.expect_reply(reply);
-}
-
-fn on_connection(exchanges: impl FnOnce(&mut Connection)) {
-    let mut connection = support::connect();
-    exchanges(&mut connection);
-    connection.expect_nothing_more();
-}
-
-fn set(connection: &mut Connection, key: &[u8], value: &[u8]) {
-    exchange(connection, &request(&[b"SET", key, value]), OK);
-}
-
-fn get(connection: &mut Connection, key: &[u8], reply: &[u8]) {
-    exchange(connection, &request(&[b"GET", key]), reply);
-}
+use support::{MISSING, OK, bulk, exchange, get, on_connection, request, set};
 
 fn check_round_trip(key: &[u8], value: &[u8]) {
     on_connection(|connection| {
