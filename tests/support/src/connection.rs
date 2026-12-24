@@ -17,7 +17,13 @@ enum End {
     TimedOut,
 }
 
-pub fn connect() -> Connection {
+pub fn on_connection(exchanges: impl FnOnce(&mut Connection)) {
+    let mut connection = connect();
+    exchanges(&mut connection);
+    connection.expect_nothing_more();
+}
+
+fn connect() -> Connection {
     let server = shared();
     match server.connect() {
         Ok(stream) => Connection { server, stream },
