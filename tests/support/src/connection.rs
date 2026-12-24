@@ -23,6 +23,12 @@ pub fn on_connection(exchanges: impl FnOnce(&mut Connection)) {
     connection.expect_nothing_more();
 }
 
+pub fn until_closed(exchanges: impl FnOnce(&mut Connection)) {
+    let mut connection = connect();
+    exchanges(&mut connection);
+    connection.expect_closed();
+}
+
 fn connect() -> Connection {
     let server = shared();
     match server.connect() {
@@ -46,7 +52,7 @@ impl Connection {
         self.expect(b"", End::TimedOut, 1, SILENCE);
     }
 
-    pub fn expect_closed(&mut self) {
+    fn expect_closed(&mut self) {
         self.expect(b"", End::Closed, 1, TIMEOUT);
     }
 
