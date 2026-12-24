@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::thread::sleep;
@@ -10,7 +10,9 @@ use std::{env, process};
 
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 
-const VALKEY_OPTIONS: [&str; 4] = ["--bind", "127.0.0.1", "--save", ""];
+const LOG_LIMIT: usize = 4096;
+const PONG: &[u8] = b"+PONG\r\n";
+const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 static SERVER: OnceLock<Result<Server, String>> = OnceLock::new();
 
@@ -33,9 +35,13 @@ pub fn shared() -> &'static Server {
 }
 
 fn start() -> Result<Server, String> {
-    let binary = env::var_os("SERVER_BIN").ok_or("SERVER_BIN is not set")?;
+    let given = env::var_os("SERVER_BIN").ok_or("SERVER_BIN is not set")?;
+    let binary = fs::canonicalize(Path::new(REPOSITORY).join(&given)).map_err(|error| {
+        format!("cannot find SERVER_BIN {given:?} from the repository root: {error}")
+    })?;
     let dir = env::temp_dir().join(format!("hotkeep-tests-{}", process::id()));
-    let server = spawn(binary.into(), dir.clone()).map_err(|error| {
+    fs::create_dir(&dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    let server = spawn(binary, dir.clone()).map_err(|error| {
         let _ = fs::remove_dir_all(&dir);
         format!("cannot start the server: {error}")
     })?;
@@ -51,14 +57,12 @@ fn start() -> Result<Server, String> {
 }
 
 fn spawn(binary: PathBuf, dir: PathBuf) -> io::Result<Server> {
-    fs::create_dir(&dir)?;
     let log = File::create(dir.join("log"))?;
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
         .local_addr()?
         .port();
     let child = Command::new(binary)
         .args(["--port", &port.to_string()])
-        .args(VALKEY_OPTIONS)
         .current_dir(&dir)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
@@ -76,12 +80,12 @@ extern "C" fn stop_at_exit() {
         return;
     };
     let failure = server
-        .answers()
+        .check()
         .err()
         .map(|error| format!("{error}; {}", server.condition()));
     server.stop();
     if let Some(failure) = failure {
-        eprintln!("the server did not answer after the tests: {failure}");
+        eprintln!("the server failed the check after the tests: {failure}");
         unsafe { _exit(1) }
     }
 }
@@ -98,30 +102,49 @@ impl Server {
 
     pub fn condition(&self) -> String {
         sleep(Duration::from_millis(100));
-        match self.child.lock().unwrap().try_wait() {
+        let state = match self.child.lock().unwrap().try_wait() {
             Ok(None) => "the server is still running".into(),
-            Ok(Some(status)) => {
-                let log = fs::read(self.dir.join("log")).unwrap_or_default();
-                format!(
-                    "the server died: {status}\n{}",
-                    String::from_utf8_lossy(&log)
-                )
-            }
+            Ok(Some(status)) => format!("the server died: {status}"),
             Err(error) => format!("the state of the server is unknown: {error}"),
-        }
+        };
+        let log = fs::read(self.dir.join("log")).unwrap_or_default();
+        let end = &log[log.len().saturating_sub(LOG_LIMIT)..];
+        format!("{state}\nend of its log:\n{}", String::from_utf8_lossy(end))
     }
 
-    fn answers(&self) -> io::Result<()> {
+    fn is_alive(&self) -> bool {
+        matches!(self.child.lock().unwrap().try_wait(), Ok(None))
+    }
+
+    fn ping(&self) -> io::Result<Vec<u8>> {
         let mut stream = self.connect()?;
         stream.write_all(b"*1\r\n$4\r\nPING\r\n")?;
-        stream.read_exact(&mut [0])
+        let mut reply = Vec::new();
+        let mut buffer = [0; 64];
+        while reply.len() < PONG.len() {
+            match stream.read(&mut buffer)? {
+                0 => break,
+                count => reply.extend_from_slice(&buffer[..count]),
+            }
+        }
+        Ok(reply)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let reply = self.ping().map_err(|error| error.to_string())?;
+        if reply != PONG {
+            return Err(format!("PING was answered \"{}\"", reply.escape_ascii()));
+        }
+        if !self.is_alive() {
+            return Err("PING was answered, but the server has exited".into());
+        }
+        Ok(())
     }
 
     fn wait_until_it_answers(&self) -> Result<(), String> {
         let deadline = Instant::now() + TIMEOUT;
-        while let Err(error) = self.answers() {
-            let died = !matches!(self.child.lock().unwrap().try_wait(), Ok(None));
-            if died || Instant::now() > deadline {
+        while let Err(error) = self.check() {
+            if !self.is_alive() || Instant::now() > deadline {
                 return Err(format!(
                     "the server did not start: {error}; {}",
                     self.condition()
