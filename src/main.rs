@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::error::Error;
 use std::net::{Ipv4Addr, TcpListener};
 use std::num::NonZeroU16;
+use std::sync::{LazyLock, Mutex};
 use std::{env, thread};
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -10,6 +12,8 @@ use tokio::runtime::Builder;
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 const REQUEST_LIMIT: u64 = 1024 * 1024;
+
+static DATA: LazyLock<Mutex<HashMap<Vec<u8>, Vec<u8>>>> = LazyLock::new(Mutex::default);
 
 fn main() -> Result<()> {
     let arguments = env::args().skip(1).collect::<Vec<_>>().join(" ");
@@ -48,7 +52,7 @@ async fn serve(stream: TcpStream) -> Result<()> {
     let mut stream = BufReader::new(stream);
     loop {
         let request = read_request((&mut stream).take(REQUEST_LIMIT)).await?;
-        let reply = answer(&request).ok_or("unknown command")?;
+        let reply = answer(request).ok_or("unknown command")?;
         stream.write_all(&reply).await?;
     }
 }
@@ -71,11 +75,11 @@ async fn read_request(mut input: impl AsyncBufRead + Unpin) -> Result<Vec<Vec<u8
             .take(u64::from(length) + 2)
             .read_to_end(&mut part)
             .await?;
-        let part = part
-            .strip_suffix(b"\r\n")
+        part.strip_suffix(b"\r\n")
             .filter(|part| part.len() == length as usize)
             .ok_or("wrong length")?;
-        request.push(part.to_vec());
+        part.truncate(length as usize);
+        request.push(part);
     }
     Ok(request)
 }
@@ -91,18 +95,25 @@ fn parse_number(digits: &[u8]) -> Result<u32> {
     Ok(str::from_utf8(digits)?.parse()?)
 }
 
-fn answer(request: &[Vec<u8>]) -> Option<Vec<u8>> {
-    let (_, arguments) = request
-        .split_first()
-        .filter(|(name, _)| name.eq_ignore_ascii_case(b"PING"))?;
-    Some(match arguments {
-        [] => b"+PONG\r\n".to_vec(),
-        [message] => [
-            format!("${}\r\n", message.len()).as_bytes(),
-            message,
-            b"\r\n",
-        ]
-        .concat(),
-        _ => b"-ERR wrong number of arguments for 'ping' command\r\n".to_vec(),
+fn answer(request: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    let name = request.first()?.to_ascii_uppercase();
+    Some(match (name.as_slice(), request.as_slice()) {
+        (b"PING", [_]) => b"+PONG\r\n".to_vec(),
+        (b"PING", [_, message]) => bulk(message),
+        (b"PING", _) => b"-ERR wrong number of arguments for 'ping' command\r\n".to_vec(),
+        (b"GET", [_, key]) => match DATA.lock().ok()?.get(key) {
+            Some(value) => bulk(value),
+            None => b"$-1\r\n".to_vec(),
+        },
+        _ => {
+            let set = <[_; 3]>::try_from(request).ok();
+            let [_, key, value] = set.filter(|_| name == b"SET")?;
+            DATA.lock().ok()?.insert(key, value);
+            b"+OK\r\n".to_vec()
+        }
     })
+}
+
+fn bulk(bytes: &[u8]) -> Vec<u8> {
+    [format!("${}\r\n", bytes.len()).as_bytes(), bytes, b"\r\n"].concat()
 }
