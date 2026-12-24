@@ -1,6 +1,8 @@
-use support::{Connection, OK, bulk, exchange, get, on_connection, request, set};
+use support::{Connection, MISSING, OK, bulk, exchange, get, on_connection, request, set};
 
 type Command<'a> = &'a [&'a [u8]];
+
+const RESP3_MISSING: &[u8] = b"_\r\n";
 
 fn number(line: &[u8]) -> i64 {
     let text = String::from_utf8_lossy(&line[1..line.len() - 2]);
@@ -52,39 +54,35 @@ fn read_replies(connection: &mut Connection, count: usize) {
     }
 }
 
-fn read_hello_2_reply(connection: &mut Connection) {
-    let reply = read_reply(connection);
+fn read_hello_reply(connection: &mut Connection, start: u8, version: &str) {
+    let reply = read_value(connection, b"+-:$*%");
+    let end = reply.iter().position(|byte| *byte == b'\n').unwrap();
+    let proto = format!("$5\r\nproto\r\n:{version}\r\n").into_bytes();
     assert!(
-        reply.starts_with(b"-") || (reply.starts_with(b"*") && number_of_values(&reply) % 2 == 0),
-        "go-redis takes an error or pairs, not \"{}\"",
+        reply[0] == start
+            && (start == b'%' || number(&reply[..=end]) % 2 == 0)
+            && reply.windows(proto.len()).any(|part| part == proto),
+        "HELLO {version} was answered \"{}\"",
         reply.escape_ascii()
     );
 }
 
-fn number_of_values(reply: &[u8]) -> i64 {
-    let end = reply.iter().position(|byte| *byte == b'\n').unwrap();
-    number(&reply[..=end])
+fn read_hello_2_reply(connection: &mut Connection) {
+    read_hello_reply(connection, b'*', "2");
 }
 
-fn read_hello_3_reply(connection: &mut Connection) -> bool {
-    let reply = read_value(connection, b"+-:$*%");
-    let accepted = reply.starts_with(b"%");
-    if accepted {
-        let version = b"$5\r\nproto\r\n:3\r\n";
-        assert!(
-            reply.windows(version.len()).any(|part| part == version),
-            "redis-py needs proto 3 in \"{}\"",
-            reply.escape_ascii()
-        );
-    } else {
-        let text = reply.to_ascii_lowercase();
-        assert!(
-            text.starts_with(b"-err unknown command") || text.starts_with(b"-noproto "),
-            "redis-py does not go on after \"{}\"",
-            reply.escape_ascii()
-        );
-    }
-    accepted
+fn read_hello_3_reply(connection: &mut Connection) {
+    read_hello_reply(connection, b'%', "3");
+}
+
+fn hello_2(connection: &mut Connection) {
+    connection.send(&request(&[b"HELLO", b"2"]));
+    read_hello_2_reply(connection);
+}
+
+fn hello_3(connection: &mut Connection) {
+    connection.send(&request(&[b"HELLO", b"3"]));
+    read_hello_3_reply(connection);
 }
 
 fn send_together(connection: &mut Connection, commands: &[Command]) {
@@ -100,24 +98,19 @@ fn check_set_and_get(connection: &mut Connection, key: &[u8]) {
 #[test]
 fn redis_py() {
     on_connection(|connection| {
-        connection.send(&request(&[b"HELLO", b"3"]));
-        let mut commands: Vec<Command> = vec![
+        hello_3(connection);
+        let commands: [Command; 3] = [
+            &[
+                b"CLIENT",
+                b"MAINT_NOTIFICATIONS",
+                b"ON",
+                b"moving-endpoint-type",
+                b"internal-fqdn",
+            ],
             &[b"CLIENT", b"SETINFO", b"LIB-NAME", b"redis-py"],
             &[b"CLIENT", b"SETINFO", b"LIB-VER", b"8.2.1"],
         ];
-        if read_hello_3_reply(connection) {
-            commands.insert(
-                0,
-                &[
-                    b"CLIENT",
-                    b"MAINT_NOTIFICATIONS",
-                    b"ON",
-                    b"moving-endpoint-type",
-                    b"internal-fqdn",
-                ],
-            );
-        }
-        for command in &commands {
+        for command in commands {
             connection.send(&request(command));
         }
         read_replies(connection, commands.len());
@@ -202,16 +195,15 @@ const GO_REDIS: [Command; 2] = [
 fn go_redis() {
     on_connection(|connection| {
         connection.send(&request(&[b"hello", b"3"]));
-        if read_hello_3_reply(connection) {
-            connection.send(&request(&[
-                b"client",
-                b"maint_notifications",
-                b"on",
-                b"moving-endpoint-type",
-                b"internal-ip",
-            ]));
-            read_reply(connection);
-        }
+        read_hello_3_reply(connection);
+        connection.send(&request(&[
+            b"client",
+            b"maint_notifications",
+            b"on",
+            b"moving-endpoint-type",
+            b"internal-ip",
+        ]));
+        read_reply(connection);
         send_together(connection, &GO_REDIS);
         read_replies(connection, 2);
         check_set_and_get(connection, b"go-redis");
@@ -243,11 +235,8 @@ fn valkey_cli() {
 
 #[test]
 fn other_forms_get_one_reply() {
-    let commands: [Command; 13] = [
+    let commands: [Command; 10] = [
         &[b"HELLO"],
-        &[b"HELLO", b"2"],
-        &[b"HELLO", b"4"],
-        &[b"HELLO", b"abc"],
         &[b"HELLO", b"2", b"SETNAME", b"app"],
         &[b"HELLO", b"2", b"AUTH", b"default", b"secret"],
         &[b"CLIENT"],
@@ -270,5 +259,119 @@ fn other_forms_get_one_reply() {
             );
         }
         check_set_and_get(connection, b"other-forms");
+    });
+}
+
+#[test]
+fn replies_after_hello_3() {
+    let cases: [(Command, &[u8]); 13] = [
+        (&[b"GET", b"resp3"], b"_\r\n"),
+        (&[b"PING"], b"+PONG\r\n"),
+        (&[b"PING", b"hi"], b"$2\r\nhi\r\n"),
+        (&[b"SET", b"resp3", b"value"], b"+OK\r\n"),
+        (&[b"GET", b"resp3"], b"$5\r\nvalue\r\n"),
+        (&[b"DEL", b"resp3"], b":1\r\n"),
+        (&[b"DEL", b"resp3"], b":0\r\n"),
+        (&[b"GET", b"resp3"], b"_\r\n"),
+        (
+            &[b"NOPE", b"a"],
+            b"-ERR unknown command 'NOPE', with args beginning with: 'a' \r\n",
+        ),
+        (
+            &[b"PING", b"a", b"b"],
+            b"-ERR wrong number of arguments for 'ping' command\r\n",
+        ),
+        (
+            &[b"GET"],
+            b"-ERR wrong number of arguments for 'get' command\r\n",
+        ),
+        (
+            &[b"SET", b"resp3"],
+            b"-ERR wrong number of arguments for 'set' command\r\n",
+        ),
+        (
+            &[b"DEL"],
+            b"-ERR wrong number of arguments for 'del' command\r\n",
+        ),
+    ];
+    on_connection(|connection| {
+        hello_3(connection);
+        for (command, reply) in cases {
+            exchange(connection, &request(command), reply);
+        }
+    });
+}
+
+#[test]
+fn hello_2_goes_back_to_resp2() {
+    on_connection(|connection| {
+        hello_3(connection);
+        get(connection, b"back-to-2", RESP3_MISSING);
+        hello_2(connection);
+        get(connection, b"back-to-2", MISSING);
+        hello_3(connection);
+        get(connection, b"back-to-2", RESP3_MISSING);
+    });
+}
+
+#[test]
+fn protocol_belongs_to_one_connection() {
+    on_connection(|before| {
+        get(before, b"one-connection", MISSING);
+        on_connection(|connection| {
+            hello_3(connection);
+            get(connection, b"one-connection", RESP3_MISSING);
+            get(before, b"one-connection", MISSING);
+            on_connection(|after| {
+                get(after, b"one-connection", MISSING);
+                hello_2(after);
+            });
+            get(connection, b"one-connection", RESP3_MISSING);
+        });
+    });
+}
+
+#[test]
+fn refused_hello_keeps_the_protocol() {
+    let unknown = b"-NOPROTO unsupported protocol version\r\n".as_slice();
+    let no_number = b"-ERR Protocol version is not an integer or out of range\r\n".as_slice();
+    let cases: [(&[u8], &[u8]); 4] = [
+        (b"1", unknown),
+        (b"4", unknown),
+        (b"abc", no_number),
+        (b"99999999999999999999", no_number),
+    ];
+    on_connection(|connection| {
+        for (version, error) in cases {
+            let refused = request(&[b"HELLO", version]);
+            hello_2(connection);
+            exchange(connection, &refused, error);
+            get(connection, b"refused", MISSING);
+            hello_3(connection);
+            exchange(connection, &refused, error);
+            get(connection, b"refused", RESP3_MISSING);
+        }
+    });
+    on_connection(|connection| {
+        exchange(connection, &request(&[b"HELLO", b"4"]), unknown);
+        get(connection, b"refused", MISSING);
+    });
+}
+
+#[test]
+fn hello_between_commands_in_one_write() {
+    on_connection(|connection| {
+        connection.send(
+            b"*2\r\n$3\r\nGET\r\n$7\r\nbetween\r\n\
+              *2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n\
+              *2\r\n$3\r\nGET\r\n$7\r\nbetween\r\n\
+              *2\r\n$5\r\nHELLO\r\n$1\r\n2\r\n\
+              *2\r\n$3\r\nGET\r\n$7\r\nbetween\r\n",
+        );
+        connection.expect_reply(b"$-1\r\n");
+        read_hello_3_reply(connection);
+        connection.expect_reply(b"_\r\n");
+        read_hello_2_reply(connection);
+        connection.expect_reply(b"$-1\r\n");
     });
 }
