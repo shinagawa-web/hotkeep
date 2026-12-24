@@ -5,8 +5,7 @@ fn check(request: &[u8], reply: &[u8]) {
 }
 
 #[test]
-#[ignore]
-fn  no_argument() {
+fn no_argument() {
     check(b"*1\r\n$4\r\nPING\r\n", b"+PONG\r\n");
 }
 
