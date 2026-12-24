@@ -4,6 +4,7 @@ use support::{MISSING, OK, exchange, get, on_connection, set, until_closed};
 const COUNT_ERROR: &[u8] = b"-ERR Protocol error: invalid multibulk length\r\n";
 const LENGTH_ERROR: &[u8] = b"-ERR Protocol error: invalid bulk length\r\n";
 const LINE_END_ERROR: &[u8] = b"-ERR Protocol error: invalid CRLF in request\r\n";
+const NO_REPLY: &[u8] = b"";
 const QUOTES_ERROR: &[u8] = b"-ERR Protocol error: unbalanced quotes in request\r\n";
 const ZERO_BYTE_ERROR: &[u8] = b"-ERR Protocol error: embedded NUL byte in inline request\r\n";
 
@@ -68,6 +69,19 @@ fn largest_count() {
 #[test]
 fn zero_count_is_ignored() {
     on_connection(|connection| exchange(connection, b"*0\r\nPING\r\n", b"+PONG\r\n"));
+}
+
+#[test]
+fn negative_count_is_ignored() {
+    on_connection(|connection| {
+        exchange(connection, b"*-1\r\nPING one\r\n", b"$3\r\none\r\n");
+        exchange(connection, b"*-2\r\nPING two\r\n", b"$3\r\ntwo\r\n");
+        exchange(
+            connection,
+            b"*-9223372036854775808\r\nPING smallest\r\n",
+            b"$8\r\nsmallest\r\n",
+        );
+    });
 }
 
 #[test]
@@ -210,6 +224,61 @@ fn inline_spaces_around_words() {
 }
 
 #[test]
+fn inline_line_feed_only() {
+    on_connection(|connection| {
+        exchange(connection, b"PING\n", b"+PONG\r\n");
+        exchange(connection, b"SET line-feed value\n", b"+OK\r\n");
+        exchange(connection, b"GET line-feed\n", b"$5\r\nvalue\r\n");
+    });
+}
+
+#[test]
+fn inline_line_feeds_in_one_write() {
+    on_connection(|connection| {
+        exchange(
+            connection,
+            b"SET line-feeds one\nGET line-feeds\nPING\n",
+            b"+OK\r\n$3\r\none\r\n+PONG\r\n",
+        );
+        exchange(
+            connection,
+            b"SET line-feeds two\r\nGET line-feeds\nPING a\r\nPING b\n",
+            b"+OK\r\n$3\r\ntwo\r\n$1\r\na\r\n$1\r\nb\r\n",
+        );
+    });
+}
+
+#[test]
+fn inline_quoted_value() {
+    on_connection(|connection| {
+        exchange(connection, b"SET single 'a b'\r\n", b"+OK\r\n");
+        get(connection, b"single", b"$3\r\na b\r\n");
+        exchange(connection, b"SET double \"c d\"\r\n", b"+OK\r\n");
+        get(connection, b"double", b"$3\r\nc d\r\n");
+    });
+}
+
+#[test]
+fn inline_empty_quoted_value() {
+    on_connection(|connection| {
+        exchange(connection, b"SET empty-single ''\r\n", b"+OK\r\n");
+        get(connection, b"empty-single", b"$0\r\n\r\n");
+        exchange(connection, b"SET empty-double \"\"\r\n", b"+OK\r\n");
+        get(connection, b"empty-double", b"$0\r\n\r\n");
+    });
+}
+
+#[test]
+fn inline_other_quote_inside_quotes() {
+    on_connection(|connection| {
+        exchange(connection, b"SET double-inside 'a\"b'\r\n", b"+OK\r\n");
+        get(connection, b"double-inside", b"$3\r\na\"b\r\n");
+        exchange(connection, b"SET single-inside \"a'b\"\r\n", b"+OK\r\n");
+        get(connection, b"single-inside", b"$3\r\na'b\r\n");
+    });
+}
+
+#[test]
 fn inline_unbalanced_quotes() {
     check_refused(&[
         (b"PING 'a\r\n", QUOTES_ERROR),
@@ -232,6 +301,48 @@ fn start_of_a_tls_handshake() {
         b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03\x9b\x1f\xe2\x0a",
         ZERO_BYTE_ERROR,
     )]);
+}
+
+#[test]
+fn post_closes_without_reply() {
+    check_refused(&[
+        (b"POST\r\n", NO_REPLY),
+        (b"POST / HTTP/1.1\r\n", NO_REPLY),
+        (b"post / HTTP/1.1\r\n", NO_REPLY),
+        (b"PoSt / HTTP/1.1\r\n", NO_REPLY),
+        (b"*1\r\n$4\r\nPOST\r\n", NO_REPLY),
+        (b"*2\r\n$4\r\npost\r\n$1\r\n/\r\n", NO_REPLY),
+    ]);
+}
+
+#[test]
+fn host_closes_without_reply() {
+    check_refused(&[
+        (b"Host:\r\n", NO_REPLY),
+        (b"Host: localhost\r\n", NO_REPLY),
+        (b"host: localhost\r\n", NO_REPLY),
+        (b"HOST: localhost\r\n", NO_REPLY),
+        (b"*1\r\n$5\r\nHost:\r\n", NO_REPLY),
+        (b"*2\r\n$5\r\nhOsT:\r\n$9\r\nlocalhost\r\n", NO_REPLY),
+    ]);
+}
+
+#[test]
+fn http_post_request_is_not_carried_out() {
+    check_refused(&[(
+        b"POST / HTTP/1.1\r\n\
+          Host: localhost:6379\r\n\
+          Content-Type: text/plain\r\n\
+          Content-Length: 56\r\n\
+          \r\n\
+          *3\r\n$3\r\nSET\r\n$10\r\nhttp-array\r\n$1\r\n1\r\n\
+          SET http-inline 1\r\n",
+        NO_REPLY,
+    )]);
+    on_connection(|connection| {
+        get(connection, b"http-array", MISSING);
+        get(connection, b"http-inline", MISSING);
+    });
 }
 
 #[test]
