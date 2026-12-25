@@ -41,7 +41,10 @@ fn main() -> Result<()> {
 
     let mut workers = Vec::new();
     for _ in 0..thread::available_parallelism()?.get() {
-        let runtime = Builder::new_current_thread().enable_all().build()?;
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .event_interval(128)
+            .build()?;
         let listener = listener.try_clone()?;
         let listener = runtime.block_on(async { tokio::net::TcpListener::from_std(listener) })?;
         workers.push((runtime, listener));
@@ -75,7 +78,10 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
         let request = match poll_fn(|context| Poll::Ready(next.as_mut().poll(context))).await {
             Poll::Ready(request) => request,
             Poll::Pending => {
-                output.write_all(&mem::take(&mut replies)).await?;
+                if !replies.is_empty() {
+                    let_others_read().await;
+                    output.write_all(&mem::take(&mut replies)).await?;
+                }
                 next.await
             }
         };
@@ -101,6 +107,18 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
             output.write_all(&mem::take(&mut replies)).await?;
         }
     }
+}
+
+async fn let_others_read() {
+    let mut waited = false;
+    poll_fn(|context| {
+        if mem::replace(&mut waited, true) {
+            return Poll::Ready(());
+        }
+        context.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await
 }
 
 async fn read_request(mut input: Take<impl AsyncBufRead + Unpin>) -> io::Result<Vec<Vec<u8>>> {
