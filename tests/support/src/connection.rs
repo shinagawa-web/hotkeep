@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 const SILENCE: Duration = Duration::from_millis(100);
 const BLOCKED: Duration = Duration::from_millis(500);
+const RECEIVE_LIMIT: usize = 1024 * 1024;
 const SHORT: usize = 1024;
 const AROUND: usize = 16;
 
@@ -126,6 +127,11 @@ impl Connection {
         if let Err(error) = self.stream.shutdown(Shutdown::Write) {
             self.fail(&format!("cannot finish sending: {error}"));
         }
+    }
+
+    pub fn receive_for(&mut self, time: Duration) -> (Vec<u8>, bool) {
+        let (received, end) = self.receive(RECEIVE_LIMIT, time);
+        (received, end == End::Closed)
     }
 
     pub fn receive_exactly(&mut self, length: usize) -> Vec<u8> {
