@@ -16,6 +16,7 @@ pub const PONG: &[u8] = b"+PONG\r\n";
 const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 static OPEN_FILES: OnceLock<usize> = OnceLock::new();
+static MAX_MEMORY: OnceLock<&str> = OnceLock::new();
 static SERVER: OnceLock<Result<Server, String>> = OnceLock::new();
 
 unsafe extern "C" {
@@ -38,6 +39,11 @@ pub fn shared() -> &'static Server {
 
 pub fn limit_open_files(limit: usize) {
     OPEN_FILES.set(limit).unwrap();
+    assert!(SERVER.get().is_none(), "the server runs already");
+}
+
+pub fn limit_memory(limit: &'static str) {
+    MAX_MEMORY.set(limit).unwrap();
     assert!(SERVER.get().is_none(), "the server runs already");
 }
 
@@ -101,6 +107,10 @@ fn spawn(binary: PathBuf, dir: PathBuf) -> io::Result<Server> {
             shell
         }
         None => Command::new(binary),
+    };
+    match MAX_MEMORY.get() {
+        Some(limit) => command.env("MAX_MEMORY", limit),
+        None => command.env_remove("MAX_MEMORY"),
     };
     let child = command
         .args(["--port", &port.to_string()])
