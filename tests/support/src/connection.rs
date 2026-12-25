@@ -1,4 +1,4 @@
-use crate::server::{Server, TIMEOUT, shared};
+use crate::server::{PING, PONG, Server, TIMEOUT, shared};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::thread::scope;
@@ -73,7 +73,7 @@ fn shown(bytes: &[u8], position: usize) -> String {
     )
 }
 
-fn connect(name: &str) -> Connection {
+pub fn connect(name: &str) -> Connection {
     let server = shared();
     match server.connect() {
         Ok(stream) => Connection {
@@ -104,6 +104,10 @@ impl Connection {
                 _ => self.fail(&format!("cannot send: {error}")),
             },
         }
+    }
+
+    pub fn is_answered(&mut self) -> bool {
+        self.send_if_taken(PING) && self.receive(PONG.len(), BLOCKED).0 == PONG
     }
 
     pub fn while_sending(&mut self, bytes: &[u8], exchanges: impl FnOnce(&mut Connection)) {
@@ -144,7 +148,7 @@ impl Connection {
     }
 
     fn leave_a_reply_unread(&mut self) {
-        self.send(b"*1\r\n$4\r\nPING\r\n");
+        self.send(PING);
         match self.stream.peek(&mut [0]) {
             Ok(1) => {}
             other => self.fail(&format!("no reply to leave unread: {other:?}")),
