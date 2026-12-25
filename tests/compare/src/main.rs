@@ -6,7 +6,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use std::{env, fs, process};
 
-use Argument::{Key, Keys, Protocol, Text};
+use Argument::{Key, Keys, Options, Protocol, Text, Time};
 
 const SEQUENCES: u64 = 600;
 const LENGTH: usize = 80;
@@ -16,11 +16,14 @@ const SHORTEN_TIME: Duration = Duration::from_secs(20);
 const SHOWN: usize = 20;
 const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 
-const COMMANDS: [(usize, &[u8], &[Argument]); 17] = [
+const COMMANDS: [(usize, &[u8], &[Argument]); 23] = [
     (2, b"PING", &[]),
     (1, b"PING", &[Text]),
     (6, b"GET", &[Key]),
     (12, b"SET", &[Key, Text]),
+    (12, b"SET", &[Key, Text, Options]),
+    (8, b"EXPIRE", &[Key, Time]),
+    (6, b"TTL", &[Key]),
     (4, b"DEL", &[Keys]),
     (1, b"HELLO", &[]),
     (2, b"HELLO", &[Protocol]),
@@ -29,6 +32,9 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 17] = [
     (4, b"MGET", &[Keys]),
     (6, b"INCR", &[Key]),
     (6, b"DECR", &[Key]),
+    (1, b"INFO", &[]),
+    (1, b"INFO", &[Text]),
+    (1, b"QUIT", &[]),
     (1, b"UNKNOWN", &[Keys]),
     (1, b"GETS", &[Key, Text]),
     (1, b"", &[Text]),
@@ -36,14 +42,21 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 17] = [
     (1, b"\xff\0x", &[Text]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 1] = [KnownDifference {
-    command: "HELLO",
-    reason: "each server describes itself, only the protocol must be the same",
-    is_expected: |valkey, hotkeep| {
-        let version = protocol(valkey);
-        version.is_some() && version == protocol(hotkeep)
+const KNOWN_DIFFERENCES: [KnownDifference; 2] = [
+    KnownDifference {
+        command: "HELLO",
+        reason: "each server describes itself, only the protocol must be the same",
+        is_expected: |valkey, hotkeep| {
+            let version = protocol(valkey);
+            version.is_some() && version == protocol(hotkeep)
+        },
     },
-}];
+    KnownDifference {
+        command: "INFO",
+        reason: "each server describes itself, only the kind of reply must be the same",
+        is_expected: |valkey, hotkeep| valkey[0] == hotkeep[0] && b"$=".contains(&valkey[0]),
+    },
+];
 
 const KEYS: [&[u8]; 8] = [
     b"",
@@ -56,6 +69,34 @@ const KEYS: [&[u8]; 8] = [
     b"\r\n",
 ];
 const PROTOCOLS: [&[u8]; 9] = [b"2", b"3", b"3", b"3", b"1", b"4", b"03", b"", b"three"];
+const OPTIONS: [&[u8]; 4] = [b"EX", b"PX", b"NX", b"XX"];
+const TIMES: [&[u8]; 25] = [
+    b"100000",
+    b"100000",
+    b"100000",
+    b"200000",
+    b"200000",
+    b"300499",
+    b"300499",
+    b"9000000000000000",
+    b"9000000000000000499",
+    b"9223372036854775",
+    b"9223372036854776",
+    b"9223372036854775807",
+    b"9223372036854775808",
+    b"0",
+    b"-0",
+    b"-1",
+    b"-100000",
+    b"-9223372036854775",
+    b"-9223372036854776",
+    b"-9223372036854775808",
+    b"",
+    b"NX",
+    b"+100000",
+    b"0100000",
+    b"100000.0",
+];
 const TEXTS: [&[u8]; 26] = [
     b"",
     b"text",
@@ -89,8 +130,10 @@ const TEXTS: [&[u8]; 26] = [
 enum Argument {
     Key,
     Keys,
+    Options,
     Protocol,
     Text,
+    Time,
 }
 
 struct KnownDifference {
@@ -235,14 +278,12 @@ fn request(words: &[Vec<u8>]) -> Vec<u8> {
     request
 }
 
-fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
-    let weighted = COMMANDS.iter().flat_map(|command| vec![command; command.0]);
-    let (_, name, arguments) = random.pick(&weighted.collect::<Vec<_>>());
-    let mut name = name.to_vec();
+fn any_case(random: &mut Random, word: &[u8]) -> Vec<u8> {
+    let mut word = word.to_vec();
     match random.below(4) {
-        0 => name.make_ascii_lowercase(),
+        0 => word.make_ascii_lowercase(),
         1 => {
-            for byte in &mut name {
+            for byte in &mut word {
                 if random.below(2) == 0 {
                     byte.make_ascii_lowercase();
                 }
@@ -250,7 +291,13 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
         }
         _ => {}
     }
-    let mut words = vec![name];
+    word
+}
+
+fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
+    let weighted = COMMANDS.iter().flat_map(|command| vec![command; command.0]);
+    let (_, name, arguments) = random.pick(&weighted.collect::<Vec<_>>());
+    let mut words = vec![any_case(random, name)];
     for argument in *arguments {
         match argument {
             Key => words.push(random.pick(&KEYS).to_vec()),
@@ -259,8 +306,18 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                     words.push(random.pick(&KEYS).to_vec());
                 }
             }
+            Options => {
+                for _ in 0..1 + random.below(3) {
+                    let option = random.pick(&OPTIONS);
+                    words.push(any_case(random, option));
+                    if option == b"EX" || option == b"PX" {
+                        words.push(random.pick(&TIMES).to_vec());
+                    }
+                }
+            }
             Protocol => words.push(random.pick(&PROTOCOLS).to_vec()),
             Text => words.push(random.pick(&TEXTS).to_vec()),
+            Time => words.push(random.pick(&TIMES).to_vec()),
         }
     }
     match random.below(16) {
@@ -299,13 +356,19 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
         });
     }
     for (place, key) in KEYS.iter().enumerate() {
-        steps.push(Step {
-            connection: place % CONNECTIONS,
-            with_last: false,
-            words: vec![b"GET".to_vec(), key.to_vec()],
-        });
+        for name in [b"GET", b"TTL"] {
+            steps.push(Step {
+                connection: place % CONNECTIONS,
+                with_last: false,
+                words: vec![name.to_vec(), key.to_vec()],
+            });
+        }
     }
     steps
+}
+
+fn is_quit(step: &Step) -> bool {
+    step.words[0].eq_ignore_ascii_case(b"QUIT")
 }
 
 fn is_same(words: &[Vec<u8>], valkey: &[u8], hotkeep: &[u8]) -> bool {
@@ -336,7 +399,7 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Option<Differenc
         connections.push(opened?);
     }
     let mut position = 0;
-    let groups = steps.chunk_by(|a, b| b.with_last && a.connection == b.connection);
+    let groups = steps.chunk_by(|a, b| b.with_last && a.connection == b.connection && !is_quit(a));
     for group in groups {
         let requests: Vec<u8> = group.iter().flat_map(|step| request(&step.words)).collect();
         for server in &mut connections {
@@ -346,7 +409,11 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Option<Differenc
             let [valkey, hotkeep] = [0, 1].map(|server| {
                 let mut reply = Vec::new();
                 let input = &mut connections[server][step.connection];
-                (read_reply(input, &mut reply), reply)
+                let mut result = read_reply(input, &mut reply);
+                if result.is_ok() && is_quit(step) {
+                    result = input.read_to_end(&mut reply).map(drop);
+                }
+                (result, reply)
             });
             let complete = valkey.0.is_ok() && hotkeep.0.is_ok();
             if !complete || !is_same(&step.words, &valkey.1, &hotkeep.1) {
@@ -355,6 +422,11 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Option<Differenc
                     valkey: shown(&valkey.0, &valkey.1),
                     hotkeep: shown(&hotkeep.0, &hotkeep.1),
                 }));
+            }
+            if is_quit(step) {
+                for (server, opened) in servers.iter().zip(&mut connections) {
+                    opened[step.connection] = server.connect()?;
+                }
             }
             position += 1;
         }
