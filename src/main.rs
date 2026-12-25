@@ -13,7 +13,7 @@ use tokio::runtime::Builder;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
-const REQUEST_LIMIT: u64 = 1024 * 1024;
+const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
 const LINE_LIMIT: u64 = 65536;
 const COUNT_LIMIT: i64 = 2147483647;
 const LENGTH_LIMIT: i64 = 536870912;
