@@ -14,6 +14,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
 use std::{array, env, mem, thread};
 
+use tikv_jemallocator::Jemalloc;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Take, copy,
     sink,
@@ -49,6 +50,9 @@ const EXPIRY_MEMORY: usize = 40;
 const SHARDS: usize = 64;
 const HASH_START: u64 = 0xcbf2_9ce4_8422_2325;
 const HASH_FACTOR: u64 = 0x0100_0000_01b3;
+
+#[global_allocator]
+static ALLOCATOR: Jemalloc = Jemalloc;
 
 static DATA: LazyLock<[Shard; SHARDS]> = LazyLock::new(|| array::from_fn(|_| Shard::default()));
 static MEMORY_LIMIT: OnceLock<usize> = OnceLock::new();

@@ -9,4 +9,5 @@ members = ["tests/compare", "tests/fuzz", "tests/support", "tests/pending", "tes
 resolver = "3"
 
 [dependencies]
+tikv-jemallocator = "0.8.0"
 tokio = { version = "1.55.0", features = ["net", "rt", "io-util", "time"] }
