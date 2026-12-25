@@ -690,9 +690,9 @@ async fn answer(
 fn find_keys<'a>(name: &[u8], request: &'a [Vec<u8>]) -> Option<&'a [Vec<u8>]> {
     match (name, request.len()) {
         (b"PING" | b"INFO" | b"HELLO", _) | (b"ECHO", 2) => Some(&[]),
-        (b"GET" | b"INCR" | b"DECR" | b"TTL", 2) | (b"SET" | b"EXPIRE", 3..) => {
-            Some(&request[1..2])
-        }
+        (b"GET" | b"INCR" | b"DECR" | b"TTL", 2)
+        | (b"INCRBY" | b"DECRBY", 3)
+        | (b"SET" | b"EXPIRE", 3..) => Some(&request[1..2]),
         (b"MGET" | b"EXISTS" | b"DEL", 2..) => Some(&request[1..]),
         _ => None,
     }
@@ -751,6 +751,12 @@ fn run(
         }
         (b"INCR", [_, key]) => add(key, 1, held, replies)?,
         (b"DECR", [_, key]) => add(key, -1, held, replies)?,
+        (b"INCRBY" | b"DECRBY", [_, key, step]) => match parse_number(step, i64::MIN..=i64::MAX) {
+            Some(step) if name == b"INCRBY" => add(key, step, held, replies)?,
+            Some(i64::MIN) => replies.extend(b"-ERR decrement would overflow\r\n"),
+            Some(step) => add(key, -step, held, replies)?,
+            None => replies.extend(b"-ERR value is not an integer or out of range\r\n"),
+        },
         (b"DEL", [_, _, ..]) => {
             let mut deleted = 0;
             for key in &request[1..] {
@@ -797,7 +803,7 @@ fn run(
         }
         (
             b"PING" | b"ECHO" | b"GET" | b"MGET" | b"EXISTS" | b"SET" | b"DEL" | b"INCR" | b"DECR"
-            | b"EXPIRE" | b"TTL" | b"MULTI",
+            | b"INCRBY" | b"DECRBY" | b"EXPIRE" | b"TTL" | b"MULTI",
             _,
         ) => {
             replies.extend(b"-ERR wrong number of arguments for '");
