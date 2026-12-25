@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::future::poll_fn;
 use std::io::{self, ErrorKind, Write};
@@ -8,7 +9,7 @@ use std::ops::RangeInclusive;
 use std::pin::pin;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use std::{array, env, mem, thread};
 
 use tokio::io::{
@@ -20,7 +21,7 @@ use tokio::runtime::Builder;
 use tokio::time::{sleep, timeout};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
-type Table = HashMap<Vec<u8>, Vec<u8>>;
+type Key = Box<[u8]>;
 
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
 const ARGUMENT_MEMORY: u64 = 56;
@@ -34,6 +35,10 @@ const BULK_EXTRA: usize = 32;
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
+const NEVER: i64 = i64::MAX;
+const REMOVED_TOGETHER: usize = 16;
+const REMOVE_PAUSE: Duration = Duration::from_millis(100);
+
 const SHARDS: usize = 64;
 const HASH_START: u64 = 0xcbf2_9ce4_8422_2325;
 const HASH_FACTOR: u64 = 0x0100_0000_01b3;
@@ -43,6 +48,75 @@ static DATA: LazyLock<[Shard; SHARDS]> = LazyLock::new(|| array::from_fn(|_| Sha
 #[derive(Default)]
 #[repr(align(128))]
 struct Shard(Mutex<Table>);
+
+#[derive(Default)]
+struct Table {
+    items: HashMap<Key, Item>,
+    expiries: BTreeSet<(i64, Key)>,
+}
+
+struct Item {
+    value: Box<[u8]>,
+    expiry: i64,
+}
+
+impl Item {
+    fn is_present(&self) -> bool {
+        self.expiry == NEVER || self.expiry > now()
+    }
+}
+
+impl Table {
+    fn get(&self, key: &[u8]) -> Option<&Item> {
+        self.items.get(key).filter(|item| item.is_present())
+    }
+
+    fn insert(&mut self, key: Vec<u8>, value: Vec<u8>, expiry: i64) -> Option<Item> {
+        let value = value.into();
+        let item = Item { value, expiry };
+        match self.items.entry(key.into()) {
+            Entry::Occupied(mut place) => {
+                let replaced = place.insert(item);
+                change_expiry(&mut self.expiries, place.key(), replaced.expiry, expiry);
+                Some(replaced)
+            }
+            Entry::Vacant(place) => {
+                change_expiry(&mut self.expiries, place.key(), NEVER, expiry);
+                place.insert(item);
+                None
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &[u8]) -> Option<Item> {
+        let item = self.items.remove(key)?;
+        change_expiry(&mut self.expiries, key, item.expiry, NEVER);
+        Some(item)
+    }
+
+    fn expire(&mut self, key: &[u8], expiry: i64) -> bool {
+        let item = self.items.get_mut(key).filter(|item| item.is_present());
+        let before = item.map(|item| mem::replace(&mut item.expiry, expiry));
+        if let Some(before) = before {
+            change_expiry(&mut self.expiries, key, before, expiry);
+        }
+        before.is_some()
+    }
+
+    fn remove_expired(&mut self, now: i64) -> Vec<(Key, Item)> {
+        let mut removed = Vec::new();
+        while removed.len() < REMOVED_TOGETHER
+            && self
+                .expiries
+                .first()
+                .is_some_and(|(expiry, _)| *expiry <= now)
+        {
+            let first = self.expiries.pop_first();
+            removed.extend(first.and_then(|(_, key)| self.items.remove_entry(&key)));
+        }
+        removed
+    }
+}
 
 fn main() -> Result<()> {
     let arguments = env::args().skip(1).collect::<Vec<_>>().join(" ");
@@ -67,8 +141,41 @@ fn main() -> Result<()> {
         for (runtime, listener) in workers {
             scope.spawn(move || runtime.block_on(accept(listener)));
         }
+        scope.spawn(remove_expired);
         Ok(())
     })
+}
+
+fn remove_expired() {
+    loop {
+        let now = now();
+        let mut more = false;
+        for shard in DATA.iter() {
+            let table = shard.0.lock().ok();
+            let removed = table.map(|mut table| table.remove_expired(now));
+            more |= removed.is_some_and(|removed| removed.len() == REMOVED_TOGETHER);
+        }
+        if !more {
+            thread::sleep(REMOVE_PAUSE);
+        }
+    }
+}
+
+fn now() -> i64 {
+    let time = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default();
+    time.as_millis() as i64
+}
+
+fn change_expiry(expiries: &mut BTreeSet<(i64, Key)>, key: &[u8], before: i64, after: i64) {
+    if before == after {
+        return;
+    }
+    if before != NEVER {
+        expiries.remove(&(before, key.into()));
+    }
+    if after != NEVER {
+        expiries.insert((after, key.into()));
+    }
 }
 
 fn lock_shard(key: &[u8]) -> Option<MutexGuard<'static, Table>> {
@@ -347,7 +454,7 @@ async fn answer(
         (b"EXISTS", [_, _, ..]) => {
             let mut found = 0;
             for key in &request[1..] {
-                found += usize::from(lock_shard(key)?.contains_key(key));
+                found += usize::from(lock_shard(key)?.get(key).is_some());
             }
             replies.extend(format!(":{found}\r\n").into_bytes());
         }
@@ -356,21 +463,49 @@ async fn answer(
         (b"DEL", [_, _, ..]) => {
             let mut deleted = 0;
             for key in &request[1..] {
-                let removed = lock_shard(key)?.remove_entry(key);
-                deleted += usize::from(removed.is_some());
+                let removed = lock_shard(key)?.remove(key);
+                deleted += usize::from(removed.is_some_and(|item| item.is_present()));
             }
             replies.extend(format!(":{deleted}\r\n").into_bytes());
         }
-        (b"SET", [_, key, value]) => {
-            let mut shard = lock_shard(key)?;
-            let replaced = shard.insert(mem::take(key), mem::take(value));
-            drop(shard);
-            drop(replaced);
-            replies.extend(b"+OK\r\n");
+        (b"SET", [_, key, value, options @ ..]) => match read_options(options) {
+            Ok((expiry, condition)) => {
+                let mut shard = lock_shard(key)?;
+                if condition.is_some_and(|present| shard.get(key).is_some() != present) {
+                    missing(*protocol, replies);
+                } else {
+                    let replaced = shard.insert(mem::take(key), mem::take(value), expiry);
+                    drop(shard);
+                    drop(replaced);
+                    replies.extend(b"+OK\r\n");
+                }
+            }
+            Err(error) => replies.extend(error.into_bytes()),
+        },
+        (b"EXPIRE", [_, _, _, option, ..]) => {
+            replies.extend(b"-ERR Unsupported option ");
+            replies.extend(shorten(option, ERROR_LIMIT));
+            replies.extend(b"\r\n");
         }
-        (b"SET", [_, _, _, _, ..]) | (b"HELLO", _) => replies.extend(b"-ERR syntax error\r\n"),
+        (b"EXPIRE", [_, key, time]) => match read_expiry(time, 1000, i64::MIN, "expire") {
+            Ok(expiry) => {
+                let found = i32::from(lock_shard(key)?.expire(key, expiry));
+                replies.extend(format!(":{found}\r\n").into_bytes());
+            }
+            Err(error) => replies.extend(error.into_bytes()),
+        },
+        (b"TTL", [_, key]) => {
+            let seconds = match lock_shard(key)?.get(key).map(|item| item.expiry) {
+                Some(NEVER) => -1,
+                Some(expiry) => (expiry - now()).saturating_add(500) / 1000,
+                None => -2,
+            };
+            replies.extend(format!(":{seconds}\r\n").into_bytes());
+        }
+        (b"HELLO", _) => replies.extend(b"-ERR syntax error\r\n"),
         (
-            b"PING" | b"ECHO" | b"GET" | b"MGET" | b"EXISTS" | b"SET" | b"DEL" | b"INCR" | b"DECR",
+            b"PING" | b"ECHO" | b"GET" | b"MGET" | b"EXISTS" | b"SET" | b"DEL" | b"INCR" | b"DECR"
+            | b"EXPIRE" | b"TTL",
             _,
         ) => {
             replies.extend(b"-ERR wrong number of arguments for '");
@@ -400,22 +535,73 @@ fn info(sections: &[Vec<u8>], protocol: i64, replies: &mut Vec<u8>) -> Option<()
 
 fn get(key: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     match lock_shard(key)?.get(key) {
-        Some(value) => bulk(value, replies)?,
-        None if protocol == 3 => replies.extend(b"_\r\n"),
-        None => replies.extend(b"$-1\r\n"),
+        Some(item) => bulk(&item.value, replies)?,
+        None => missing(protocol, replies),
     }
     Some(())
 }
 
+fn missing(protocol: i64, replies: &mut Vec<u8>) {
+    let reply: &[u8] = if protocol == 3 { b"_\r\n" } else { b"$-1\r\n" };
+    replies.extend(reply);
+}
+
+fn read_options(options: &[Vec<u8>]) -> std::result::Result<(i64, Option<bool>), String> {
+    let mut time = None;
+    let mut condition = None;
+    let mut rest = options.iter();
+    while let Some(option) = rest.next() {
+        let option = option.to_ascii_uppercase();
+        let agrees = match option.as_slice() {
+            b"NX" | b"XX" => {
+                let present = option == b"XX";
+                condition
+                    .replace(present)
+                    .is_none_or(|before| before == present)
+            }
+            b"EX" | b"PX" => {
+                let unit = if option == b"EX" { 1000 } else { 1 };
+                let before = time.replace((rest.next(), unit));
+                before.is_none_or(|(_, before)| before == unit)
+            }
+            _ => false,
+        };
+        if !agrees || matches!(time, Some((None, _))) {
+            return Err("-ERR syntax error\r\n".into());
+        }
+    }
+    let expiry = match time {
+        Some((Some(time), unit)) => read_expiry(time, unit, 1, "set")?,
+        _ => NEVER,
+    };
+    Ok((expiry, condition))
+}
+
+fn read_expiry(
+    time: &[u8],
+    unit: i64,
+    least: i64,
+    command: &str,
+) -> std::result::Result<i64, String> {
+    let time = parse_number(time, i64::MIN..=i64::MAX)
+        .ok_or("-ERR value is not an integer or out of range\r\n")?;
+    let expiry = time
+        .checked_mul(unit)
+        .and_then(|time| time.checked_add(now()));
+    expiry
+        .filter(|_| time >= least)
+        .ok_or_else(|| format!("-ERR invalid expire time in '{command}' command\r\n"))
+}
+
 fn add(key: &mut Vec<u8>, step: i64, replies: &mut Vec<u8>) -> Option<()> {
     let mut shard = lock_shard(key)?;
-    let number = match shard.get(key) {
-        Some(value) => parse_number(value, i64::MIN..=i64::MAX),
-        None => Some(0),
+    let (number, expiry) = match shard.get(key) {
+        Some(item) => (parse_number(&item.value, i64::MIN..=i64::MAX), item.expiry),
+        None => (Some(0), NEVER),
     };
     match number.map(|number| number.checked_add(step)) {
         Some(Some(sum)) => {
-            shard.insert(mem::take(key), sum.to_string().into_bytes());
+            shard.insert(mem::take(key), sum.to_string().into_bytes(), expiry);
             replies.extend(format!(":{sum}\r\n").into_bytes());
         }
         Some(None) => replies.extend(b"-ERR increment or decrement would overflow\r\n"),
