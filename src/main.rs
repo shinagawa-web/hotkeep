@@ -42,7 +42,6 @@ const NEVER: i64 = i64::MAX;
 const REMOVED_TOGETHER: usize = 16;
 const REMOVE_PAUSE: Duration = Duration::from_millis(100);
 
-const MEGABYTE: usize = 1024 * 1024;
 const SAMPLES: usize = 8;
 const ENTRY_MEMORY: usize = 100;
 const EXPIRY_MEMORY: usize = 40;
@@ -261,7 +260,7 @@ fn main() -> Result<()> {
         .ok_or("usage: hotkeep --port <port>")?;
     if let Some(limit) = env::var_os("MAX_MEMORY") {
         let limit = limit.to_str().and_then(read_memory_limit);
-        let limit = limit.ok_or("MAX_MEMORY must be a number of megabytes, for example 100mb")?;
+        let limit = limit.ok_or("MAX_MEMORY must be a size such as 100mb or 1gb")?;
         MEMORY_LIMIT.get_or_init(|| limit);
     }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port.get()))?;
@@ -287,8 +286,19 @@ fn main() -> Result<()> {
 }
 
 fn read_memory_limit(text: &str) -> Option<usize> {
-    let number = text.strip_suffix("mb")?.parse::<NonZeroUsize>().ok()?;
-    number.get().checked_mul(MEGABYTE)
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, unit) = text.split_at(digits);
+    let unit = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" => 1000,
+        "kb" => 1 << 10,
+        "m" => 1_000_000,
+        "mb" => 1 << 20,
+        "g" => 1_000_000_000,
+        "gb" => 1 << 30,
+        _ => return None,
+    };
+    number.parse::<NonZeroUsize>().ok()?.get().checked_mul(unit)
 }
 
 fn remove_expired() {
