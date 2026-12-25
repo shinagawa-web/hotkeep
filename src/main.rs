@@ -6,10 +6,10 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::num::NonZeroU16;
 use std::ops::RangeInclusive;
 use std::pin::pin;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::Duration;
-use std::{env, mem, thread};
+use std::{array, env, mem, thread};
 
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Take,
@@ -19,6 +19,7 @@ use tokio::runtime::Builder;
 use tokio::time::sleep;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+type Table = HashMap<Vec<u8>, Vec<u8>>;
 
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
 const ARGUMENT_MEMORY: u64 = 56;
@@ -31,7 +32,15 @@ const REPLIES_LIMIT: usize = 65536;
 const BULK_EXTRA: usize = 32;
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
-static DATA: LazyLock<Mutex<HashMap<Vec<u8>, Vec<u8>>>> = LazyLock::new(Mutex::default);
+const SHARDS: usize = 64;
+const HASH_START: u64 = 0xcbf2_9ce4_8422_2325;
+const HASH_FACTOR: u64 = 0x0100_0000_01b3;
+
+static DATA: LazyLock<[Shard; SHARDS]> = LazyLock::new(|| array::from_fn(|_| Shard::default()));
+
+#[derive(Default)]
+#[repr(align(128))]
+struct Shard(Mutex<Table>);
 
 fn main() -> Result<()> {
     let arguments = env::args().skip(1).collect::<Vec<_>>().join(" ");
@@ -58,6 +67,14 @@ fn main() -> Result<()> {
         }
         Ok(())
     })
+}
+
+fn lock_shard(key: &[u8]) -> Option<MutexGuard<'static, Table>> {
+    let hash = key.iter().fold(HASH_START, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(HASH_FACTOR)
+    });
+    let shard = (hash ^ (hash >> 32)) as usize % SHARDS;
+    DATA[shard].0.lock().ok()
 }
 
 async fn accept(listener: tokio::net::TcpListener) {
@@ -302,18 +319,24 @@ fn answer(mut request: Vec<Vec<u8>>, protocol: &mut i64, replies: &mut Vec<u8>) 
                 replies.extend(b"-ERR Protocol version is not an integer or out of range\r\n");
             }
         },
-        (b"GET", [_, key]) => match DATA.lock().ok()?.get(key) {
+        (b"GET", [_, key]) => match lock_shard(key)?.get(key) {
             Some(value) => bulk(value, replies)?,
             None if *protocol == 3 => replies.extend(b"_\r\n"),
             None => replies.extend(b"$-1\r\n"),
         },
         (b"DEL", [_, _, ..]) => {
-            let mut data = DATA.lock().ok()?;
-            let deleted = request[1..].iter().filter_map(|key| data.remove(key));
-            replies.extend(format!(":{}\r\n", deleted.count()).into_bytes());
+            let mut deleted = 0;
+            for key in &request[1..] {
+                let removed = lock_shard(key)?.remove_entry(key);
+                deleted += usize::from(removed.is_some());
+            }
+            replies.extend(format!(":{deleted}\r\n").into_bytes());
         }
         (b"SET", [_, key, value]) => {
-            DATA.lock().ok()?.insert(mem::take(key), mem::take(value));
+            let mut shard = lock_shard(key)?;
+            let replaced = shard.insert(mem::take(key), mem::take(value));
+            drop(shard);
+            drop(replaced);
             replies.extend(b"+OK\r\n");
         }
         (b"SET", [_, _, _, _, ..]) | (b"HELLO", _) => replies.extend(b"-ERR syntax error\r\n"),
