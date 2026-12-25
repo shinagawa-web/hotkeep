@@ -176,9 +176,16 @@ fn split_words(line: &[u8]) -> Option<Vec<Vec<u8>>> {
     let mut words = Vec::new();
     let mut word = None::<Vec<u8>>;
     let mut quote = None;
-    for &byte in line {
+    let mut rest = line.strip_suffix(b"\r").unwrap_or(line);
+    while let Some((&byte, after)) = rest.split_first() {
+        rest = after;
         match (quote, byte) {
             (Some(open), _) if open == byte => quote = None,
+            (Some(open), b'\\') => {
+                let (byte, after) = read_escape(open, rest).unwrap_or((byte, rest));
+                word.get_or_insert_default().push(byte);
+                rest = after;
+            }
             (None, b'\'' | b'"') => {
                 quote = Some(byte);
                 word.get_or_insert_default();
@@ -189,6 +196,30 @@ fn split_words(line: &[u8]) -> Option<Vec<Vec<u8>>> {
     }
     words.extend(word);
     quote.is_none().then_some(words)
+}
+
+fn read_escape(quote: u8, text: &[u8]) -> Option<(u8, &[u8])> {
+    let (&escaped, rest) = text.split_first()?;
+    if rest.is_empty() || (quote == b'\'' && escaped != b'\'') {
+        return None;
+    }
+    let byte = match escaped {
+        b'n' => b'\n',
+        b'r' => b'\r',
+        b't' => b'\t',
+        b'a' => 7,
+        b'b' => 8,
+        b'x' => return Some(read_hexadecimal(rest).unwrap_or((escaped, rest))),
+        _ => escaped,
+    };
+    Some((byte, rest))
+}
+
+fn read_hexadecimal(text: &[u8]) -> Option<(u8, &[u8])> {
+    let (digits, rest) = text.split_at_checked(2)?;
+    let digits = str::from_utf8(digits).ok()?;
+    let byte = u8::from_str_radix(digits, 16).ok()?;
+    (!digits.starts_with('+')).then_some((byte, rest))
 }
 
 fn answer(mut request: Vec<Vec<u8>>, protocol: &mut i64) -> Option<Vec<u8>> {
