@@ -56,6 +56,7 @@ async fn accept(listener: tokio::net::TcpListener) {
 async fn serve(stream: TcpStream) -> Result<()> {
     stream.set_nodelay(true)?;
     let mut stream = BufReader::new(stream);
+    let mut protocol = 2;
     loop {
         let request = match read_request((&mut stream).take(REQUEST_LIMIT)).await {
             Err(error) if error.kind() == ErrorKind::InvalidData => {
@@ -65,7 +66,7 @@ async fn serve(stream: TcpStream) -> Result<()> {
             request => request?,
         };
         if !request.is_empty() {
-            let reply = answer(request).ok_or("no reply")?;
+            let reply = answer(request, &mut protocol).ok_or("no reply")?;
             stream.write_all(&reply).await?;
         }
     }
@@ -166,14 +167,24 @@ fn split_words(line: &[u8]) -> Option<Vec<Vec<u8>>> {
     quote.is_none().then_some(words)
 }
 
-fn answer(mut request: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+fn answer(mut request: Vec<Vec<u8>>, protocol: &mut i64) -> Option<Vec<u8>> {
     let name = request.first()?.to_ascii_uppercase();
     Some(match (name.as_slice(), request.as_mut_slice()) {
         (b"POST" | b"HOST:", _) => return None,
         (b"PING", [_]) => b"+PONG\r\n".to_vec(),
         (b"PING", [_, message]) => bulk(message),
+        (b"HELLO", [_]) => describe_server(*protocol),
+        (b"HELLO", [_, version]) => match parse_number(version, i64::MIN..=i64::MAX) {
+            Some(version @ 2..=3) => {
+                *protocol = version;
+                describe_server(version)
+            }
+            Some(_) => b"-NOPROTO unsupported protocol version\r\n".to_vec(),
+            None => b"-ERR Protocol version is not an integer or out of range\r\n".to_vec(),
+        },
         (b"GET", [_, key]) => match DATA.lock().ok()?.get(key) {
             Some(value) => bulk(value),
+            None if *protocol == 3 => b"_\r\n".to_vec(),
             None => b"$-1\r\n".to_vec(),
         },
         (b"DEL", [_, _, ..]) => {
@@ -185,7 +196,7 @@ fn answer(mut request: Vec<Vec<u8>>) -> Option<Vec<u8>> {
             DATA.lock().ok()?.insert(mem::take(key), mem::take(value));
             b"+OK\r\n".to_vec()
         }
-        (b"SET", [_, _, _, _, ..]) => b"-ERR syntax error\r\n".to_vec(),
+        (b"SET", [_, _, _, _, ..]) | (b"HELLO", _) => b"-ERR syntax error\r\n".to_vec(),
         (b"PING" | b"GET" | b"SET" | b"DEL", _) => [
             b"-ERR wrong number of arguments for '".as_slice(),
             &name.to_ascii_lowercase(),
@@ -194,6 +205,18 @@ fn answer(mut request: Vec<Vec<u8>>) -> Option<Vec<u8>> {
         .concat(),
         _ => unknown_command(&request[0], &request[1..]),
     })
+}
+
+fn describe_server(protocol: i64) -> Vec<u8> {
+    let version = env!("CARGO_PKG_VERSION");
+    let start = if protocol == 3 { "%3" } else { "*6" };
+    let fields = [
+        start,
+        "$6\r\nserver\r\n$7\r\nhotkeep",
+        &format!("$7\r\nversion\r\n${}\r\n{version}", version.len()),
+        &format!("$5\r\nproto\r\n:{protocol}\r\n"),
+    ];
+    fields.join("\r\n").into_bytes()
 }
 
 fn unknown_command(name: &[u8], arguments: &[Vec<u8>]) -> Vec<u8> {
