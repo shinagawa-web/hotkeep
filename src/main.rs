@@ -112,7 +112,7 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
         };
         let answered = match request {
             Ok(request) if request.is_empty() => continue,
-            Ok(request) => answer(request, &mut protocol, &mut replies),
+            Ok(request) => answer(request, &mut protocol, &mut output, &mut replies).await,
             Err(error) => {
                 if error.kind() == ErrorKind::InvalidData {
                     replies.extend(format!("-ERR Protocol error: {error}\r\n").into_bytes());
@@ -302,12 +302,17 @@ fn read_hexadecimal(text: &[u8]) -> Option<(u8, &[u8])> {
     (!digits.starts_with('+')).then_some((byte, rest))
 }
 
-fn answer(mut request: Vec<Vec<u8>>, protocol: &mut i64, replies: &mut Vec<u8>) -> Option<()> {
+async fn answer(
+    mut request: Vec<Vec<u8>>,
+    protocol: &mut i64,
+    output: &mut (impl AsyncWrite + Unpin),
+    replies: &mut Vec<u8>,
+) -> Option<()> {
     let name = request.first()?.to_ascii_uppercase();
     match (name.as_slice(), request.as_mut_slice()) {
         (b"POST" | b"HOST:", _) => return None,
         (b"PING", [_]) => replies.extend(b"+PONG\r\n"),
-        (b"PING", [_, message]) => bulk(message, replies)?,
+        (b"PING" | b"ECHO", [_, message]) => bulk(message, replies)?,
         (b"HELLO", [_]) => replies.extend(describe_server(*protocol)),
         (b"HELLO", [_, version]) => match parse_number(version, i64::MIN..=i64::MAX) {
             Some(version @ 2..=3) => {
@@ -319,11 +324,25 @@ fn answer(mut request: Vec<Vec<u8>>, protocol: &mut i64, replies: &mut Vec<u8>) 
                 replies.extend(b"-ERR Protocol version is not an integer or out of range\r\n");
             }
         },
-        (b"GET", [_, key]) => match lock_shard(key)?.get(key) {
-            Some(value) => bulk(value, replies)?,
-            None if *protocol == 3 => replies.extend(b"_\r\n"),
-            None => replies.extend(b"$-1\r\n"),
-        },
+        (b"GET", [_, key]) => get(key, *protocol, replies)?,
+        (b"MGET", [_, _, ..]) => {
+            replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
+            for key in &request[1..] {
+                get(key, *protocol, replies)?;
+                if replies.len() >= REPLIES_LIMIT {
+                    send(output, replies).await.ok()?;
+                }
+            }
+        }
+        (b"EXISTS", [_, _, ..]) => {
+            let mut found = 0;
+            for key in &request[1..] {
+                found += usize::from(lock_shard(key)?.contains_key(key));
+            }
+            replies.extend(format!(":{found}\r\n").into_bytes());
+        }
+        (b"INCR", [_, key]) => add(key, 1, replies)?,
+        (b"DECR", [_, key]) => add(key, -1, replies)?,
         (b"DEL", [_, _, ..]) => {
             let mut deleted = 0;
             for key in &request[1..] {
@@ -340,12 +359,41 @@ fn answer(mut request: Vec<Vec<u8>>, protocol: &mut i64, replies: &mut Vec<u8>) 
             replies.extend(b"+OK\r\n");
         }
         (b"SET", [_, _, _, _, ..]) | (b"HELLO", _) => replies.extend(b"-ERR syntax error\r\n"),
-        (b"PING" | b"GET" | b"SET" | b"DEL", _) => {
+        (
+            b"PING" | b"ECHO" | b"GET" | b"MGET" | b"EXISTS" | b"SET" | b"DEL" | b"INCR" | b"DECR",
+            _,
+        ) => {
             replies.extend(b"-ERR wrong number of arguments for '");
             replies.extend(name.to_ascii_lowercase());
             replies.extend(b"' command\r\n");
         }
         _ => replies.extend(unknown_command(&request[0], &request[1..])),
+    }
+    Some(())
+}
+
+fn get(key: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+    match lock_shard(key)?.get(key) {
+        Some(value) => bulk(value, replies)?,
+        None if protocol == 3 => replies.extend(b"_\r\n"),
+        None => replies.extend(b"$-1\r\n"),
+    }
+    Some(())
+}
+
+fn add(key: &mut Vec<u8>, step: i64, replies: &mut Vec<u8>) -> Option<()> {
+    let mut shard = lock_shard(key)?;
+    let number = match shard.get(key) {
+        Some(value) => parse_number(value, i64::MIN..=i64::MAX),
+        None => Some(0),
+    };
+    match number.map(|number| number.checked_add(step)) {
+        Some(Some(sum)) => {
+            shard.insert(mem::take(key), sum.to_string().into_bytes());
+            replies.extend(format!(":{sum}\r\n").into_bytes());
+        }
+        Some(None) => replies.extend(b"-ERR increment or decrement would overflow\r\n"),
+        None => replies.extend(b"-ERR value is not an integer or out of range\r\n"),
     }
     Some(())
 }
