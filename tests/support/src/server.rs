@@ -11,9 +11,11 @@ use std::{env, process};
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 
 const LOG_LIMIT: usize = 4096;
-const PONG: &[u8] = b"+PONG\r\n";
+pub const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+pub const PONG: &[u8] = b"+PONG\r\n";
 const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
+static OPEN_FILES: OnceLock<usize> = OnceLock::new();
 static SERVER: OnceLock<Result<Server, String>> = OnceLock::new();
 
 unsafe extern "C" {
@@ -32,6 +34,28 @@ pub fn shared() -> &'static Server {
         Ok(server) => server,
         Err(error) => panic!("{error}"),
     }
+}
+
+pub fn limit_open_files(limit: usize) {
+    OPEN_FILES.set(limit).unwrap();
+    assert!(SERVER.get().is_none(), "the server runs already");
+}
+
+pub fn cpu_time() -> Duration {
+    let id = shared().child.lock().unwrap().id();
+    let stat = fs::read_to_string(format!("/proc/{id}/stat")).unwrap();
+    let (_, fields) = stat.rsplit_once(')').unwrap();
+    let ticks = fields.split_whitespace().skip(11).take(2);
+    let ticks: u64 = ticks.map(|field| field.parse::<u64>().unwrap()).sum();
+    Duration::from_millis(ticks * 10)
+}
+
+pub fn server_memory() -> usize {
+    let id = shared().child.lock().unwrap().id();
+    let status = fs::read_to_string(format!("/proc/{id}/status")).unwrap();
+    let mut words = status.split_whitespace();
+    words.find(|word| *word == "VmRSS:").unwrap();
+    words.next().unwrap().parse::<usize>().unwrap() * 1024
 }
 
 fn start() -> Result<Server, String> {
@@ -61,7 +85,16 @@ fn spawn(binary: PathBuf, dir: PathBuf) -> io::Result<Server> {
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
         .local_addr()?
         .port();
-    let child = Command::new(binary)
+    let mut command = match OPEN_FILES.get() {
+        Some(limit) => {
+            let mut shell = Command::new("sh");
+            let script = format!("ulimit -n {limit} && exec \"$0\" \"$@\"");
+            shell.arg("-c").arg(script).arg(binary);
+            shell
+        }
+        None => Command::new(binary),
+    };
+    let child = command
         .args(["--port", &port.to_string()])
         .current_dir(&dir)
         .stdin(Stdio::null())
@@ -118,7 +151,7 @@ impl Server {
 
     fn ping(&self) -> io::Result<Vec<u8>> {
         let mut stream = self.connect()?;
-        stream.write_all(b"*1\r\n$4\r\nPING\r\n")?;
+        stream.write_all(PING)?;
         let mut reply = Vec::new();
         let mut buffer = [0; 64];
         while reply.len() < PONG.len() {
