@@ -1,15 +1,17 @@
-use std::collections::hash_map::Entry;
+use std::collections::hash_map::{Entry, RandomState};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::future::poll_fn;
+use std::hash::BuildHasher;
 use std::io::{self, ErrorKind, Write};
 use std::net::{Ipv4Addr, TcpListener};
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroUsize};
 use std::ops::{Deref, DerefMut, RangeInclusive};
 use std::pin::pin;
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 use std::task::Poll;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use std::{array, env, mem, thread};
 
 use tokio::io::{
@@ -40,11 +42,22 @@ const NEVER: i64 = i64::MAX;
 const REMOVED_TOGETHER: usize = 16;
 const REMOVE_PAUSE: Duration = Duration::from_millis(100);
 
+const MEGABYTE: usize = 1024 * 1024;
+const SAMPLES: usize = 8;
+const ENTRY_MEMORY: usize = 100;
+const EXPIRY_MEMORY: usize = 40;
+
 const SHARDS: usize = 64;
 const HASH_START: u64 = 0xcbf2_9ce4_8422_2325;
 const HASH_FACTOR: u64 = 0x0100_0000_01b3;
 
 static DATA: LazyLock<[Shard; SHARDS]> = LazyLock::new(|| array::from_fn(|_| Shard::default()));
+static MEMORY_LIMIT: OnceLock<usize> = OnceLock::new();
+static STORED: Stored = Stored(AtomicUsize::new(0));
+static CLOCK: AtomicU32 = AtomicU32::new(0);
+
+#[repr(align(128))]
+struct Stored(AtomicUsize);
 
 #[derive(Default)]
 #[repr(align(128))]
@@ -54,6 +67,7 @@ struct Shard(Mutex<Table>);
 struct Table {
     items: HashMap<Key, Item>,
     expiries: BTreeSet<(i64, Key)>,
+    samples: Vec<Key>,
 }
 
 enum Access<'a> {
@@ -71,6 +85,8 @@ struct Transaction {
 struct Item {
     value: Box<[u8]>,
     expiry: i64,
+    used: AtomicU32,
+    position: u32,
 }
 
 impl Deref for Access<'_> {
@@ -119,6 +135,16 @@ impl Transaction {
 }
 
 impl Item {
+    fn memory(&self, key: &[u8]) -> usize {
+        let key = allocated(key.len());
+        let expiry = if self.expiry == NEVER {
+            0
+        } else {
+            EXPIRY_MEMORY + key
+        };
+        ENTRY_MEMORY + 2 * key + allocated(self.value.len()) + expiry
+    }
+
     fn is_present(&self) -> bool {
         self.expiry == NEVER || self.expiry > now()
     }
@@ -126,20 +152,33 @@ impl Item {
 
 impl Table {
     fn get(&self, key: &[u8]) -> Option<&Item> {
-        self.items.get(key).filter(|item| item.is_present())
+        let item = self.items.get(key).filter(|item| item.is_present())?;
+        item.used.store(CLOCK.load(Relaxed), Relaxed);
+        Some(item)
     }
 
     fn insert(&mut self, key: Vec<u8>, value: Vec<u8>, expiry: i64) -> Option<Item> {
-        let value = value.into();
-        let item = Item { value, expiry };
+        let mut item = Item {
+            value: value.into(),
+            expiry,
+            used: AtomicU32::new(CLOCK.load(Relaxed)),
+            position: self.samples.len() as u32,
+        };
+        let memory = item.memory(&key);
         match self.items.entry(key.into()) {
             Entry::Occupied(mut place) => {
+                item.position = place.get().position;
                 let replaced = place.insert(item);
                 change_expiry(&mut self.expiries, place.key(), replaced.expiry, expiry);
+                change_stored(replaced.memory(place.key()), memory);
                 Some(replaced)
             }
             Entry::Vacant(place) => {
                 change_expiry(&mut self.expiries, place.key(), NEVER, expiry);
+                change_stored(0, memory);
+                if MEMORY_LIMIT.get().is_some() {
+                    self.samples.push(place.key().clone());
+                }
                 place.insert(item);
                 None
             }
@@ -147,14 +186,52 @@ impl Table {
     }
 
     fn remove(&mut self, key: &[u8]) -> Option<Item> {
-        let item = self.items.remove(key)?;
+        let (_, item) = self.remove_entry(key)?;
         change_expiry(&mut self.expiries, key, item.expiry, NEVER);
         Some(item)
     }
 
+    fn remove_entry(&mut self, key: &[u8]) -> Option<(Key, Item)> {
+        let (key, item) = self.items.remove_entry(key)?;
+        change_stored(item.memory(&key), 0);
+        if MEMORY_LIMIT.get().is_some() {
+            let position = item.position as usize;
+            self.samples.swap_remove(position);
+            let moved = self.samples.get(position);
+            if let Some(moved) = moved.and_then(|key| self.items.get_mut(key)) {
+                moved.position = item.position;
+            }
+        }
+        Some((key, item))
+    }
+
+    fn sample(&self) -> Option<(u32, usize)> {
+        let position = random() % self.samples.len().max(1);
+        let item = self.items.get(self.samples.get(position)?)?;
+        Some((item.used.load(Relaxed), position))
+    }
+
+    fn remove_sample(&mut self, used: u32, position: usize) -> Option<Item> {
+        let key = self.samples.get_mut(position)?;
+        let item = self.items.get(key);
+        item.filter(|item| item.used.load(Relaxed) == used)?;
+        let key = mem::take(key);
+        let removed = self.remove(&key);
+        if self.items.len() < self.items.capacity() / 4 {
+            self.items.shrink_to(self.items.len() * 2);
+            self.samples.shrink_to(self.items.len() * 2);
+        }
+        removed
+    }
+
     fn expire(&mut self, key: &[u8], expiry: i64) -> bool {
         let item = self.items.get_mut(key).filter(|item| item.is_present());
-        let before = item.map(|item| mem::replace(&mut item.expiry, expiry));
+        let before = item.map(|item| {
+            let memory = item.memory(key);
+            let before = mem::replace(&mut item.expiry, expiry);
+            change_stored(memory, item.memory(key));
+            before
+        });
         if let Some(before) = before {
             change_expiry(&mut self.expiries, key, before, expiry);
         }
@@ -170,7 +247,7 @@ impl Table {
                 .is_some_and(|(expiry, _)| *expiry <= now)
         {
             let first = self.expiries.pop_first();
-            removed.extend(first.and_then(|(_, key)| self.items.remove_entry(&key)));
+            removed.extend(first.and_then(|(_, key)| self.remove_entry(&key)));
         }
         removed
     }
@@ -182,6 +259,11 @@ fn main() -> Result<()> {
         .strip_prefix("--port ")
         .and_then(|port| port.parse::<NonZeroU16>().ok())
         .ok_or("usage: hotkeep --port <port>")?;
+    if let Some(limit) = env::var_os("MAX_MEMORY") {
+        let limit = limit.to_str().and_then(read_memory_limit);
+        let limit = limit.ok_or("MAX_MEMORY must be a number of megabytes, for example 100mb")?;
+        MEMORY_LIMIT.get_or_init(|| limit);
+    }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port.get()))?;
     listener.set_nonblocking(true)?;
 
@@ -204,8 +286,16 @@ fn main() -> Result<()> {
     })
 }
 
+fn read_memory_limit(text: &str) -> Option<usize> {
+    let number = text.strip_suffix("mb")?.parse::<NonZeroUsize>().ok()?;
+    number.get().checked_mul(MEGABYTE)
+}
+
 fn remove_expired() {
+    let start = Instant::now();
     loop {
+        let time = start.elapsed().as_millis() / REMOVE_PAUSE.as_millis();
+        CLOCK.store(time as u32, Relaxed);
         let now = now();
         let mut more = false;
         for shard in DATA.iter() {
@@ -216,6 +306,47 @@ fn remove_expired() {
         if !more {
             thread::sleep(REMOVE_PAUSE);
         }
+    }
+}
+
+async fn make_room() {
+    let Some(limit) = MEMORY_LIMIT.get() else {
+        return;
+    };
+    let mut tried = 0;
+    while STORED.0.load(Relaxed) > *limit {
+        remove_unused();
+        tried += 1;
+        if tried % REMOVED_TOGETHER == 0 {
+            let_others_read().await;
+        }
+    }
+}
+
+fn remove_unused() {
+    let samples = (0..SAMPLES).filter_map(|_| {
+        let shard = &DATA[random() % SHARDS];
+        let (used, position) = shard.0.lock().ok()?.sample()?;
+        Some((used, position, shard))
+    });
+    if let Some((used, position, shard)) = samples.min_by_key(|(used, ..)| *used) {
+        let table = shard.0.lock().ok();
+        let removed = table.map(|mut table| table.remove_sample(used, position));
+        drop(removed);
+    }
+}
+
+fn random() -> usize {
+    RandomState::new().hash_one(()) as usize
+}
+
+fn allocated(length: usize) -> usize {
+    (length + 8).next_multiple_of(16).max(32)
+}
+
+fn change_stored(before: usize, after: usize) {
+    if before != after && MEMORY_LIMIT.get().is_some() {
+        STORED.0.fetch_add(after.wrapping_sub(before), Relaxed);
     }
 }
 
@@ -307,6 +438,7 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
                 None
             }
         };
+        make_room().await;
         if answered.is_none() {
             output.write_all(&replies).await?;
             output.shutdown().await?;
