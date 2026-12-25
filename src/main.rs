@@ -1,11 +1,11 @@
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::future::poll_fn;
 use std::io::{self, ErrorKind, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::num::NonZeroU16;
-use std::ops::RangeInclusive;
+use std::ops::{Deref, DerefMut, RangeInclusive};
 use std::pin::pin;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::task::Poll;
@@ -22,6 +22,7 @@ use tokio::time::{sleep, timeout};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Key = Box<[u8]>;
+type Locks = BTreeMap<usize, MutexGuard<'static, Table>>;
 
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
 const ARGUMENT_MEMORY: u64 = 56;
@@ -55,9 +56,66 @@ struct Table {
     expiries: BTreeSet<(i64, Key)>,
 }
 
+enum Access<'a> {
+    Taken(MutexGuard<'static, Table>),
+    Held(&'a mut Table),
+}
+
+struct Transaction {
+    requests: Vec<Vec<Vec<u8>>>,
+    shards: BTreeSet<usize>,
+    memory_left: u64,
+    failed: bool,
+}
+
 struct Item {
     value: Box<[u8]>,
     expiry: i64,
+}
+
+impl Deref for Access<'_> {
+    type Target = Table;
+
+    fn deref(&self) -> &Table {
+        match self {
+            Access::Taken(table) => table,
+            Access::Held(table) => table,
+        }
+    }
+}
+
+impl DerefMut for Access<'_> {
+    fn deref_mut(&mut self) -> &mut Table {
+        match self {
+            Access::Taken(table) => table,
+            Access::Held(table) => table,
+        }
+    }
+}
+
+impl Transaction {
+    fn queue(&mut self, request: Vec<Vec<u8>>) -> Option<()> {
+        let memory = request
+            .iter()
+            .map(|part| part.capacity() as u64 + ARGUMENT_MEMORY)
+            .sum::<u64>();
+        self.memory_left = self.memory_left.checked_sub(memory + ARGUMENT_MEMORY)?;
+        self.requests.push(request);
+        Some(())
+    }
+
+    fn run(self, protocol: &mut i64, replies: &mut Vec<u8>) -> Option<()> {
+        let mut held = Locks::new();
+        for shard in self.shards {
+            held.insert(shard, DATA[shard].0.lock().ok()?);
+        }
+        replies.extend(format!("*{}\r\n", self.requests.len()).into_bytes());
+        for mut request in self.requests {
+            let name = mem::take(&mut request[0]);
+            run(&name, request, protocol, &mut held, replies)?;
+        }
+        Some(())
+    }
 }
 
 impl Item {
@@ -178,12 +236,19 @@ fn change_expiry(expiries: &mut BTreeSet<(i64, Key)>, key: &[u8], before: i64, a
     }
 }
 
-fn lock_shard(key: &[u8]) -> Option<MutexGuard<'static, Table>> {
+fn lock_shard<'a>(key: &[u8], held: &'a mut Locks) -> Option<Access<'a>> {
+    let shard = find_shard(key);
+    match held.get_mut(&shard) {
+        Some(table) => Some(Access::Held(table)),
+        None => DATA[shard].0.lock().ok().map(Access::Taken),
+    }
+}
+
+fn find_shard(key: &[u8]) -> usize {
     let hash = key.iter().fold(HASH_START, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(HASH_FACTOR)
     });
-    let shard = (hash ^ (hash >> 32)) as usize % SHARDS;
-    DATA[shard].0.lock().ok()
+    (hash ^ (hash >> 32)) as usize % SHARDS
 }
 
 async fn accept(listener: tokio::net::TcpListener) {
@@ -201,13 +266,17 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
     let (input, mut output) = stream.split();
     let mut input = BufReader::new(input);
     let mut protocol = 2;
+    let mut transaction = None::<Transaction>;
     let mut replies = Vec::new();
     loop {
         let request = if let Some((request, length)) = read_buffered(input.buffer()) {
             input.consume(length);
             Ok(request)
         } else {
-            let mut next = pin!(read_request((&mut input).take(REQUEST_LIMIT)));
+            let limit = transaction
+                .as_ref()
+                .map_or(REQUEST_LIMIT, |open| open.memory_left);
+            let mut next = pin!(read_request((&mut input).take(limit)));
             match poll_fn(|context| Poll::Ready(next.as_mut().poll(context))).await {
                 Poll::Ready(request) => request,
                 Poll::Pending => {
@@ -221,7 +290,16 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
         };
         let answered = match request {
             Ok(request) if request.is_empty() => continue,
-            Ok(request) => answer(request, &mut protocol, &mut output, &mut replies).await,
+            Ok(request) => {
+                answer(
+                    request,
+                    &mut transaction,
+                    &mut protocol,
+                    &mut output,
+                    &mut replies,
+                )
+                .await
+            }
             Err(error) => {
                 if error.kind() == ErrorKind::InvalidData {
                     replies.extend(format!("-ERR Protocol error: {error}\r\n").into_bytes());
@@ -416,12 +494,76 @@ fn read_hexadecimal(text: &[u8]) -> Option<(u8, &[u8])> {
 
 async fn answer(
     mut request: Vec<Vec<u8>>,
+    transaction: &mut Option<Transaction>,
     protocol: &mut i64,
     output: &mut (impl AsyncWrite + Unpin),
     replies: &mut Vec<u8>,
 ) -> Option<()> {
     let name = request.first()?.to_ascii_uppercase();
-    match (name.as_slice(), request.as_mut_slice()) {
+    if name == b"EXEC" {
+        match transaction.take() {
+            None => replies.extend(b"-ERR EXEC without MULTI\r\n"),
+            Some(open) if open.failed => {
+                replies.extend(b"-EXECABORT Transaction discarded because of previous errors.\r\n")
+            }
+            Some(_) if request.len() > 1 => replies.extend(
+                b"-EXECABORT Transaction discarded because of: invalid check condition syntax\r\n",
+            ),
+            Some(open) => open.run(protocol, replies)?,
+        }
+        return Some(());
+    }
+    if let Some(open) = transaction {
+        if let Some(keys) = find_keys(&name, &request) {
+            open.shards.extend(keys.iter().map(|key| find_shard(key)));
+            request[0] = name;
+            request.shrink_to_fit();
+            open.queue(request)?;
+            replies.extend(b"+QUEUED\r\n");
+            return Some(());
+        }
+        open.failed = true;
+    } else if name == b"MULTI" && request.len() == 1 {
+        *transaction = Some(Transaction {
+            requests: Vec::new(),
+            shards: BTreeSet::new(),
+            memory_left: REQUEST_LIMIT,
+            failed: false,
+        });
+        replies.extend(b"+OK\r\n");
+        return Some(());
+    } else if name == b"MGET" && request.len() > 1 {
+        replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
+        for key in &request[1..] {
+            get(key, *protocol, &mut Locks::new(), replies)?;
+            if replies.len() >= REPLIES_LIMIT {
+                send(output, replies).await.ok()?;
+            }
+        }
+        return Some(());
+    }
+    run(&name, request, protocol, &mut Locks::new(), replies)
+}
+
+fn find_keys<'a>(name: &[u8], request: &'a [Vec<u8>]) -> Option<&'a [Vec<u8>]> {
+    match (name, request.len()) {
+        (b"PING" | b"INFO" | b"HELLO", _) | (b"ECHO", 2) => Some(&[]),
+        (b"GET" | b"INCR" | b"DECR" | b"TTL", 2) | (b"SET" | b"EXPIRE", 3..) => {
+            Some(&request[1..2])
+        }
+        (b"MGET" | b"EXISTS" | b"DEL", 2..) => Some(&request[1..]),
+        _ => None,
+    }
+}
+
+fn run(
+    name: &[u8],
+    mut request: Vec<Vec<u8>>,
+    protocol: &mut i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    match (name, request.as_mut_slice()) {
         (b"POST" | b"HOST:", _) => return None,
         (b"PING", [_]) => replies.extend(b"+PONG\r\n"),
         (b"PING" | b"ECHO", [_, message]) => bulk(message, replies)?,
@@ -448,36 +590,36 @@ async fn answer(
                 }
             }
         }
-        (b"GET", [_, key]) => get(key, *protocol, replies)?,
+        (b"MULTI", [_]) => {
+            replies.extend(b"-ERR Command 'multi' not allowed inside a transaction\r\n");
+        }
+        (b"GET", [_, key]) => get(key, *protocol, held, replies)?,
         (b"MGET", [_, _, ..]) => {
             replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
             for key in &request[1..] {
-                get(key, *protocol, replies)?;
-                if replies.len() >= REPLIES_LIMIT {
-                    send(output, replies).await.ok()?;
-                }
+                get(key, *protocol, held, replies)?;
             }
         }
         (b"EXISTS", [_, _, ..]) => {
             let mut found = 0;
             for key in &request[1..] {
-                found += usize::from(lock_shard(key)?.get(key).is_some());
+                found += usize::from(lock_shard(key, held)?.get(key).is_some());
             }
             replies.extend(format!(":{found}\r\n").into_bytes());
         }
-        (b"INCR", [_, key]) => add(key, 1, replies)?,
-        (b"DECR", [_, key]) => add(key, -1, replies)?,
+        (b"INCR", [_, key]) => add(key, 1, held, replies)?,
+        (b"DECR", [_, key]) => add(key, -1, held, replies)?,
         (b"DEL", [_, _, ..]) => {
             let mut deleted = 0;
             for key in &request[1..] {
-                let removed = lock_shard(key)?.remove(key);
+                let removed = lock_shard(key, held)?.remove(key);
                 deleted += usize::from(removed.is_some_and(|item| item.is_present()));
             }
             replies.extend(format!(":{deleted}\r\n").into_bytes());
         }
         (b"SET", [_, key, value, options @ ..]) => match read_options(options) {
             Ok((expiry, condition)) => {
-                let mut shard = lock_shard(key)?;
+                let mut shard = lock_shard(key, held)?;
                 if condition.is_some_and(|present| shard.get(key).is_some() != present) {
                     missing(*protocol, replies);
                 } else {
@@ -498,13 +640,13 @@ async fn answer(
         }
         (b"EXPIRE", [_, key, time]) => match read_expiry(time, 1000, i64::MIN, "expire") {
             Ok(expiry) => {
-                let found = i32::from(lock_shard(key)?.expire(key, expiry));
+                let found = i32::from(lock_shard(key, held)?.expire(key, expiry));
                 replies.extend(format!(":{found}\r\n").into_bytes());
             }
             Err(error) => replies.extend(error.into_bytes()),
         },
         (b"TTL", [_, key]) => {
-            let seconds = match lock_shard(key)?.get(key).map(|item| item.expiry) {
+            let seconds = match lock_shard(key, held)?.get(key).map(|item| item.expiry) {
                 Some(NEVER) => -1,
                 Some(expiry) => (expiry - now()).saturating_add(500) / 1000,
                 None => -2,
@@ -513,7 +655,7 @@ async fn answer(
         }
         (
             b"PING" | b"ECHO" | b"GET" | b"MGET" | b"EXISTS" | b"SET" | b"DEL" | b"INCR" | b"DECR"
-            | b"EXPIRE" | b"TTL",
+            | b"EXPIRE" | b"TTL" | b"MULTI",
             _,
         ) => {
             replies.extend(b"-ERR wrong number of arguments for '");
@@ -541,8 +683,8 @@ fn info(sections: &[Vec<u8>], protocol: i64, replies: &mut Vec<u8>) -> Option<()
     Some(())
 }
 
-fn get(key: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
-    match lock_shard(key)?.get(key) {
+fn get(key: &[u8], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+    match lock_shard(key, held)?.get(key) {
         Some(item) => bulk(&item.value, replies)?,
         None => missing(protocol, replies),
     }
@@ -601,8 +743,8 @@ fn read_expiry(
         .ok_or_else(|| format!("-ERR invalid expire time in '{command}' command\r\n"))
 }
 
-fn add(key: &mut Vec<u8>, step: i64, replies: &mut Vec<u8>) -> Option<()> {
-    let mut shard = lock_shard(key)?;
+fn add(key: &mut Vec<u8>, step: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+    let mut shard = lock_shard(key, held)?;
     let (number, expiry) = match shard.get(key) {
         Some(item) => (parse_number(&item.value, i64::MIN..=i64::MAX), item.expiry),
         None => (Some(0), NEVER),
