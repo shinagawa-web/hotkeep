@@ -77,15 +77,20 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
     let mut protocol = 2;
     let mut replies = Vec::new();
     loop {
-        let mut next = pin!(read_request((&mut input).take(REQUEST_LIMIT)));
-        let request = match poll_fn(|context| Poll::Ready(next.as_mut().poll(context))).await {
-            Poll::Ready(request) => request,
-            Poll::Pending => {
-                if !replies.is_empty() {
-                    let_others_read().await;
-                    send(&mut output, &mut replies).await?;
+        let request = if let Some((request, length)) = read_buffered(input.buffer()) {
+            input.consume(length);
+            Ok(request)
+        } else {
+            let mut next = pin!(read_request((&mut input).take(REQUEST_LIMIT)));
+            match poll_fn(|context| Poll::Ready(next.as_mut().poll(context))).await {
+                Poll::Ready(request) => request,
+                Poll::Pending => {
+                    if !replies.is_empty() {
+                        let_others_read().await;
+                        send(&mut output, &mut replies).await?;
+                    }
+                    next.await
                 }
-                next.await
             }
         };
         let answered = match request {
@@ -127,6 +132,27 @@ async fn let_others_read() {
         Poll::Pending
     })
     .await
+}
+
+fn read_buffered(buffer: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
+    let mut rest = buffer;
+    let count = buffered_number(&mut rest, b'*', i64::MIN..=COUNT_LIMIT)?;
+    let mut request = Vec::new();
+    for _ in 0..count {
+        let length = buffered_number(&mut rest, b'$', 0..=LENGTH_LIMIT)?;
+        let (part, after) = rest.split_at_checked(usize::try_from(length).ok()?)?;
+        rest = after.strip_prefix(b"\r\n")?;
+        request.push(part.to_vec());
+    }
+    Some((request, buffer.len() - rest.len()))
+}
+
+fn buffered_number(rest: &mut &[u8], kind: u8, allowed: RangeInclusive<i64>) -> Option<i64> {
+    let line = rest.strip_prefix(&[kind])?;
+    let end = line.iter().position(|byte| *byte == b'\r')?;
+    let (digits, after) = line.split_at(end);
+    *rest = after.strip_prefix(b"\r\n")?;
+    parse_number(digits, allowed)
 }
 
 async fn read_request(mut input: Take<impl AsyncBufRead + Unpin>) -> io::Result<Vec<Vec<u8>>> {
