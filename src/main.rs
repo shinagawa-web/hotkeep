@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::future::poll_fn;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::num::NonZeroU16;
 use std::ops::RangeInclusive;
@@ -11,7 +11,9 @@ use std::task::Poll;
 use std::time::Duration;
 use std::{env, mem, thread};
 
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Take};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Take,
+};
 use tokio::net::TcpStream;
 use tokio::runtime::Builder;
 use tokio::time::sleep;
@@ -26,6 +28,7 @@ const COUNT_LIMIT: i64 = 2147483647;
 const LENGTH_LIMIT: i64 = 536870912;
 const ERROR_LIMIT: usize = 128;
 const REPLIES_LIMIT: usize = 65536;
+const BULK_EXTRA: usize = 32;
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
 static DATA: LazyLock<Mutex<HashMap<Vec<u8>, Vec<u8>>>> = LazyLock::new(Mutex::default);
@@ -80,14 +83,14 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
             Poll::Pending => {
                 if !replies.is_empty() {
                     let_others_read().await;
-                    output.write_all(&mem::take(&mut replies)).await?;
+                    send(&mut output, &mut replies).await?;
                 }
                 next.await
             }
         };
-        let reply = match request {
+        let answered = match request {
             Ok(request) if request.is_empty() => continue,
-            Ok(request) => answer(request, &mut protocol),
+            Ok(request) => answer(request, &mut protocol, &mut replies),
             Err(error) => {
                 if error.kind() == ErrorKind::InvalidData {
                     replies.extend(format!("-ERR Protocol error: {error}\r\n").into_bytes());
@@ -95,18 +98,23 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
                 None
             }
         };
-        let Some(reply) = reply else {
+        if answered.is_none() {
             return Ok(output.write_all(&replies).await?);
-        };
-        if replies.is_empty() {
-            replies = reply;
-        } else {
-            replies.extend(reply);
         }
         if replies.len() >= REPLIES_LIMIT {
-            output.write_all(&mem::take(&mut replies)).await?;
+            send(&mut output, &mut replies).await?;
         }
     }
+}
+
+async fn send(output: &mut (impl AsyncWrite + Unpin), replies: &mut Vec<u8>) -> io::Result<()> {
+    output.write_all(replies).await?;
+    if replies.capacity() > REPLIES_LIMIT {
+        *replies = Vec::new();
+    } else {
+        replies.clear();
+    }
+    Ok(())
 }
 
 async fn let_others_read() {
@@ -251,44 +259,46 @@ fn read_hexadecimal(text: &[u8]) -> Option<(u8, &[u8])> {
     (!digits.starts_with('+')).then_some((byte, rest))
 }
 
-fn answer(mut request: Vec<Vec<u8>>, protocol: &mut i64) -> Option<Vec<u8>> {
+fn answer(mut request: Vec<Vec<u8>>, protocol: &mut i64, replies: &mut Vec<u8>) -> Option<()> {
     let name = request.first()?.to_ascii_uppercase();
-    Some(match (name.as_slice(), request.as_mut_slice()) {
+    match (name.as_slice(), request.as_mut_slice()) {
         (b"POST" | b"HOST:", _) => return None,
-        (b"PING", [_]) => b"+PONG\r\n".to_vec(),
-        (b"PING", [_, message]) => bulk(message),
-        (b"HELLO", [_]) => describe_server(*protocol),
+        (b"PING", [_]) => replies.extend(b"+PONG\r\n"),
+        (b"PING", [_, message]) => bulk(message, replies)?,
+        (b"HELLO", [_]) => replies.extend(describe_server(*protocol)),
         (b"HELLO", [_, version]) => match parse_number(version, i64::MIN..=i64::MAX) {
             Some(version @ 2..=3) => {
                 *protocol = version;
-                describe_server(version)
+                replies.extend(describe_server(version));
             }
-            Some(_) => b"-NOPROTO unsupported protocol version\r\n".to_vec(),
-            None => b"-ERR Protocol version is not an integer or out of range\r\n".to_vec(),
+            Some(_) => replies.extend(b"-NOPROTO unsupported protocol version\r\n"),
+            None => {
+                replies.extend(b"-ERR Protocol version is not an integer or out of range\r\n");
+            }
         },
         (b"GET", [_, key]) => match DATA.lock().ok()?.get(key) {
-            Some(value) => bulk(value),
-            None if *protocol == 3 => b"_\r\n".to_vec(),
-            None => b"$-1\r\n".to_vec(),
+            Some(value) => bulk(value, replies)?,
+            None if *protocol == 3 => replies.extend(b"_\r\n"),
+            None => replies.extend(b"$-1\r\n"),
         },
         (b"DEL", [_, _, ..]) => {
             let mut data = DATA.lock().ok()?;
             let deleted = request[1..].iter().filter_map(|key| data.remove(key));
-            format!(":{}\r\n", deleted.count()).into_bytes()
+            replies.extend(format!(":{}\r\n", deleted.count()).into_bytes());
         }
         (b"SET", [_, key, value]) => {
             DATA.lock().ok()?.insert(mem::take(key), mem::take(value));
-            b"+OK\r\n".to_vec()
+            replies.extend(b"+OK\r\n");
         }
-        (b"SET", [_, _, _, _, ..]) | (b"HELLO", _) => b"-ERR syntax error\r\n".to_vec(),
-        (b"PING" | b"GET" | b"SET" | b"DEL", _) => [
-            b"-ERR wrong number of arguments for '".as_slice(),
-            &name.to_ascii_lowercase(),
-            b"' command\r\n",
-        ]
-        .concat(),
-        _ => unknown_command(&request[0], &request[1..]),
-    })
+        (b"SET", [_, _, _, _, ..]) | (b"HELLO", _) => replies.extend(b"-ERR syntax error\r\n"),
+        (b"PING" | b"GET" | b"SET" | b"DEL", _) => {
+            replies.extend(b"-ERR wrong number of arguments for '");
+            replies.extend(name.to_ascii_lowercase());
+            replies.extend(b"' command\r\n");
+        }
+        _ => replies.extend(unknown_command(&request[0], &request[1..])),
+    }
+    Some(())
 }
 
 fn describe_server(protocol: i64) -> Vec<u8> {
@@ -332,6 +342,10 @@ fn shorten(bytes: &[u8], limit: usize) -> Vec<u8> {
         .collect()
 }
 
-fn bulk(bytes: &[u8]) -> Vec<u8> {
-    [format!("${}\r\n", bytes.len()).as_bytes(), bytes, b"\r\n"].concat()
+fn bulk(bytes: &[u8], replies: &mut Vec<u8>) -> Option<()> {
+    replies.reserve(bytes.len() + BULK_EXTRA);
+    write!(replies, "${}\r\n", bytes.len()).ok()?;
+    replies.extend(bytes);
+    replies.extend(b"\r\n");
+    Some(())
 }
