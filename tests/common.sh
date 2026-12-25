@@ -7,7 +7,11 @@ mkdir "$work/cargo" "$work/server"
 shopt -s nullglob
 
 build_image() {
-  { echo "FROM $rust" && cat; } | timeout -k 5 300 docker build --quiet --tag hotkeep-tests -
+  {
+    echo "FROM $rust"
+    echo 'RUN apt-get update && apt-get install --yes --no-install-recommends make'
+    cat
+  } | timeout -k 5 300 docker build --quiet --tag hotkeep-tests -
   timeout -k 5 300 docker run --rm --init --user "$(id -u):$(id -g)" \
     --volume "$root:/hotkeep:ro" --volume "$work/cargo:/cargo" --workdir /hotkeep \
     --env CARGO_HOME=/cargo hotkeep-tests cargo fetch --locked
