@@ -42,8 +42,8 @@ def reasons(run, environment):
     if run.get("server_running") != "true":
         return ["the server was not running at the end"]
     found = []
-    keys = environment["keys"]
-    if run["server"] != "memcached":
+    keys, evicted = ("none", "none") if run["server"] == "hotkeep" else (environment["keys"], "0")
+    if run["server"] not in ("memcached", "hotkeep"):
         if run["settings"].split() != ["save", "appendonly", "no"]:
             found.append(f"snapshots are not off: {run['settings']}")
         if set(run["snapshots"].split()) != {
@@ -53,7 +53,7 @@ def reasons(run, environment):
     for when in ("keys_before", "keys_after"):
         if run[when] != keys:
             found.append(f"{when.replace('_', ' ')}: {run[when] or 'unknown'} instead of {keys}")
-    if run["evicted"] != "0":
+    if run["evicted"] != evicted:
         found.append(f"evicted keys: {run['evicted'] or 'unknown'}")
     for part in ("load", "warmup", "measured"):
         if run[f"{part}_exit"] != "0":

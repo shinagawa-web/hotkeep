@@ -9,7 +9,7 @@ valkey=valkey/valkey:9.2.2@sha256:4f4df4329a2987d49cc51196136f523cbba2f8bd331cca
 memcached=memcached:1.6.47@sha256:7556bda7586467eb8af585e31bb15d105885ca3aab93e4f60c05178e3ca733ea
 memtier=redislabs/memtier_benchmark:2.6.2@sha256:f7bf8bb665100443e5737a02cf0ce0566d731084aafd2fe76d5e3a38f3a95d7b
 
-servers_on_1="redis valkey memcached redis-again"
+servers_on_1="redis hotkeep valkey memcached redis-again"
 servers_on_2="redis redis-io-threads valkey valkey-io-threads memcached"
 
 first_port=16399
@@ -33,7 +33,7 @@ warmup=1
 fail() { echo "$*" >&2; exit 1; }
 
 [ "$(uname -s)" = Linux ] || fail "this needs Linux"
-for tool in docker python3 lscpu taskset; do
+for tool in docker python3 lscpu taskset cargo git; do
   command -v "$tool" > /dev/null || fail "this needs $tool"
 done
 
@@ -75,6 +75,12 @@ cd "$(dirname "$0")/.."
 results=bench/results/$(date -u +%Y%m%dT%H%M%SZ)-$mode
 mkdir -p "$results/stored"
 
+hotkeep_commit=$(git rev-parse HEAD)
+hotkeep_changes=$(git status --porcelain -- src Cargo.toml Cargo.lock)
+hotkeep_differs=no
+[ -z "$hotkeep_changes" ] || hotkeep_differs=yes
+cargo build --release --locked --bin hotkeep
+
 for image in "$redis" "$valkey" "$memcached" "$memtier"; do
   docker image inspect "$image" > /dev/null 2>&1 || docker pull "$image"
 done
@@ -108,6 +114,8 @@ start_server() {
       docker run "${options[@]}" "$redis" redis-server "${listen[@]}" "${no_snapshots[@]}" ;;
     redis-io-threads)
       docker run "${options[@]}" "$redis" redis-server "${listen[@]}" "${no_snapshots[@]}" --io-threads 2 ;;
+    hotkeep)
+      docker run "${options[@]}" -v "$PWD/target/release/hotkeep:/hotkeep:ro" --entrypoint /hotkeep "$redis" --port "$port" ;;
     valkey)
       docker run "${options[@]}" "$valkey" valkey-server "${listen[@]}" "${no_snapshots[@]}" ;;
     valkey-io-threads)
@@ -122,6 +130,7 @@ protocol_of() { case "$1" in memcached) echo memcache_text ;; *) echo redis ;; e
 stored_keys() {
   case "$1" in
     memcached) ask stats | awk '$2 == "curr_items" { print $3 }' ;;
+    hotkeep) echo none ;;
     *) ask DBSIZE | sed -n 's/^://p' ;;
   esac
 }
@@ -129,20 +138,21 @@ stored_keys() {
 evicted_keys() {
   case "$1" in
     memcached) ask stats | awk '$2 == "evictions" { print $3 }' ;;
+    hotkeep) echo none ;;
     *) ask "INFO stats" | sed -n 's/^evicted_keys://p' ;;
   esac
 }
 
 snapshot_settings() {
   case "$1" in
-    memcached) echo none ;;
+    memcached | hotkeep) echo none ;;
     *) { ask "CONFIG GET save"; ask "CONFIG GET appendonly"; } | grep -v -e '^[*$+]' | paste -sd' ' ;;
   esac
 }
 
 snapshots_made() {
   case "$1" in
-    memcached) echo none ;;
+    memcached | hotkeep) echo none ;;
     *) ask "INFO persistence" | grep -E '^(rdb_saves|rdb_bgsave_in_progress|rdb_last_bgsave_time_sec|aof_enabled):' | paste -sd' ' ;;
   esac
 }
@@ -266,6 +276,8 @@ server_and_load_are_siblings_in_linux=$shared
 cpu_use_before_start=$busy_percent % of all cores
 load_average_at_start=$(cut -d' ' -f1-3 /proc/loadavg)
 other_containers_at_start=$other_containers
+hotkeep_commit=$hotkeep_commit
+hotkeep_differs_from_commit=$hotkeep_differs
 redis_image=$redis
 valkey_image=$valkey
 memcached_image=$memcached
