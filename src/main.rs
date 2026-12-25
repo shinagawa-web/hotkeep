@@ -435,7 +435,7 @@ async fn answer(
             match (parse_number(version, i64::MIN..=i64::MAX), options.first()) {
                 (Some(2..=3), Some(option)) => {
                     replies.extend(b"-ERR Syntax error in HELLO option '");
-                    replies.extend(shorten(option, ERROR_LIMIT));
+                    replies.extend(shorten(option, option.len()));
                     replies.extend(b"'\r\n");
                 }
                 (Some(version @ 2..=3), None) => {
@@ -490,8 +490,10 @@ async fn answer(
             Err(error) => replies.extend(error.into_bytes()),
         },
         (b"EXPIRE", [_, _, _, option, ..]) => {
+            let text = option.split(|byte| *byte == 0).next()?;
+            let last = text.iter().rposition(|byte| !b"\r\n".contains(byte));
             replies.extend(b"-ERR Unsupported option ");
-            replies.extend(shorten(option, ERROR_LIMIT));
+            replies.extend(shorten(text, last.map_or(0, |last| last + 1)));
             replies.extend(b"\r\n");
         }
         (b"EXPIRE", [_, key, time]) => match read_expiry(time, 1000, i64::MIN, "expire") {
