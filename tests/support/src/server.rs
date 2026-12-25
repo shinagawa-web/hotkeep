@@ -2,7 +2,8 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -17,6 +18,7 @@ const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 static OPEN_FILES: OnceLock<usize> = OnceLock::new();
 static MAX_MEMORY: OnceLock<&str> = OnceLock::new();
+static STARTED: AtomicUsize = AtomicUsize::new(0);
 static SERVER: OnceLock<Result<Server, String>> = OnceLock::new();
 
 unsafe extern "C" {
@@ -28,6 +30,12 @@ pub struct Server {
     child: Mutex<Child>,
     port: u16,
     dir: PathBuf,
+}
+
+#[derive(Debug)]
+pub enum Start {
+    Answers,
+    Ends(ExitStatus),
 }
 
 pub fn shared() -> &'static Server {
@@ -45,6 +53,25 @@ pub fn limit_open_files(limit: usize) {
 pub fn limit_memory(limit: &'static str) {
     MAX_MEMORY.set(limit).unwrap();
     assert!(SERVER.get().is_none(), "the server runs already");
+}
+
+pub fn start_with_memory_limit(limit: &str) -> Start {
+    let server = launch(Some(limit)).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    let start = loop {
+        if let Some(status) = server.child.lock().unwrap().try_wait().unwrap() {
+            break Some(Start::Ends(status));
+        }
+        if server.check().is_ok() {
+            break Some(Start::Answers);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+        sleep(Duration::from_millis(10));
+    };
+    server.stop();
+    start.unwrap_or_else(|| panic!("with the limit {limit:?} the server neither answers nor ends"))
 }
 
 pub fn cpu_time() -> Duration {
@@ -72,17 +99,22 @@ fn memory(kind: &str) -> usize {
     words.next().unwrap().parse::<usize>().unwrap() * 1024
 }
 
-fn start() -> Result<Server, String> {
+fn launch(memory_limit: Option<&str>) -> Result<Server, String> {
     let given = env::var_os("SERVER_BIN").ok_or("SERVER_BIN is not set")?;
     let binary = fs::canonicalize(Path::new(REPOSITORY).join(&given)).map_err(|error| {
         format!("cannot find SERVER_BIN {given:?} from the repository root: {error}")
     })?;
-    let dir = env::temp_dir().join(format!("hotkeep-tests-{}", process::id()));
+    let number = STARTED.fetch_add(1, Ordering::Relaxed);
+    let dir = env::temp_dir().join(format!("hotkeep-tests-{}-{number}", process::id()));
     fs::create_dir(&dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
-    let server = spawn(binary, dir.clone()).map_err(|error| {
+    spawn(binary, dir.clone(), memory_limit).map_err(|error| {
         let _ = fs::remove_dir_all(&dir);
         format!("cannot start the server: {error}")
-    })?;
+    })
+}
+
+fn start() -> Result<Server, String> {
+    let server = launch(MAX_MEMORY.get().copied())?;
     if let Err(error) = server.wait_until_it_answers() {
         server.stop();
         return Err(error);
@@ -94,7 +126,7 @@ fn start() -> Result<Server, String> {
     Ok(server)
 }
 
-fn spawn(binary: PathBuf, dir: PathBuf) -> io::Result<Server> {
+fn spawn(binary: PathBuf, dir: PathBuf, memory_limit: Option<&str>) -> io::Result<Server> {
     let log = File::create(dir.join("log"))?;
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
         .local_addr()?
@@ -108,7 +140,7 @@ fn spawn(binary: PathBuf, dir: PathBuf) -> io::Result<Server> {
         }
         None => Command::new(binary),
     };
-    match MAX_MEMORY.get() {
+    match memory_limit {
         Some(limit) => command.env("MAX_MEMORY", limit),
         None => command.env_remove("MAX_MEMORY"),
     };

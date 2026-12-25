@@ -9,5 +9,6 @@ pub use connection::{
 };
 pub use many::{count_present, key, set_many, set_many_within};
 pub use server::{
-    cpu_time, limit_memory, limit_open_files, server_memory, server_reserved_memory, shared,
+    Start, cpu_time, limit_memory, limit_open_files, server_memory, server_reserved_memory, shared,
+    start_with_memory_limit,
 };
