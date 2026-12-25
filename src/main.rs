@@ -10,13 +10,15 @@ use std::sync::{LazyLock, Mutex};
 use std::task::Poll;
 use std::{env, mem, thread};
 
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Take};
 use tokio::net::TcpStream;
 use tokio::runtime::Builder;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
+const ARGUMENT_MEMORY: u64 = 56;
+const PIECE: usize = 65536;
 const LINE_LIMIT: u64 = 65536;
 const COUNT_LIMIT: i64 = 2147483647;
 const LENGTH_LIMIT: i64 = 536870912;
@@ -96,7 +98,7 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
     }
 }
 
-async fn read_request(mut input: impl AsyncBufRead + Unpin) -> io::Result<Vec<Vec<u8>>> {
+async fn read_request(mut input: Take<impl AsyncBufRead + Unpin>) -> io::Result<Vec<Vec<u8>>> {
     if input.fill_buf().await?.first() != Some(&b'*') {
         let line = read_until(&mut input, b'\n', "too big inline request").await?;
         if line.contains(&0) {
@@ -117,11 +119,15 @@ async fn read_request(mut input: impl AsyncBufRead + Unpin) -> io::Result<Vec<Ve
         })?;
         let length = parse_number(length, 0..=LENGTH_LIMIT)
             .ok_or_else(|| protocol_error("invalid bulk length"))?;
+        input.set_limit(input.limit().saturating_sub(ARGUMENT_MEMORY));
+        let length = usize::try_from(length).map_err(io::Error::other)?;
         let mut part = Vec::new();
-        (&mut input)
-            .take(length.unsigned_abs())
-            .read_to_end(&mut part)
-            .await?;
+        while part.len() < length {
+            let start = part.len();
+            part.resize(length.min(start + PIECE), 0);
+            input.read_exact(&mut part[start..]).await?;
+        }
+        part.shrink_to_fit();
         read_end(&mut input, *b"\r\n").await?;
         request.push(part);
     }
