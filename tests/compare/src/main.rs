@@ -17,7 +17,7 @@ const SHORTEN_TIME: Duration = Duration::from_secs(20);
 const SHOWN: usize = 20;
 const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 
-const COMMANDS: [(usize, &[u8], &[Argument]); 25] = [
+const COMMANDS: [(usize, &[u8], &[Argument]); 27] = [
     (2, b"PING", &[]),
     (1, b"PING", &[Text]),
     (6, b"GET", &[Key]),
@@ -33,6 +33,8 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 25] = [
     (4, b"MGET", &[Keys]),
     (6, b"INCR", &[Key]),
     (6, b"DECR", &[Key]),
+    (6, b"INCRBY", &[Key, Text]),
+    (6, b"DECRBY", &[Key, Text]),
     (1, b"INFO", &[]),
     (1, b"INFO", &[Text]),
     (1, b"QUIT", &[]),
