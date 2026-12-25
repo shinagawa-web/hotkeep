@@ -51,10 +51,18 @@ pub fn cpu_time() -> Duration {
 }
 
 pub fn server_memory() -> usize {
+    memory("VmRSS:")
+}
+
+pub fn server_reserved_memory() -> usize {
+    memory("VmData:")
+}
+
+fn memory(kind: &str) -> usize {
     let id = shared().child.lock().unwrap().id();
     let status = fs::read_to_string(format!("/proc/{id}/status")).unwrap();
     let mut words = status.split_whitespace();
-    words.find(|word| *word == "VmRSS:").unwrap();
+    words.find(|word| *word == kind).unwrap();
     words.next().unwrap().parse::<usize>().unwrap() * 1024
 }
 
@@ -140,9 +148,13 @@ impl Server {
             Ok(Some(status)) => format!("the server died: {status}"),
             Err(error) => format!("the state of the server is unknown: {error}"),
         };
-        let log = fs::read(self.dir.join("log")).unwrap_or_default();
+        let log = self.log();
         let end = &log[log.len().saturating_sub(LOG_LIMIT)..];
         format!("{state}\nend of its log:\n{}", String::from_utf8_lossy(end))
+    }
+
+    pub fn log(&self) -> Vec<u8> {
+        fs::read(self.dir.join("log")).unwrap_or_default()
     }
 
     fn is_alive(&self) -> bool {
@@ -163,7 +175,7 @@ impl Server {
         Ok(reply)
     }
 
-    fn check(&self) -> Result<(), String> {
+    pub fn check(&self) -> Result<(), String> {
         let reply = self.ping().map_err(|error| error.to_string())?;
         if reply != PONG {
             return Err(format!("PING was answered \"{}\"", reply.escape_ascii()));
