@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::error::Error;
+use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, TcpListener};
 use std::num::NonZeroU16;
+use std::ops::RangeInclusive;
 use std::sync::{LazyLock, Mutex};
 use std::{env, mem, thread};
 
@@ -12,6 +14,9 @@ use tokio::runtime::Builder;
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 const REQUEST_LIMIT: u64 = 1024 * 1024;
+const LINE_LIMIT: u64 = 65536;
+const COUNT_LIMIT: i64 = 2147483647;
+const LENGTH_LIMIT: i64 = 536870912;
 const ERROR_LIMIT: usize = 128;
 
 static DATA: LazyLock<Mutex<HashMap<Vec<u8>, Vec<u8>>>> = LazyLock::new(Mutex::default);
@@ -52,53 +57,119 @@ async fn serve(stream: TcpStream) -> Result<()> {
     stream.set_nodelay(true)?;
     let mut stream = BufReader::new(stream);
     loop {
-        let request = read_request((&mut stream).take(REQUEST_LIMIT)).await?;
-        let reply = answer(request).ok_or("no command")?;
-        stream.write_all(&reply).await?;
+        let request = match read_request((&mut stream).take(REQUEST_LIMIT)).await {
+            Err(error) if error.kind() == ErrorKind::InvalidData => {
+                let reply = format!("-ERR Protocol error: {error}\r\n");
+                return Ok(stream.write_all(reply.as_bytes()).await?);
+            }
+            request => request?,
+        };
+        if !request.is_empty() {
+            let reply = answer(request).ok_or("no reply")?;
+            stream.write_all(&reply).await?;
+        }
     }
 }
 
-async fn read_request(mut input: impl AsyncBufRead + Unpin) -> Result<Vec<Vec<u8>>> {
-    let line = read_line(&mut input).await?;
-    let Some(count) = line.strip_prefix(b"*") else {
-        let words = line.split(u8::is_ascii_whitespace);
-        return Ok(words
-            .filter(|word| !word.is_empty())
-            .map(<[u8]>::to_vec)
-            .collect());
-    };
+async fn read_request(mut input: impl AsyncBufRead + Unpin) -> io::Result<Vec<Vec<u8>>> {
+    if input.fill_buf().await?.first() != Some(&b'*') {
+        let line = read_until(&mut input, b'\n', "too big inline request").await?;
+        if line.contains(&0) {
+            return Err(protocol_error("embedded NUL byte in inline request"));
+        }
+        return split_words(&line).ok_or_else(|| protocol_error("unbalanced quotes in request"));
+    }
+    let line = read_line(&mut input, "too big mbulk count string").await?;
+    let count = parse_number(&line[1..], i64::MIN..=COUNT_LIMIT)
+        .ok_or_else(|| protocol_error("invalid multibulk length"))?;
     let mut request = Vec::new();
-    for _ in 0..parse_number(count)? {
-        let line = read_line(&mut input).await?;
-        let length = parse_number(line.strip_prefix(b"$").ok_or("expected '$'")?)?;
+    for _ in 0..count {
+        let line = read_line(&mut input, "too big bulk count string").await?;
+        let length = line.strip_prefix(b"$").ok_or_else(|| {
+            let first = line.first().filter(|byte| **byte != b'\n');
+            let first = char::from(*first.unwrap_or(&b' '));
+            protocol_error(&format!("expected '$', got '{first}'"))
+        })?;
+        let length = parse_number(length, 0..=LENGTH_LIMIT)
+            .ok_or_else(|| protocol_error("invalid bulk length"))?;
         let mut part = Vec::new();
         (&mut input)
-            .take(u64::from(length) + 2)
+            .take(length.unsigned_abs())
             .read_to_end(&mut part)
             .await?;
-        part.strip_suffix(b"\r\n")
-            .filter(|part| part.len() == length as usize)
-            .ok_or("wrong length")?;
-        part.truncate(length as usize);
+        read_end(&mut input, *b"\r\n").await?;
         request.push(part);
     }
     Ok(request)
 }
 
-async fn read_line(input: &mut (impl AsyncBufRead + Unpin)) -> Result<Vec<u8>> {
-    let mut line = Vec::new();
-    input.read_until(b'\n', &mut line).await?;
-    let line = line.strip_suffix(b"\n").ok_or("no end of line")?;
-    Ok(line.trim_ascii_end().to_vec())
+async fn read_line(input: &mut (impl AsyncBufRead + Unpin), too_long: &str) -> io::Result<Vec<u8>> {
+    let line = read_until(input, b'\r', too_long).await?;
+    read_end(input, *b"\n").await?;
+    Ok(line)
 }
 
-fn parse_number(digits: &[u8]) -> Result<u32> {
-    Ok(str::from_utf8(digits)?.parse()?)
+async fn read_until(
+    input: &mut (impl AsyncBufRead + Unpin),
+    end: u8,
+    too_long: &str,
+) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    let mut input = input.take(LINE_LIMIT + 1);
+    input.read_until(end, &mut line).await?;
+    if line.pop_if(|last| *last == end).is_some() {
+        Ok(line)
+    } else if input.limit() == 0 {
+        Err(protocol_error(too_long))
+    } else {
+        Err(ErrorKind::UnexpectedEof.into())
+    }
+}
+
+async fn read_end<const LENGTH: usize>(
+    input: &mut (impl AsyncBufRead + Unpin),
+    expected: [u8; LENGTH],
+) -> io::Result<()> {
+    let mut end = [0; LENGTH];
+    input.read_exact(&mut end).await?;
+    if end != expected {
+        return Err(protocol_error("invalid CRLF in request"));
+    }
+    Ok(())
+}
+
+fn protocol_error(text: &str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, text)
+}
+
+fn parse_number(digits: &[u8], allowed: RangeInclusive<i64>) -> Option<i64> {
+    let number = str::from_utf8(digits).ok()?.parse().ok()?;
+    (allowed.contains(&number) && number.to_string().as_bytes() == digits).then_some(number)
+}
+
+fn split_words(line: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut words = Vec::new();
+    let mut word = None::<Vec<u8>>;
+    let mut quote = None;
+    for &byte in line {
+        match (quote, byte) {
+            (Some(open), _) if open == byte => quote = None,
+            (None, b'\'' | b'"') => {
+                quote = Some(byte);
+                word.get_or_insert_default();
+            }
+            (None, _) if byte.is_ascii_whitespace() => words.extend(word.take()),
+            _ => word.get_or_insert_default().push(byte),
+        }
+    }
+    words.extend(word);
+    quote.is_none().then_some(words)
 }
 
 fn answer(mut request: Vec<Vec<u8>>) -> Option<Vec<u8>> {
     let name = request.first()?.to_ascii_uppercase();
     Some(match (name.as_slice(), request.as_mut_slice()) {
+        (b"POST" | b"HOST:", _) => return None,
         (b"PING", [_]) => b"+PONG\r\n".to_vec(),
         (b"PING", [_, message]) => bulk(message),
         (b"GET", [_, key]) => match DATA.lock().ok()?.get(key) {
