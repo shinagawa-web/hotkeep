@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{PathBuf, absolute};
@@ -16,7 +17,7 @@ const SHORTEN_TIME: Duration = Duration::from_secs(20);
 const SHOWN: usize = 20;
 const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 
-const COMMANDS: [(usize, &[u8], &[Argument]); 23] = [
+const COMMANDS: [(usize, &[u8], &[Argument]); 25] = [
     (2, b"PING", &[]),
     (1, b"PING", &[Text]),
     (6, b"GET", &[Key]),
@@ -35,6 +36,8 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 23] = [
     (1, b"INFO", &[]),
     (1, b"INFO", &[Text]),
     (1, b"QUIT", &[]),
+    (1, b"MULTI", &[]),
+    (2, b"EXEC", &[]),
     (1, b"UNKNOWN", &[Keys]),
     (1, b"GETS", &[Key, Text]),
     (1, b"", &[Text]),
@@ -332,6 +335,18 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
     words
 }
 
+fn any_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
+    if random.below(8) > 0 {
+        return [any_words(random)].into();
+    }
+    let mut commands = VecDeque::from([vec![any_case(random, b"MULTI")]]);
+    for _ in 0..random.below(7) {
+        commands.push_back(any_words(random));
+    }
+    commands.push_back(vec![any_case(random, b"EXEC")]);
+    commands
+}
+
 fn any_steps(random: &mut Random) -> Vec<Step> {
     let mut steps = Vec::new();
     for connection in 1..CONNECTIONS {
@@ -343,22 +358,28 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
             });
         }
     }
+    let mut waiting = [const { VecDeque::new() }; CONNECTIONS];
+    let mut together = false;
     let mut connection = 0;
     for _ in 0..LENGTH {
-        let with_last = random.below(5) == 0;
+        let with_last = together && !waiting[connection].is_empty() || random.below(5) == 0;
         if !with_last {
             connection = random.below(CONNECTIONS);
         }
-        steps.push(Step {
+        if waiting[connection].is_empty() {
+            waiting[connection] = any_commands(random);
+            together = random.below(2) == 0;
+        }
+        steps.extend(waiting[connection].pop_front().map(|words| Step {
             connection,
             with_last,
-            words: any_words(random),
-        });
+            words,
+        }));
     }
-    for (place, key) in KEYS.iter().enumerate() {
+    for key in KEYS {
         for name in [b"GET", b"TTL"] {
             steps.push(Step {
-                connection: place % CONNECTIONS,
+                connection: CONNECTIONS,
                 with_last: false,
                 words: vec![name.to_vec(), key.to_vec()],
             });
@@ -369,6 +390,27 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
 
 fn is_quit(step: &Step) -> bool {
     step.words[0].eq_ignore_ascii_case(b"QUIT")
+}
+
+fn is_exec(step: &Step) -> bool {
+    step.words[0].eq_ignore_ascii_case(b"EXEC")
+}
+
+fn split_replies(reply: &[u8], count: usize) -> Option<Vec<Vec<u8>>> {
+    let mut rest = reply.strip_prefix(format!("*{count}\r\n").as_bytes())?;
+    let replies = (0..count).map(|_| {
+        let mut reply = Vec::new();
+        read_reply(&mut rest, &mut reply).ok().map(|()| reply)
+    });
+    replies.collect()
+}
+
+fn is_same_exec(queued: &[&Step], valkey: &[u8], hotkeep: &[u8]) -> bool {
+    let [valkey, hotkeep] = [valkey, hotkeep].map(|reply| split_replies(reply, queued.len()));
+    valkey.zip(hotkeep).is_some_and(|(valkey, hotkeep)| {
+        let mut replies = queued.iter().zip(valkey.iter().zip(&hotkeep));
+        replies.all(|(step, (valkey, hotkeep))| is_same(&step.words, valkey, hotkeep))
+    })
 }
 
 fn is_same(words: &[Vec<u8>], valkey: &[u8], hotkeep: &[u8]) -> bool {
@@ -395,9 +437,10 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Option<Differenc
         let mut connection = server.connect()?;
         connection.get_mut().write_all(&request(&delete))?;
         read_reply(&mut connection, &mut Vec::new())?;
-        let opened: io::Result<Vec<_>> = (0..CONNECTIONS).map(|_| server.connect()).collect();
+        let opened: io::Result<Vec<_>> = (0..=CONNECTIONS).map(|_| server.connect()).collect();
         connections.push(opened?);
     }
+    let mut queued = [const { Vec::new() }; CONNECTIONS + 1];
     let mut position = 0;
     let groups = steps.chunk_by(|a, b| b.with_last && a.connection == b.connection && !is_quit(a));
     for group in groups {
@@ -416,12 +459,20 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Option<Differenc
                 (result, reply)
             });
             let complete = valkey.0.is_ok() && hotkeep.0.is_ok();
-            if !complete || !is_same(&step.words, &valkey.1, &hotkeep.1) {
+            let queue = &mut queued[step.connection];
+            let same = is_same(&step.words, &valkey.1, &hotkeep.1)
+                || is_exec(step) && is_same_exec(queue, &valkey.1, &hotkeep.1);
+            if !complete || !same {
                 return Ok(Some(Difference {
                     position,
                     valkey: shown(&valkey.0, &valkey.1),
                     hotkeep: shown(&hotkeep.0, &hotkeep.1),
                 }));
+            }
+            if valkey.1 == b"+QUEUED\r\n" {
+                queue.push(step);
+            } else if is_exec(step) || is_quit(step) {
+                queue.clear();
             }
             if is_quit(step) {
                 for (server, opened) in servers.iter().zip(&mut connections) {
