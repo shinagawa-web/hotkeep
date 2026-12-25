@@ -431,16 +431,23 @@ async fn answer(
             return None;
         }
         (b"HELLO", [_]) => replies.extend(describe_server(*protocol)),
-        (b"HELLO", [_, version]) => match parse_number(version, i64::MIN..=i64::MAX) {
-            Some(version @ 2..=3) => {
-                *protocol = version;
-                replies.extend(describe_server(version));
+        (b"HELLO", [_, version, options @ ..]) => {
+            match (parse_number(version, i64::MIN..=i64::MAX), options.first()) {
+                (Some(2..=3), Some(option)) => {
+                    replies.extend(b"-ERR Syntax error in HELLO option '");
+                    replies.extend(shorten(option, ERROR_LIMIT));
+                    replies.extend(b"'\r\n");
+                }
+                (Some(version @ 2..=3), None) => {
+                    *protocol = version;
+                    replies.extend(describe_server(version));
+                }
+                (Some(_), _) => replies.extend(b"-NOPROTO unsupported protocol version\r\n"),
+                (None, _) => {
+                    replies.extend(b"-ERR Protocol version is not an integer or out of range\r\n");
+                }
             }
-            Some(_) => replies.extend(b"-NOPROTO unsupported protocol version\r\n"),
-            None => {
-                replies.extend(b"-ERR Protocol version is not an integer or out of range\r\n");
-            }
-        },
+        }
         (b"GET", [_, key]) => get(key, *protocol, replies)?,
         (b"MGET", [_, _, ..]) => {
             replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
@@ -502,7 +509,6 @@ async fn answer(
             };
             replies.extend(format!(":{seconds}\r\n").into_bytes());
         }
-        (b"HELLO", _) => replies.extend(b"-ERR syntax error\r\n"),
         (
             b"PING" | b"ECHO" | b"GET" | b"MGET" | b"EXISTS" | b"SET" | b"DEL" | b"INCR" | b"DECR"
             | b"EXPIRE" | b"TTL",
