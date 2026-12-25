@@ -34,6 +34,14 @@ pub fn shared() -> &'static Server {
     }
 }
 
+pub fn server_memory() -> usize {
+    let id = shared().child.lock().unwrap().id();
+    let status = fs::read_to_string(format!("/proc/{id}/status")).unwrap();
+    let mut words = status.split_whitespace();
+    words.find(|word| *word == "VmRSS:").unwrap();
+    words.next().unwrap().parse::<usize>().unwrap() * 1024
+}
+
 fn start() -> Result<Server, String> {
     let given = env::var_os("SERVER_BIN").ok_or("SERVER_BIN is not set")?;
     let binary = fs::canonicalize(Path::new(REPOSITORY).join(&given)).map_err(|error| {
