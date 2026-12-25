@@ -9,4 +9,4 @@ members = ["tests/support", "tests/pending", "tests/required"]
 resolver = "3"
 
 [dependencies]
-tokio = { version = "1.55.0", features = ["net", "rt", "io-util"] }
+tokio = { version = "1.55.0", features = ["net", "rt", "io-util", "time"] }

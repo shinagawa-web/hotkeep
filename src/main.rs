@@ -8,11 +8,13 @@ use std::ops::RangeInclusive;
 use std::pin::pin;
 use std::sync::{LazyLock, Mutex};
 use std::task::Poll;
+use std::time::Duration;
 use std::{env, mem, thread};
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Take};
 use tokio::net::TcpStream;
 use tokio::runtime::Builder;
+use tokio::time::sleep;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -24,6 +26,7 @@ const COUNT_LIMIT: i64 = 2147483647;
 const LENGTH_LIMIT: i64 = 536870912;
 const ERROR_LIMIT: usize = 128;
 const REPLIES_LIMIT: usize = 65536;
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
 static DATA: LazyLock<Mutex<HashMap<Vec<u8>, Vec<u8>>>> = LazyLock::new(Mutex::default);
 
@@ -38,7 +41,7 @@ fn main() -> Result<()> {
 
     let mut workers = Vec::new();
     for _ in 0..thread::available_parallelism()?.get() {
-        let runtime = Builder::new_current_thread().enable_io().build()?;
+        let runtime = Builder::new_current_thread().enable_all().build()?;
         let listener = listener.try_clone()?;
         let listener = runtime.block_on(async { tokio::net::TcpListener::from_std(listener) })?;
         workers.push((runtime, listener));
@@ -55,6 +58,8 @@ async fn accept(listener: tokio::net::TcpListener) {
     loop {
         if let Ok((stream, _)) = listener.accept().await {
             tokio::spawn(serve(stream));
+        } else {
+            sleep(ACCEPT_PAUSE).await;
         }
     }
 }
