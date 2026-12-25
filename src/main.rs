@@ -12,11 +12,12 @@ use std::time::Duration;
 use std::{array, env, mem, thread};
 
 use tokio::io::{
-    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Take,
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Take, copy,
+    sink,
 };
 use tokio::net::TcpStream;
 use tokio::runtime::Builder;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Table = HashMap<Vec<u8>, Vec<u8>>;
@@ -31,6 +32,7 @@ const ERROR_LIMIT: usize = 128;
 const REPLIES_LIMIT: usize = 65536;
 const BULK_EXTRA: usize = 32;
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
 const SHARDS: usize = 64;
 const HASH_START: u64 = 0xcbf2_9ce4_8422_2325;
@@ -121,7 +123,10 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
             }
         };
         if answered.is_none() {
-            return Ok(output.write_all(&replies).await?);
+            output.write_all(&replies).await?;
+            output.shutdown().await?;
+            let _ = timeout(CLOSE_LIMIT, copy(&mut input, &mut sink())).await;
+            return Ok(());
         }
         if replies.len() >= REPLIES_LIMIT {
             send(&mut output, &mut replies).await?;
@@ -313,6 +318,11 @@ async fn answer(
         (b"POST" | b"HOST:", _) => return None,
         (b"PING", [_]) => replies.extend(b"+PONG\r\n"),
         (b"PING" | b"ECHO", [_, message]) => bulk(message, replies)?,
+        (b"INFO", [_, sections @ ..]) => info(sections, *protocol, replies)?,
+        (b"QUIT", _) => {
+            replies.extend(b"+OK\r\n");
+            return None;
+        }
         (b"HELLO", [_]) => replies.extend(describe_server(*protocol)),
         (b"HELLO", [_, version]) => match parse_number(version, i64::MIN..=i64::MAX) {
             Some(version @ 2..=3) => {
@@ -368,6 +378,22 @@ async fn answer(
             replies.extend(b"' command\r\n");
         }
         _ => replies.extend(unknown_command(&request[0], &request[1..])),
+    }
+    Some(())
+}
+
+fn info(sections: &[Vec<u8>], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+    let persistence = |section: &Vec<u8>| section.eq_ignore_ascii_case(b"persistence");
+    let text = if sections.is_empty() || sections.iter().any(persistence) {
+        "# Persistence\r\nloading:0\r\n"
+    } else {
+        ""
+    };
+    if protocol == 3 {
+        let text = format!("txt:{text}");
+        replies.extend(format!("={}\r\n{text}\r\n", text.len()).into_bytes());
+    } else {
+        bulk(text.as_bytes(), replies)?;
     }
     Some(())
 }
