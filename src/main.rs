@@ -105,6 +105,11 @@ fn answer(request: Vec<Vec<u8>>) -> Option<Vec<u8>> {
             Some(value) => bulk(value),
             None => b"$-1\r\n".to_vec(),
         },
+        (b"DEL", [_, _, ..]) => {
+            let mut data = DATA.lock().ok()?;
+            let deleted = request[1..].iter().filter_map(|key| data.remove(key));
+            format!(":{}\r\n", deleted.count()).into_bytes()
+        }
         _ => {
             let set = <[_; 3]>::try_from(request).ok();
             let [_, key, value] = set.filter(|_| name == b"SET")?;
