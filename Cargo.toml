@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [workspace]
-members = ["tests/support", "tests/pending", "tests/required"]
+members = ["tests/fuzz", "tests/support", "tests/pending", "tests/required"]
 resolver = "3"
 
 [dependencies]
