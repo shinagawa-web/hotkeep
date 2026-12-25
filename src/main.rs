@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 use std::error::Error;
+use std::future::poll_fn;
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, TcpListener};
 use std::num::NonZeroU16;
 use std::ops::RangeInclusive;
+use std::pin::pin;
 use std::sync::{LazyLock, Mutex};
+use std::task::Poll;
 use std::{env, mem, thread};
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -18,6 +21,7 @@ const LINE_LIMIT: u64 = 65536;
 const COUNT_LIMIT: i64 = 2147483647;
 const LENGTH_LIMIT: i64 = 536870912;
 const ERROR_LIMIT: usize = 128;
+const REPLIES_LIMIT: usize = 65536;
 
 static DATA: LazyLock<Mutex<HashMap<Vec<u8>, Vec<u8>>>> = LazyLock::new(Mutex::default);
 
@@ -53,21 +57,41 @@ async fn accept(listener: tokio::net::TcpListener) {
     }
 }
 
-async fn serve(stream: TcpStream) -> Result<()> {
+async fn serve(mut stream: TcpStream) -> Result<()> {
     stream.set_nodelay(true)?;
-    let mut stream = BufReader::new(stream);
+    let (input, mut output) = stream.split();
+    let mut input = BufReader::new(input);
     let mut protocol = 2;
+    let mut replies = Vec::new();
     loop {
-        let request = match read_request((&mut stream).take(REQUEST_LIMIT)).await {
-            Err(error) if error.kind() == ErrorKind::InvalidData => {
-                let reply = format!("-ERR Protocol error: {error}\r\n");
-                return Ok(stream.write_all(reply.as_bytes()).await?);
+        let mut next = pin!(read_request((&mut input).take(REQUEST_LIMIT)));
+        let request = match poll_fn(|context| Poll::Ready(next.as_mut().poll(context))).await {
+            Poll::Ready(request) => request,
+            Poll::Pending => {
+                output.write_all(&mem::take(&mut replies)).await?;
+                next.await
             }
-            request => request?,
         };
-        if !request.is_empty() {
-            let reply = answer(request, &mut protocol).ok_or("no reply")?;
-            stream.write_all(&reply).await?;
+        let reply = match request {
+            Ok(request) if request.is_empty() => continue,
+            Ok(request) => answer(request, &mut protocol),
+            Err(error) => {
+                if error.kind() == ErrorKind::InvalidData {
+                    replies.extend(format!("-ERR Protocol error: {error}\r\n").into_bytes());
+                }
+                None
+            }
+        };
+        let Some(reply) = reply else {
+            return Ok(output.write_all(&replies).await?);
+        };
+        if replies.is_empty() {
+            replies = reply;
+        } else {
+            replies.extend(reply);
+        }
+        if replies.len() >= REPLIES_LIMIT {
+            output.write_all(&mem::take(&mut replies)).await?;
         }
     }
 }
