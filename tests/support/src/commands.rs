@@ -1,4 +1,4 @@
-use crate::Connection;
+use crate::{Connection, on_connection};
 
 pub const OK: &[u8] = b"+OK\r\n";
 pub const MISSING: &[u8] = b"$-1\r\n";
@@ -27,4 +27,67 @@ pub fn set(connection: &mut Connection, key: &[u8], value: &[u8]) {
 
 pub fn get(connection: &mut Connection, key: &[u8], reply: &[u8]) {
     exchange(connection, &request(&[b"GET", key]), reply);
+}
+
+pub fn run(connection: &mut Connection, line: &str, reply: &[u8]) {
+    let words: Vec<_> = line.split(' ').map(str::as_bytes).collect();
+    exchange(connection, &request(&words), reply);
+}
+
+pub fn check(steps: &[(&str, &[u8])]) {
+    on_connection(|connection| {
+        for (line, reply) in steps {
+            run(connection, line, reply);
+        }
+    });
+}
+
+pub fn hgetall(
+    connection: &mut Connection,
+    key: &[u8],
+    fields: &[(impl AsRef<[u8]>, impl AsRef<[u8]>)],
+) {
+    connection.send(&request(&[b"HGETALL", key]));
+    expect_fields(
+        connection,
+        format!("*{}\r\n", 2 * fields.len()).as_bytes(),
+        fields,
+    );
+}
+
+pub fn expect_fields(
+    connection: &mut Connection,
+    start: &[u8],
+    fields: &[(impl AsRef<[u8]>, impl AsRef<[u8]>)],
+) {
+    connection.expect_reply(start);
+    let mut expected: Vec<_> = fields
+        .iter()
+        .map(|(field, value)| (bulk(field.as_ref()), bulk(value.as_ref())))
+        .collect();
+    let length = expected.iter().map(|(a, b)| a.len() + b.len()).sum();
+    let reply = connection.receive_exactly(length);
+    let mut rest = reply.as_slice();
+    let mut received: Vec<_> = fields
+        .iter()
+        .map(|_| (next_bulk(&mut rest), next_bulk(&mut rest)))
+        .collect();
+    expected.sort();
+    received.sort();
+    for (expected, received) in expected.iter().zip(received) {
+        assert!(
+            expected.0 == received.0 && expected.1 == received.1,
+            "expected the field \"{}\", received \"{}\", or another value of it",
+            expected.0.escape_ascii(),
+            received.0.escape_ascii()
+        );
+    }
+}
+
+fn next_bulk<'a>(rest: &mut &'a [u8]) -> &'a [u8] {
+    let line = rest.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+    let length: usize = str::from_utf8(&rest[1..line - 2]).unwrap().parse().unwrap();
+    let (bulk, after) = rest.split_at(line + length + 2);
+    *rest = after;
+    bulk
 }
