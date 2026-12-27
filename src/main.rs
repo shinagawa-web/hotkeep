@@ -30,6 +30,7 @@ type Locks = BTreeMap<usize, MutexGuard<'static, Table>>;
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
 const ARGUMENT_MEMORY: u64 = 56;
 const PIECE: usize = 65536;
+const LIST_PIECE: usize = 4096;
 const LINE_LIMIT: u64 = 65536;
 const COUNT_LIMIT: i64 = 2147483647;
 const LENGTH_LIMIT: i64 = 536870912;
@@ -84,7 +85,7 @@ enum Access<'a> {
 }
 
 struct Transaction {
-    requests: Vec<Vec<Vec<u8>>>,
+    requests: Vec<Vec<Key>>,
     shards: BTreeSet<usize>,
     memory_left: u64,
     failed: bool,
@@ -129,10 +130,10 @@ impl DerefMut for Access<'_> {
 }
 
 impl Transaction {
-    fn queue(&mut self, request: Vec<Vec<u8>>) -> Option<()> {
+    fn queue(&mut self, request: Vec<Key>) -> Option<()> {
         let memory = request
             .iter()
-            .map(|part| part.capacity() as u64 + ARGUMENT_MEMORY)
+            .map(|part| part.len() as u64 + ARGUMENT_MEMORY)
             .sum::<u64>();
         self.memory_left = self.memory_left.checked_sub(memory + ARGUMENT_MEMORY)?;
         self.requests.push(request);
@@ -154,10 +155,10 @@ impl Transaction {
 }
 
 impl Hash {
-    fn insert(&mut self, field: Vec<u8>, value: Vec<u8>) -> Option<Box<[u8]>> {
+    fn insert(&mut self, field: Key, value: Box<[u8]>) -> Option<Box<[u8]>> {
         let length = field.len();
         self.memory += field_memory(length, value.len());
-        let replaced = self.fields.insert(field.into(), value.into())?;
+        let replaced = self.fields.insert(field, value)?;
         self.memory -= field_memory(length, replaced.len());
         Some(replaced)
     }
@@ -199,7 +200,7 @@ impl Table {
         Some(item)
     }
 
-    fn insert(&mut self, key: Vec<u8>, value: Value, expiry: i64) -> Option<Item> {
+    fn insert(&mut self, key: Key, value: Value, expiry: i64) -> Option<Item> {
         let mut item = Item {
             value,
             expiry,
@@ -207,7 +208,7 @@ impl Table {
             position: self.samples.len() as u32,
         };
         let memory = item.memory(&key);
-        match self.items.entry(key.into()) {
+        match self.items.entry(key) {
             Entry::Occupied(mut place) => {
                 item.position = place.get().position;
                 let replaced = place.insert(item);
@@ -532,7 +533,7 @@ async fn let_others_read() {
     .await
 }
 
-fn read_buffered(buffer: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
+fn read_buffered(buffer: &[u8]) -> Option<(Vec<Key>, usize)> {
     let mut rest = buffer;
     let count = buffered_number(&mut rest, b'*', i64::MIN..=COUNT_LIMIT)?;
     let mut request = Vec::new();
@@ -540,7 +541,7 @@ fn read_buffered(buffer: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
         let length = buffered_number(&mut rest, b'$', 0..=LENGTH_LIMIT)?;
         let (part, after) = rest.split_at_checked(usize::try_from(length).ok()?)?;
         rest = after.strip_prefix(b"\r\n")?;
-        request.push(part.to_vec());
+        request.push(part.into());
     }
     Some((request, buffer.len() - rest.len()))
 }
@@ -553,7 +554,7 @@ fn buffered_number(rest: &mut &[u8], kind: u8, allowed: RangeInclusive<i64>) -> 
     parse_number(digits, allowed)
 }
 
-async fn read_request(mut input: Take<impl AsyncBufRead + Unpin>) -> io::Result<Vec<Vec<u8>>> {
+async fn read_request(mut input: Take<impl AsyncBufRead + Unpin>) -> io::Result<Vec<Key>> {
     if input.fill_buf().await?.first() != Some(&b'*') {
         let line = read_until(&mut input, b'\n', "too big inline request").await?;
         if line.contains(&0) {
@@ -564,7 +565,8 @@ async fn read_request(mut input: Take<impl AsyncBufRead + Unpin>) -> io::Result<
     let line = read_line(&mut input, "too big mbulk count string").await?;
     let count = parse_number(&line[1..], i64::MIN..=COUNT_LIMIT)
         .ok_or_else(|| protocol_error("invalid multibulk length"))?;
-    let mut request = Vec::new();
+    let mut full = Vec::new();
+    let mut last = Vec::new();
     for _ in 0..count {
         let line = read_line(&mut input, "too big bulk count string").await?;
         let length = line.strip_prefix(b"$").ok_or_else(|| {
@@ -582,10 +584,21 @@ async fn read_request(mut input: Take<impl AsyncBufRead + Unpin>) -> io::Result<
             part.resize(length.min(start + PIECE), 0);
             input.read_exact(&mut part[start..]).await?;
         }
-        part.shrink_to_fit();
+        let part = part.into();
         read_end(&mut input, *b"\r\n").await?;
-        request.push(part);
+        if last.len() == LIST_PIECE {
+            full.push(mem::take(&mut last));
+        }
+        last.push(part);
     }
+    if full.is_empty() {
+        return Ok(last);
+    }
+    let mut request = Vec::with_capacity(full.len() * LIST_PIECE + last.len());
+    for piece in full {
+        request.extend(piece);
+    }
+    request.extend(last);
     Ok(request)
 }
 
@@ -633,7 +646,7 @@ fn parse_number(digits: &[u8], allowed: RangeInclusive<i64>) -> Option<i64> {
     (allowed.contains(&number) && number.to_string().as_bytes() == digits).then_some(number)
 }
 
-fn split_words(line: &[u8]) -> Option<Vec<Vec<u8>>> {
+fn split_words(line: &[u8]) -> Option<Vec<Key>> {
     let mut words = Vec::new();
     let mut word = None::<Vec<u8>>;
     let mut quote = None;
@@ -651,11 +664,11 @@ fn split_words(line: &[u8]) -> Option<Vec<Vec<u8>>> {
                 quote = Some(byte);
                 word.get_or_insert_default();
             }
-            (None, _) if byte.is_ascii_whitespace() => words.extend(word.take()),
+            (None, _) if byte.is_ascii_whitespace() => words.extend(word.take().map(Key::from)),
             _ => word.get_or_insert_default().push(byte),
         }
     }
-    words.extend(word);
+    words.extend(word.map(Key::from));
     quote.is_none().then_some(words)
 }
 
@@ -684,7 +697,7 @@ fn read_hexadecimal(text: &[u8]) -> Option<(u8, &[u8])> {
 }
 
 async fn answer(
-    mut request: Vec<Vec<u8>>,
+    mut request: Vec<Key>,
     transaction: &mut Option<Transaction>,
     protocol: &mut i64,
     output: &mut (impl AsyncWrite + Unpin),
@@ -707,7 +720,7 @@ async fn answer(
     if let Some(open) = transaction {
         if let Some(keys) = find_keys(&name, &request) {
             open.shards.extend(keys.iter().map(|key| find_shard(key)));
-            request[0] = name;
+            request[0] = name.into();
             request.shrink_to_fit();
             open.queue(request)?;
             replies.extend(b"+QUEUED\r\n");
@@ -736,7 +749,7 @@ async fn answer(
     run(&name, request, protocol, &mut Locks::new(), replies)
 }
 
-fn find_keys<'a>(name: &[u8], request: &'a [Vec<u8>]) -> Option<&'a [Vec<u8>]> {
+fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
     match (name, request.len()) {
         (b"PING" | b"INFO" | b"HELLO", _) | (b"ECHO", 2) => Some(&[]),
         (b"GET" | b"INCR" | b"DECR" | b"TTL" | b"HGETALL" | b"HLEN", 2)
@@ -752,7 +765,7 @@ fn find_keys<'a>(name: &[u8], request: &'a [Vec<u8>]) -> Option<&'a [Vec<u8>]> {
 
 fn run(
     name: &[u8],
-    mut request: Vec<Vec<u8>>,
+    mut request: Vec<Key>,
     protocol: &mut i64,
     held: &mut Locks,
     replies: &mut Vec<u8>,
@@ -830,13 +843,13 @@ fn run(
         }
         (b"HINCRBY", [_, key, field, step]) => match parse_number(step, i64::MIN..=i64::MAX) {
             Some(step) => change_hash(key, held, replies, |hash| {
-                let before = hash.fields.get(field.as_slice());
+                let before = hash.fields.get(field);
                 let sum = add_step(
                     before.map(Deref::deref),
                     step,
                     "-ERR hash value is not an integer\r\n",
                 )?;
-                hash.insert(mem::take(field), sum.to_string().into_bytes());
+                hash.insert(mem::take(field), sum.to_string().into_bytes().into());
                 Ok(sum)
             })?,
             None => replies.extend(NOT_A_NUMBER.as_bytes()),
@@ -856,7 +869,7 @@ fn run(
                     missing(*protocol, replies);
                 } else {
                     let replaced =
-                        shard.insert(mem::take(key), Value::Text(mem::take(value).into()), expiry);
+                        shard.insert(mem::take(key), Value::Text(mem::take(value)), expiry);
                     drop(shard);
                     drop(replaced);
                     replies.extend(b"+OK\r\n");
@@ -901,8 +914,8 @@ fn run(
     Some(())
 }
 
-fn info(sections: &[Vec<u8>], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
-    let persistence = |section: &Vec<u8>| section.eq_ignore_ascii_case(b"persistence");
+fn info(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+    let persistence = |section: &Key| section.eq_ignore_ascii_case(b"persistence");
     let text = if sections.is_empty() || sections.iter().any(persistence) {
         "# Persistence\r\nloading:0\r\n"
     } else {
@@ -934,7 +947,7 @@ fn get(
 
 fn read_hash(
     name: &[u8],
-    request: &[Vec<u8>],
+    request: &[Key],
     protocol: i64,
     held: &mut Locks,
     replies: &mut Vec<u8>,
@@ -949,7 +962,7 @@ fn read_hash(
         None => None,
     };
     let count = fields.map_or(0, HashMap::len);
-    let find = |field: &Vec<u8>| fields.and_then(|fields| fields.get(field.as_slice()));
+    let find = |field: &Key| fields.and_then(|fields| fields.get(field));
     match name {
         b"HLEN" => write!(replies, ":{count}\r\n").ok()?,
         b"HEXISTS" => {
@@ -991,7 +1004,7 @@ fn change_hash(
     let mut shard = lock_shard(key, held)?;
     let mut removed = None;
     if shard.get(key).is_none() {
-        removed = shard.insert(key.to_vec(), Value::Hash(Box::default()), NEVER);
+        removed = shard.insert(key.into(), Value::Hash(Box::default()), NEVER);
     }
     let item = shard.items.get_mut(key)?;
     let memory = item.memory(key);
@@ -1019,7 +1032,7 @@ fn missing(protocol: i64, replies: &mut Vec<u8>) {
     replies.extend(reply);
 }
 
-fn read_options(options: &[Vec<u8>]) -> std::result::Result<(i64, Option<bool>), String> {
+fn read_options(options: &[Key]) -> std::result::Result<(i64, Option<bool>), String> {
     let mut time = None;
     let mut condition = None;
     let mut rest = options.iter();
@@ -1065,7 +1078,7 @@ fn read_expiry(
         .ok_or_else(|| format!("-ERR invalid expire time in '{command}' command\r\n"))
 }
 
-fn add(key: &mut Vec<u8>, step: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+fn add(key: &mut Key, step: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let mut shard = lock_shard(key, held)?;
     let (before, expiry) = match shard.get(key).map(|item| (&item.value, item.expiry)) {
         Some((Value::Text(text), expiry)) => (Some(text), expiry),
@@ -1111,7 +1124,7 @@ fn describe_server(protocol: i64) -> Vec<u8> {
     fields.join("\r\n").into_bytes()
 }
 
-fn unknown_command(name: &[u8], arguments: &[Vec<u8>]) -> Vec<u8> {
+fn unknown_command(name: &[u8], arguments: &[Key]) -> Vec<u8> {
     let mut beginning = Vec::new();
     for argument in arguments {
         if beginning.len() >= ERROR_LIMIT {
