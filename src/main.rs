@@ -45,6 +45,11 @@ const REMOVE_PAUSE: Duration = Duration::from_millis(100);
 const SAMPLES: usize = 8;
 const ENTRY_MEMORY: usize = 100;
 const EXPIRY_MEMORY: usize = 40;
+const HASH_MEMORY: usize = 160;
+const FIELD_MEMORY: usize = 56;
+
+const WRONG_TYPE: &str = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+const NOT_A_NUMBER: &str = "-ERR value is not an integer or out of range\r\n";
 
 const SHARDS: usize = 64;
 const HASH_START: u64 = 0xcbf2_9ce4_8422_2325;
@@ -81,8 +86,19 @@ struct Transaction {
     failed: bool,
 }
 
+#[derive(Default)]
+struct Hash {
+    fields: HashMap<Key, Box<[u8]>>,
+    memory: usize,
+}
+
+enum Value {
+    Text(Box<[u8]>),
+    Hash(Box<Hash>),
+}
+
 struct Item {
-    value: Box<[u8]>,
+    value: Value,
     expiry: i64,
     used: AtomicU32,
     position: u32,
@@ -133,6 +149,25 @@ impl Transaction {
     }
 }
 
+impl Hash {
+    fn insert(&mut self, field: Vec<u8>, value: Vec<u8>) -> Option<Box<[u8]>> {
+        let length = field.len();
+        self.memory += field_memory(length, value.len());
+        let replaced = self.fields.insert(field.into(), value.into())?;
+        self.memory -= field_memory(length, replaced.len());
+        Some(replaced)
+    }
+
+    fn remove(&mut self, field: &[u8]) -> Option<Box<[u8]>> {
+        let value = self.fields.remove(field)?;
+        self.memory -= field_memory(field.len(), value.len());
+        if self.fields.len() < self.fields.capacity() / 4 {
+            self.fields.shrink_to(self.fields.len() * 2);
+        }
+        Some(value)
+    }
+}
+
 impl Item {
     fn memory(&self, key: &[u8]) -> usize {
         let key = allocated(key.len());
@@ -141,7 +176,11 @@ impl Item {
         } else {
             EXPIRY_MEMORY + key
         };
-        ENTRY_MEMORY + 2 * key + allocated(self.value.len()) + expiry
+        let value = match &self.value {
+            Value::Text(text) => allocated(text.len()),
+            Value::Hash(hash) => HASH_MEMORY + hash.memory,
+        };
+        ENTRY_MEMORY + 2 * key + value + expiry
     }
 
     fn is_present(&self) -> bool {
@@ -156,9 +195,9 @@ impl Table {
         Some(item)
     }
 
-    fn insert(&mut self, key: Vec<u8>, value: Vec<u8>, expiry: i64) -> Option<Item> {
+    fn insert(&mut self, key: Vec<u8>, value: Value, expiry: i64) -> Option<Item> {
         let mut item = Item {
-            value: value.into(),
+            value,
             expiry,
             used: AtomicU32::new(CLOCK.load(Relaxed)),
             position: self.samples.len() as u32,
@@ -352,6 +391,10 @@ fn random() -> usize {
 
 fn allocated(length: usize) -> usize {
     (length + 8).next_multiple_of(16).max(32)
+}
+
+fn field_memory(field: usize, value: usize) -> usize {
+    FIELD_MEMORY + allocated(field) + allocated(value)
 }
 
 fn change_stored(before: usize, after: usize) {
@@ -677,7 +720,7 @@ async fn answer(
     } else if name == b"MGET" && request.len() > 1 {
         replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
         for key in &request[1..] {
-            get(key, *protocol, &mut Locks::new(), replies)?;
+            get(&name, key, *protocol, &mut Locks::new(), replies)?;
             if replies.len() >= REPLIES_LIMIT {
                 send(output, replies).await.ok()?;
             }
@@ -690,8 +733,11 @@ async fn answer(
 fn find_keys<'a>(name: &[u8], request: &'a [Vec<u8>]) -> Option<&'a [Vec<u8>]> {
     match (name, request.len()) {
         (b"PING" | b"INFO" | b"HELLO", _) | (b"ECHO", 2) => Some(&[]),
-        (b"GET" | b"INCR" | b"DECR" | b"TTL", 2)
-        | (b"INCRBY" | b"DECRBY", 3)
+        (b"GET" | b"INCR" | b"DECR" | b"TTL" | b"HGETALL" | b"HLEN", 2)
+        | (b"INCRBY" | b"DECRBY" | b"HGET" | b"HEXISTS", 3)
+        | (b"HINCRBY", 4)
+        | (b"HMGET" | b"HDEL", 3..)
+        | (b"HSET", 4..)
         | (b"SET" | b"EXPIRE", 3..) => Some(&request[1..2]),
         (b"MGET" | b"EXISTS" | b"DEL", 2..) => Some(&request[1..]),
         _ => None,
@@ -735,11 +781,11 @@ fn run(
         (b"MULTI", [_]) => {
             replies.extend(b"-ERR Command 'multi' not allowed inside a transaction\r\n");
         }
-        (b"GET", [_, key]) => get(key, *protocol, held, replies)?,
+        (b"GET", [_, key]) => get(name, key, *protocol, held, replies)?,
         (b"MGET", [_, _, ..]) => {
             replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
             for key in &request[1..] {
-                get(key, *protocol, held, replies)?;
+                get(name, key, *protocol, held, replies)?;
             }
         }
         (b"EXISTS", [_, _, ..]) => {
@@ -755,7 +801,39 @@ fn run(
             Some(step) if name == b"INCRBY" => add(key, step, held, replies)?,
             Some(i64::MIN) => replies.extend(b"-ERR decrement would overflow\r\n"),
             Some(step) => add(key, -step, held, replies)?,
-            None => replies.extend(b"-ERR value is not an integer or out of range\r\n"),
+            None => replies.extend(NOT_A_NUMBER.as_bytes()),
+        },
+        (b"HGET" | b"HEXISTS", [_, _, _])
+        | (b"HMGET", [_, _, _, ..])
+        | (b"HGETALL" | b"HLEN", [_, _]) => read_hash(name, &request, *protocol, held, replies)?,
+        (b"HSET", [_, key, fields @ ..]) if !fields.is_empty() && fields.len() % 2 == 0 => {
+            let mut replaced = Vec::new();
+            change_hash(key, held, replies, |hash| {
+                for [field, value] in fields.as_chunks_mut().0 {
+                    replaced.extend(hash.insert(mem::take(field), mem::take(value)));
+                }
+                Ok((fields.len() / 2 - replaced.len()) as i64)
+            })?;
+        }
+        (b"HDEL", [_, key, fields @ ..]) if !fields.is_empty() => {
+            let mut removed = Vec::new();
+            change_hash(key, held, replies, |hash| {
+                removed.extend(fields.iter().filter_map(|field| hash.remove(field)));
+                Ok(removed.len() as i64)
+            })?;
+        }
+        (b"HINCRBY", [_, key, field, step]) => match parse_number(step, i64::MIN..=i64::MAX) {
+            Some(step) => change_hash(key, held, replies, |hash| {
+                let before = hash.fields.get(field.as_slice());
+                let sum = add_step(
+                    before.map(Deref::deref),
+                    step,
+                    "-ERR hash value is not an integer\r\n",
+                )?;
+                hash.insert(mem::take(field), sum.to_string().into_bytes());
+                Ok(sum)
+            })?,
+            None => replies.extend(NOT_A_NUMBER.as_bytes()),
         },
         (b"DEL", [_, _, ..]) => {
             let mut deleted = 0;
@@ -771,7 +849,8 @@ fn run(
                 if condition.is_some_and(|present| shard.get(key).is_some() != present) {
                     missing(*protocol, replies);
                 } else {
-                    let replaced = shard.insert(mem::take(key), mem::take(value), expiry);
+                    let replaced =
+                        shard.insert(mem::take(key), Value::Text(mem::take(value).into()), expiry);
                     drop(shard);
                     drop(replaced);
                     replies.extend(b"+OK\r\n");
@@ -803,7 +882,8 @@ fn run(
         }
         (
             b"PING" | b"ECHO" | b"GET" | b"MGET" | b"EXISTS" | b"SET" | b"DEL" | b"INCR" | b"DECR"
-            | b"INCRBY" | b"DECRBY" | b"EXPIRE" | b"TTL" | b"MULTI",
+            | b"INCRBY" | b"DECRBY" | b"EXPIRE" | b"TTL" | b"MULTI" | b"HSET" | b"HGET" | b"HMGET"
+            | b"HGETALL" | b"HDEL" | b"HEXISTS" | b"HLEN" | b"HINCRBY",
             _,
         ) => {
             replies.extend(b"-ERR wrong number of arguments for '");
@@ -831,10 +911,99 @@ fn info(sections: &[Vec<u8>], protocol: i64, replies: &mut Vec<u8>) -> Option<()
     Some(())
 }
 
-fn get(key: &[u8], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
-    match lock_shard(key, held)?.get(key) {
-        Some(item) => bulk(&item.value, replies)?,
-        None => missing(protocol, replies),
+fn get(
+    name: &[u8],
+    key: &[u8],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    match lock_shard(key, held)?.get(key).map(|item| &item.value) {
+        Some(Value::Text(text)) => bulk(text, replies)?,
+        Some(Value::Hash(_)) if name == b"GET" => replies.extend(WRONG_TYPE.as_bytes()),
+        _ => missing(protocol, replies),
+    }
+    Some(())
+}
+
+fn read_hash(
+    name: &[u8],
+    request: &[Vec<u8>],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let shard = lock_shard(&request[1], held)?;
+    let fields = match shard.get(&request[1]).map(|item| &item.value) {
+        Some(Value::Hash(hash)) => Some(&hash.fields),
+        Some(Value::Text(_)) => {
+            replies.extend(WRONG_TYPE.as_bytes());
+            return Some(());
+        }
+        None => None,
+    };
+    let count = fields.map_or(0, HashMap::len);
+    let find = |field: &Vec<u8>| fields.and_then(|fields| fields.get(field.as_slice()));
+    match name {
+        b"HLEN" => write!(replies, ":{count}\r\n").ok()?,
+        b"HEXISTS" => {
+            let found = i32::from(find(&request[2]).is_some());
+            write!(replies, ":{found}\r\n").ok()?;
+        }
+        b"HGETALL" => {
+            if protocol == 3 {
+                write!(replies, "%{count}\r\n").ok()?;
+            } else {
+                write!(replies, "*{}\r\n", count * 2).ok()?;
+            }
+            for (field, value) in fields.into_iter().flatten() {
+                bulk(field, replies)?;
+                bulk(value, replies)?;
+            }
+        }
+        _ => {
+            if name == b"HMGET" {
+                write!(replies, "*{}\r\n", request.len() - 2).ok()?;
+            }
+            for field in &request[2..] {
+                match find(field) {
+                    Some(value) => bulk(value, replies)?,
+                    None => missing(protocol, replies),
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+fn change_hash(
+    key: &[u8],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+    change: impl FnOnce(&mut Hash) -> std::result::Result<i64, &'static str>,
+) -> Option<()> {
+    let mut shard = lock_shard(key, held)?;
+    let mut removed = None;
+    if shard.get(key).is_none() {
+        removed = shard.insert(key.to_vec(), Value::Hash(Box::default()), NEVER);
+    }
+    let item = shard.items.get_mut(key)?;
+    let memory = item.memory(key);
+    let Value::Hash(hash) = &mut item.value else {
+        replies.extend(WRONG_TYPE.as_bytes());
+        return Some(());
+    };
+    let changed = change(hash);
+    let is_empty = hash.fields.is_empty();
+    change_stored(memory, item.memory(key));
+    if is_empty {
+        shard.remove(key);
+    }
+    drop(shard);
+    drop(removed);
+    match changed {
+        Ok(number) => write!(replies, ":{number}\r\n").ok()?,
+        Err(error) => replies.extend(error.as_bytes()),
     }
     Some(())
 }
@@ -881,8 +1050,7 @@ fn read_expiry(
     least: i64,
     command: &str,
 ) -> std::result::Result<i64, String> {
-    let time = parse_number(time, i64::MIN..=i64::MAX)
-        .ok_or("-ERR value is not an integer or out of range\r\n")?;
+    let time = parse_number(time, i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER)?;
     let expiry = time
         .checked_mul(unit)
         .and_then(|time| time.checked_add(now()));
@@ -893,19 +1061,36 @@ fn read_expiry(
 
 fn add(key: &mut Vec<u8>, step: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let mut shard = lock_shard(key, held)?;
-    let (number, expiry) = match shard.get(key) {
-        Some(item) => (parse_number(&item.value, i64::MIN..=i64::MAX), item.expiry),
-        None => (Some(0), NEVER),
+    let (before, expiry) = match shard.get(key).map(|item| (&item.value, item.expiry)) {
+        Some((Value::Text(text), expiry)) => (Some(text), expiry),
+        Some((Value::Hash(_), _)) => {
+            replies.extend(WRONG_TYPE.as_bytes());
+            return Some(());
+        }
+        None => (None, NEVER),
     };
-    match number.map(|number| number.checked_add(step)) {
-        Some(Some(sum)) => {
-            shard.insert(mem::take(key), sum.to_string().into_bytes(), expiry);
+    match add_step(before.map(Deref::deref), step, NOT_A_NUMBER) {
+        Ok(sum) => {
+            let text = sum.to_string().into_bytes();
+            shard.insert(mem::take(key), Value::Text(text.into()), expiry);
             replies.extend(format!(":{sum}\r\n").into_bytes());
         }
-        Some(None) => replies.extend(b"-ERR increment or decrement would overflow\r\n"),
-        None => replies.extend(b"-ERR value is not an integer or out of range\r\n"),
+        Err(error) => replies.extend(error.as_bytes()),
     }
     Some(())
+}
+
+fn add_step(
+    before: Option<&[u8]>,
+    step: i64,
+    not_a_number: &'static str,
+) -> std::result::Result<i64, &'static str> {
+    let number = match before {
+        Some(text) => parse_number(text, i64::MIN..=i64::MAX).ok_or(not_a_number)?,
+        None => 0,
+    };
+    let sum = number.checked_add(step);
+    sum.ok_or("-ERR increment or decrement would overflow\r\n")
 }
 
 fn describe_server(protocol: i64) -> Vec<u8> {
