@@ -44,10 +44,10 @@ const REMOVED_TOGETHER: usize = 16;
 const REMOVE_PAUSE: Duration = Duration::from_millis(100);
 
 const SAMPLES: usize = 8;
-const ENTRY_MEMORY: usize = 100;
-const EXPIRY_MEMORY: usize = 40;
+const ENTRY_MEMORY: usize = 112;
+const EXPIRY_MEMORY: usize = 58;
 const HASH_MEMORY: usize = 160;
-const FIELD_MEMORY: usize = 56;
+const FIELD_MEMORY: usize = 64;
 
 const WRONG_TYPE: &str = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 const NOT_A_NUMBER: &str = "-ERR value is not an integer or out of range\r\n";
@@ -394,7 +394,9 @@ fn random() -> usize {
 }
 
 fn allocated(length: usize) -> usize {
-    (length + 8).next_multiple_of(16).max(32)
+    let least = if length > 8 { 16 } else { 8 };
+    let step = (length.next_power_of_two() / 8).clamp(least, 4096);
+    (length + step - 1) & !(step - 1)
 }
 
 fn field_memory(field: usize, value: usize) -> usize {
