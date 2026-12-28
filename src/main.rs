@@ -36,6 +36,7 @@ mod commands;
 mod decimal;
 mod hashes;
 mod keys;
+mod lcs;
 mod lists;
 mod packed;
 mod scan;

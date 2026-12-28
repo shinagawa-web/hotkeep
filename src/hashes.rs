@@ -1,9 +1,62 @@
+use std::io::Write;
 use std::mem;
 
 use crate::{
-    Key, Locks, NOT_A_NUMBER, add_step, change_hash, lists, parse_number, read_hash, scan,
-    wrong_number,
+    Group, Key, Locks, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, WRONG_TYPE, add_step, bulk,
+    change_group, change_hash, lists, missing, parse_number, read_hash, scan, wrong_number,
 };
+
+const WRONG_COUNT: &str =
+    "-ERR numfields should be greater than 0 and match the provided number of fields\r\n";
+
+fn get_and_remove(
+    key: &[u8],
+    options: &[Key],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let mut values = Vec::new();
+    let mut removed = Vec::new();
+    let result = match read_fields(options) {
+        Ok(fields) => change_group(key, None, held, |group| {
+            let Group::Hash(hash) = group else {
+                return Err(WRONG_TYPE);
+            };
+            for field in fields {
+                values.push(hash.get(field).map(Key::from));
+                removed.extend(hash.remove(field));
+            }
+            Ok(((), false))
+        })?,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
+        replies.extend(error.as_bytes());
+        return Some(());
+    }
+    values.resize(options.len() - 2, None);
+    write!(replies, "*{}\r\n", values.len()).ok()?;
+    for value in values {
+        match value {
+            Some(value) => bulk(&value, replies)?,
+            None => missing(protocol, replies),
+        }
+    }
+    Some(())
+}
+
+fn read_fields(options: &[Key]) -> Outcome<&[Key]> {
+    let (start, fields) = options.split_at(2);
+    if !start[0].eq_ignore_ascii_case(b"FIELDS") {
+        return Err(SYNTAX_ERROR);
+    }
+    let count = parse_number(&start[1], i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER)?;
+    if count != fields.len() as i64 {
+        return Err(WRONG_COUNT);
+    }
+    Ok(fields)
+}
 
 pub fn run(
     name: &[u8],
@@ -44,6 +97,9 @@ pub fn run(
                 removed.extend(fields.iter().filter_map(|field| hash.remove(field)));
                 Ok(Some(removed.len() as i64))
             })?;
+        }
+        (b"HGETDEL", [_, key, options @ ..]) if options.len() > 2 => {
+            get_and_remove(key, options, protocol, held, replies)?
         }
         (b"HINCRBY", [_, key, field, step]) => match parse_number(step, i64::MIN..=i64::MAX) {
             Some(step) => change_hash(key, true, held, replies, |hash| {
