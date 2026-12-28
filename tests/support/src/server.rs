@@ -1,3 +1,4 @@
+use crate::{OK, request};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -18,6 +19,7 @@ const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 static OPEN_FILES: OnceLock<usize> = OnceLock::new();
 static MAX_MEMORY: OnceLock<&str> = OnceLock::new();
+static PASSWORD: OnceLock<&str> = OnceLock::new();
 static STARTED: AtomicUsize = AtomicUsize::new(0);
 static SERVER: OnceLock<Result<Server, String>> = OnceLock::new();
 
@@ -53,6 +55,14 @@ pub fn limit_open_files(limit: usize) {
 pub fn limit_memory(limit: &'static str) {
     MAX_MEMORY.set(limit).unwrap();
     assert!(SERVER.get().is_none(), "the server runs already");
+}
+
+pub fn require_password(password: &'static str) {
+    let given = PASSWORD.get_or_init(|| {
+        assert!(SERVER.get().is_none(), "the server runs already");
+        password
+    });
+    assert_eq!(*given, password);
 }
 
 pub fn start_with_memory_limit(limit: &str) -> Start {
@@ -144,6 +154,10 @@ fn spawn(binary: PathBuf, dir: PathBuf, memory_limit: Option<&str>) -> io::Resul
         Some(limit) => command.env("MAX_MEMORY", limit),
         None => command.env_remove("MAX_MEMORY"),
     };
+    match PASSWORD.get() {
+        Some(password) => command.env("PASSWORD", password),
+        None => command.env_remove("PASSWORD"),
+    };
     let child = command
         .args(["--port", &port.to_string()])
         .current_dir(&dir)
@@ -203,12 +217,12 @@ impl Server {
         matches!(self.child.lock().unwrap().try_wait(), Ok(None))
     }
 
-    fn ping(&self) -> io::Result<Vec<u8>> {
+    fn ask(&self, request: &[u8], length: usize) -> io::Result<Vec<u8>> {
         let mut stream = self.connect()?;
-        stream.write_all(PING)?;
+        stream.write_all(request)?;
         let mut reply = Vec::new();
         let mut buffer = [0; 64];
-        while reply.len() < PONG.len() {
+        while reply.len() < length {
             match stream.read(&mut buffer)? {
                 0 => break,
                 count => reply.extend_from_slice(&buffer[..count]),
@@ -218,9 +232,21 @@ impl Server {
     }
 
     pub fn check(&self) -> Result<(), String> {
-        let reply = self.ping().map_err(|error| error.to_string())?;
-        if reply != PONG {
-            return Err(format!("PING was answered \"{}\"", reply.escape_ascii()));
+        let (question, answer) = match PASSWORD.get() {
+            Some(password) if !password.is_empty() => {
+                let login = request(&[b"AUTH", password.as_bytes()]);
+                ([&login, PING].concat(), [OK, PONG].concat())
+            }
+            _ => (PING.to_vec(), PONG.to_vec()),
+        };
+        let reply = self.ask(&question, answer.len());
+        let reply = reply.map_err(|error| error.to_string())?;
+        if reply != answer {
+            return Err(format!(
+                "\"{}\" was answered \"{}\"",
+                question.escape_ascii(),
+                reply.escape_ascii()
+            ));
         }
         if !self.is_alive() {
             return Err("PING was answered, but the server has exited".into());
