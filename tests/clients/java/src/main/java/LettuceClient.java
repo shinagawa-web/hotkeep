@@ -22,14 +22,15 @@ class LettuceClient extends Output {
     }
 
     static RedisCommands<String, String> connect(int port, String password, int database, String name) {
-        var uri = RedisURI.create("127.0.0.1", port);
-        uri.setDatabase(database);
-        uri.setTimeout(Duration.ofSeconds(4));
-        uri.setClientName(name);
-        if (password != null) {
-            uri.setPassword(password.toCharArray());
+        var uri = RedisURI.builder().withHost("127.0.0.1").withPort(port).withDatabase(database);
+        uri.withTimeout(Duration.ofSeconds(4));
+        if (name != null) {
+            uri.withClientName(name);
         }
-        return RedisClient.create(uri).connect().sync();
+        if (password != null) {
+            uri.withPassword(password.toCharArray());
+        }
+        return RedisClient.create(uri.build()).connect().sync();
     }
 
     public static void main(String[] args) throws Exception {
