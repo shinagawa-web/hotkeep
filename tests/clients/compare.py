@@ -11,6 +11,8 @@ DESCRIBES_SERVER = (
     "CLIENT ID", "CLIENT INFO", "CLIENT LIST", "TIME", "INFO", "COMMAND", "MEMORY", "LASTSAVE",
     "DBSIZE", "RANDOMKEY", "CONFIG", "OBJECT IDLETIME",
 )
+# These methods end in an error on Valkey too, by design or because the client reports a conflict as one.
+MAY_FAIL = {"connect no password", "watch conflict"}
 ANY_ORDER = {
     "HGETALL", "HKEYS", "HVALS", "SMEMBERS", "SINTER", "SUNION", "SDIFF", "KEYS", "SCAN", "SSCAN",
     "HSCAN", "SPOP",
@@ -81,17 +83,20 @@ def report_missing_commands(results):
 def report(results, clients):
     sent = dict(commands())
     cases = read_cases()
+    supported = read_commands(results / "commands.hotkeep").keys()
+    without_method = set(supported)
+    failed_methods = []
     differences = {}
     unknown_to_valkey = set()
     failed_on_valkey = {name: set() for name in sent}
     complete = True
-    print("| Client | Cases | Different | Methods | Different |\n|---|---|---|---|---|")
+    print("| Client | Cases | Different | Methods | Different | Commands called by a method |\n|---|---|---|---|---|---|")
     for client in clients:
         valkey = read_results(results / f"{client}.valkey")
         hotkeep = read_results(results / f"{client}.hotkeep")
         methods = [name for name in valkey if name not in sent]
         if valkey.keys() != hotkeep.keys() or not sent.keys() <= valkey.keys() or not methods:
-            print(f"| {client} | did not finish | | | |")
+            print(f"| {client} | did not finish | | | | |")
             complete = False
             continue
         different_cases = set()
@@ -107,10 +112,18 @@ def report(results, clients):
             if comparable(command, valkey[name]) != comparable(command, hotkeep[name]):
                 different_cases.add(case)
                 differences.setdefault(case, []).append((client, valkey[name], hotkeep[name]))
+        # The name of a method call lists the commands it stands for.
+        called = supported & {word for name in methods for word in name.upper().split()}
+        without_method -= called
+        failed_methods += [
+            f"{client}: {name}: {valkey[name]}" for name in methods
+            if "ERR: " in valkey[name] and name not in MAY_FAIL
+        ]
         different_methods = [name for name in methods if valkey[name] != hotkeep[name]]
         for name in different_methods:
             differences.setdefault("method: " + name, []).append((client, valkey[name], hotkeep[name]))
-        print(f"| {client} | {len(cases)} | {len(different_cases)} | {len(methods)} | {len(different_methods)} |")
+        print(f"| {client} | {len(cases)} | {len(different_cases)} | {len(methods)} | {len(different_methods)} "
+              f"| {len(called)} of {len(supported)} |")
     if differences:
         print("\n| Case | Clients | Valkey | hotkeep |\n|---|---|---|---|")
     for case, found in differences.items():
@@ -118,6 +131,12 @@ def report(results, clients):
         print(f"| {cell(case)} | {names} | {cell(found[0][1])} | {cell(found[0][2])} |")
     if unknown_to_valkey:
         print("\nValkey does not know these commands, so they compare nothing: " + ", ".join(sorted(unknown_to_valkey)))
+    if without_method:
+        print("\nNo client calls these commands by a method, they are only sent as words: " + ", ".join(sorted(without_method)))
+    # A wrong call of a method fails on both servers alike and would compare nothing.
+    for failure in failed_methods:
+        print(f"\nThis method fails on Valkey: {failure}")
+        complete = False
     # An error of the client itself is the same on both servers and would hide a difference.
     for name, failed in failed_on_valkey.items():
         if 0 < len(failed) < len(clients):

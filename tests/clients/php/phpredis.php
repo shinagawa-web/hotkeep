@@ -38,6 +38,23 @@ out('connect db 1', function () use ($r) { $o=connect(6379, null, 1);return[$o->
 out('connect password', fn() => connect(6380, PASSWORD, 0)->set('a', 'b'));
 out('connect password db', fn() => connect(6380, PASSWORD, 2)->set('a', 'b'));
 out('connect no password', fn() => connect(6380, null, 0)->get('a'));
+
+// SUBSCRIBE is left out, it blocks the only thread of PHP before anything can be published.
+callSharedMethods($r);
+out('SET GET', fn() => [$r->set('t1', 'v'), $r->set('t1', 'w', ['get']), $r->get('t1')]);
+out('SET KEEPTTL TTL', fn() => [$r->set('t2', 'v', ['ex' => 100]), $r->set('t2', 'w', ['keepttl']), $r->ttl('t2') > 0]);
+out('GETEX', fn() => [$r->set('t3', 'v'), $r->getEx('t3', ['EX' => 100]), $r->ttl('t3') > 0]);
+out('HRANDFIELD', fn() => [$r->hset('h5', 'a', 1), $r->hRandField('h5', ['count' => 1, 'withvalues' => true])]);
+out('LPOS', fn() => [$r->rpush('l6', 'a', 'b', 'a'), $r->lPos('l6', 'a', ['rank' => 2])]);
+out('ZADD GT CH', fn() => $r->zAdd('z1', ['GT', 'CH'], 9, 'a'));
+out('ZADD INCR', fn() => $r->zAdd('z1', ['INCR'], 2.5, 'a'));
+out('ZUNION', fn() => $r->zunion(['z1', 'z2'], null, ['withscores' => true]));
+out('ZRANGE BYSCORE', fn() => [$r->zadd('z7', 1, 'a', 2, 'b'), $r->zRange('z7', 1, 3, ['byscore', 'limit' => [0, 1]])]);
+out('EVAL', fn() => [$r->set('e1', 'v'), $r->eval(SCRIPT, ['e1'], 1)]);
+out('EVALSHA', fn() => $r->evalSha($r->script('load', SCRIPT), ['e1'], 1));
+out('XADD XRANGE', fn() => [$r->xAdd('x1', '1-1', ['a' => 1]), $r->xRange('x1', '-', '+')]);
+out('XREADGROUP', fn() => [$r->xGroup('CREATE', 'x1', 'g', '0'), $r->xReadGroup('g', 'c', ['x1' => '>'], 1)]);
+out('SSCAN', function () use ($r) { $it=null;return sorted($r->sScan('s3', $it));});
 out('flushdb', fn() => $r->flushdb());
 
 sendAll(fn($words) => $r->rawCommand(...$words));
