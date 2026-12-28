@@ -6,7 +6,7 @@ use crate::{
     Key, LENGTH_LIMIT, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, SetOptions, SetReply,
     Value, WRONG_TYPE, add, bulk, change_stored, decimal, find_range, from_start, get,
     get_and_remove, hash_key, lock_shard, missing, now, parse_number, read_expiry, read_options,
-    read_positions, set, set_all, wrong_number,
+    read_positions, set, set_all, strings_with_options, wrong_number,
 };
 
 pub const NOT_FINITE: &str = "-ERR increment would produce NaN or Infinity\r\n";
@@ -202,14 +202,16 @@ fn read_new_expiry(options: &[Key]) -> Result<Option<i64>, String> {
         }
     }
     match chosen {
-        Some((option, Some(time))) => {
-            let unit = if option.starts_with(b"EX") { 1000 } else { 1 };
-            let start = if option.ends_with(b"AT") { 0 } else { now() };
-            read_expiry(time, unit, start, 1, "getex").map(Some)
-        }
+        Some((option, Some(time))) => read_end(&option, time, "getex").map(Some),
         Some((_, None)) => Ok(Some(NEVER)),
         None => Ok(None),
     }
+}
+
+pub fn read_end(option: &[u8], time: &[u8], command: &str) -> Result<i64, String> {
+    let unit = if option.starts_with(b"EX") { 1000 } else { 1 };
+    let start = if option.ends_with(b"AT") { 0 } else { now() };
+    read_expiry(time, unit, start, 1, command)
 }
 
 pub fn run(
@@ -234,6 +236,9 @@ pub fn run(
             Some(step) => add(key, -step, held, replies)?,
             None => replies.extend(NOT_A_NUMBER.as_bytes()),
         },
+        (b"INCREX", [_, key, options @ ..]) => {
+            strings_with_options::add(key, options, protocol, held, replies)?
+        }
         (b"SET", [_, key, value, options @ ..]) => {
             let options = read_options(options);
             set(key, value, options, protocol, held, replies)?;
@@ -261,6 +266,9 @@ pub fn run(
         (b"MSET", [_, pairs @ ..]) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
             set_all(pairs.as_chunks_mut().0, false, held)?;
             replies.extend(b"+OK\r\n");
+        }
+        (b"MSETEX", [_, count, words @ ..]) if words.len() > 1 => {
+            strings_with_options::set_all(count, words, held, replies)?;
         }
         (b"MSETNX", [_, pairs @ ..]) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
             let is_set = set_all(pairs.as_chunks_mut().0, true, held)?;
