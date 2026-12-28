@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::mem;
 
+use crate::commands::split_keys;
 use crate::keys::NO_KEY;
 use crate::sets::{COUNT_OUT_OF_RANGE, check_length, choose_positions};
 use crate::sorted_set::{NOT_A_FLOAT, read_float};
@@ -21,6 +22,7 @@ const RANK_ZERO: &str = "-ERR RANK can't be zero: use 1 to start from the first 
     2 from the second ... or use negative to start from the end of the list\r\n";
 const NEGATIVE_COUNT: &str = "-ERR COUNT can't be negative\r\n";
 const NEGATIVE_MAXLEN: &str = "-ERR MAXLEN can't be negative\r\n";
+const NO_COUNT: &str = "-ERR count should be greater than 0\r\n";
 
 struct Search {
     rank: i64,
@@ -129,7 +131,7 @@ fn read_whole(text: &[u8]) -> Outcome<i64> {
     Ok(number)
 }
 
-fn limit(count: u64) -> usize {
+pub fn limit(count: u64) -> usize {
     if count == 0 {
         usize::MAX
     } else {
@@ -137,7 +139,7 @@ fn limit(count: u64) -> usize {
     }
 }
 
-fn reply_number(result: Outcome<Option<usize>>, replies: &mut Vec<u8>) -> Option<()> {
+pub fn reply_number(result: Outcome<Option<usize>>, replies: &mut Vec<u8>) -> Option<()> {
     match result {
         Ok(number) => write!(replies, ":{}\r\n", number.unwrap_or(0)).ok(),
         Err(error) => reply_text(error, replies),
@@ -445,6 +447,50 @@ pub fn move_value(
     Some(())
 }
 
+fn pop_first(
+    count: &[u8],
+    arguments: &[Key],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let (keys, in_front, most) = match read_pop(count, arguments) {
+        Ok(options) => options,
+        Err(error) => return reply_text(error, replies),
+    };
+    lock_all(keys.iter(), held)?;
+    for key in keys {
+        match take(key, most, in_front, held)? {
+            Ok(Some(values)) => {
+                replies.extend(b"*2\r\n");
+                bulk(key, replies)?;
+                return bulks('*', values.len(), values.iter(), replies);
+            }
+            Ok(None) => {}
+            Err(error) => return reply_text(error, replies),
+        }
+    }
+    reply_text(if protocol == 3 { "_\r\n" } else { "*-1\r\n" }, replies)
+}
+
+fn read_pop<'a>(count: &[u8], arguments: &'a [Key]) -> Outcome<(&'a [Key], bool, usize)> {
+    let (keys, options) = split_keys(count, arguments, SYNTAX_ERROR)?;
+    let (side, options) = options.split_first().ok_or(SYNTAX_ERROR)?;
+    let in_front = side.eq_ignore_ascii_case(b"LEFT");
+    if !in_front && !side.eq_ignore_ascii_case(b"RIGHT") {
+        return Err(SYNTAX_ERROR);
+    }
+    match options {
+        [] => Ok((keys, in_front, 1)),
+        [name, most, others @ ..] if name.eq_ignore_ascii_case(b"COUNT") => {
+            let most = parse_number(most, 1..=i64::MAX).ok_or(NO_COUNT)?;
+            let options = (keys, in_front, most as usize);
+            others.is_empty().then_some(options).ok_or(SYNTAX_ERROR)
+        }
+        _ => Err(SYNTAX_ERROR),
+    }
+}
+
 fn kind(key: &[u8], held: &mut Locks) -> Option<&'static str> {
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
@@ -517,6 +563,9 @@ pub fn run(
         }
         (b"LMOVE", [_, source, target, from, to]) => {
             move_value([source, target], [from, to], protocol, held, replies)?
+        }
+        (b"LMPOP", [_, count, arguments @ ..]) if arguments.len() > 1 => {
+            pop_first(count, arguments, protocol, held, replies)?
         }
         (b"RPOPLPUSH", [_, source, target]) => {
             let ends: [&[u8]; 2] = [b"RIGHT", b"LEFT"];

@@ -1,10 +1,11 @@
 use std::ops::RangeInclusive;
 
-use crate::{Key, SHARDS, find_shard, hash_key};
-use KeyPlaces::{All, AllShards, EverySecond, First, FirstTwo, NotInMulti, Nothing};
+use crate::{Key, Outcome, SHARDS, find_shard, hash_key, parse_number};
+use KeyPlaces::{All, AllShards, Counted, EverySecond, First, FirstTwo, NotInMulti, Nothing};
 use Kind::{Connections, Hashes, Keys, Lists, Sets, SortedSets, Strings};
 
 const MANY: usize = usize::MAX;
+const NO_KEYS: &str = "-ERR numkeys should be greater than 0\r\n";
 
 pub enum Kind {
     Connections,
@@ -22,6 +23,7 @@ pub enum KeyPlaces {
     FirstTwo,
     All,
     EverySecond,
+    Counted,
     AllShards,
     NotInMulti,
 }
@@ -107,6 +109,7 @@ pub fn find(name: &[u8]) -> Option<(Kind, RangeInclusive<usize>, KeyPlaces)> {
         b"LINSERT" => (Lists, 5..=5, First),
         b"LLEN" => (Lists, 2..=2, First),
         b"LMOVE" => (Lists, 5..=5, FirstTwo),
+        b"LMPOP" => (Lists, 4..=MANY, Counted),
         b"LPOP" => (Lists, 2..=MANY, First),
         b"LPOS" => (Lists, 3..=MANY, First),
         b"LPUSH" => (Lists, 3..=MANY, First),
@@ -125,6 +128,7 @@ pub fn find(name: &[u8]) -> Option<(Kind, RangeInclusive<usize>, KeyPlaces)> {
         b"SDIFF" => (Sets, 2..=MANY, All),
         b"SDIFFSTORE" => (Sets, 3..=MANY, All),
         b"SINTER" => (Sets, 2..=MANY, All),
+        b"SINTERCARD" => (Sets, 3..=MANY, Counted),
         b"SINTERSTORE" => (Sets, 3..=MANY, All),
         b"SISMEMBER" => (Sets, 3..=MANY, First),
         b"SMEMBERS" => (Sets, 2..=2, First),
@@ -160,6 +164,15 @@ pub fn find(name: &[u8]) -> Option<(Kind, RangeInclusive<usize>, KeyPlaces)> {
     })
 }
 
+pub fn split_keys<'a>(
+    count: &[u8],
+    arguments: &'a [Key],
+    too_few: &'static str,
+) -> Outcome<(&'a [Key], &'a [Key])> {
+    let count = parse_number(count, 1..=i64::MAX).ok_or(NO_KEYS)?;
+    arguments.split_at_checked(count as usize).ok_or(too_few)
+}
+
 pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
     let (_, lengths, places) = find(name)?;
     let is_refused = name == b"CLIENT" && !request.get(1)?.eq_ignore_ascii_case(b"SETNAME");
@@ -172,6 +185,10 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
         FirstTwo => (&request[1..3], 1),
         All => (&request[1..], 1),
         EverySecond => (&request[1..], 2),
+        Counted => match split_keys(&request[1], &request[2..], "") {
+            Ok((keys, _)) => (keys, 1),
+            Err(_) => (&[][..], 1),
+        },
         AllShards => return Some((0..SHARDS).collect()),
         NotInMulti => return None,
     };
