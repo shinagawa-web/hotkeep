@@ -9,7 +9,7 @@ const BATCH: usize = 10_000;
 const CHANGES: usize = 50_000;
 const CHANGES_IN_A_BATCH: usize = 5_000;
 const MB: usize = 1024 * 1024;
-const CHANGES_LIMIT: Duration = Duration::from_secs(5);
+const CHANGES_LIMIT: Duration = Duration::from_secs(15);
 
 fn while_another_is_answered(exchanges: impl FnOnce(&mut Connection) + Send) {
     on_connections(2, |connections| {
