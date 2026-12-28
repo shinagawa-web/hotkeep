@@ -198,7 +198,7 @@ fn exec_does_not_run_when_a_field_expires_after_watch() {
     on_both("watch-later", |connection, key| {
         run(
             connection,
-            &format!("HPEXPIRE {key} 100 FIELDS 1 stay0"),
+            &format!("HPEXPIRE {key} 500 FIELDS 1 stay0"),
             b"*1\r\n:1\r\n",
         );
         run(connection, &format!("WATCH {key}"), OK);
