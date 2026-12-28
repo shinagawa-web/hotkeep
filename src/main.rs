@@ -25,7 +25,7 @@ use tokio::net::TcpStream;
 use tokio::runtime::Builder;
 use tokio::time::{sleep, timeout};
 
-use commands::Kind::{Hashes, Lists, Sets, SortedSets, Strings};
+use commands::Kind::{Hashes, Lists, Server, Sets, SortedSets, Strings};
 use packed::Packed;
 use sorted_set::SortedSet;
 use watch::{Mark, Watching};
@@ -37,6 +37,7 @@ mod keys;
 mod lists;
 mod packed;
 mod scan;
+mod server;
 mod sets;
 mod sorted_set;
 mod sorted_set_algebra;
@@ -1458,6 +1459,7 @@ fn run(
         Some(Lists) => return lists::run(name, request, *protocol, held, replies),
         Some(Sets) => return sets::run(name, request, *protocol, held, replies),
         Some(SortedSets) => return sorted_set::run(name, request, *protocol, held, replies),
+        Some(Server) => return server::run(name, request, *protocol, held, replies),
         _ => {}
     }
     match (name, &mut *request) {
