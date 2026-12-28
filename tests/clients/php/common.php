@@ -64,7 +64,7 @@ function callSharedMethods($r)
     out('LINDEX LSET LINSERT', fn() => [$r->rpush('l2', 'a', 'c'), $r->linsert('l2', 'before', 'c', 'b'), $r->lset('l2', 0, 'x'), $r->lindex('l2', 0)]);
     out('LTRIM LLEN', fn() => [$r->rpush('l3', 'a', 'b'), $r->ltrim('l3', 0, 0), $r->llen('l3')]);
     out('LMOVE', fn() => [$r->rpush('l4', 'a'), $r->lmove('l4', 'l5', 'LEFT', 'RIGHT')]);
-    out('LMPOP', fn() => [$r->rpush('l7', 'a', 'b'), $r->lmpop(['l7'], 'LEFT', 2)]);
+    out('LMPOP', fn() => [$r->rpush('l7', 'a', 'b'), $r->lmpop(['l7'], 'left', 2)]);
     out('SISMEMBER SMISMEMBER', fn() => [$r->sadd('s1', 'a'), $r->sismember('s1', 'a'), $r->smismember('s1', 'a', 'z')]);
     out('SREM SCARD', fn() => [$r->sadd('s2', 'a', 'b'), $r->srem('s2', 'a'), $r->scard('s2')]);
     out('SUNION SDIFF', fn() => [$r->sadd('s3', 'a', 'b'), $r->sadd('s4', 'b'), sorted($r->sunion('s3', 's4')), $r->sdiff('s3', 's4')]);
@@ -80,7 +80,7 @@ function callSharedMethods($r)
     out('ZDIFF', fn() => $r->zdiff(['z3', 'z2']));
     out('ZRANGESTORE', fn() => $r->zrangestore('z5', 'z3', 0, -1));
     out('ZPOPMIN ZPOPMAX', fn() => [$r->zpopmin('z3'), $r->zpopmax('z3', 2)]);
-    out('ZMPOP', fn() => $r->zmpop(['z5'], 'MIN'));
+    out('ZMPOP', fn() => $r->zmpop(['z5'], 'min'));
     out('ZREM ZREMRANGEBYSCORE', fn() => [$r->zadd('z6', 1, 'a', 2, 'b'), $r->zrem('z6', 'a'), $r->zremrangebyscore('z6', 0, 9)]);
     out('PING ECHO', fn() => [$r->ping(), $r->echo('hi')]);
     out('DBSIZE TIME INFO', fn() => [$r->dbsize() > 0, $r->time()[0] > 0, str_contains(json_encode($r->info()), '"used_memory"')]);

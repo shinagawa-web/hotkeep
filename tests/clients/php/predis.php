@@ -36,7 +36,7 @@ out('connect no password', fn() => connect(6380, null, 0)->get('a'));
 callSharedMethods($r);
 out('SET GET', fn() => [$r->set('t1', 'v'), $r->set('t1', 'w', 'GET'), $r->get('t1')]);
 out('SET KEEPTTL TTL', fn() => [$r->set('t2', 'v', 'EX', 100), $r->set('t2', 'w', 'KEEPTTL'), $r->ttl('t2') > 0]);
-out('GETEX', fn() => [$r->set('t3', 'v'), $r->getex('t3', 'EX', 100), $r->ttl('t3') > 0]);
+out('GETEX', fn() => [$r->set('t3', 'v'), $r->getex('t3', 'ex', 100), $r->ttl('t3') > 0]);
 out('HRANDFIELD', fn() => [$r->hset('h5', 'a', 1), $r->hrandfield('h5', 1, true)]);
 out('SSCAN', fn() => sorted(iterator_to_array(new Predis\Collection\Iterator\SetKey($r, 's3'), false)));
 out('ZADD GT CH', fn() => $r->zadd('z1', 'GT', 'CH', 9, 'a'));

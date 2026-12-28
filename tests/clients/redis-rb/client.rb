@@ -42,9 +42,13 @@ SCRIPT = "return redis.call('GET', KEYS[1])"
 
 def subscribe
   found = []
-  connect(6379).subscribe_with_timeout(2, 'ch') do |on|
+  subscriber = connect(6379)
+  subscriber.subscribe_with_timeout(2, 'ch') do |on|
     on.subscribe { connect(6379).publish('ch', 'hi') }
-    on.message { |channel, text| found.push(channel, text); break }
+    on.message do |channel, text|
+      found.push(channel, text)
+      subscriber.unsubscribe('ch')
+    end
   end
   found
 end

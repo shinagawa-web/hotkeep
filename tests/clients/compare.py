@@ -13,6 +13,10 @@ DESCRIBES_SERVER = (
 )
 # These methods end in an error on Valkey too, by design or because the client reports a conflict as one.
 MAY_FAIL = {"connect no password", "watch conflict"}
+# Commands that a client sends on its own when these methods are called.
+SENT_BY = {
+    "transaction": {"MULTI", "EXEC"}, "connect db 1": {"SELECT"}, "connect password": {"AUTH"},
+}
 ANY_ORDER = {
     "HGETALL", "HKEYS", "HVALS", "SMEMBERS", "SINTER", "SUNION", "SDIFF", "KEYS", "SCAN", "SSCAN",
     "HSCAN", "SPOP",
@@ -120,7 +124,8 @@ def report(results, clients):
                 different_cases.add(case)
                 differences.setdefault(case, []).append((client, valkey[name], hotkeep[name]))
         # The name of a method call lists the commands it stands for.
-        called = supported & {word for name in methods for word in name.upper().split()}
+        words = {word for name in methods for word in name.upper().split()}
+        called = supported & words.union(*(SENT_BY.get(name, set()) for name in methods))
         without_method -= called
         failed_methods += [
             f"{client}: {name}: {valkey[name]}" for name in methods
@@ -139,7 +144,8 @@ def report(results, clients):
     if unknown_to_valkey:
         print("\nValkey does not know these commands, so they compare nothing: " + ", ".join(sorted(unknown_to_valkey)))
     if without_method:
-        print("\nNo client calls these commands by a method, they are only sent as words: " + ", ".join(sorted(without_method)))
+        print("\nNo client calls these commands by a method, they are at most sent as words: "
+              + ", ".join(sorted(without_method)))
     # A wrong call of a method fails on both servers alike and would compare nothing.
     for failure in failed_methods:
         print(f"\nThis method fails on Valkey: {failure}")
