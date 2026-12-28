@@ -8,7 +8,7 @@ use std::hint::black_box;
 use std::io::{self, ErrorKind, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::num::{NonZeroU16, NonZeroUsize};
-use std::ops::{Deref, DerefMut, Range, RangeInclusive};
+use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
 use std::pin::pin;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
@@ -52,7 +52,6 @@ mod watch;
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Key = Box<[u8]>;
 type Outcome<T> = std::result::Result<T, &'static str>;
-type Locks = BTreeMap<usize, MutexGuard<'static, Table>>;
 
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
 const ARGUMENT_MEMORY: u64 = 56;
@@ -86,6 +85,7 @@ const SET_MEMORY: usize = 64;
 const WRONG_TYPE: &str = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 const NOT_A_NUMBER: &str = "-ERR value is not an integer or out of range\r\n";
 const NOT_A_COUNT: &str = "-ERR value is out of range, must be positive\r\n";
+const NO_DATABASE: &str = "-ERR DB index is out of range\r\n";
 const SYNTAX_ERROR: &str = "-ERR syntax error\r\n";
 const NO_LOGIN: &str = "-NOAUTH Authentication required.\r\n";
 const HELLO_NO_LOGIN: &str = "-NOAUTH HELLO must be called with the client already authenticated, \
@@ -98,13 +98,15 @@ const NO_PASSWORD: &str = "-ERR AUTH <password> called without any password conf
     default user. Are you sure your configuration is correct?\r\n";
 
 const SHARDS: usize = 1024;
+const DATABASES: usize = 16;
+const LAST_DATABASE: i64 = DATABASES as i64 - 1;
 const FREE: u32 = u32::MAX;
 const NO_INDEX_LIMIT: usize = 16;
 
 #[global_allocator]
 static ALLOCATOR: Jemalloc = Jemalloc;
 
-static DATA: LazyLock<[Shard; SHARDS]> = LazyLock::new(|| array::from_fn(|_| Shard::default()));
+static DATA: [OnceLock<Box<[Shard; SHARDS]>>; DATABASES] = [const { OnceLock::new() }; DATABASES];
 static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 static MEMORY_LIMIT: OnceLock<usize> = OnceLock::new();
 static PASSWORD: OnceLock<Vec<u8>> = OnceLock::new();
@@ -140,7 +142,14 @@ enum Access<'a> {
     Held(&'a mut Table),
 }
 
+#[derive(Default)]
+struct Locks {
+    database: usize,
+    tables: BTreeMap<usize, MutexGuard<'static, Table>>,
+}
+
 struct Transaction {
+    database: usize,
     requests: Vec<Vec<Key>>,
     shards: BTreeSet<usize>,
     memory_left: u64,
@@ -255,6 +264,37 @@ impl DerefMut for Access<'_> {
     }
 }
 
+impl Locks {
+    fn new(database: usize) -> Locks {
+        Locks {
+            database,
+            tables: BTreeMap::new(),
+        }
+    }
+}
+
+impl Deref for Locks {
+    type Target = BTreeMap<usize, MutexGuard<'static, Table>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tables
+    }
+}
+
+impl DerefMut for Locks {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.tables
+    }
+}
+
+impl Index<&usize> for Locks {
+    type Output = Table;
+
+    fn index(&self, shard: &usize) -> &Table {
+        &self.tables[&(self.database * SHARDS + shard)]
+    }
+}
+
 impl Transaction {
     fn queue(&mut self, request: Vec<Key>) -> Option<()> {
         let memory = request
@@ -273,17 +313,15 @@ impl Transaction {
         client: &mut Client,
         replies: &mut Vec<u8>,
     ) -> Option<()> {
-        let mut held = Locks::new();
+        let mut held = Locks::new(client.database);
         let (conditions, rest) = conditions.as_chunks::<3>();
         let mut names = conditions.iter().map(|[name, ..]| name);
         let is_valid = rest.is_empty() && names.all(|name| name.eq_ignore_ascii_case(b"IFEQ"));
         let keys = conditions.iter().map(|[_, key, _]| key);
         self.shards
-            .extend(keys.map(|key| find_shard(hash_key(key))));
+            .extend(keys.map(|key| held.database * SHARDS + find_shard(hash_key(key))));
         self.shards.extend(watching.shards());
-        for shard in self.shards {
-            held.insert(shard, DATA[shard].0.lock().ok()?);
-        }
+        keys::lock_tables(self.shards, &mut held)?;
         let mut is_stopped = watching.end(&mut held)?;
         if !is_stopped && !is_valid {
             replies.extend(
@@ -976,6 +1014,7 @@ fn main() -> Result<()> {
     if let Some(password) = env::var_os("PASSWORD").filter(|password| !password.is_empty()) {
         PASSWORD.get_or_init(|| password.into_encoded_bytes());
     }
+    open(0);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port.get()))?;
     listener.set_nonblocking(true)?;
 
@@ -1021,7 +1060,8 @@ fn remove_expired() {
         CLOCK.store(time as u32, Relaxed);
         let now = now();
         let mut more = false;
-        for shard in DATA.iter() {
+        let opened = DATA.iter().filter_map(OnceLock::get);
+        for shard in opened.flat_map(|shards| shards.iter()) {
             let table = shard.0.lock().ok();
             let removed = table.map(|mut table| table.remove_expired(now));
             more |= removed.is_some_and(|removed| removed.len() == REMOVED_TOGETHER);
@@ -1047,8 +1087,10 @@ async fn make_room() {
 }
 
 fn remove_unused() {
-    let samples = (0..SAMPLES).filter_map(|_| {
-        let shard = &DATA[random() % SHARDS];
+    let opened = DATA.iter().filter_map(OnceLock::get);
+    let samples = opened.flat_map(|shards| [shards; SAMPLES]);
+    let samples = samples.filter_map(|shards| {
+        let shard = &shards[random() % SHARDS];
         let (used, position) = shard.0.lock().ok()?.sample()?;
         Some((used, position, shard))
     });
@@ -1097,10 +1139,26 @@ fn change_expiry(expiries: &mut BTreeSet<(i64, Key)>, key: &[u8], before: i64, a
 }
 
 fn lock_shard(hash: u64, held: &mut Locks) -> Option<Access<'_>> {
-    let shard = find_shard(hash);
-    match held.get_mut(&shard) {
+    lock_table(held.database * SHARDS + find_shard(hash), held)
+}
+
+fn lock_table(number: usize, held: &mut Locks) -> Option<Access<'_>> {
+    match held.tables.get_mut(&number) {
         Some(table) => Some(Access::Held(table)),
-        None => DATA[shard].0.lock().ok().map(Access::Taken),
+        None => find_table(number)?.lock().ok().map(Access::Taken),
+    }
+}
+
+fn find_table(number: usize) -> Option<&'static Mutex<Table>> {
+    let shards = DATA[number / SHARDS].get()?;
+    Some(&shards[number % SHARDS].0)
+}
+
+fn open(database: usize) {
+    if DATA[database].get().is_none() {
+        let first = find_table(0).map(Mutex::lock);
+        DATA[database].get_or_init(|| Box::new(array::from_fn(|_| Shard::default())));
+        drop(first);
     }
 }
 
@@ -1417,7 +1475,7 @@ async fn answer(
         match transaction.take() {
             None => replies.extend(b"-ERR EXEC without MULTI\r\n"),
             Some(open) if open.failed => {
-                watching.end(&mut Locks::new())?;
+                watching.end(&mut Locks::default())?;
                 replies.extend(b"-EXECABORT Transaction discarded because of previous errors.\r\n")
             }
             Some(open) => open.run(&request[1..], watching, client, replies)?,
@@ -1425,21 +1483,29 @@ async fn answer(
         return Some(());
     }
     if name == b"DISCARD" && request.len() == 1 && transaction.take().is_some() {
-        watching.end(&mut Locks::new())?;
+        watching.end(&mut Locks::default())?;
         replies.extend(b"+OK\r\n");
         return Some(());
     }
     if name == b"RESET" && request.len() == 1 {
         *logged_in = PASSWORD.get().is_none();
         *transaction = None;
-        watching.end(&mut Locks::new())?;
+        watching.end(&mut Locks::default())?;
         client.change(2, Some(Key::default()))?;
+        client.select(0)?;
         replies.extend(b"+RESET\r\n");
         return Some(());
     }
     if let Some(open) = transaction {
         if let Some(shards) = commands::find_shards(name, request) {
-            open.shards.extend(shards);
+            let databases = keys::find_databases(name, request, open.database);
+            for database in &databases {
+                let numbers = shards.iter().map(|shard| database * SHARDS + shard);
+                open.shards.extend(numbers);
+            }
+            if name == b"SELECT" {
+                open.database = *databases.last()?;
+            }
             request[0] = name.into();
             request.shrink_to_fit();
             open.queue(mem::take(request))?;
@@ -1449,6 +1515,7 @@ async fn answer(
         open.failed = true;
     } else if name == b"MULTI" && request.len() == 1 {
         *transaction = Some(Transaction {
+            database: client.database,
             requests: Vec::new(),
             shards: BTreeSet::new(),
             memory_left: REQUEST_LIMIT,
@@ -1457,22 +1524,29 @@ async fn answer(
         replies.extend(b"+OK\r\n");
         return Some(());
     } else if name == b"WATCH" && request.len() > 1 {
-        watching.add(&mut request[1..])?;
+        watching.add(client.database, &mut request[1..])?;
         replies.extend(b"+OK\r\n");
         return Some(());
     } else if name == b"UNWATCH" && request.len() == 1 {
-        watching.end(&mut Locks::new())?;
+        watching.end(&mut Locks::default())?;
     } else if name == b"MGET" && request.len() > 1 {
         replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
         for key in &request[1..] {
-            get(name, key, client.protocol, &mut Locks::new(), replies)?;
+            get(
+                name,
+                key,
+                client.protocol,
+                &mut Locks::new(client.database),
+                replies,
+            )?;
             if replies.len() >= REPLIES_LIMIT {
                 send(output, replies).await.ok()?;
             }
         }
         return Some(());
     }
-    run(name, request, client, &mut Locks::new(), replies)
+    let mut held = Locks::new(client.database);
+    run(name, request, client, &mut held, replies)
 }
 
 fn run(
@@ -1517,7 +1591,14 @@ fn run(
             let error = check_login(login).err();
             replies.extend(error.unwrap_or("+OK\r\n").as_bytes());
         }
-        (b"SELECT", [_, number]) => replies.extend(select(number).as_bytes()),
+        (b"SELECT", [_, number]) => match select(number) {
+            Ok(database) => {
+                client.select(database)?;
+                held.database = database;
+                replies.extend(b"+OK\r\n");
+            }
+            Err(error) => replies.extend(error.as_bytes()),
+        },
         (b"CLIENT", [_, _, ..]) => clients::run(request, client, replies)?,
         (b"MULTI", [_]) => {
             replies.extend(b"-ERR Command 'multi' not allowed inside a transaction\r\n");
@@ -1605,13 +1686,19 @@ fn run(
             keys::rename(from, to, name == b"RENAMENX", held, replies)?
         }
         (b"COPY", [_, from, to, options @ ..]) => keys::copy(from, to, options, held, replies)?,
+        (b"MOVE", [_, key, number, options @ ..]) => {
+            keys::change_database(key, number, options, held, replies)?
+        }
+        (b"SWAPDB", [_, first, second]) => keys::swap(first, second, held, replies)?,
         (b"KEYS", [_, pattern]) => keys::find(pattern, held, replies)?,
         (b"SORT" | b"SORT_RO", [_, key, words @ ..]) => {
             sort::run(name, key, words, *protocol, held, replies)?
         }
         (b"DBSIZE", [_]) => keys::count(held, replies)?,
         (b"RANDOMKEY", [_]) => keys::choose(*protocol, held, replies)?,
-        (b"FLUSHALL" | b"FLUSHDB", [_, options @ ..]) => keys::remove_all(options, held, replies)?,
+        (b"FLUSHALL" | b"FLUSHDB", [_, options @ ..]) => {
+            keys::remove_all(name, options, held, replies)?
+        }
         _ if kind.is_some() => wrong_number(name, replies),
         _ => replies.extend(unknown_command(&request[0], &request[1..])),
     }
@@ -2164,12 +2251,17 @@ fn is_same(password: &[u8], given: &[u8]) -> bool {
     difference == 0
 }
 
-fn select(number: &[u8]) -> &'static str {
+fn select(number: &[u8]) -> Outcome<usize> {
     match parse_number(number, i64::MIN..=i64::MAX) {
-        Some(0) => "+OK\r\n",
-        Some(-2147483648..=2147483647) => "-ERR DB index is out of range\r\n",
-        Some(_) => "-ERR value is out of range, value must between -2147483648 and 2147483647\r\n",
-        None => NOT_A_NUMBER,
+        Some(database @ 0..=LAST_DATABASE) => {
+            open(database as usize);
+            Ok(database as usize)
+        }
+        Some(-2147483648..=2147483647) => Err(NO_DATABASE),
+        Some(_) => {
+            Err("-ERR value is out of range, value must between -2147483648 and 2147483647\r\n")
+        }
+        None => Err(NOT_A_NUMBER),
     }
 }
 
@@ -2215,7 +2307,7 @@ fn check_client_name(name: &[u8]) -> std::result::Result<(), &'static str> {
     }
 }
 
-fn describe_server(Client { id, protocol }: &Client) -> Vec<u8> {
+fn describe_server(Client { id, protocol, .. }: &Client) -> Vec<u8> {
     let version = env!("CARGO_PKG_VERSION");
     let start = if *protocol == 3 { "%4" } else { "*8" };
     let fields = [

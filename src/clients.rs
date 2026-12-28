@@ -25,17 +25,23 @@ static CLIENTS: Mutex<BTreeMap<u64, Listed>> = Mutex::new(BTreeMap::new());
 struct Listed {
     name: Key,
     protocol: i64,
+    database: usize,
 }
 
 pub struct Client {
     pub id: u64,
     pub protocol: i64,
+    pub database: usize,
 }
 
 impl Client {
     pub fn new() -> Client {
         let id = NEXT_ID.fetch_add(1, Relaxed);
-        let mut client = Client { id, protocol: 2 };
+        let mut client = Client {
+            id,
+            protocol: 2,
+            database: 0,
+        };
         client.change(2, None);
         client
     }
@@ -48,6 +54,12 @@ impl Client {
         if let Some(name) = name {
             listed.name = name;
         }
+        Some(())
+    }
+
+    pub fn select(&mut self, database: usize) -> Option<()> {
+        self.database = database;
+        lock()?.get_mut(&self.id)?.database = database;
         Some(())
     }
 
@@ -127,8 +139,8 @@ fn show(first: u64, last: u64, protocol: i64, replies: &mut Vec<u8>) -> Option<(
     let mut text = String::new();
     for (id, listed) in lock()?.range(first..=last) {
         let name = String::from_utf8_lossy(&listed.name);
-        let version = listed.protocol;
-        writeln!(text, "id={id} name={name} db=0 resp={version}").ok()?;
+        let (database, version) = (listed.database, listed.protocol);
+        writeln!(text, "id={id} name={name} db={database} resp={version}").ok()?;
     }
     show_text(&text, protocol, replies)
 }
