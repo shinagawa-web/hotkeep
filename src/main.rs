@@ -25,11 +25,13 @@ use tokio::net::TcpStream;
 use tokio::runtime::Builder;
 use tokio::time::{sleep, timeout};
 
+use clients::Client;
 use commands::Kind::{Hashes, Lists, Sets, SortedSets, Strings};
 use packed::Packed;
 use sorted_set::SortedSet;
 use watch::{Mark, Watching};
 
+mod clients;
 mod commands;
 mod decimal;
 mod hashes;
@@ -262,7 +264,7 @@ impl Transaction {
     fn run(
         mut self,
         watching: &mut Watching,
-        protocol: &mut i64,
+        client: &mut Client,
         replies: &mut Vec<u8>,
     ) -> Option<()> {
         let mut held = Locks::new();
@@ -271,14 +273,18 @@ impl Transaction {
             held.insert(shard, DATA[shard].0.lock().ok()?);
         }
         if watching.end(&mut held)? {
-            let reply = if *protocol == 3 { "_\r\n" } else { "*-1\r\n" };
+            let reply = if client.protocol == 3 {
+                "_\r\n"
+            } else {
+                "*-1\r\n"
+            };
             replies.extend(reply.as_bytes());
             return Some(());
         }
         replies.extend(format!("*{}\r\n", self.requests.len()).into_bytes());
         for mut request in self.requests {
             let name = mem::take(&mut request[0]);
-            run(&name, &mut request, protocol, &mut held, replies)?;
+            run(&name, &mut request, client, &mut held, replies)?;
         }
         Some(())
     }
@@ -1094,7 +1100,7 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
     stream.set_nodelay(true)?;
     let (input, mut output) = stream.split();
     let mut input = BufReader::new(input);
-    let mut protocol = 2;
+    let mut client = Client::new();
     let mut logged_in = PASSWORD.get().is_none();
     let mut transaction = None::<Transaction>;
     let mut watching = Watching::default();
@@ -1137,7 +1143,7 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
                     &mut logged_in,
                     &mut transaction,
                     &mut watching,
-                    &mut protocol,
+                    &mut client,
                     &mut output,
                     &mut replies,
                 )
@@ -1364,7 +1370,7 @@ async fn answer(
     logged_in: &mut bool,
     transaction: &mut Option<Transaction>,
     watching: &mut Watching,
-    protocol: &mut i64,
+    client: &mut Client,
     output: &mut (impl AsyncWrite + Unpin),
     replies: &mut Vec<u8>,
 ) -> Option<()> {
@@ -1394,13 +1400,21 @@ async fn answer(
                     b"-EXECABORT Transaction discarded because of: invalid check condition syntax\r\n",
                 )
             }
-            Some(open) => open.run(watching, protocol, replies)?,
+            Some(open) => open.run(watching, client, replies)?,
         }
         return Some(());
     }
     if name == b"DISCARD" && request.len() == 1 && transaction.take().is_some() {
         watching.end(&mut Locks::new())?;
         replies.extend(b"+OK\r\n");
+        return Some(());
+    }
+    if name == b"RESET" && request.len() == 1 {
+        *logged_in = PASSWORD.get().is_none();
+        *transaction = None;
+        watching.end(&mut Locks::new())?;
+        client.change(2, Some(Key::default()))?;
+        replies.extend(b"+RESET\r\n");
         return Some(());
     }
     if let Some(open) = transaction {
@@ -1431,23 +1445,24 @@ async fn answer(
     } else if name == b"MGET" && request.len() > 1 {
         replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
         for key in &request[1..] {
-            get(name, key, *protocol, &mut Locks::new(), replies)?;
+            get(name, key, client.protocol, &mut Locks::new(), replies)?;
             if replies.len() >= REPLIES_LIMIT {
                 send(output, replies).await.ok()?;
             }
         }
         return Some(());
     }
-    run(name, request, protocol, &mut Locks::new(), replies)
+    run(name, request, client, &mut Locks::new(), replies)
 }
 
 fn run(
     name: &[u8],
     request: &mut [Key],
-    protocol: &mut i64,
+    client: &mut Client,
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
+    let protocol = &client.protocol;
     if let (b"GET", [_, key]) = (name, &*request) {
         return get(name, key, *protocol, held, replies);
     }
@@ -1469,11 +1484,11 @@ fn run(
             replies.extend(b"+OK\r\n");
             return None;
         }
-        (b"HELLO", [_]) => replies.extend(describe_server(*protocol)),
+        (b"HELLO", [_]) => replies.extend(describe_server(client)),
         (b"HELLO", [_, version, options @ ..]) => match read_hello(version, options) {
-            Ok((version, _)) => {
-                *protocol = version;
-                replies.extend(describe_server(version));
+            Ok((version, _, name)) => {
+                client.change(version, name.cloned())?;
+                replies.extend(describe_server(client));
             }
             Err(error) => replies.extend(error),
         },
@@ -1482,10 +1497,10 @@ fn run(
             replies.extend(error.unwrap_or("+OK\r\n").as_bytes());
         }
         (b"SELECT", [_, number]) => replies.extend(select(number).as_bytes()),
-        (b"CLIENT", [_, subcommand, arguments @ ..]) => match check_client(subcommand, arguments) {
-            Ok(()) => replies.extend(b"+OK\r\n"),
-            Err(error) => replies.extend(error),
-        },
+        (b"ACL", [_, subcommand]) if subcommand.eq_ignore_ascii_case(b"WHOAMI") => {
+            bulk(b"default", replies)?
+        }
+        (b"CLIENT", [_, _, ..]) => clients::run(request, client, replies)?,
         (b"MULTI", [_]) => {
             replies.extend(b"-ERR Command 'multi' not allowed inside a transaction\r\n");
         }
@@ -1589,6 +1604,10 @@ fn info(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     } else {
         ""
     };
+    show_text(text, protocol, replies)
+}
+
+fn show_text(text: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     if protocol == 3 {
         let text = format!("txt:{text}");
         replies.extend(format!("={}\r\n{text}\r\n", text.len()).into_bytes());
@@ -2070,10 +2089,11 @@ fn add_step(
 
 fn check_before_login(name: &[u8], request: &[Key]) -> std::result::Result<(), Vec<u8>> {
     match (name, request) {
-        (b"QUIT", _) => Ok(()),
+        (b"QUIT", _) | (b"RESET", [_]) => Ok(()),
+        (b"RESET", _) => Err("-ERR wrong number of arguments for 'reset' command\r\n".into()),
         (b"AUTH", [_, login @ ..]) => Ok(check_login(login)?),
         (b"HELLO", [_, version, options @ ..]) => {
-            let (_, has_login) = read_hello(version, options)?;
+            let (_, has_login, _) = read_hello(version, options)?;
             has_login.then_some(()).ok_or(HELLO_NO_LOGIN.into())
         }
         (b"HELLO", _) => Err(HELLO_NO_LOGIN.into()),
@@ -2114,13 +2134,17 @@ fn select(number: &[u8]) -> &'static str {
     }
 }
 
-fn read_hello(version: &[u8], options: &[Key]) -> std::result::Result<(i64, bool), Vec<u8>> {
+fn read_hello<'a>(
+    version: &[u8],
+    options: &'a [Key],
+) -> std::result::Result<(i64, bool, Option<&'a Key>), Vec<u8>> {
     let version = parse_number(version, i64::MIN..=i64::MAX)
         .ok_or("-ERR Protocol version is not an integer or out of range\r\n")?;
     if !(2..=3).contains(&version) {
         return Err("-NOPROTO unsupported protocol version\r\n".into());
     }
     let mut login = None;
+    let mut new_name = None;
     let mut rest = options.iter();
     while let Some(option) = rest.next() {
         if rest.len() > 1 && option.eq_ignore_ascii_case(b"AUTH") {
@@ -2130,7 +2154,10 @@ fn read_hello(version: &[u8], options: &[Key]) -> std::result::Result<(i64, bool
         }
         let name = rest.next();
         match name.filter(|_| option.eq_ignore_ascii_case(b"SETNAME")) {
-            Some(name) => check_client_name(name)?,
+            Some(name) => {
+                check_client_name(name)?;
+                new_name = Some(name);
+            }
             None => {
                 let shown = shorten(option, option.len());
                 return Err([b"-ERR Syntax error in HELLO option '", &*shown, b"'\r\n"].concat());
@@ -2138,19 +2165,7 @@ fn read_hello(version: &[u8], options: &[Key]) -> std::result::Result<(i64, bool
         }
     }
     login.map_or(Ok(()), check_login)?;
-    Ok((version, login.is_some()))
-}
-
-fn check_client(subcommand: &[u8], arguments: &[Key]) -> std::result::Result<(), Vec<u8>> {
-    if !subcommand.eq_ignore_ascii_case(b"SETNAME") {
-        let shown = shorten(subcommand, ERROR_LIMIT);
-        let end = b"'. Try CLIENT HELP.\r\n";
-        return Err([b"-ERR unknown subcommand '", &*shown, end].concat());
-    }
-    match arguments {
-        [name] => Ok(check_client_name(name)?),
-        _ => Err("-ERR wrong number of arguments for 'client|setname' command\r\n".into()),
-    }
+    Ok((version, login.is_some(), new_name))
 }
 
 fn check_client_name(name: &[u8]) -> std::result::Result<(), &'static str> {
@@ -2161,14 +2176,14 @@ fn check_client_name(name: &[u8]) -> std::result::Result<(), &'static str> {
     }
 }
 
-fn describe_server(protocol: i64) -> Vec<u8> {
+fn describe_server(Client { id, protocol }: &Client) -> Vec<u8> {
     let version = env!("CARGO_PKG_VERSION");
-    let start = if protocol == 3 { "%3" } else { "*6" };
+    let start = if *protocol == 3 { "%4" } else { "*8" };
     let fields = [
         start,
         "$6\r\nserver\r\n$7\r\nhotkeep",
         &format!("$7\r\nversion\r\n${}\r\n{version}", version.len()),
-        &format!("$5\r\nproto\r\n:{protocol}\r\n"),
+        &format!("$5\r\nproto\r\n:{protocol}\r\n$2\r\nid\r\n:{id}\r\n"),
     ];
     fields.join("\r\n").into_bytes()
 }

@@ -1,6 +1,6 @@
 use std::ops::RangeInclusive;
 
-use crate::{Key, Outcome, SHARDS, find_shard, hash_key, parse_number};
+use crate::{Key, Outcome, SHARDS, clients, find_shard, hash_key, parse_number};
 use KeyPlaces::{
     All, AllShards, Counted, EverySecond, First, FirstTwo, NotInMulti, Nothing, TargetAndCounted,
 };
@@ -33,8 +33,9 @@ pub enum KeyPlaces {
 
 pub fn find(name: &[u8]) -> Option<(Kind, RangeInclusive<usize>, KeyPlaces)> {
     Some(match name {
+        b"ACL" => (Connections, 2..=2, Nothing),
         b"AUTH" => (Connections, 2..=MANY, Nothing),
-        b"CLIENT" => (Connections, 3..=3, Nothing),
+        b"CLIENT" => (Connections, 2..=MANY, Nothing),
         b"DISCARD" => (Connections, 1..=1, NotInMulti),
         b"ECHO" => (Connections, 2..=2, Nothing),
         b"HELLO" => (Connections, 1..=MANY, Nothing),
@@ -42,6 +43,7 @@ pub fn find(name: &[u8]) -> Option<(Kind, RangeInclusive<usize>, KeyPlaces)> {
         b"MULTI" => (Connections, 1..=1, NotInMulti),
         b"PING" => (Connections, 1..=MANY, Nothing),
         b"QUIT" => (Connections, 1..=MANY, NotInMulti),
+        b"RESET" => (Connections, 1..=1, NotInMulti),
         b"SELECT" => (Connections, 2..=2, Nothing),
         b"UNWATCH" => (Connections, 1..=1, Nothing),
         b"WATCH" => (Connections, 2..=MANY, NotInMulti),
@@ -192,7 +194,7 @@ pub fn split_keys<'a>(
 
 pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
     let (_, lengths, places) = find(name)?;
-    let is_refused = name == b"CLIENT" && !request.get(1)?.eq_ignore_ascii_case(b"SETNAME");
+    let is_refused = name == b"CLIENT" && clients::check(request.get(1)?, request.len()).is_err();
     if is_refused || !lengths.contains(&request.len()) {
         return None;
     }
