@@ -1,6 +1,6 @@
 use std::collections::btree_map::Entry;
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fmt::NumBuffer;
 use std::future::poll_fn;
@@ -30,6 +30,7 @@ use sorted_set::SortedSet;
 use watch::{Mark, Watching};
 
 mod packed;
+mod scan;
 mod sorted_set;
 mod watch;
 
@@ -61,8 +62,7 @@ const SAMPLES: usize = 8;
 const ENTRY_MEMORY: usize = 68;
 const EXPIRY_MEMORY: usize = 58;
 const GROUP_MEMORY: usize = 32;
-const HASH_MEMORY: usize = 160;
-const FIELD_MEMORY: usize = 64;
+const HASH_MEMORY: usize = 64;
 const LIST_MEMORY: usize = 48;
 const SET_MEMORY: usize = 64;
 
@@ -127,7 +127,7 @@ enum Hash {
 
 #[derive(Default)]
 struct LargeHash {
-    fields: HashMap<Key, Key>,
+    fields: Rows<Field>,
     memory: usize,
 }
 
@@ -140,6 +140,12 @@ enum List {
 struct LargeList {
     values: VecDeque<Key>,
     memory: usize,
+}
+
+struct Field {
+    name: Key,
+    value: Key,
+    hash: u32,
 }
 
 struct Member {
@@ -260,14 +266,14 @@ impl Hash {
     fn len(&self) -> usize {
         match self {
             Hash::Small(packed) => packed.len() / 2,
-            Hash::Large(large) => large.fields.len(),
+            Hash::Large(large) => large.fields.items.len(),
         }
     }
 
     fn memory(&self) -> usize {
         match self {
             Hash::Small(packed) => packed.memory(),
-            Hash::Large(large) => HASH_MEMORY + large.memory,
+            Hash::Large(large) => HASH_MEMORY + large.fields.room() + large.memory,
         }
     }
 
@@ -277,7 +283,10 @@ impl Hash {
                 let place = packed.find::<2>(field)?;
                 Some(packed.entry(place + 1))
             }
-            Hash::Large(large) => large.fields.get(field).map(Deref::deref),
+            Hash::Large(large) => {
+                let position = large.find(hash_key(field) as u32, field)?;
+                Some(&large.fields.items[position].value)
+            }
         }
     }
 
@@ -290,8 +299,8 @@ impl Hash {
                 }
             }
             Hash::Large(large) => {
-                for (field, value) in &large.fields {
-                    show(field, value)?;
+                for field in &large.fields.items {
+                    show(&field.name, &field.value)?;
                 }
             }
         }
@@ -346,21 +355,29 @@ impl Hash {
 }
 
 impl LargeHash {
-    fn insert(&mut self, field: Key, value: Key) -> Option<Key> {
-        let length = field.len();
-        self.memory += field_memory(length, value.len());
-        let replaced = self.fields.insert(field, value)?;
-        self.memory -= field_memory(length, replaced.len());
-        Some(replaced)
+    fn find(&self, hash: u32, name: &[u8]) -> Option<usize> {
+        self.fields.find(hash, name)
     }
 
-    fn remove(&mut self, field: &[u8]) -> Option<Key> {
-        let value = self.fields.remove(field)?;
-        self.memory -= field_memory(field.len(), value.len());
-        if self.fields.len() < self.fields.capacity() / 4 {
-            self.fields.shrink_to(self.fields.len() * 2);
+    fn insert(&mut self, name: Key, value: Key) -> Option<Key> {
+        let hash = hash_key(&name) as u32;
+        self.memory += allocated(value.len());
+        if let Some(position) = self.find(hash, &name) {
+            let replaced = mem::replace(&mut self.fields.items[position].value, value);
+            self.memory -= allocated(replaced.len());
+            return Some(replaced);
         }
-        Some(value)
+        self.memory += allocated(name.len());
+        self.fields.push(Field { name, value, hash });
+        None
+    }
+
+    fn remove(&mut self, name: &[u8]) -> Option<Key> {
+        let position = self.find(hash_key(name) as u32, name)?;
+        let field = self.fields.remove_at(position);
+        self.fields.shrink();
+        self.memory -= allocated(field.name.len()) + allocated(field.value.len());
+        Some(field.value)
     }
 }
 
@@ -621,6 +638,10 @@ impl Value {
             Value::Group(group) => Ok(group),
         }
     }
+
+    fn kind(&self) -> &'static str {
+        self.group().map_or("string", Group::kind)
+    }
 }
 
 impl Item {
@@ -646,6 +667,16 @@ impl Item {
 impl Row for Item {
     fn key(&self) -> &[u8] {
         &self.key
+    }
+
+    fn hash(&self) -> u32 {
+        self.hash
+    }
+}
+
+impl Row for Field {
+    fn key(&self) -> &[u8] {
+        &self.name
     }
 
     fn hash(&self) -> u32 {
@@ -973,10 +1004,6 @@ fn allocated(length: usize) -> usize {
     let least = if length > 8 { 16 } else { 8 };
     let step = (length.next_power_of_two() / 8).clamp(least, 4096);
     (length + step - 1) & !(step - 1)
-}
-
-fn field_memory(field: usize, value: usize) -> usize {
-    FIELD_MEMORY + allocated(field) + allocated(value)
 }
 
 fn values_memory(values: &[Key]) -> usize {
@@ -1331,6 +1358,9 @@ async fn answer(
             let keys = keys.iter().step_by(1 + usize::from(name == b"MSET"));
             open.shards
                 .extend(keys.map(|key| find_shard(hash_key(key))));
+            if name == b"SCAN" {
+                open.shards.extend(0..SHARDS);
+            }
             request[0] = name.into();
             request.shrink_to_fit();
             open.queue(mem::take(request))?;
@@ -1369,11 +1399,13 @@ async fn answer(
 fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
     match (name, request.len()) {
         (b"PING" | b"INFO" | b"HELLO", _) | (b"ECHO", 2) | (b"UNWATCH", 1) => Some(&[]),
+        (b"SCAN", 2..) => Some(&[]),
         (b"CLIENT", 3) if request[1].eq_ignore_ascii_case(b"SETNAME") => Some(&[]),
         (b"GET" | b"INCR" | b"DECR" | b"TTL" | b"HGETALL" | b"HLEN" | b"HKEYS" | b"HVALS", 2)
         | (b"LLEN" | b"SMEMBERS" | b"SCARD" | b"ZCARD", 2)
         | (b"ZREM" | b"ZRANK", 3..)
         | (b"ZSCORE", 3)
+        | (b"HSCAN", 3..)
         | (b"ZINCRBY", 4)
         | (b"ZADD" | b"ZRANGE" | b"ZRANGEBYSCORE", 4..)
         | (b"ZREVRANGE", 4..)
@@ -1607,6 +1639,10 @@ fn run(
         (b"ZREMRANGEBYSCORE", [_, key, least, most]) => {
             sorted_set::remove_between(key, least, most, held, replies)?
         }
+        (b"SCAN", [_, cursor, options @ ..]) => scan::keys(cursor, options, held, replies)?,
+        (b"HSCAN", [_, key, cursor, options @ ..]) => {
+            scan::fields(key, cursor, options, held, replies)?
+        }
         (b"DEL" | b"UNLINK", [_, _, ..]) => {
             let mut deleted = 0;
             for key in &request[1..] {
@@ -1643,9 +1679,9 @@ fn run(
         (b"TYPE", [_, key]) => {
             let hash = hash_key(key);
             let shard = lock_shard(hash, held)?;
-            let kind = shard.get(hash, key).map_or("none", |item| {
-                item.value.group().map_or("string", Group::kind)
-            });
+            let kind = shard
+                .get(hash, key)
+                .map_or("none", |item| item.value.kind());
             write!(replies, "+{kind}\r\n").ok()?;
         }
         (b"PERSIST", [_, key]) => {
@@ -1693,7 +1729,8 @@ fn run(
             | b"SISMEMBER" | b"SCARD" | b"SPOP" | b"ZADD" | b"ZREM" | b"ZSCORE" | b"ZCARD"
             | b"ZINCRBY" | b"ZRANK" | b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGE" | b"ZCOUNT"
             | b"ZREMRANGEBYSCORE" | b"MSET" | b"SETNX" | b"GETDEL" | b"PEXPIRE" | b"PTTL"
-            | b"PERSIST" | b"TYPE" | b"UNLINK" | b"DISCARD" | b"WATCH" | b"UNWATCH",
+            | b"PERSIST" | b"TYPE" | b"UNLINK" | b"DISCARD" | b"WATCH" | b"UNWATCH" | b"SCAN"
+            | b"HSCAN",
             _,
         ) => {
             replies.extend(b"-ERR wrong number of arguments for '");

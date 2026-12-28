@@ -1,0 +1,268 @@
+use std::io::Write;
+
+use crate::{
+    ERROR_LIMIT, FREE, Group, Hash, Key, Locks, NOT_A_NUMBER, Row, Rows, SHARDS, SYNTAX_ERROR,
+    WRONG_TYPE, bulk, hash_key, lock_shard, parse_number, shorten,
+};
+
+const DEFAULT_COUNT: usize = 10;
+const MOST_IN_STEP: usize = 10_000;
+const MOST_IN_LOCK: usize = 1000;
+const SLOTS_LIKE_ITEM: usize = 16;
+
+const BAD_CURSOR: &str = "-ERR invalid cursor\r\n";
+const NO_VALUES: &str = "-ERR NOVALUES option can only be used in HSCAN\r\n";
+const KINDS: [&str; 5] = ["string", "hash", "list", "set", "zset"];
+
+struct Options<'a> {
+    pattern: Option<&'a [u8]>,
+    count: usize,
+    kind: Option<&'static str>,
+    no_values: bool,
+}
+
+#[derive(Default)]
+struct Found {
+    count: usize,
+    bulks: Vec<u8>,
+}
+
+impl Options<'_> {
+    fn matches(&self, name: &[u8]) -> bool {
+        self.pattern.is_none_or(|pattern| matches(pattern, name))
+    }
+}
+
+impl Found {
+    fn add(&mut self, bytes: &[u8]) -> Option<()> {
+        self.count += 1;
+        bulk(bytes, &mut self.bulks)
+    }
+
+    fn write(&self, cursor: u64, replies: &mut Vec<u8>) -> Option<()> {
+        replies.extend(b"*2\r\n");
+        bulk(cursor.to_string().as_bytes(), replies)?;
+        write!(replies, "*{}\r\n", self.count).ok()?;
+        replies.extend(&self.bulks);
+        Some(())
+    }
+}
+
+impl<T: Row> Rows<T> {
+    fn walk(
+        &self,
+        from: u32,
+        count: usize,
+        mut show: impl FnMut(&T) -> Option<()>,
+    ) -> Option<(u64, usize)> {
+        let slots = self.index.len();
+        if slots == 0 {
+            for item in self.items.iter().filter(|item| item.hash() >= from) {
+                show(item)?;
+            }
+            return Some((1 << 32, self.items.len()));
+        }
+        let first = self.first_slot(from);
+        let last = slots.min(first + count * 2);
+        let next = ((last as u64) << 32).div_ceil(slots as u64);
+        let hashes = u64::from(from)..next;
+        let mut looked = 0;
+        let mut slot = first;
+        while slot < last || self.index[slot % slots] != FREE {
+            let content = self.index[slot % slots];
+            slot += 1;
+            if content != FREE {
+                looked += 1;
+                let item = &self.items[(content & self.position_bits()) as usize];
+                if hashes.contains(&item.hash().into()) {
+                    show(item)?;
+                }
+            }
+        }
+        Some((next, looked.max((last - first).div_ceil(SLOTS_LIKE_ITEM))))
+    }
+}
+
+pub fn keys(cursor: &[u8], options: &[Key], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+    let read = read_cursor(cursor).and_then(|cursor| Ok((cursor, read_options(options, false)?)));
+    let (mut cursor, options) = match read {
+        Ok(read) => read,
+        Err(error) => {
+            replies.extend(error);
+            return Some(());
+        }
+    };
+    let mut found = Found::default();
+    let mut left = options.count;
+    let end = (SHARDS as u64) << 32;
+    while cursor < end && left > 0 {
+        let table = lock_shard(cursor, held)?;
+        let count = left.min(MOST_IN_LOCK);
+        let (next, looked) = table.rows.walk(cursor as u32, count, |item| {
+            let is_wanted = item.is_present()
+                && options.kind.is_none_or(|kind| kind == item.value.kind())
+                && options.matches(&item.key);
+            if is_wanted {
+                found.add(&item.key)?;
+            }
+            Some(())
+        })?;
+        cursor = (cursor >> 32 << 32) + next;
+        left = left.saturating_sub(looked);
+    }
+    found.write(if cursor < end { cursor } else { 0 }, replies)
+}
+
+pub fn fields(
+    key: &[u8],
+    cursor: &[u8],
+    options: &[Key],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let cursor = match read_cursor(cursor) {
+        Ok(cursor) => cursor,
+        Err(error) => {
+            replies.extend(error);
+            return Some(());
+        }
+    };
+    let hash = hash_key(key);
+    let shard = lock_shard(hash, held)?;
+    let fields = match shard.get(hash, key).map(|item| item.value.group()) {
+        Some(Ok(Group::Hash(fields))) => fields,
+        Some(_) => {
+            replies.extend(WRONG_TYPE.as_bytes());
+            return Some(());
+        }
+        None => return Found::default().write(0, replies),
+    };
+    let options = match read_options(options, true) {
+        Ok(options) => options,
+        Err(error) => {
+            replies.extend(error);
+            return Some(());
+        }
+    };
+    let mut found = Found::default();
+    let mut show = |name: &[u8], value: &[u8]| {
+        if options.matches(name) {
+            found.add(name)?;
+            if !options.no_values {
+                found.add(value)?;
+            }
+        }
+        Some(())
+    };
+    let mut next = 0;
+    if let Hash::Large(large) = fields {
+        let from = cursor.min(u32::MAX.into()) as u32;
+        let count = options.count.min(MOST_IN_LOCK);
+        let walked = large
+            .fields
+            .walk(from, count, |field| show(&field.name, &field.value))?;
+        next = walked.0 % (1 << 32);
+    } else {
+        fields.visit(show)?;
+    }
+    found.write(next, replies)
+}
+
+fn read_cursor(cursor: &[u8]) -> Result<u64, Vec<u8>> {
+    let cursor = str::from_utf8(cursor).ok();
+    let cursor = cursor.and_then(|cursor| cursor.parse().ok());
+    cursor.ok_or_else(|| BAD_CURSOR.into())
+}
+
+fn read_options(words: &[Key], of_hash: bool) -> Result<Options<'_>, Vec<u8>> {
+    let mut options = Options {
+        pattern: None,
+        count: DEFAULT_COUNT,
+        kind: None,
+        no_values: false,
+    };
+    let mut rest = words.iter();
+    while let Some(word) = rest.next() {
+        if word.eq_ignore_ascii_case(b"NOVALUES") {
+            if !of_hash {
+                return Err(NO_VALUES.into());
+            }
+            options.no_values = true;
+            continue;
+        }
+        let value = rest.next().ok_or(SYNTAX_ERROR)?;
+        match word.to_ascii_uppercase().as_slice() {
+            b"MATCH" => options.pattern = Some(value),
+            b"COUNT" => {
+                let count = parse_number(value, i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER)?;
+                if count < 1 {
+                    return Err(SYNTAX_ERROR.into());
+                }
+                options.count = (count as usize).min(MOST_IN_STEP);
+            }
+            b"TYPE" if !of_hash => {
+                let mut kinds = KINDS.into_iter();
+                options.kind = kinds.find(|kind| value.eq_ignore_ascii_case(kind.as_bytes()));
+                if options.kind.is_none() {
+                    let name = shorten(value, ERROR_LIMIT);
+                    return Err([b"-ERR unknown type name '", &*name, b"'\r\n"].concat());
+                }
+            }
+            _ => return Err(SYNTAX_ERROR.into()),
+        }
+    }
+    Ok(options)
+}
+
+fn matches(mut pattern: &[u8], mut text: &[u8]) -> bool {
+    let mut retry = None;
+    loop {
+        if let Some(rest) = pattern.strip_prefix(b"*") {
+            pattern = rest;
+            retry = Some((rest, text));
+            continue;
+        }
+        let Some((byte, after)) = text.split_first() else {
+            return pattern.is_empty();
+        };
+        let (is_match, rest) = match_byte(pattern, *byte);
+        if is_match {
+            (pattern, text) = (rest, after);
+        } else if let Some((rest, start)) = retry {
+            (pattern, text) = (rest, &start[1..]);
+            retry = Some((pattern, text));
+        } else {
+            return false;
+        }
+    }
+}
+
+fn match_byte(pattern: &[u8], byte: u8) -> (bool, &[u8]) {
+    match pattern {
+        [] => (false, pattern),
+        [b'?', rest @ ..] => (true, rest),
+        [b'[', rest @ ..] => match_set(rest, byte),
+        [b'\\', wanted, rest @ ..] | [wanted, rest @ ..] => (*wanted == byte, rest),
+    }
+}
+
+fn match_set(set: &[u8], byte: u8) -> (bool, &[u8]) {
+    let mut rest = set.strip_prefix(b"^").unwrap_or(set);
+    let is_inverted = rest.len() < set.len();
+    let mut found = false;
+    loop {
+        let (first, last, after) = match rest {
+            [] => break,
+            [b']', after @ ..] => {
+                rest = after;
+                break;
+            }
+            [b'\\', one, after @ ..] => (one, one, after),
+            [first, b'-', last, after @ ..] => (first, last, after),
+            [one, after @ ..] => (one, one, after),
+        };
+        found |= (first.min(last)..=first.max(last)).contains(&&byte);
+        rest = after;
+    }
+    (found != is_inverted, rest)
+}
