@@ -33,6 +33,7 @@ mod keys;
 mod packed;
 mod scan;
 mod sorted_set;
+mod strings;
 mod watch;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -1397,7 +1398,9 @@ async fn answer(
     }
     if let Some(open) = transaction {
         if let Some(keys) = find_keys(name, request) {
-            let keys = keys.iter().step_by(1 + usize::from(name == b"MSET"));
+            let keys = keys
+                .iter()
+                .step_by(1 + usize::from(name.starts_with(b"MSET")));
             open.shards
                 .extend(keys.map(|key| find_shard(hash_key(key))));
             if keys::needs_all_shards(name) {
@@ -1466,6 +1469,10 @@ fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
         | (b"HSET" | b"HMSET", 4..)
         | (b"GETDEL" | b"PTTL" | b"PERSIST" | b"TYPE", 2)
         | (b"SETNX", 3)
+        | (b"STRLEN", 2)
+        | (b"GETEX", 2..)
+        | (b"APPEND" | b"GETSET" | b"INCRBYFLOAT", 3)
+        | (b"PSETEX" | b"GETRANGE" | b"SETRANGE", 4)
         | (b"SET" | b"EXPIRE" | b"PEXPIRE", 3..) => Some(&request[1..2]),
         (b"KEYS", 2) | (b"DBSIZE" | b"RANDOMKEY", 1) | (b"FLUSHALL" | b"FLUSHDB", _) => Some(&[]),
         (b"EXPIRETIME" | b"PEXPIRETIME", 2) | (b"EXPIREAT" | b"PEXPIREAT", 3..) => {
@@ -1473,7 +1480,9 @@ fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
         }
         (b"RENAME" | b"RENAMENX", 3) | (b"COPY", 3..) => Some(&request[1..3]),
         (b"TOUCH", 2..) => Some(&request[1..]),
-        (b"MGET" | b"EXISTS" | b"DEL" | b"UNLINK", 2..) | (b"MSET", 3..) => Some(&request[1..]),
+        (b"MGET" | b"EXISTS" | b"DEL" | b"UNLINK", 2..) | (b"MSET" | b"MSETNX", 3..) => {
+            Some(&request[1..])
+        }
         _ => None,
     }
 }
@@ -1715,6 +1724,9 @@ fn run(
             scan::fields(name, key, cursor, options, held, replies)?
         }
         (b"DEL" | b"UNLINK", [_, _, ..]) => {
+            if request.len() > 2 {
+                lock_all(request[1..].iter(), held)?;
+            }
             let mut deleted = 0;
             for key in &request[1..] {
                 let hash = hash_key(key);
@@ -1727,8 +1739,13 @@ fn run(
             let options = read_options(options);
             set(key, value, options, *protocol, held, replies)?;
         }
-        (b"SETEX", [_, key, time, value]) => {
-            let options = read_expiry(time, 1000, 1, "setex").map(|expiry| SetOptions {
+        (b"SETEX" | b"PSETEX", [_, key, time, value]) => {
+            let (unit, command) = if name == b"SETEX" {
+                (1000, "setex")
+            } else {
+                (1, "psetex")
+            };
+            let options = read_expiry(time, unit, now(), 1, command).map(|expiry| SetOptions {
                 expiry: Some(expiry),
                 ..SetOptions::default()
             });
@@ -1743,8 +1760,29 @@ fn run(
             set(key, value, Ok(options), *protocol, held, replies)?;
         }
         (b"MSET", [_, pairs @ ..]) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
-            set_all(pairs.as_chunks_mut().0, held)?;
+            set_all(pairs.as_chunks_mut().0, false, held)?;
             replies.extend(b"+OK\r\n");
+        }
+        (b"MSETNX", [_, pairs @ ..]) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
+            let is_set = set_all(pairs.as_chunks_mut().0, true, held)?;
+            write!(replies, ":{}\r\n", i32::from(is_set)).ok()?;
+        }
+        (b"GETSET", [_, key, value]) => {
+            let options = SetOptions {
+                reply: SetReply::Before,
+                ..SetOptions::default()
+            };
+            set(key, value, Ok(options), *protocol, held, replies)?;
+        }
+        (b"GETEX", [_, key, options @ ..]) => {
+            strings::get_and_expire(key, options, *protocol, held, replies)?
+        }
+        (b"STRLEN", [_, key]) => strings::length(key, held, replies)?,
+        (b"APPEND", [_, key, added]) => strings::append(key, added, held, replies)?,
+        (b"INCRBYFLOAT", [_, key, step]) => strings::add_float(key, step, held, replies)?,
+        (b"GETRANGE", [_, key, first, last]) => strings::part(key, first, last, held, replies)?,
+        (b"SETRANGE", [_, key, position, added]) => {
+            strings::write_at(key, position, added, held, replies)?
         }
         (b"GETDEL", [_, key]) => get_and_remove(key, *protocol, held, replies)?,
         (b"TYPE", [_, key]) => {
@@ -1816,7 +1854,8 @@ fn run(
             | b"HSCAN" | b"SELECT" | b"ZREVRANK" | b"ZMSCORE" | b"ZPOPMIN" | b"ZPOPMAX"
             | b"ZREVRANGEBYSCORE" | b"ZREMRANGEBYRANK" | b"ZSCAN" | b"EXPIREAT" | b"PEXPIREAT"
             | b"EXPIRETIME" | b"PEXPIRETIME" | b"RENAME" | b"RENAMENX" | b"COPY" | b"TOUCH"
-            | b"RANDOMKEY" | b"DBSIZE" | b"KEYS",
+            | b"RANDOMKEY" | b"DBSIZE" | b"KEYS" | b"APPEND" | b"STRLEN" | b"GETEX" | b"GETSET"
+            | b"MSETNX" | b"PSETEX" | b"INCRBYFLOAT" | b"GETRANGE" | b"SETRANGE",
             _,
         ) => {
             replies.extend(b"-ERR wrong number of arguments for '");
@@ -2166,15 +2205,25 @@ fn set(
     Some(())
 }
 
-fn set_all(pairs: &mut [[Key; 2]], held: &mut Locks) -> Option<()> {
-    let shards = pairs.iter().map(|[key, _]| find_shard(hash_key(key)));
-    keys::lock(shards, held)?;
+fn lock_all(keys: impl Iterator<Item = impl AsRef<[u8]>>, held: &mut Locks) -> Option<()> {
+    let shards = keys.map(|key| find_shard(hash_key(key.as_ref())));
+    keys::lock(shards, held)
+}
+
+fn set_all(pairs: &mut [[Key; 2]], only_new: bool, held: &mut Locks) -> Option<bool> {
+    lock_all(pairs.iter().map(|[key, _]| key), held)?;
+    for [key, _] in pairs.iter().filter(|_| only_new) {
+        let hash = hash_key(key);
+        if lock_shard(hash, held)?.get(hash, key).is_some() {
+            return Some(false);
+        }
+    }
     for [key, value] in pairs {
         let hash = hash_key(key);
         let value = Value::Text(mem::take(value));
         lock_shard(hash, held)?.insert(hash, mem::take(key), value, NEVER);
     }
-    Some(())
+    Some(true)
 }
 
 fn get_and_remove(
@@ -2233,7 +2282,7 @@ fn read_options(options: &[Key]) -> std::result::Result<SetOptions, String> {
         }
     }
     let expiry = match time {
-        Some((Some(time), unit)) => Some(read_expiry(time, unit, 1, "set")?),
+        Some((Some(time), unit)) => Some(read_expiry(time, unit, now(), 1, "set")?),
         _ => None,
     };
     Ok(SetOptions {
@@ -2250,19 +2299,20 @@ fn read_new_expiry(name: &[u8], time: &[u8]) -> std::result::Result<i64, String>
     } else {
         (1, "pexpire")
     };
-    read_expiry(time, unit, i64::MIN, command)
+    read_expiry(time, unit, now(), i64::MIN, command)
 }
 
 fn read_expiry(
     time: &[u8],
     unit: i64,
+    start: i64,
     least: i64,
     command: &str,
 ) -> std::result::Result<i64, String> {
     let time = parse_number(time, i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER)?;
     let expiry = time
         .checked_mul(unit)
-        .and_then(|time| time.checked_add(now()));
+        .and_then(|time| time.checked_add(start));
     expiry
         .filter(|_| time >= least)
         .ok_or_else(|| format!("-ERR invalid expire time in '{command}' command\r\n"))
