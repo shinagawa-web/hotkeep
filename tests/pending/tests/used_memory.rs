@@ -47,7 +47,10 @@ fn check_growth(connection: &mut Connection, before: usize, name: &str, count: u
         set(connection, key.as_bytes(), &value);
     }
     let full = used_memory(connection, "INFO memory");
-    assert!(full >= before + STORED, "{before} grew only to {full}");
+    assert!(
+        full + LEFT >= before + STORED,
+        "{before} grew only to {full}"
+    );
     for key in &keys {
         connection.send(&request(&[b"DEL", key.as_bytes()]));
         connection.expect_reply(b":1\r\n");

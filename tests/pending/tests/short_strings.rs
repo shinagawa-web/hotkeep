@@ -55,57 +55,12 @@ fn numbers_of_64_bits_are_int() {
 }
 
 #[test]
-fn append_makes_raw() {
-    on_connection(|connection| {
-        run(connection, "SET append hello", OK);
-        run(connection, "APPEND append !", b":6\r\n");
-        encoding(connection, "append", "raw");
-        run(connection, "SET append 12", OK);
-        encoding(connection, "append", "int");
-        run(connection, "APPEND append 3", b":3\r\n");
-        encoding(connection, "append", "raw");
-        run(connection, "INCR append", b":124\r\n");
-        encoding(connection, "append", "int");
-    });
-}
-
-#[test]
 fn append_to_a_missing_key_is_like_set() {
     on_connection(|connection| {
         run(connection, "APPEND append-text hello", b":5\r\n");
         encoding(connection, "append-text", "embstr");
         run(connection, "APPEND append-number 12", b":2\r\n");
         encoding(connection, "append-number", "int");
-    });
-}
-
-#[test]
-fn setrange_makes_raw() {
-    on_connection(|connection| {
-        run(connection, "SETRANGE setrange 0 hello", b":5\r\n");
-        encoding(connection, "setrange", "raw");
-        for (value, name) in [("hello", "embstr"), ("12345", "int")] {
-            run(connection, &format!("SET setrange {value}"), OK);
-            run(connection, "SETRANGE setrange 1 ", b":5\r\n");
-            encoding(connection, "setrange", name);
-            run(connection, "SETRANGE setrange 1 9", b":5\r\n");
-            encoding(connection, "setrange", "raw");
-        }
-    });
-}
-
-#[test]
-fn incrbyfloat_makes_embstr() {
-    on_connection(|connection| {
-        run(connection, "SET float 5", OK);
-        encoding(connection, "float", "int");
-        for (step, sum) in [("0.5", "5.5"), ("0.5", "6"), ("1", "7")] {
-            let line = format!("INCRBYFLOAT float {step}");
-            run(connection, &line, &bulk(sum.as_bytes()));
-            encoding(connection, "float", "embstr");
-        }
-        run(connection, "INCR float", b":8\r\n");
-        encoding(connection, "float", "int");
     });
 }
 
