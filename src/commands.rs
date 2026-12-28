@@ -5,8 +5,8 @@ use crate::{
     server, sort,
 };
 use KeyPlaces::{
-    All, AllButLast, AllNotInMulti, AllShards, Counted, CountedPairs, EverySecond, First, FirstTwo,
-    NotInMulti, Nothing, Second, Sorted, TargetAndCounted, TimeoutAndCounted,
+    All, AllAfterFirst, AllButLast, AllNotInMulti, AllShards, Counted, CountedPairs, EverySecond,
+    First, FirstTwo, NotInMulti, Nothing, Second, Sorted, TargetAndCounted, TimeoutAndCounted,
 };
 use Kind::{Blocking, Connections, Hashes, Keys, Lists, Server, Sets, SortedSets, Strings};
 
@@ -32,6 +32,7 @@ pub enum KeyPlaces {
     Second,
     FirstTwo,
     All,
+    AllAfterFirst,
     AllButLast,
     EverySecond,
     Counted,
@@ -105,6 +106,9 @@ commands! {
 
         b"APPEND" => (Strings, 3..=3, First),
         b"BITCOUNT" => (Strings, 2..=MANY, First),
+        b"BITFIELD" => (Strings, 2..=MANY, First),
+        b"BITFIELD_RO" => (Strings, 2..=MANY, First),
+        b"BITOP" => (Strings, 4..=MANY, AllAfterFirst),
         b"BITPOS" => (Strings, 3..=MANY, First),
         b"DECR" => (Strings, 2..=2, First),
         b"DECRBY" => (Strings, 3..=3, First),
@@ -285,6 +289,7 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
         Second => (request.get(2..3).unwrap_or_default(), 1),
         FirstTwo => (&request[1..3], 1),
         All => (&request[1..], 1),
+        AllAfterFirst => (&request[2..], 1),
         AllButLast => (&request[1..request.len() - 1], 1),
         EverySecond => (&request[1..], 2),
         Counted => (find_counted(&request[1..]), 1),

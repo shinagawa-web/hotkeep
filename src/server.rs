@@ -180,6 +180,7 @@ fn describe_command(
         Second => (2, 2, 1),
         FirstTwo => (1, 2, 1),
         All | AllNotInMulti => (1, -1, 1),
+        AllAfterFirst => (2, -1, 1),
         AllButLast => (1, -2, 1),
         EverySecond => (1, -1, 2),
     };

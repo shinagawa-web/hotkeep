@@ -33,6 +33,8 @@ use packed::Packed;
 use sorted_set::SortedSet;
 use watch::{Mark, Watching};
 
+mod bit_fields;
+mod bit_operations;
 mod bits;
 mod blocking;
 mod clients;
