@@ -169,6 +169,13 @@ impl SortedSet {
         }
     }
 
+    pub fn in_order(&self) -> Box<dyn Iterator<Item = (&[u8], f64)> + '_> {
+        match self {
+            SortedSet::Small(packed) => Box::new(pairs(packed)),
+            SortedSet::Large(large) => Box::new(large.in_order(0..self.len())),
+        }
+    }
+
     pub fn from_sorted(members: &[(&[u8], f64)]) -> SortedSet {
         let scores: Vec<_> = members
             .iter()

@@ -1,0 +1,240 @@
+use std::io::Write;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::SystemTime;
+
+use crate::commands::{self, Command, KeyPlaces::*, NAMES};
+use crate::sorted_set::SortedSet;
+use crate::{
+    CLOCK, ERROR_LIMIT, Group, Hash, Item, Key, List, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome,
+    REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk, bulks, hash_key, lock_shard, missing,
+    parse_number, scan, set_kind, shorten, wrong_number,
+};
+
+const MANY: usize = usize::MAX;
+const NO_FREQUENCY: &str =
+    "-ERR An LFU maxmemory policy is not selected, access frequency not tracked\r\n";
+const OBJECT_HELP: &str = "*5\r\n\
+    +ENCODING <key>: the name of the form of the value\r\n\
+    +FREQ <key>: refused, since uses are not counted\r\n\
+    +HELP: these lines\r\n\
+    +IDLETIME <key>: the seconds since the key was last used\r\n\
+    +REFCOUNT <key>: the number of references to the value\r\n";
+
+impl Table {
+    fn look_at(&self, key: &[u8]) -> Option<&Item> {
+        let item = &self.rows.items[self.find(hash_key(key), key)?];
+        item.is_present().then_some(item)
+    }
+}
+
+impl Value {
+    fn encoding(&self) -> &'static str {
+        let group = match self {
+            Value::Text(text) if parse_number(text, i64::MIN..=i64::MAX).is_some() => return "int",
+            Value::Text(_) => return "raw",
+            Value::Group(group) => &**group,
+        };
+        let (is_small, large) = match group {
+            Group::Hash(hash) => (matches!(hash, Hash::Small(_)), "hashtable"),
+            Group::List(list) => (matches!(list, List::Small(_)), "quicklist"),
+            Group::Set(set) => (matches!(set, Set::Small(_)), "hashtable"),
+            Group::SortedSet(set) => (matches!(set, SortedSet::Small(_)), "skiplist"),
+        };
+        [large, "listpack"][usize::from(is_small)]
+    }
+}
+
+pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
+    let [_, subcommand, ..] = request else {
+        return Ok(());
+    };
+    let upper = subcommand.to_ascii_uppercase();
+    let lengths = match (name, &*upper) {
+        (b"TIME" | b"LASTSAVE", _) => return Ok(()),
+        (b"ACL", b"WHOAMI") | (b"COMMAND", b"COUNT") | (b"OBJECT", b"HELP") => 2..=2,
+        (b"COMMAND", b"INFO") => 2..=MANY,
+        (b"CONFIG", b"GET") | (b"MEMORY", b"USAGE") => 3..=MANY,
+        (b"OBJECT", b"ENCODING" | b"FREQ" | b"IDLETIME" | b"REFCOUNT") => 3..=3,
+        _ => {
+            let shown = shorten(subcommand, ERROR_LIMIT);
+            let start = b"-ERR unknown subcommand '";
+            return Err([start, &*shown, b"'. Try ", name, b" HELP.\r\n"].concat());
+        }
+    };
+    if lengths.contains(&request.len()) {
+        return Ok(());
+    }
+    let mut error = Vec::new();
+    wrong_number(&[name, b"|", &upper].concat(), &mut error);
+    Err(error)
+}
+
+fn describe_key(
+    subcommand: &[u8],
+    key: &[u8],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let table = lock_shard(hash_key(key), held)?;
+    let item = table.look_at(key);
+    let answer = match subcommand {
+        b"ENCODING" => {
+            match item {
+                Some(item) => bulk(item.value.encoding().as_bytes(), replies)?,
+                None => missing(protocol, replies),
+            }
+            return Some(());
+        }
+        b"IDLETIME" => item.map(|item| {
+            let pauses = CLOCK.load(Relaxed).wrapping_sub(item.used.load(Relaxed));
+            format!(":{}\r\n", (REMOVE_PAUSE * pauses).as_secs())
+        }),
+        b"REFCOUNT" => item.and(Some(":1\r\n".into())),
+        _ => item.and(Some(NO_FREQUENCY.into())),
+    };
+    match answer {
+        Some(answer) => replies.extend(answer.into_bytes()),
+        None => missing(protocol, replies),
+    }
+    Some(())
+}
+
+fn check_samples(options: &[Key]) -> Outcome<()> {
+    for option in options.chunks(2) {
+        match option {
+            [name, count] if name.eq_ignore_ascii_case(b"SAMPLES") => {
+                let count = parse_number(count, i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER)?;
+                if count < 0 {
+                    return Err(SYNTAX_ERROR);
+                }
+            }
+            _ => return Err(SYNTAX_ERROR),
+        }
+    }
+    Ok(())
+}
+
+fn memory(
+    key: &[u8],
+    options: &[Key],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    if let Err(error) = check_samples(options) {
+        replies.extend(error.as_bytes());
+        return Some(());
+    }
+    let table = lock_shard(hash_key(key), held)?;
+    match table.look_at(key) {
+        Some(item) => write!(replies, ":{}\r\n", item.memory()).ok()?,
+        None => missing(protocol, replies),
+    }
+    Some(())
+}
+
+fn settings(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+    let limit = MEMORY_LIMIT.get().copied().unwrap_or_default().to_string();
+    let mut settings = vec![
+        ["appendonly", "no"],
+        ["databases", "1"],
+        ["maxmemory", &limit],
+        ["maxmemory-policy", "allkeys-lru"],
+        ["save", ""],
+    ];
+    let names: Vec<_> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
+    settings.retain(|[setting, _]| {
+        let mut names = names.iter();
+        names.any(|name| scan::matches(name, setting.as_bytes()))
+    });
+    let (kind, count) = match protocol {
+        3 => ('%', settings.len()),
+        _ => ('*', settings.len() * 2),
+    };
+    bulks(kind, count, settings.iter().flatten(), replies)
+}
+
+fn time(replies: &mut Vec<u8>) -> Option<()> {
+    let time = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default();
+    let parts = [time.as_secs(), time.subsec_micros().into()];
+    bulks('*', 2, parts.iter().map(u64::to_string), replies)
+}
+
+fn describe_command(
+    name: &[u8],
+    (_, lengths, places): Command,
+    protocol: i64,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let least = *lengths.start() as i64;
+    let length = if *lengths.end() == MANY {
+        -least
+    } else {
+        least
+    };
+    let (first, last, step) = match places {
+        Nothing | AllShards | NotInMulti | Counted | CountedPairs => (0, 0, 0),
+        First | Sorted | TargetAndCounted => (1, 1, 1),
+        Second => (2, 2, 1),
+        FirstTwo => (1, 2, 1),
+        All | AllNotInMulti => (1, -1, 1),
+        EverySecond => (1, -1, 2),
+    };
+    let flags = match places {
+        Counted | CountedPairs | Sorted | TargetAndCounted => "1\r\n+movablekeys",
+        _ => "0",
+    };
+    replies.extend(b"*6\r\n");
+    bulk(&name.to_ascii_lowercase(), replies)?;
+    write!(replies, ":{length}\r\n{}{flags}\r\n", set_kind(protocol)).ok()?;
+    write!(replies, ":{first}\r\n:{last}\r\n:{step}\r\n").ok()
+}
+
+fn describe_commands(
+    names: impl ExactSizeIterator<Item = impl AsRef<[u8]>>,
+    protocol: i64,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    write!(replies, "*{}\r\n", names.len()).ok()?;
+    for name in names {
+        let name = name.as_ref().to_ascii_uppercase();
+        match commands::find(&name) {
+            Some(command) => describe_command(&name, command, protocol, replies)?,
+            None => missing(protocol, replies),
+        }
+    }
+    Some(())
+}
+
+pub fn run(
+    name: &[u8],
+    request: &[Key],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    if let Err(error) = check(name, request) {
+        replies.extend(error);
+        return Some(());
+    }
+    let subcommand = request.get(1).map(|word| word.to_ascii_uppercase());
+    match (name, &*subcommand.unwrap_or_default(), request) {
+        (b"TIME", _, [_]) => time(replies)?,
+        (b"LASTSAVE", _, [_]) => replies.extend(b":0\r\n"),
+        (b"ACL", b"WHOAMI", _) => bulk(b"default", replies)?,
+        (b"CONFIG", _, [_, _, names @ ..]) => settings(names, protocol, replies)?,
+        (b"MEMORY", _, [_, _, key, options @ ..]) => memory(key, options, protocol, held, replies)?,
+        (b"OBJECT", b"HELP", _) => replies.extend(OBJECT_HELP.as_bytes()),
+        (b"OBJECT", subcommand, [_, _, key]) => {
+            describe_key(subcommand, key, protocol, held, replies)?
+        }
+        (b"COMMAND", b"COUNT", _) => write!(replies, ":{}\r\n", NAMES.len()).ok()?,
+        (b"COMMAND", _, [_, _, names @ ..]) if !names.is_empty() => {
+            describe_commands(names.iter(), protocol, replies)?
+        }
+        (b"COMMAND", ..) => describe_commands(NAMES.iter(), protocol, replies)?,
+        _ => wrong_number(name, replies),
+    }
+    Some(())
+}
