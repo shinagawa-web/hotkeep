@@ -999,6 +999,13 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
     let mut replies = Vec::new();
     let mut request = Vec::new();
     loop {
+        if input.buffer().is_empty() {
+            if !replies.is_empty() {
+                let_others_read().await;
+                send(&mut output, &mut replies).await?;
+            }
+            input.fill_buf().await?;
+        }
         let read = if let Some(length) = read_buffered(input.buffer(), &mut request) {
             input.consume(length);
             Ok(())
