@@ -281,6 +281,9 @@ pub fn run(
         (b"INCRBYFLOAT", [_, key, step]) => add_float(key, step, held, replies)?,
         (b"GETRANGE", [_, key, first, last]) => part(key, first, last, held, replies)?,
         (b"SETRANGE", [_, key, position, added]) => write_at(key, position, added, held, replies)?,
+        (b"LCS", [_, _, _, ..]) => {
+            crate::lcs::run(&request[1..3], &request[3..], protocol, held, replies)?
+        }
         (b"GETDEL", [_, key]) => get_and_remove(key, protocol, held, replies)?,
         _ => wrong_number(name, replies),
     }
