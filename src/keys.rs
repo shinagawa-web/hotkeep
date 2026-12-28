@@ -6,7 +6,7 @@ use std::mem;
 use crate::{
     DATA, Key, Locks, MEMORY_LIMIT, NEVER, NOT_A_NUMBER, Outcome, Row, Rows, SHARDS, SYNTAX_ERROR,
     Table, bulk, change_stored, find_shard, hash_key, lock_shard, missing, now, parse_number,
-    random, scan,
+    random, scan, select,
 };
 
 pub const NO_KEY: &str = "-ERR no such key\r\n";
@@ -87,16 +87,36 @@ pub fn copy(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let is_replace = |option: &Key| option.eq_ignore_ascii_case(b"REPLACE");
-    if !options.iter().all(is_replace) {
-        replies.extend(SYNTAX_ERROR.as_bytes());
-    } else if *from == **to {
-        replies.extend(SAME_KEY.as_bytes());
-    } else {
-        let is_put = put(from, to, false, !options.is_empty(), held)?;
-        write!(replies, ":{}\r\n", i32::from(is_put == Ok(true))).ok()?;
+    let replaces = match read_copy(options) {
+        Ok(_) if *from == **to => Err(SAME_KEY),
+        read => read,
+    };
+    match replaces {
+        Ok(replaces) => {
+            let is_put = put(from, to, false, replaces, held)?;
+            write!(replies, ":{}\r\n", i32::from(is_put == Ok(true))).ok()?;
+        }
+        Err(error) => replies.extend(error.as_bytes()),
     }
     Some(())
+}
+
+fn read_copy(options: &[Key]) -> Outcome<bool> {
+    let mut replaces = false;
+    let mut rest = options.iter();
+    while let Some(option) = rest.next() {
+        if option.eq_ignore_ascii_case(b"REPLACE") {
+            replaces = true;
+        } else if option.eq_ignore_ascii_case(b"DB") {
+            let reply = select(rest.next().ok_or(SYNTAX_ERROR)?);
+            if reply != "+OK\r\n" {
+                return Err(reply);
+            }
+        } else {
+            return Err(SYNTAX_ERROR);
+        }
+    }
+    Ok(replaces)
 }
 
 fn put(
