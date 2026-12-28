@@ -16,6 +16,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
 use std::{array, env, mem, slice, thread};
 
+use tikv_jemalloc_ctl::{epoch, stats};
 use tikv_jemallocator::Jemalloc;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Take, copy,
@@ -1791,13 +1792,20 @@ fn run(
 }
 
 fn info(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
-    let persistence = |section: &Key| section.eq_ignore_ascii_case(b"persistence");
-    let text = if sections.is_empty() || sections.iter().any(persistence) {
-        "# Persistence\r\nloading:0\r\n"
-    } else {
-        ""
+    let shows = |name: &[u8]| {
+        let mut sections = sections.iter();
+        sections.len() == 0 || sections.any(|section| section.eq_ignore_ascii_case(name))
     };
-    show_text(text, protocol, replies)
+    let mut shown = Vec::new();
+    if shows(b"memory") {
+        epoch::advance().ok()?;
+        let used = stats::allocated::read().ok()?;
+        shown.push(format!("# Memory\r\nused_memory:{used}\r\n"));
+    }
+    if shows(b"persistence") {
+        shown.push("# Persistence\r\nloading:0\r\n".into());
+    }
+    show_text(&shown.join("\r\n"), protocol, replies)
 }
 
 fn show_text(text: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
