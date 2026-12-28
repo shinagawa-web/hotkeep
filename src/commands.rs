@@ -1,11 +1,11 @@
 use std::ops::RangeInclusive;
 
-use crate::{Key, Outcome, SHARDS, clients, find_shard, hash_key, parse_number, sort};
+use crate::{Key, Outcome, SHARDS, clients, find_shard, hash_key, parse_number, server, sort};
 use KeyPlaces::{
-    All, AllShards, Counted, EverySecond, First, FirstTwo, NotInMulti, Nothing, Sorted,
-    TargetAndCounted,
+    All, AllNotInMulti, AllShards, Counted, EverySecond, First, FirstTwo, NotInMulti, Nothing,
+    Second, Sorted, TargetAndCounted,
 };
-use Kind::{Connections, Hashes, Keys, Lists, Sets, SortedSets, Strings};
+use Kind::{Connections, Hashes, Keys, Lists, Server, Sets, SortedSets, Strings};
 
 const MANY: usize = usize::MAX;
 const NO_KEYS: &str = "-ERR numkeys should be greater than 0\r\n";
@@ -18,11 +18,13 @@ pub enum Kind {
     Lists,
     Sets,
     SortedSets,
+    Server,
 }
 
 pub enum KeyPlaces {
     Nothing,
     First,
+    Second,
     FirstTwo,
     All,
     EverySecond,
@@ -31,15 +33,30 @@ pub enum KeyPlaces {
     AllShards,
     Sorted,
     NotInMulti,
+    AllNotInMulti,
 }
 
-pub fn find(name: &[u8]) -> Option<(Kind, RangeInclusive<usize>, KeyPlaces)> {
-    Some(match name {
-        b"ACL" => (Connections, 2..=2, Nothing),
+pub type Command = (Kind, RangeInclusive<usize>, KeyPlaces);
+
+macro_rules! commands {
+    ($($name:literal => $command:expr,)*) => {
+        pub const NAMES: &[&[u8]] = &[$($name),*];
+
+        pub fn find(name: &[u8]) -> Option<Command> {
+            Some(match name {
+                $($name => $command,)*
+                _ => return None,
+            })
+        }
+    };
+}
+
+commands! {
         b"AUTH" => (Connections, 2..=MANY, Nothing),
         b"CLIENT" => (Connections, 2..=MANY, Nothing),
         b"DISCARD" => (Connections, 1..=1, NotInMulti),
         b"ECHO" => (Connections, 2..=2, Nothing),
+        b"EXEC" => (Connections, 1..=1, NotInMulti),
         b"HELLO" => (Connections, 1..=MANY, Nothing),
         b"INFO" => (Connections, 1..=MANY, Nothing),
         b"MULTI" => (Connections, 1..=1, NotInMulti),
@@ -48,7 +65,7 @@ pub fn find(name: &[u8]) -> Option<(Kind, RangeInclusive<usize>, KeyPlaces)> {
         b"RESET" => (Connections, 1..=1, NotInMulti),
         b"SELECT" => (Connections, 2..=2, Nothing),
         b"UNWATCH" => (Connections, 1..=1, Nothing),
-        b"WATCH" => (Connections, 2..=MANY, NotInMulti),
+        b"WATCH" => (Connections, 2..=MANY, AllNotInMulti),
 
         b"COPY" => (Keys, 3..=MANY, FirstTwo),
         b"DBSIZE" => (Keys, 1..=1, AllShards),
@@ -183,8 +200,13 @@ pub fn find(name: &[u8]) -> Option<(Kind, RangeInclusive<usize>, KeyPlaces)> {
         b"ZUNION" => (SortedSets, 3..=MANY, Counted),
         b"ZUNIONSTORE" => (SortedSets, 4..=MANY, TargetAndCounted),
 
-        _ => return None,
-    })
+        b"ACL" => (Server, 2..=MANY, Nothing),
+        b"COMMAND" => (Server, 1..=MANY, Nothing),
+        b"CONFIG" => (Server, 2..=MANY, Nothing),
+        b"LASTSAVE" => (Server, 1..=1, Nothing),
+        b"MEMORY" => (Server, 2..=MANY, Second),
+        b"OBJECT" => (Server, 2..=MANY, Second),
+        b"TIME" => (Server, 1..=1, Nothing),
 }
 
 pub fn split_keys<'a>(
@@ -197,14 +219,16 @@ pub fn split_keys<'a>(
 }
 
 pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
-    let (_, lengths, places) = find(name)?;
-    let is_refused = name == b"CLIENT" && clients::check(request.get(1)?, request.len()).is_err();
+    let (kind, lengths, places) = find(name)?;
+    let is_refused = name == b"CLIENT" && clients::check(request.get(1)?, request.len()).is_err()
+        || matches!(kind, Server) && server::check(name, request).is_err();
     if is_refused || !lengths.contains(&request.len()) {
         return None;
     }
     let (keys, step) = match places {
         Nothing => (&[][..], 1),
         First => (&request[1..2], 1),
+        Second => (request.get(2..3).unwrap_or_default(), 1),
         FirstTwo => (&request[1..3], 1),
         All => (&request[1..], 1),
         EverySecond => (&request[1..], 2),
@@ -221,7 +245,7 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
         }
         AllShards => return Some((0..SHARDS).collect()),
         Sorted => return Some(sort::find_shards(name, &request[1], &request[2..])),
-        NotInMulti => return None,
+        NotInMulti | AllNotInMulti => return None,
     };
     let keys = keys.iter().step_by(step);
     Some(keys.map(|key| find_shard(hash_key(key))).collect())

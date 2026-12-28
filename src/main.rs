@@ -26,7 +26,7 @@ use tokio::runtime::Builder;
 use tokio::time::{sleep, timeout};
 
 use clients::Client;
-use commands::Kind::{Hashes, Lists, Sets, SortedSets, Strings};
+use commands::Kind::{Hashes, Lists, Server, Sets, SortedSets, Strings};
 use packed::Packed;
 use sorted_set::SortedSet;
 use watch::{Mark, Watching};
@@ -39,6 +39,7 @@ mod keys;
 mod lists;
 mod packed;
 mod scan;
+mod server;
 mod sets;
 mod sort;
 mod sorted_set;
@@ -1474,6 +1475,7 @@ fn run(
         Some(Lists) => return lists::run(name, request, *protocol, held, replies),
         Some(Sets) => return sets::run(name, request, *protocol, held, replies),
         Some(SortedSets) => return sorted_set::run(name, request, *protocol, held, replies),
+        Some(Server) => return server::run(name, request, *protocol, held, replies),
         _ => {}
     }
     match (name, &mut *request) {
@@ -1498,9 +1500,6 @@ fn run(
             replies.extend(error.unwrap_or("+OK\r\n").as_bytes());
         }
         (b"SELECT", [_, number]) => replies.extend(select(number).as_bytes()),
-        (b"ACL", [_, subcommand]) if subcommand.eq_ignore_ascii_case(b"WHOAMI") => {
-            bulk(b"default", replies)?
-        }
         (b"CLIENT", [_, _, ..]) => clients::run(request, client, replies)?,
         (b"MULTI", [_]) => {
             replies.extend(b"-ERR Command 'multi' not allowed inside a transaction\r\n");
