@@ -234,7 +234,7 @@ pub fn add(
         let keeps_expiry = options.keeps_expiry && expiry != NEVER;
         let new = options.expiry.filter(|_| !keeps_expiry);
         let value = Value::Text(sum.value.into_bytes().into());
-        let replaced = shard.insert(hash, mem::take(key), value, new.unwrap_or(expiry));
+        let replaced = shard.insert_unless_past(hash, mem::take(key), value, new.unwrap_or(expiry));
         drop(shard);
         drop(replaced);
     }

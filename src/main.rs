@@ -973,6 +973,19 @@ impl Table {
         None
     }
 
+    fn insert_unless_past(
+        &mut self,
+        hash: u64,
+        key: Key,
+        value: Value,
+        expiry: i64,
+    ) -> Option<Item> {
+        if expiry != NEVER && expiry <= now() {
+            return self.remove(hash, &key);
+        }
+        self.insert(hash, key, value, expiry)
+    }
+
     fn remove(&mut self, hash: u64, key: &[u8]) -> Option<Item> {
         let position = self.find(hash, key)?;
         Some(self.remove_at(position))
@@ -2077,7 +2090,8 @@ fn set(
                 let kept = before.filter(|_| options.keeps_expiry);
                 let expiry = options.expiry.or(kept.map(|item| item.expiry));
                 let value = Value::Text(mem::take(value));
-                let replaced = shard.insert(hash, mem::take(key), value, expiry.unwrap_or(NEVER));
+                let replaced =
+                    shard.insert_unless_past(hash, mem::take(key), value, expiry.unwrap_or(NEVER));
                 drop(shard);
                 drop(replaced);
             }
