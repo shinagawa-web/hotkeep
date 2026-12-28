@@ -6,7 +6,7 @@ const COUNT_LIMIT: usize = 128;
 const ENTRY_LIMIT: usize = 128;
 const SIZE_LIMIT: usize = 1536;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Packed(Vec<u8>);
 
 impl Packed {

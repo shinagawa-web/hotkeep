@@ -21,6 +21,7 @@ const NX_AND_XX: &str = "-ERR XX and NX options at the same time are not compati
 const GT_LT_NX: &str = "-ERR GT, LT, and/or NX options at the same time are not compatible\r\n";
 const ONE_PAIR: &str = "-ERR INCR option supports a single increment-element pair\r\n";
 
+#[derive(Clone)]
 struct Scored {
     name: Key,
     score: f64,
@@ -33,6 +34,7 @@ struct Place {
     position: u32,
 }
 
+#[derive(Clone)]
 pub enum SortedSet {
     Small(Packed),
     Large(Box<LargeSortedSet>),
@@ -291,6 +293,18 @@ impl Default for LargeSortedSet {
             members: Rows::default(),
             blocks: vec![Vec::new()],
             memory: 0,
+        }
+    }
+}
+
+impl Clone for LargeSortedSet {
+    fn clone(&self) -> Self {
+        let rooms = |blocks: &[Vec<Place>]| blocks.iter().map(room).sum::<usize>();
+        let blocks = self.blocks.clone();
+        LargeSortedSet {
+            members: self.members.clone(),
+            memory: self.memory - rooms(&self.blocks) + rooms(&blocks),
+            blocks,
         }
     }
 }
