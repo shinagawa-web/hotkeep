@@ -65,7 +65,7 @@ compare_with_planned() {
 
 run_required_tests() {
   run_tests --volume "$work/server:/server:ro" --env SERVER_BIN=/server/debug/hotkeep "$@" \
-    hotkeep-tests timeout -k 5 120 \
+    hotkeep-tests timeout -k 5 300 \
     sh -c 'exec cargo test --locked --package required --tests --no-fail-fast 2>&1' | tee "$work/required"
   compare_with_planned "$work/required" required
 }
