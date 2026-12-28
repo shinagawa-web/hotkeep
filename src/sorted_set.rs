@@ -1,3 +1,5 @@
+use std::fmt::NumBuffer;
+use std::io::Write;
 use std::ops::Range;
 
 use crate::{
@@ -7,7 +9,7 @@ use crate::{
 
 const SORTED_SET_MEMORY: usize = 144;
 const BLOCK_LIMIT: usize = 512;
-const LARGEST_WHOLE: f64 = 4611686018427387904.0;
+const LARGEST_WHOLE: u64 = 1 << 62;
 
 const NOT_A_FLOAT: &str = "-ERR value is not a valid float\r\n";
 const NOT_A_LIMIT: &str = "-ERR min or max is not a float\r\n";
@@ -22,9 +24,15 @@ struct Scored {
     hash: u32,
 }
 
+#[derive(Clone, Copy)]
+struct Place {
+    rounded: f32,
+    position: u32,
+}
+
 pub struct SortedSet {
     members: Rows<Scored>,
-    blocks: Vec<Vec<u32>>,
+    blocks: Vec<Vec<Place>>,
     memory: usize,
 }
 
@@ -87,8 +95,13 @@ impl SortedSet {
         self.members.find(hash_key(name) as u32, name)
     }
 
-    fn find_place(&self, is_before: impl Fn(&Scored) -> bool) -> (usize, usize) {
-        let is_before = |position: &u32| is_before(&self.members.items[*position as usize]);
+    fn find_place(&self, score: f64, is_before: impl Fn(&Scored) -> bool) -> (usize, usize) {
+        let rounded = score as f32;
+        let is_before = |place: &Place| {
+            place.rounded < rounded
+                || (place.rounded == rounded
+                    && is_before(&self.members.items[place.position as usize]))
+        };
         let last = self.blocks.len() - 1;
         let block =
             self.blocks[..last].partition_point(|block| block.last().is_some_and(is_before));
@@ -97,7 +110,9 @@ impl SortedSet {
 
     fn place_of(&self, position: usize) -> (usize, usize) {
         let member = &self.members.items[position];
-        self.find_place(|other| (other.score, &other.name) < (member.score, &member.name))
+        self.find_place(member.score, |other| {
+            (other.score, &other.name) < (member.score, &member.name)
+        })
     }
 
     fn rank(&self, (block, place): (usize, usize)) -> usize {
@@ -105,14 +120,12 @@ impl SortedSet {
     }
 
     fn rank_of_score(&self, score: f64, after_equal: bool) -> usize {
-        self.rank(
-            self.find_place(|member| {
-                member.score < score || (after_equal && member.score == score)
-            }),
-        )
+        self.rank(self.find_place(score, |member| {
+            member.score < score || (after_equal && member.score == score)
+        }))
     }
 
-    fn change_block(&mut self, block: usize, change: impl FnOnce(&mut Vec<u32>)) {
+    fn change_block(&mut self, block: usize, change: impl FnOnce(&mut Vec<Place>)) {
         let block = &mut self.blocks[block];
         self.memory -= room(block);
         change(block);
@@ -121,14 +134,19 @@ impl SortedSet {
 
     fn put_in_order(&mut self, position: usize) {
         let (block, place) = self.place_of(position);
+        let added = Place {
+            rounded: self.members.items[position].score as f32,
+            position: position as u32,
+        };
         self.change_block(block, |block| {
             grow(block);
-            block.insert(place, position as u32);
+            block.insert(place, added);
         });
-        if self.blocks[block].len() == BLOCK_LIMIT {
+        let length = self.blocks[block].len();
+        if length >= BLOCK_LIMIT.max(self.blocks.len()) {
             let mut second = Vec::new();
             self.change_block(block, |block| {
-                second = block.split_off(BLOCK_LIMIT / 2);
+                second = block.split_off(length / 2);
                 block.shrink_to_fit();
             });
             self.memory += room(&second);
@@ -193,7 +211,7 @@ impl SortedSet {
         let position = self.find(name)?;
         let place = self.place_of(position);
         let (block, moved) = self.place_of(self.members.items.len() - 1);
-        self.blocks[block][moved] = position as u32;
+        self.blocks[block][moved].position = position as u32;
         self.take_from_order(place);
         let member = self.members.remove_at(position);
         self.members.shrink();
@@ -220,15 +238,10 @@ impl SortedSet {
         let in_pairs = selection.with_scores && protocol == 3;
         let is_flat = selection.with_scores && protocol == 2;
         let length = range.len() * (1 + usize::from(is_flat));
-        replies.extend(format!("*{length}\r\n").into_bytes());
+        write!(replies, "*{length}\r\n").ok()?;
         let order = self.blocks.iter().flatten();
-        let order: Box<dyn Iterator<Item = &u32>> = if selection.reversed {
-            Box::new(order.rev())
-        } else {
-            Box::new(order)
-        };
-        for position in order.skip(range.start).take(range.len()) {
-            let member = &self.members.items[*position as usize];
+        let mut write_member = |place: &Place| {
+            let member = &self.members.items[place.position as usize];
             if in_pairs {
                 replies.extend(b"*2\r\n");
             }
@@ -236,8 +249,15 @@ impl SortedSet {
             if selection.with_scores {
                 reply_score(Some(member.score), protocol, replies)?;
             }
+            Some(())
+        };
+        if selection.reversed {
+            let mut order = order.rev().skip(range.start).take(range.len());
+            order.try_for_each(&mut write_member)
+        } else {
+            let mut order = order.skip(range.start).take(range.len());
+            order.try_for_each(&mut write_member)
         }
-        Some(())
     }
 }
 
@@ -501,18 +521,27 @@ fn read_float(text: &[u8]) -> Option<f64> {
 }
 
 fn reply_score(score: Option<f64>, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
-    match score.map(show_score) {
-        Some(text) if protocol == 3 => replies.extend(format!(",{text}\r\n").into_bytes()),
-        Some(text) => bulk(text.as_bytes(), replies)?,
-        None => missing(protocol, replies),
+    let Some(score) = score else {
+        missing(protocol, replies);
+        return Some(());
+    };
+    let whole = score as i64;
+    let is_whole = (whole as f64).to_bits() == score.to_bits();
+    if is_whole && whole.unsigned_abs() <= LARGEST_WHOLE {
+        write_score(whole.format_into(&mut NumBuffer::new()), protocol, replies)
+    } else {
+        write_score(&show_score(score), protocol, replies)
     }
-    Some(())
+}
+
+fn write_score(text: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+    if protocol == 3 {
+        return write!(replies, ",{text}\r\n").ok();
+    }
+    bulk(text.as_bytes(), replies)
 }
 
 fn show_score(score: f64) -> String {
-    if score.fract() == 0.0 && score.abs() <= LARGEST_WHOLE {
-        return format!("{score:.0}");
-    }
     let text = format!("{score:e}");
     let Some((digits, exponent)) = text.split_once('e') else {
         return text;
