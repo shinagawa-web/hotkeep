@@ -135,7 +135,7 @@ impl SortedSet {
     }
 
     fn rank_of_score(&self, score: f64, after_equal: bool) -> usize {
-        let is_before = |other: f64| other < score || (after_equal && other == score);
+        let is_before = before(score, after_equal);
         match self {
             SortedSet::Small(packed) => {
                 let before = pairs(packed).take_while(|(_, other)| is_before(*other));
@@ -189,12 +189,34 @@ impl SortedSet {
         }
     }
 
+    fn remove_between(&mut self, least: &Limit, most: &Limit) -> Vec<Key> {
+        let range = self.between(least, most);
+        match self {
+            SortedSet::Small(packed) => {
+                packed.remove(range.start * 2, range.len() * 2);
+                range.map(|_| Key::default()).collect()
+            }
+            SortedSet::Large(large) => {
+                let is_before = before(least.score, least.is_open);
+                let remove_first = |_| {
+                    let place = large.find_place(least.score, |member| is_before(member.score));
+                    large.remove_at(place)
+                };
+                range.map(remove_first).collect()
+            }
+        }
+    }
+
+    fn between(&self, least: &Limit, most: &Limit) -> Range<usize> {
+        let end = self.rank_of_score(most.score, !most.is_open);
+        self.rank_of_score(least.score, least.is_open).min(end)..end
+    }
+
     fn select(&self, wanted: &Wanted) -> Range<usize> {
         match wanted {
             Wanted::Positions(positions) => find_range(*positions, self.len()),
             Wanted::Scores(least, most, (skipped, count)) => {
-                let end = self.rank_of_score(most.score, !most.is_open);
-                let start = self.rank_of_score(least.score, least.is_open);
+                let Range { start, end } = self.between(least, most);
                 let skipped = usize::try_from(*skipped).unwrap_or(usize::MAX);
                 let start = start.saturating_add(skipped).min(end);
                 let count = usize::try_from(*count).unwrap_or(usize::MAX);
@@ -345,15 +367,23 @@ impl LargeSortedSet {
 
     fn remove(&mut self, name: &[u8]) -> Option<Key> {
         let position = self.find(name)?;
-        let place = self.place_of(position);
+        Some(self.remove_at(self.place_of(position)))
+    }
+
+    fn remove_at(&mut self, place: (usize, usize)) -> Key {
+        let position = self.blocks[place.0][place.1].position as usize;
         let (block, moved) = self.place_of(self.members.items.len() - 1);
         self.blocks[block][moved].position = position as u32;
         self.take_from_order(place);
         let member = self.members.remove_at(position);
         self.members.shrink();
         self.memory -= allocated(member.name.len());
-        Some(member.name)
+        member.name
     }
+}
+
+fn before(score: f64, after_equal: bool) -> impl Fn(f64) -> bool {
+    move |other| other < score || (after_equal && other == score)
 }
 
 fn pairs(packed: &Packed) -> impl Iterator<Item = (&[u8], f64)> {
@@ -483,16 +513,54 @@ pub fn add(
 }
 
 pub fn remove(key: &[u8], names: &[Key], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
-    let mut removed = Vec::new();
-    let changed = change_group(key, None, held, |group| {
-        let Group::SortedSet(set) = group else {
-            return Err(WRONG_TYPE);
-        };
-        removed.extend(names.iter().filter_map(|name| set.remove(name)));
-        Ok(())
+    take(key, held, replies, |set| {
+        let removed = names.iter().filter_map(|name| set.remove(name));
+        removed.collect()
+    })
+}
+
+pub fn remove_between(
+    key: &[u8],
+    least: &[u8],
+    most: &[u8],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    match read_limits(least, most) {
+        Ok((least, most)) => take(key, held, replies, |set| set.remove_between(&least, &most))?,
+        Err(error) => replies.extend(error.as_bytes()),
+    }
+    Some(())
+}
+
+fn take(
+    key: &[u8],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+    take: impl FnOnce(&mut SortedSet) -> Vec<Key>,
+) -> Option<()> {
+    let removed = change_group(key, None, held, |group| match group {
+        Group::SortedSet(set) => Ok(take(set)),
+        _ => Err(WRONG_TYPE),
     })?;
-    match changed {
-        Ok(_) => replies.extend(format!(":{}\r\n", removed.len()).into_bytes()),
+    match removed.map(Option::unwrap_or_default) {
+        Ok(removed) => replies.extend(format!(":{}\r\n", removed.len()).into_bytes()),
+        Err(error) => replies.extend(error.as_bytes()),
+    }
+    Some(())
+}
+
+pub fn count_between(
+    key: &[u8],
+    least: &[u8],
+    most: &[u8],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    match read_limits(least, most) {
+        Ok((least, most)) => read(key, held, replies, |set, replies| {
+            write!(replies, ":{}\r\n", set.between(&least, &most).len()).ok()
+        })?,
         Err(error) => replies.extend(error.as_bytes()),
     }
     Some(())
@@ -540,7 +608,7 @@ pub fn range(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    match read_selection(name == b"ZRANGEBYSCORE", &request[2..]) {
+    match read_selection(name, &request[2..]) {
         Ok(selection) => read(&request[1], held, replies, |set, replies| {
             set.write(&selection, protocol, replies)
         })?,
@@ -620,8 +688,9 @@ fn read_add_options(words: &[Key], options: &mut AddOptions) -> Outcome<usize> {
     Ok(start)
 }
 
-fn read_selection(by_score: bool, words: &[Key]) -> Outcome<Selection> {
-    let mut reversed = false;
+fn read_selection(name: &[u8], words: &[Key]) -> Outcome<Selection> {
+    let by_score = name == b"ZRANGEBYSCORE";
+    let mut reversed = name == b"ZREVRANGE";
     let mut with_scores = false;
     let mut limit = (0, -1);
     let mut rest = &words[2..];
@@ -629,7 +698,7 @@ fn read_selection(by_score: bool, words: &[Key]) -> Outcome<Selection> {
         rest = after;
         match (word.to_ascii_uppercase().as_slice(), after) {
             (b"WITHSCORES", _) => with_scores = true,
-            (b"REV", _) if !by_score => reversed = true,
+            (b"REV", _) if name == b"ZRANGE" => reversed = true,
             (b"LIMIT", [skipped, count, after @ ..]) if by_score => {
                 limit = read_positions(skipped, count).ok_or(NOT_A_NUMBER)?;
                 rest = after;
@@ -638,8 +707,7 @@ fn read_selection(by_score: bool, words: &[Key]) -> Outcome<Selection> {
         }
     }
     let wanted = if by_score {
-        let least = read_limit(&words[0]).ok_or(NOT_A_LIMIT)?;
-        let most = read_limit(&words[1]).ok_or(NOT_A_LIMIT)?;
+        let (least, most) = read_limits(&words[0], &words[1])?;
         Wanted::Scores(least, most, limit)
     } else {
         Wanted::Positions(read_positions(&words[0], &words[1]).ok_or(NOT_A_NUMBER)?)
@@ -649,6 +717,11 @@ fn read_selection(by_score: bool, words: &[Key]) -> Outcome<Selection> {
         reversed,
         with_scores,
     })
+}
+
+fn read_limits(least: &[u8], most: &[u8]) -> Outcome<(Limit, Limit)> {
+    let limits = read_limit(least).zip(read_limit(most));
+    limits.ok_or(NOT_A_LIMIT)
 }
 
 fn read_limit(text: &[u8]) -> Option<Limit> {

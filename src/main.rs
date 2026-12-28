@@ -1315,6 +1315,8 @@ fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
         | (b"ZSCORE", 3)
         | (b"ZINCRBY", 4)
         | (b"ZADD" | b"ZRANGE" | b"ZRANGEBYSCORE", 4..)
+        | (b"ZREVRANGE", 4..)
+        | (b"ZCOUNT" | b"ZREMRANGEBYSCORE", 4)
         | (b"LINDEX", 3)
         | (b"LRANGE" | b"LTRIM", 4)
         | (b"LPOP" | b"RPOP" | b"SPOP", 2..)
@@ -1528,8 +1530,14 @@ fn run(
         (b"ZCARD", [_, key]) => sorted_set::count(key, held, replies)?,
         (b"ZSCORE", [_, key, member]) => sorted_set::score(key, member, *protocol, held, replies)?,
         (b"ZRANK", [_, key, member]) => sorted_set::rank(key, member, *protocol, held, replies)?,
-        (b"ZRANGE" | b"ZRANGEBYSCORE", [_, _, _, _, ..]) => {
+        (b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGE", [_, _, _, _, ..]) => {
             sorted_set::range(name, request, *protocol, held, replies)?
+        }
+        (b"ZCOUNT", [_, key, least, most]) => {
+            sorted_set::count_between(key, least, most, held, replies)?
+        }
+        (b"ZREMRANGEBYSCORE", [_, key, least, most]) => {
+            sorted_set::remove_between(key, least, most, held, replies)?
         }
         (b"DEL", [_, _, ..]) => {
             let mut deleted = 0;
@@ -1582,7 +1590,8 @@ fn run(
             | b"HKEYS" | b"HVALS" | b"SETEX" | b"CLIENT" | b"LPUSH" | b"RPUSH" | b"LPOP" | b"RPOP"
             | b"LLEN" | b"LRANGE" | b"LINDEX" | b"LTRIM" | b"SADD" | b"SREM" | b"SMEMBERS"
             | b"SISMEMBER" | b"SCARD" | b"SPOP" | b"ZADD" | b"ZREM" | b"ZSCORE" | b"ZCARD"
-            | b"ZINCRBY" | b"ZRANK" | b"ZRANGE" | b"ZRANGEBYSCORE",
+            | b"ZINCRBY" | b"ZRANK" | b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGE" | b"ZCOUNT"
+            | b"ZREMRANGEBYSCORE",
             _,
         ) => {
             replies.extend(b"-ERR wrong number of arguments for '");
