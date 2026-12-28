@@ -5,7 +5,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::{ERROR_LIMIT, Key, SYNTAX_ERROR, bulk, check_client_name, missing, shorten, show_text};
 
-const SUBCOMMANDS: [(&str, usize); 8] = [
+const SUBCOMMANDS: [(&str, usize); 10] = [
     ("getname", 2),
     ("id", 2),
     ("info", 2),
@@ -14,6 +14,8 @@ const SUBCOMMANDS: [(&str, usize); 8] = [
     ("no-touch", 3),
     ("setinfo", 4),
     ("setname", 3),
+    ("tracking", 3),
+    ("unpause", 2),
 ];
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -69,6 +71,7 @@ pub fn check(subcommand: &[u8], count: usize) -> Result<&'static str, Vec<u8>> {
     let mut known = SUBCOMMANDS.iter();
     match known.find(|(name, _)| subcommand.eq_ignore_ascii_case(name.as_bytes())) {
         Some((name, expected)) if *expected == count => Ok(name),
+        Some((name @ "tracking", least)) if *least < count => Ok(name),
         Some((name, _)) => {
             let error = format!("-ERR wrong number of arguments for 'client|{name}' command\r\n");
             Err(error.into_bytes())
@@ -105,6 +108,11 @@ pub fn run(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Optio
             Err(error) => Err(error.into()),
         },
         Ok("setinfo") => check_information(&request[2], &request[3]),
+        Ok("tracking") => match &request[2..] {
+            [option] if option.eq_ignore_ascii_case(b"OFF") => Ok(()),
+            _ => Err(SYNTAX_ERROR.into()),
+        },
+        Ok("unpause") => Ok(()),
         Ok(_) => check_switch(&request[2]),
         Err(error) => Err(error),
     };
