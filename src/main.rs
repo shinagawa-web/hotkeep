@@ -76,7 +76,7 @@ const REMOVED_TOGETHER: usize = 16;
 const REMOVE_PAUSE: Duration = Duration::from_millis(100);
 
 const SAMPLES: usize = 8;
-const ENTRY_MEMORY: usize = 68;
+const ENTRY_MEMORY: usize = 65;
 const EXPIRY_MEMORY: usize = 58;
 const GROUP_MEMORY: usize = 32;
 const HASH_MEMORY: usize = 64;
@@ -753,7 +753,8 @@ impl<T: Row> Rows<T> {
     }
 
     fn next_slot(&self, slot: usize) -> usize {
-        (slot + 1) % self.index.len()
+        let next = slot + 1;
+        if next < self.index.len() { next } else { 0 }
     }
 
     fn position_bits(&self) -> u32 {
@@ -808,7 +809,7 @@ impl<T: Row> Rows<T> {
     fn build_index(&mut self) {
         self.index = Vec::new();
         if self.items.capacity() > NO_INDEX_LIMIT {
-            self.index = vec![FREE; self.items.capacity() * 2];
+            self.index = vec![FREE; self.items.capacity() * 4 / 3];
             for position in 0..self.items.len() {
                 let hash = self.items[position].hash();
                 let slot = self.find_slot(hash, FREE);

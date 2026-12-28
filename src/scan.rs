@@ -63,7 +63,7 @@ impl<T: Row> Rows<T> {
             return Some((1 << 32, self.items.len()));
         }
         let first = self.first_slot(from);
-        let last = slots.min(first + count * 2);
+        let last = slots.min(first + count * 4 / 3);
         let next = ((last as u64) << 32).div_ceil(slots as u64);
         let hashes = u64::from(from)..next;
         let mut looked = 0;
