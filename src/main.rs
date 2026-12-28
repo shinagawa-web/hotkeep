@@ -86,7 +86,7 @@ const WRONG_LOGIN: &str = "-WRONGPASS invalid username-password pair or user is 
 const NO_PASSWORD: &str = "-ERR AUTH <password> called without any password configured for the \
     default user. Are you sure your configuration is correct?\r\n";
 
-const SHARDS: usize = 64;
+const SHARDS: usize = 1024;
 const FREE: u32 = u32::MAX;
 const NO_INDEX_LIMIT: usize = 16;
 
