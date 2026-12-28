@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 use std::{env, fs, process};
 
 use Argument::{
-    AddOptions, Change, CopyOptions, Count, Cursor, Database, Field, Fields, GetOptions, Key, Keys,
-    Least, Most, NamePairs, One, Options, Pairs, Pattern, PlaceOptions, Position, Protocol,
-    RangeOptions, ScanOptions, Score, ScoreOptions, ScoredFields, ScoredTexts, SetName, Subcommand,
-    Text, Texts, Time, User,
+    Any, Change, CopyOptions, Count, Counted, Cursor, Database, Field, Fields, GetOptions, Key,
+    Keys, Least, Limit, Most, NamePairs, One, Options, Pairs, Pattern, PlaceOptions, Position,
+    Protocol, ScanOptions, Score, ScoredFields, ScoredTexts, SetName, Subcommand, Text, Texts,
+    Time, UniqueTime, User, Weights,
 };
 
 const SEQUENCES: u64 = 600;
@@ -24,7 +24,7 @@ const MOST_IN_WALK: usize = 10_000;
 const FAR: u64 = 10_000_000_000;
 const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 
-const COMMANDS: [(usize, &[u8], &[Argument]); 156] = [
+const COMMANDS: [(usize, &[u8], &[Argument]); 209] = [
     (2, b"PING", &[]),
     (1, b"PING", &[Text]),
     (6, b"GET", &[Key]),
@@ -81,8 +81,8 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 156] = [
     (16, b"SPOP", &[Key, Count]),
     (96, b"ZADD", &[Key, ScoredFields]),
     (24, b"ZADD", &[Key, ScoredTexts]),
-    (48, b"ZADD", &[Key, AddOptions, ScoredFields]),
-    (16, b"ZADD", &[Key, AddOptions, Score, Field]),
+    (48, b"ZADD", &[Key, Any(&ADD_OPTIONS), ScoredFields]),
+    (16, b"ZADD", &[Key, Any(&ADD_OPTIONS), Score, Field]),
     (8, b"ZREM", &[Key, Fields]),
     (2, b"ZREM", &[Key, Texts]),
     (12, b"ZSCORE", &[Key, Field]),
@@ -90,8 +90,16 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 156] = [
     (24, b"ZINCRBY", &[Key, Score, Field]),
     (12, b"ZRANK", &[Key, Field]),
     (2, b"ZRANK", &[Key, Text]),
-    (32, b"ZRANGE", &[Key, Position, Position, RangeOptions]),
-    (48, b"ZRANGEBYSCORE", &[Key, Least, Most, ScoreOptions]),
+    (
+        32,
+        b"ZRANGE",
+        &[Key, Position, Position, Any(&RANGE_OPTIONS)],
+    ),
+    (
+        48,
+        b"ZRANGEBYSCORE",
+        &[Key, Least, Most, Any(&[b"WITHSCORES"]), Limit],
+    ),
     (8, b"MSET", &[Pairs]),
     (6, b"SETNX", &[Key, Text]),
     (6, b"GETDEL", &[Key]),
@@ -101,7 +109,11 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 156] = [
     (6, b"TYPE", &[Key]),
     (4, b"UNLINK", &[Keys]),
     (12, b"ZREVRANGE", &[Key, Position, Position]),
-    (12, b"ZREVRANGE", &[Key, Position, Position, RangeOptions]),
+    (
+        12,
+        b"ZREVRANGE",
+        &[Key, Position, Position, Any(&RANGE_OPTIONS)],
+    ),
     (16, b"ZCOUNT", &[Key, Least, Most]),
     (12, b"ZREMRANGEBYSCORE", &[Key, Least, Most]),
     (2, b"DISCARD", &[]),
@@ -172,9 +184,240 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 156] = [
     (8, b"ZPOPMIN", &[Key, Position]),
     (6, b"ZPOPMAX", &[Key]),
     (8, b"ZPOPMAX", &[Key, Position]),
-    (24, b"ZREVRANGEBYSCORE", &[Key, Most, Least, ScoreOptions]),
+    (
+        24,
+        b"ZREVRANGEBYSCORE",
+        &[Key, Most, Least, Any(&[b"WITHSCORES"]), Limit],
+    ),
     (12, b"ZREMRANGEBYRANK", &[Key, Position, Position]),
     (32, b"ZSCAN", &[Key, Cursor, ScanOptions]),
+    (24, b"EXPIRE", &[Key, UniqueTime, One(&EXPIRY_OPTIONS)]),
+    (24, b"PEXPIRE", &[Key, UniqueTime, One(&EXPIRY_OPTIONS)]),
+    (
+        24,
+        b"EXPIREAT",
+        &[Key, One(&END_TIMES), One(&EXPIRY_OPTIONS)],
+    ),
+    (
+        24,
+        b"PEXPIREAT",
+        &[Key, One(&END_TIMES), One(&EXPIRY_OPTIONS)],
+    ),
+    (4, b"EXPIRE", &[Key, UniqueTime, Any(&EXPIRY_OPTIONS)]),
+    (4, b"PEXPIRE", &[Key, UniqueTime, Any(&EXPIRY_OPTIONS)]),
+    (
+        4,
+        b"EXPIREAT",
+        &[Key, One(&END_TIMES), Any(&EXPIRY_OPTIONS)],
+    ),
+    (
+        4,
+        b"PEXPIREAT",
+        &[Key, One(&END_TIMES), Any(&EXPIRY_OPTIONS)],
+    ),
+    (16, b"SINTERCARD", &[Counted]),
+    (16, b"SINTERCARD", &[Counted, One(&[b"LIMIT"]), Position]),
+    (12, b"LMPOP", &[Counted, One(&SIDES)]),
+    (
+        12,
+        b"LMPOP",
+        &[Counted, One(&SIDES), One(&[b"COUNT"]), Position],
+    ),
+    (
+        48,
+        b"ZADD",
+        &[SAME_SCORE, One(&[b"0"]), Field, One(&[b"0"]), Text],
+    ),
+    (
+        24,
+        b"ZRANGE",
+        &[
+            Key,
+            Least,
+            Most,
+            One(&[b"BYSCORE"]),
+            Any(&RANGE_OPTIONS),
+            Limit,
+        ],
+    ),
+    (
+        24,
+        b"ZRANGE",
+        &[
+            Key,
+            Most,
+            Least,
+            One(&[b"BYSCORE"]),
+            One(&[b"REV"]),
+            Any(&RANGE_OPTIONS),
+            Limit,
+        ],
+    ),
+    (
+        24,
+        b"ZRANGE",
+        &[SAME_SCORE, LEAST_NAME, MOST_NAME, One(&[b"BYLEX"]), Limit],
+    ),
+    (
+        24,
+        b"ZRANGE",
+        &[
+            SAME_SCORE,
+            MOST_NAME,
+            LEAST_NAME,
+            One(&[b"BYLEX"]),
+            One(&[b"REV"]),
+            Limit,
+        ],
+    ),
+    (
+        4,
+        b"ZRANGE",
+        &[
+            SAME_SCORE,
+            LEAST_NAME,
+            MOST_NAME,
+            Any(&ALL_RANGE_OPTIONS),
+            Limit,
+        ],
+    ),
+    (
+        4,
+        b"ZRANGE",
+        &[
+            SAME_SCORE,
+            Position,
+            Position,
+            Any(&ALL_RANGE_OPTIONS),
+            Limit,
+        ],
+    ),
+    (
+        12,
+        b"ZRANGESTORE",
+        &[Key, Key, Position, Position, Any(&[b"REV"])],
+    ),
+    (
+        12,
+        b"ZRANGESTORE",
+        &[Key, Key, Least, Most, One(&[b"BYSCORE"]), Limit],
+    ),
+    (
+        12,
+        b"ZRANGESTORE",
+        &[
+            Key,
+            Key,
+            Most,
+            Least,
+            One(&[b"BYSCORE"]),
+            One(&[b"REV"]),
+            Limit,
+        ],
+    ),
+    (
+        12,
+        b"ZRANGESTORE",
+        &[
+            Key,
+            SAME_SCORE,
+            LEAST_NAME,
+            MOST_NAME,
+            One(&[b"BYLEX"]),
+            Limit,
+        ],
+    ),
+    (
+        12,
+        b"ZRANGESTORE",
+        &[
+            Key,
+            SAME_SCORE,
+            MOST_NAME,
+            LEAST_NAME,
+            One(&[b"BYLEX"]),
+            One(&[b"REV"]),
+            Limit,
+        ],
+    ),
+    (
+        4,
+        b"ZRANGESTORE",
+        &[
+            Key,
+            SAME_SCORE,
+            Position,
+            Position,
+            Any(&ALL_RANGE_OPTIONS),
+            Limit,
+        ],
+    ),
+    (
+        24,
+        b"ZRANGEBYLEX",
+        &[SAME_SCORE, LEAST_NAME, MOST_NAME, Limit],
+    ),
+    (
+        24,
+        b"ZREVRANGEBYLEX",
+        &[SAME_SCORE, MOST_NAME, LEAST_NAME, Limit],
+    ),
+    (
+        2,
+        b"ZRANGEBYLEX",
+        &[SAME_SCORE, LEAST_NAME, MOST_NAME, Any(&RANGE_OPTIONS)],
+    ),
+    (
+        2,
+        b"ZREVRANGEBYLEX",
+        &[SAME_SCORE, MOST_NAME, LEAST_NAME, Any(&RANGE_OPTIONS)],
+    ),
+    (16, b"ZLEXCOUNT", &[SAME_SCORE, LEAST_NAME, MOST_NAME]),
+    (12, b"ZREMRANGEBYLEX", &[SAME_SCORE, LEAST_NAME, MOST_NAME]),
+    (12, b"ZRANK", &[Key, Field, One(&[b"WITHSCORE"])]),
+    (12, b"ZREVRANK", &[Key, Field, One(&[b"WITHSCORE"])]),
+    (24, b"ZUNION", &[Counted, Weights, Any(&[b"WITHSCORES"])]),
+    (24, b"ZINTER", &[Counted, Weights, Any(&[b"WITHSCORES"])]),
+    (16, b"ZDIFF", &[Counted, Any(&[b"WITHSCORES"])]),
+    (2, b"ZDIFF", &[Counted, Weights]),
+    (16, b"ZUNIONSTORE", &[Key, Counted, Weights]),
+    (16, b"ZINTERSTORE", &[Key, Counted, Weights]),
+    (12, b"ZDIFFSTORE", &[Key, Counted]),
+    (
+        2,
+        b"ZUNIONSTORE",
+        &[Key, Counted, Weights, Any(&[b"WITHSCORES"])],
+    ),
+    (2, b"ZDIFFSTORE", &[Key, Counted, Weights]),
+    (12, b"ZINTERCARD", &[Counted]),
+    (12, b"ZINTERCARD", &[Counted, One(&[b"LIMIT"]), Position]),
+    (12, b"ZMPOP", &[Counted, One(&ENDS)]),
+    (
+        12,
+        b"ZMPOP",
+        &[Counted, One(&ENDS), One(&[b"COUNT"]), Position],
+    ),
+    (8, b"ZRANDMEMBER", &[Key]),
+    (16, b"ZRANDMEMBER", &[Key, One(&RANDOM_COUNTS)]),
+    (
+        16,
+        b"ZRANDMEMBER",
+        &[Key, One(&RANDOM_COUNTS), One(&[b"WITHSCORES"])],
+    ),
+    (4, b"ZREM", &[SAME_SCORE, Fields]),
+    (
+        4,
+        b"ZRANGESTORE",
+        &[
+            SAME_SCORE,
+            SAME_SCORE,
+            LEAST_NAME,
+            MOST_NAME,
+            One(&[b"BYLEX"]),
+        ],
+    ),
+    (2, b"SET", &[SAME_SCORE, Text]),
+    (6, b"DEL", &[SAME_SCORE]),
     (1, b"INFO", &[]),
     (1, b"INFO", &[Text]),
     (1, b"QUIT", &[]),
@@ -187,7 +430,7 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 156] = [
     (1, b"\xff\0x", &[Text]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 44] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 43] = [
     KnownDifference {
         command: "HELLO",
         reason: "each server describes itself, only the protocol must be the same",
@@ -264,23 +507,29 @@ const KNOWN_DIFFERENCES: [KnownDifference; 44] = [
     other_digits("ZPOPMIN"),
     other_digits("ZPOPMAX"),
     other_digits("ZREVRANGEBYSCORE"),
-    fewer_digits("INCRBYFLOAT"),
-    fewer_digits("HINCRBYFLOAT"),
+    rounded_sum("INCRBYFLOAT"),
+    rounded_sum("HINCRBYFLOAT"),
     any_order("SINTER"),
     any_order("SUNION"),
     any_order("SDIFF"),
     any_order("KEYS"),
+    other_digits("ZRANK"),
+    other_digits("ZREVRANK"),
+    other_digits("ZUNION"),
+    other_digits("ZINTER"),
+    other_digits("ZDIFF"),
+    other_digits("ZMPOP"),
     KnownDifference {
-        command: "KEYS",
-        reason: "in Valkey a pattern of two or more stars does not match an empty name",
+        command: "COPY",
+        reason: "hotkeep has one database and refuses to copy to another one",
         is_expected: |words, valkey, hotkeep| {
-            let [mut valkey, mut hotkeep] = [valkey, hotkeep].map(|reply| split_texts(reply).1);
-            hotkeep.retain(|key| !key.is_empty());
-            valkey.sort();
-            hotkeep.sort();
-            is_only_stars(&words[1]) && valkey == hotkeep
+            let mut pairs = words.windows(2);
+            pairs.any(|pair| pair[0].eq_ignore_ascii_case(b"DB") && pair[1] == b"1")
+                && (valkey.starts_with(b":") || valkey == b"-ERR syntax error\r\n")
+                && hotkeep == b"-ERR DB index is out of range\r\n"
         },
     },
+    any_choice("ZRANDMEMBER"),
     any_choice("SRANDMEMBER"),
     any_choice("HRANDFIELD"),
     any_choice("RANDOMKEY"),
@@ -290,16 +539,8 @@ const KNOWN_DIFFERENCES: [KnownDifference; 44] = [
         reason: "as for SCAN, and Valkey writes scores with 17 digits, the numbers must be the same",
         is_expected: is_same_scan,
     },
-    other_cursor("SSCAN"),
-    other_cursor("ZSCAN"),
-    only_stars("SSCAN"),
-    only_stars("ZSCAN"),
     other_order("SCAN"),
     other_order("HSCAN"),
-    other_cursor("SCAN"),
-    other_cursor("HSCAN"),
-    only_stars("SCAN"),
-    only_stars("HSCAN"),
     KnownDifference {
         command: "SCAN",
         reason: "hotkeep has no streams and refuses the name of this type",
@@ -307,6 +548,31 @@ const KNOWN_DIFFERENCES: [KnownDifference; 44] = [
     },
 ];
 
+const SAME_SCORE: Argument = One(&[SAME_SCORE_KEY]);
+const SAME_SCORE_KEY: &[u8] = b"SAME";
+const LEAST_NAME: Argument = One(&LEAST_NAMES);
+const MOST_NAME: Argument = One(&MOST_NAMES);
+const EXPIRY_OPTIONS: [&[u8]; 4] = [b"NX", b"XX", b"GT", b"LT"];
+const RANGE_OPTIONS: [&[u8]; 2] = [b"REV", b"WITHSCORES"];
+const ALL_RANGE_OPTIONS: [&[u8]; 4] = [b"BYSCORE", b"BYLEX", b"REV", b"WITHSCORES"];
+const LEAST_NAMES: [&[u8]; 12] = [
+    b"-", b"-", b"-", b"-", b"[", b"(", b"[A", b"(A", b"(\r\n", b"+", b"a", b"",
+];
+const MOST_NAMES: [&[u8]; 12] = [
+    b"+", b"+", b"+", b"+", b"[a", b"(a", b"[A", b"(\xff\0", b"[text", b"-", b"text", b"",
+];
+const ENDS: [&[u8]; 8] = [b"MIN", b"MIN", b"MIN", b"MAX", b"MAX", b"MAX", b"text", b""];
+const SUMS: [&[u8]; 8] = [b"SUM", b"SUM", b"MIN", b"MIN", b"MAX", b"MAX", b"text", b""];
+const WRONG_TIMES: [&[u8]; 8] = [
+    b"0",
+    b"-1",
+    b"-100000",
+    b"9223372036854775807",
+    b"9223372036854775808",
+    b"+100000",
+    b"text",
+    b"",
+];
 const KEYS: [&[u8]; 8] = [
     b"",
     b"a",
@@ -682,10 +948,11 @@ const TEXTS: [&[u8]; 26] = [
 
 #[derive(Clone, Copy)]
 enum Argument {
-    AddOptions,
+    Any(&'static [&'static [u8]]),
     Change,
     CopyOptions,
     Count,
+    Counted,
     Cursor,
     Database,
     Field,
@@ -694,6 +961,7 @@ enum Argument {
     Key,
     Keys,
     Least,
+    Limit,
     Most,
     NamePairs,
     One(&'static [&'static [u8]]),
@@ -703,10 +971,8 @@ enum Argument {
     PlaceOptions,
     Position,
     Protocol,
-    RangeOptions,
     ScanOptions,
     Score,
-    ScoreOptions,
     ScoredFields,
     ScoredTexts,
     SetName,
@@ -714,7 +980,9 @@ enum Argument {
     Text,
     Texts,
     Time,
+    UniqueTime,
     User,
+    Weights,
 }
 
 type IsExpected = fn(&[Vec<u8>], &[u8], &[u8]) -> bool;
@@ -925,15 +1193,14 @@ fn is_scan(words: &[Vec<u8>]) -> bool {
 }
 
 fn is_choice(words: &[Vec<u8>]) -> bool {
-    is_one_of(words, &["SRANDMEMBER", "HRANDFIELD", "RANDOMKEY"])
+    is_one_of(
+        words,
+        &["SRANDMEMBER", "HRANDFIELD", "ZRANDMEMBER", "RANDOMKEY"],
+    )
 }
 
 fn is_float_step(words: &[Vec<u8>]) -> bool {
     is_one_of(words, &["INCRBYFLOAT", "HINCRBYFLOAT"])
-}
-
-fn is_only_stars(pattern: &[u8]) -> bool {
-    pattern.len() > 1 && pattern.iter().all(|byte| *byte == b'*')
 }
 
 fn split_texts(reply: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
@@ -951,6 +1218,9 @@ fn split_texts(reply: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
             form.push(b'$');
             texts.push(rest[..length].to_vec());
             rest = &rest[length + 2..];
+        } else if line.starts_with(b",") {
+            form.push(b',');
+            texts.push(line.to_vec());
         } else {
             form.extend(line);
         }
@@ -996,13 +1266,18 @@ fn check_choice(
         return Ok(());
     }
     let parts = parts_of_choice(words);
-    let (name, argument) = match words.get(1) {
-        None => (b"KEYS".as_slice(), b"*".as_slice()),
-        Some(key) if is_one_of(words, &["SRANDMEMBER"]) => (b"SMEMBERS".as_slice(), &key[..]),
-        Some(key) if parts == 1 => (b"HKEYS".as_slice(), &key[..]),
-        Some(key) => (b"HGETALL".as_slice(), &key[..]),
+    let all: Vec<&[u8]> = match words.get(1) {
+        None => vec![b"KEYS", b"*"],
+        Some(key) if is_one_of(words, &["SRANDMEMBER"]) => vec![b"SMEMBERS", key],
+        Some(key) if is_one_of(words, &["ZRANDMEMBER"]) => {
+            let mut all = vec![b"ZRANGE", &key[..], b"0", b"-1"];
+            all.extend((parts == 2).then_some(b"WITHSCORES".as_slice()));
+            all
+        }
+        Some(key) if parts == 1 => vec![b"HKEYS", key],
+        Some(key) => vec![b"HGETALL", key],
     };
-    let all = [name.to_vec(), argument.to_vec()];
+    let all: Vec<_> = all.into_iter().map(<[u8]>::to_vec).collect();
     input.get_mut().write_all(&request(&all))?;
     let mut reply = Vec::new();
     read_reply(input, &mut reply)?;
@@ -1015,22 +1290,24 @@ fn check_choice(
     }
 }
 
-const fn fewer_digits(command: &'static str) -> KnownDifference {
+const fn rounded_sum(command: &'static str) -> KnownDifference {
     KnownDifference {
         command,
-        reason: "Valkey calculates with more than 64 bits, the sequence ends when the sums differ",
+        reason: "Valkey rounds to 64 bits, the sequence ends when it is not the exact sum",
         is_expected: |_, valkey, hotkeep| {
-            let numbers = read_float(valkey).zip(read_float(hotkeep));
-            numbers.is_some_and(|(valkey, hotkeep)| {
-                (valkey - hotkeep).abs() <= valkey.abs() * f64::EPSILON
+            let sums = read_sum(valkey).zip(read_sum(hotkeep));
+            sums.is_some_and(|(valkey, hotkeep)| {
+                valkey.abs_diff(hotkeep) <= (hotkeep.unsigned_abs() >> 63) + 2
             })
         },
     }
 }
 
-fn read_float(reply: &[u8]) -> Option<f64> {
+fn read_sum(reply: &[u8]) -> Option<i128> {
     let (_, texts) = split_texts(reply);
-    str::from_utf8(texts.first()?).ok()?.parse().ok()
+    let text = str::from_utf8(texts.first()?).ok()?;
+    let (whole, part) = text.split_once('.').unwrap_or((text, ""));
+    format!("{whole}{part:0<17}").parse().ok()
 }
 
 fn parts_of_item(words: &[Vec<u8>]) -> usize {
@@ -1059,39 +1336,8 @@ const fn other_order(command: &'static str) -> KnownDifference {
     }
 }
 
-const fn other_cursor(command: &'static str) -> KnownDifference {
-    KnownDifference {
-        command,
-        reason: "Valkey takes \" 0\", \"-0\" and \"0\\0\" as the cursor 0, hotkeep refuses them",
-        is_expected: |words, _, hotkeep| {
-            let cursor = words.get(cursor_place(words));
-            cursor.is_some_and(|cursor| [b" 0".as_slice(), b"-0", b"0\0"].contains(&&**cursor))
-                && hotkeep == b"-ERR invalid cursor\r\n"
-        },
-    }
-}
-
-const fn only_stars(command: &'static str) -> KnownDifference {
-    KnownDifference {
-        command,
-        reason: "in Valkey a pattern of two or more stars does not match an empty name",
-        is_expected: is_same_without_empty,
-    }
-}
-
 fn cursor_place(words: &[Vec<u8>]) -> usize {
     if words[0].len() == 4 { 1 } else { 2 }
-}
-
-fn is_same_without_empty(words: &[Vec<u8>], valkey: &[u8], hotkeep: &[u8]) -> bool {
-    let mut pairs = words.windows(2).rev();
-    let pattern = pairs.find(|pair| pair[0].eq_ignore_ascii_case(b"MATCH"));
-    let scans = split_scan(words, valkey).zip(split_scan(words, hotkeep));
-    pattern.is_some_and(|pair| is_only_stars(&pair[1]))
-        && scans.is_some_and(|(valkey, mut hotkeep)| {
-            hotkeep.1.retain(|item| !item.starts_with(b"$0\r\n"));
-            valkey.0 == hotkeep.0 && is_same_items(words, &valkey.1, &hotkeep.1)
-        })
 }
 
 fn is_same_items(words: &[Vec<u8>], valkey: &[Vec<u8>], hotkeep: &[Vec<u8>]) -> bool {
@@ -1222,8 +1468,8 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
     let mut words = vec![any_case(random, name)];
     for argument in *arguments {
         match argument {
-            AddOptions => {
-                for option in ADD_OPTIONS {
+            Any(options) => {
+                for option in *options {
                     if random.below(2) == 0 {
                         words.push(any_case(random, option));
                     }
@@ -1233,13 +1479,24 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
             CopyOptions => {
                 if random.below(4) == 0 {
                     words.push(any_case(random, b"DB"));
-                    words.push(random.pick(&DATABASES).to_vec());
+                    let database = random.pick(&DATABASES);
+                    words.push(random.pick(&[database, b"1"]).to_vec());
                 }
                 if random.below(2) == 0 {
                     words.push(any_case(random, b"REPLACE"));
                 }
             }
             Count => words.push(random.pick(&COUNTS).to_vec()),
+            Counted => {
+                let count = 1 + random.below(3);
+                words.push(match random.below(16) {
+                    0 => random.pick(&POSITIONS).to_vec(),
+                    _ => count.to_string().into_bytes(),
+                });
+                for _ in 0..count {
+                    words.push(any_key(random, name));
+                }
+            }
             Cursor => words.push(random.pick(&CURSORS).to_vec()),
             Database => words.push(random.pick(&DATABASES).to_vec()),
             Field => words.push(random.pick(&FIELDS).to_vec()),
@@ -1267,6 +1524,13 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                 }
             }
             Least => words.push(any_limit(random, b"-inf")),
+            Limit => {
+                if random.below(3) == 0 {
+                    words.push(any_case(random, b"LIMIT"));
+                    words.push(random.pick(&POSITIONS).to_vec());
+                    words.push(random.pick(&POSITIONS).to_vec());
+                }
+            }
             Most => words.push(any_limit(random, b"+inf")),
             NamePairs => {
                 for _ in 0..1 + random.below(8) {
@@ -1274,6 +1538,7 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                     words.push(random.pick(&TEXTS).to_vec());
                 }
             }
+            One([SAME_SCORE_KEY]) => words.push(SAME_SCORE_KEY.to_vec()),
             One(choices) => {
                 let choice = random.pick(choices);
                 words.push(any_case(random, choice));
@@ -1307,13 +1572,6 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
             }
             Position => words.push(random.pick(&POSITIONS).to_vec()),
             Protocol => words.push(random.pick(&PROTOCOLS).to_vec()),
-            RangeOptions => {
-                for option in [b"REV".as_slice(), b"WITHSCORES"] {
-                    if random.below(2) == 0 {
-                        words.push(any_case(random, option));
-                    }
-                }
-            }
             ScanOptions => {
                 for _ in 0..random.below(4) {
                     let (option, value) = match random.below(6) {
@@ -1333,16 +1591,6 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                 }
             }
             Score => words.push(any_score(random)),
-            ScoreOptions => {
-                if random.below(2) == 0 {
-                    words.push(any_case(random, b"WITHSCORES"));
-                }
-                if random.below(3) == 0 {
-                    words.push(any_case(random, b"LIMIT"));
-                    words.push(random.pick(&POSITIONS).to_vec());
-                    words.push(random.pick(&POSITIONS).to_vec());
-                }
-            }
             ScoredFields | ScoredTexts => {
                 for _ in 0..1 + random.below(4) {
                     words.push(any_score(random));
@@ -1364,7 +1612,28 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                 }
             }
             Time => words.push(random.pick(&TIMES).to_vec()),
+            UniqueTime => words.push(match random.below(8) {
+                0 => random.pick(&WRONG_TIMES).to_vec(),
+                _ => (100_000 + random.below(1_000_000_000))
+                    .to_string()
+                    .into_bytes(),
+            }),
             User => words.push(random.pick(&USERS).to_vec()),
+            Weights => {
+                if random.below(3) == 0 {
+                    let keys = words[1..].iter().rev();
+                    let keys = keys.take_while(|word| KEYS.contains(&&word[..])).count();
+                    words.push(any_case(random, b"WEIGHTS"));
+                    for _ in 0..keys {
+                        words.push(any_score(random));
+                    }
+                }
+                if random.below(3) == 0 {
+                    words.push(any_case(random, b"AGGREGATE"));
+                    let sum = random.pick(&SUMS);
+                    words.push(any_case(random, sum));
+                }
+            }
         }
     }
     match random.below(16) {
@@ -1375,6 +1644,9 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
             }
         }
         _ => {}
+    }
+    if *name == b"ZADD" && words.get(1).is_some_and(|key| key == SAME_SCORE_KEY) {
+        words.truncate(6);
     }
     if *name == b"SPOP" && words.len() == 2 {
         words.pop();
@@ -1393,7 +1665,8 @@ fn any_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
     if random.below(2) == 0 {
         let mut watch = vec![any_case(random, b"WATCH")];
         for _ in 0..1 + random.below(3) {
-            watch.push(random.pick(&KEYS).to_vec());
+            let key = random.pick(&KEYS);
+            watch.push(random.pick(&[key, key, key, SAME_SCORE_KEY]).to_vec());
         }
         commands.push_back(watch);
         if random.below(4) == 0 {
@@ -1438,7 +1711,7 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
             words,
         }));
     }
-    for key in KEYS {
+    for key in KEYS.into_iter().chain([SAME_SCORE_KEY]) {
         let reads: [&[&[u8]]; 7] = [
             &[b"GET", key],
             &[b"TTL", key],
@@ -1628,11 +1901,18 @@ fn report(seed: u64, steps: &[Step], difference: &Difference) {
     println!("hotkeep: {}", difference.hotkeep);
 }
 
+fn number(variable: &str, default: u64) -> io::Result<u64> {
+    let number = env::var(variable).map(|text| text.parse());
+    number.unwrap_or(Ok(default)).map_err(io::Error::other)
+}
+
 fn main() -> io::Result<ExitCode> {
     let start = Instant::now();
     let servers = [Server::start("VALKEY_BIN")?, Server::start("HOTKEEP_BIN")?];
     let mut commands = 0;
-    for seed in 0..SEQUENCES {
+    let first = number("FIRST_SEED", 0)?;
+    let sequences = number("SEQUENCES", SEQUENCES)?;
+    for seed in first..first + sequences {
         let mut steps = any_steps(&mut Random::new(seed));
         match compare(&servers, &steps)? {
             Ok(compared) => commands += compared,
@@ -1647,7 +1927,7 @@ fn main() -> io::Result<ExitCode> {
         println!("known difference in {}: {}", known.command, known.reason);
     }
     println!(
-        "{SEQUENCES} sequences with {commands} commands gave the same replies in {:.1} seconds",
+        "{sequences} sequences with {commands} commands gave the same replies in {:.1} seconds",
         start.elapsed().as_secs_f64()
     );
     Ok(ExitCode::SUCCESS)
