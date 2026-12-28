@@ -1,3 +1,4 @@
+use std::collections::btree_map::Entry;
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
@@ -33,7 +34,6 @@ mod sorted_set;
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Key = Box<[u8]>;
 type Outcome<T> = std::result::Result<T, &'static str>;
-type SetOptions = std::result::Result<(i64, Option<bool>), String>;
 type Locks = BTreeMap<usize, MutexGuard<'static, Table>>;
 
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
@@ -173,6 +173,22 @@ struct Item {
     expiry: i64,
     used: AtomicU32,
     hash: u32,
+}
+
+#[derive(Default)]
+struct SetOptions {
+    expiry: Option<i64>,
+    keeps_expiry: bool,
+    condition: Option<bool>,
+    reply: SetReply,
+}
+
+#[derive(Default, PartialEq)]
+enum SetReply {
+    #[default]
+    Status,
+    Number,
+    Before,
 }
 
 impl Deref for Access<'_> {
@@ -571,6 +587,15 @@ impl Group {
             Group::List(list) => list.len() == 0,
             Group::Set(set) => set.len() == 0,
             Group::SortedSet(set) => set.len() == 0,
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Group::Hash(_) => "hash",
+            Group::List(_) => "list",
+            Group::Set(_) => "set",
+            Group::SortedSet(_) => "zset",
         }
     }
 }
@@ -1274,8 +1299,9 @@ async fn answer(
     }
     if let Some(open) = transaction {
         if let Some(keys) = find_keys(name, request) {
+            let keys = keys.iter().step_by(1 + usize::from(name == b"MSET"));
             open.shards
-                .extend(keys.iter().map(|key| find_shard(hash_key(key))));
+                .extend(keys.map(|key| find_shard(hash_key(key))));
             request[0] = name.into();
             request.shrink_to_fit();
             open.queue(mem::take(request))?;
@@ -1325,8 +1351,10 @@ fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
         | (b"HINCRBY" | b"HSETNX" | b"SETEX", 4)
         | (b"HMGET" | b"HDEL", 3..)
         | (b"HSET" | b"HMSET", 4..)
-        | (b"SET" | b"EXPIRE", 3..) => Some(&request[1..2]),
-        (b"MGET" | b"EXISTS" | b"DEL", 2..) => Some(&request[1..]),
+        | (b"GETDEL" | b"PTTL" | b"PERSIST" | b"TYPE", 2)
+        | (b"SETNX", 3)
+        | (b"SET" | b"EXPIRE" | b"PEXPIRE", 3..) => Some(&request[1..2]),
+        (b"MGET" | b"EXISTS" | b"DEL" | b"UNLINK", 2..) | (b"MSET", 3..) => Some(&request[1..]),
         _ => None,
     }
 }
@@ -1539,7 +1567,7 @@ fn run(
         (b"ZREMRANGEBYSCORE", [_, key, least, most]) => {
             sorted_set::remove_between(key, least, most, held, replies)?
         }
-        (b"DEL", [_, _, ..]) => {
+        (b"DEL" | b"UNLINK", [_, _, ..]) => {
             let mut deleted = 0;
             for key in &request[1..] {
                 let hash = hash_key(key);
@@ -1553,17 +1581,49 @@ fn run(
             set(key, value, options, *protocol, held, replies)?;
         }
         (b"SETEX", [_, key, time, value]) => {
-            let options = read_expiry(time, 1000, 1, "setex").map(|expiry| (expiry, None));
+            let options = read_expiry(time, 1000, 1, "setex").map(|expiry| SetOptions {
+                expiry: Some(expiry),
+                ..SetOptions::default()
+            });
             set(key, value, options, *protocol, held, replies)?;
         }
-        (b"EXPIRE", [_, _, _, option, ..]) => {
+        (b"SETNX", [_, key, value]) => {
+            let options = SetOptions {
+                condition: Some(false),
+                reply: SetReply::Number,
+                ..SetOptions::default()
+            };
+            set(key, value, Ok(options), *protocol, held, replies)?;
+        }
+        (b"MSET", [_, pairs @ ..]) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
+            set_all(pairs.as_chunks_mut().0, held)?;
+            replies.extend(b"+OK\r\n");
+        }
+        (b"GETDEL", [_, key]) => get_and_remove(key, *protocol, held, replies)?,
+        (b"TYPE", [_, key]) => {
+            let hash = hash_key(key);
+            let shard = lock_shard(hash, held)?;
+            let kind = shard.get(hash, key).map_or("none", |item| {
+                item.value.group().map_or("string", Group::kind)
+            });
+            write!(replies, "+{kind}\r\n").ok()?;
+        }
+        (b"PERSIST", [_, key]) => {
+            let hash = hash_key(key);
+            let mut shard = lock_shard(hash, held)?;
+            let item = shard.get(hash, key);
+            let expires = item.is_some_and(|item| item.expiry != NEVER);
+            let changed = expires && shard.expire(hash, key, NEVER);
+            write!(replies, ":{}\r\n", i32::from(changed)).ok()?;
+        }
+        (b"EXPIRE" | b"PEXPIRE", [_, _, _, option, ..]) => {
             let text = option.split(|byte| *byte == 0).next()?;
             let last = text.iter().rposition(|byte| !b"\r\n".contains(byte));
             replies.extend(b"-ERR Unsupported option ");
             replies.extend(shorten(text, last.map_or(0, |last| last + 1)));
             replies.extend(b"\r\n");
         }
-        (b"EXPIRE", [_, key, time]) => match read_expiry(time, 1000, i64::MIN, "expire") {
+        (b"EXPIRE" | b"PEXPIRE", [_, key, time]) => match read_new_expiry(name, time) {
             Ok(expiry) => {
                 let hash = hash_key(key);
                 let found = i32::from(lock_shard(hash, held)?.expire(hash, key, expiry));
@@ -1571,17 +1631,18 @@ fn run(
             }
             Err(error) => replies.extend(error.into_bytes()),
         },
-        (b"TTL", [_, key]) => {
+        (b"TTL" | b"PTTL", [_, key]) => {
             let hash = hash_key(key);
-            let seconds = match lock_shard(hash, held)?
+            let left = match lock_shard(hash, held)?
                 .get(hash, key)
                 .map(|item| item.expiry)
             {
                 Some(NEVER) => -1,
+                Some(expiry) if name == b"PTTL" => (expiry - now()).max(0),
                 Some(expiry) => (expiry - now()).saturating_add(500) / 1000,
                 None => -2,
             };
-            replies.extend(format!(":{seconds}\r\n").into_bytes());
+            replies.extend(format!(":{left}\r\n").into_bytes());
         }
         (
             b"PING" | b"ECHO" | b"GET" | b"MGET" | b"EXISTS" | b"SET" | b"DEL" | b"INCR" | b"DECR"
@@ -1591,7 +1652,8 @@ fn run(
             | b"LLEN" | b"LRANGE" | b"LINDEX" | b"LTRIM" | b"SADD" | b"SREM" | b"SMEMBERS"
             | b"SISMEMBER" | b"SCARD" | b"SPOP" | b"ZADD" | b"ZREM" | b"ZSCORE" | b"ZCARD"
             | b"ZINCRBY" | b"ZRANK" | b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGE" | b"ZCOUNT"
-            | b"ZREMRANGEBYSCORE",
+            | b"ZREMRANGEBYSCORE" | b"MSET" | b"SETNX" | b"GETDEL" | b"PEXPIRE" | b"PTTL"
+            | b"PERSIST" | b"TYPE" | b"UNLINK",
             _,
         ) => {
             replies.extend(b"-ERR wrong number of arguments for '");
@@ -1894,23 +1956,43 @@ fn missing(protocol: i64, replies: &mut Vec<u8>) {
 fn set(
     key: &mut Key,
     value: &mut Key,
-    options: SetOptions,
+    options: std::result::Result<SetOptions, String>,
     protocol: i64,
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
     match options {
-        Ok((expiry, condition)) => {
+        Ok(options) => {
             let hash = hash_key(key);
             let mut shard = lock_shard(hash, held)?;
-            if condition.is_some_and(|present| shard.get(hash, key).is_some() != present) {
-                missing(protocol, replies);
-            } else {
-                let replaced =
-                    shard.insert(hash, mem::take(key), Value::Text(mem::take(value)), expiry);
+            let shows_before = options.reply == SetReply::Before;
+            let reads = options.keeps_expiry || options.condition.is_some() || shows_before;
+            let before = if reads { shard.get(hash, key) } else { None };
+            if shows_before {
+                match before.map(|item| &item.value) {
+                    Some(Value::Text(text)) => bulk(text, replies)?,
+                    Some(Value::Group(_)) => {
+                        replies.extend(WRONG_TYPE.as_bytes());
+                        return Some(());
+                    }
+                    None => missing(protocol, replies),
+                }
+            }
+            let is_present = before.is_some();
+            let is_set = options.condition.is_none_or(|wanted| wanted == is_present);
+            if is_set {
+                let kept = before.filter(|_| options.keeps_expiry);
+                let expiry = options.expiry.or(kept.map(|item| item.expiry));
+                let value = Value::Text(mem::take(value));
+                let replaced = shard.insert(hash, mem::take(key), value, expiry.unwrap_or(NEVER));
                 drop(shard);
                 drop(replaced);
-                replies.extend(b"+OK\r\n");
+            }
+            match options.reply {
+                SetReply::Before => {}
+                SetReply::Number => write!(replies, ":{}\r\n", i32::from(is_set)).ok()?,
+                SetReply::Status if is_set => replies.extend(b"+OK\r\n"),
+                SetReply::Status => missing(protocol, replies),
             }
         }
         Err(error) => replies.extend(error.into_bytes()),
@@ -1918,9 +2000,47 @@ fn set(
     Some(())
 }
 
-fn read_options(options: &[Key]) -> SetOptions {
+fn set_all(pairs: &mut [[Key; 2]], held: &mut Locks) -> Option<()> {
+    let shards = pairs.iter().map(|[key, _]| find_shard(hash_key(key)));
+    for shard in shards.collect::<BTreeSet<_>>() {
+        if let Entry::Vacant(place) = held.entry(shard) {
+            place.insert(DATA[shard].0.lock().ok()?);
+        }
+    }
+    for [key, value] in pairs {
+        let hash = hash_key(key);
+        let value = Value::Text(mem::take(value));
+        lock_shard(hash, held)?.insert(hash, mem::take(key), value, NEVER);
+    }
+    Some(())
+}
+
+fn get_and_remove(
+    key: &[u8],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let hash = hash_key(key);
+    let mut shard = lock_shard(hash, held)?;
+    match shard.get(hash, key).map(|item| &item.value) {
+        Some(Value::Text(text)) => {
+            bulk(text, replies)?;
+            let removed = shard.remove(hash, key);
+            drop(shard);
+            drop(removed);
+        }
+        Some(Value::Group(_)) => replies.extend(WRONG_TYPE.as_bytes()),
+        None => missing(protocol, replies),
+    }
+    Some(())
+}
+
+fn read_options(options: &[Key]) -> std::result::Result<SetOptions, String> {
     let mut time = None;
     let mut condition = None;
+    let mut keeps_expiry = false;
+    let mut reply = SetReply::Status;
     let mut rest = options.iter();
     while let Some(option) = rest.next() {
         let option = option.to_ascii_uppercase();
@@ -1936,17 +2056,39 @@ fn read_options(options: &[Key]) -> SetOptions {
                 let before = time.replace((rest.next(), unit));
                 before.is_none_or(|(_, before)| before == unit)
             }
+            b"KEEPTTL" => {
+                keeps_expiry = true;
+                true
+            }
+            b"GET" => {
+                reply = SetReply::Before;
+                true
+            }
             _ => false,
         };
-        if !agrees || matches!(time, Some((None, _))) {
+        if !agrees || matches!(time, Some((None, _))) || keeps_expiry && time.is_some() {
             return Err(SYNTAX_ERROR.into());
         }
     }
     let expiry = match time {
-        Some((Some(time), unit)) => read_expiry(time, unit, 1, "set")?,
-        _ => NEVER,
+        Some((Some(time), unit)) => Some(read_expiry(time, unit, 1, "set")?),
+        _ => None,
     };
-    Ok((expiry, condition))
+    Ok(SetOptions {
+        expiry,
+        keeps_expiry,
+        condition,
+        reply,
+    })
+}
+
+fn read_new_expiry(name: &[u8], time: &[u8]) -> std::result::Result<i64, String> {
+    let (unit, command) = if name == b"EXPIRE" {
+        (1000, "expire")
+    } else {
+        (1, "pexpire")
+    };
+    read_expiry(time, unit, i64::MIN, command)
 }
 
 fn read_expiry(
