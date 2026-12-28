@@ -1,3 +1,4 @@
+use crate::connection::{first_difference, shown};
 use crate::{Connection, on_connection};
 
 pub const OK: &[u8] = b"+OK\r\n";
@@ -64,6 +65,30 @@ pub fn expect_seconds_left(connection: &mut Connection, key: &str, most: u64) {
 pub fn expect_list(connection: &mut Connection, key: &[u8], values: &[impl AsRef<[u8]>]) {
     let lrange = request(&[b"LRANGE", key, b"0", b"-1"]);
     exchange(connection, &lrange, &array(values));
+}
+
+pub fn expect_set(connection: &mut Connection, key: &[u8], members: &[impl AsRef<[u8]>]) {
+    connection.send(&request(&[b"SMEMBERS", key]));
+    let start = format!("*{}\r\n", members.len());
+    expect_members(connection, start.as_bytes(), members);
+}
+
+pub fn expect_members(connection: &mut Connection, start: &[u8], members: &[impl AsRef<[u8]>]) {
+    connection.expect_reply(start);
+    let mut expected: Vec<_> = members.iter().map(|member| bulk(member.as_ref())).collect();
+    let reply = connection.receive_exactly(expected.iter().map(Vec::len).sum());
+    let mut rest = reply.as_slice();
+    let mut received: Vec<_> = members.iter().map(|_| next_bulk(&mut rest)).collect();
+    expected.sort();
+    received.sort();
+    for (expected, received) in expected.iter().zip(received) {
+        assert!(
+            expected == received,
+            "expected the member {}, received {}",
+            shown(expected, first_difference(expected, received)),
+            shown(received, first_difference(expected, received))
+        );
+    }
 }
 
 pub fn hgetall(
