@@ -29,10 +29,11 @@ impl Table {
     }
 
     fn mark_all_changed(&mut self) {
-        let watched = self.watched.keys();
-        let changed = watched.filter(|key| self.find(hash_key(key), key).is_some());
+        let keys = self.watched.keys().chain(self.waiting.keys());
+        let changed = keys.filter(|key| self.find(hash_key(key), key).is_some());
         for key in changed.cloned().collect::<Vec<_>>() {
             self.mark_changed(&key);
+            self.note_ready(&key);
         }
     }
 }

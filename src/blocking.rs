@@ -1,0 +1,269 @@
+use std::cell::RefCell;
+use std::future::poll_fn;
+use std::io::{self, ErrorKind};
+use std::mem;
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
+
+use tokio::io::Interest;
+use tokio::net::tcp::ReadHalf;
+use tokio::sync::oneshot::{self, Receiver, Sender};
+use tokio::time::{sleep, timeout};
+
+use crate::clients::Client;
+use crate::commands::find_shards;
+use crate::sorted_set::read_float;
+use crate::{
+    Key, Locks, Outcome, Table, hash_key, keys, lists, lock_shard, now, sorted_set_algebra,
+    wrong_number,
+};
+
+const NOT_A_TIMEOUT: &str = "-ERR timeout is not a float or out of range\r\n";
+const TOO_LONG: &str = "-ERR timeout is out of range\r\n";
+const NEGATIVE: &str = "-ERR timeout is negative\r\n";
+const NOTHING: [&[u8]; 3] = [b"$-1\r\n", b"*-1\r\n", b"_\r\n"];
+const LOOK_PAUSE: Duration = Duration::from_millis(100);
+
+thread_local! {
+    static READY: RefCell<Vec<(usize, Key)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub struct Waiter {
+    name: Key,
+    request: Vec<Key>,
+    keys: Vec<Key>,
+    kind: &'static str,
+    protocol: i64,
+    database: usize,
+    sender: Mutex<Option<Sender<Vec<u8>>>>,
+}
+
+pub struct Waiting {
+    waiter: Arc<Waiter>,
+    receiver: Receiver<Vec<u8>>,
+    timeout: Duration,
+}
+
+impl Table {
+    pub fn note_ready(&self, key: &[u8]) {
+        if let Some(waiters) = self.waiting.get(key) {
+            let ready = waiters.iter().take(1);
+            let ready = ready.map(|waiter| (waiter.database, key.into()));
+            READY.with_borrow_mut(|list| list.extend(ready));
+        }
+    }
+
+    fn has_kind(&self, key: &[u8], kind: &str) -> bool {
+        let item = self.get(hash_key(key), key);
+        item.is_some_and(|item| item.value.kind() == kind)
+    }
+
+    fn first_waiter(&self, key: &[u8]) -> Option<Arc<Waiter>> {
+        let mut waiters = self.waiting.get(key)?.iter();
+        let first = waiters.find(|waiter| self.has_kind(key, waiter.kind))?;
+        Some(first.clone())
+    }
+}
+
+impl Waiter {
+    fn leave(self: &Arc<Waiter>, held: &mut Locks) -> Option<Sender<Vec<u8>>> {
+        let sender = self.sender.lock().ok()?.take();
+        for key in &self.keys {
+            let mut table = lock_shard(hash_key(key), held)?;
+            if let Some(waiters) = table.waiting.get_mut(key) {
+                waiters.retain(|waiter| !Arc::ptr_eq(waiter, self));
+                if waiters.is_empty() {
+                    table.waiting.remove(key);
+                }
+            }
+        }
+        sender
+    }
+}
+
+impl Waiting {
+    pub async fn wait(mut self, input: &ReadHalf<'_>, replies: &mut Vec<u8>) -> io::Result<()> {
+        let mut closed = pin!(notice_close(input));
+        let mut served = pin!(self.receive());
+        let reply = poll_fn(|context| match closed.as_mut().poll(context) {
+            Poll::Ready(error) => Poll::Ready(Err(error)),
+            Poll::Pending => served.as_mut().poll(context).map(Ok),
+        });
+        replies.extend(reply.await?);
+        Ok(())
+    }
+
+    async fn receive(&mut self) -> Vec<u8> {
+        let served = match timeout(self.timeout, &mut self.receiver).await {
+            Ok(served) => served,
+            Err(_) => {
+                self.leave();
+                (&mut self.receiver).await
+            }
+        };
+        served.unwrap_or_else(|_| nothing(self.waiter.protocol).into())
+    }
+
+    fn leave(&self) {
+        self.waiter.leave(&mut Locks::new(self.waiter.database));
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+async fn notice_close(input: &ReadHalf<'_>) -> io::Error {
+    loop {
+        match input.ready(Interest::READABLE).await {
+            Ok(ready) if !ready.is_read_closed() => sleep(LOOK_PAUSE).await,
+            result => return result.err().unwrap_or(ErrorKind::UnexpectedEof.into()),
+        }
+    }
+}
+
+pub fn nothing(protocol: i64) -> &'static str {
+    if protocol == 3 { "_\r\n" } else { "*-1\r\n" }
+}
+
+pub fn serve_ready() {
+    loop {
+        let ready = READY.take();
+        if ready.is_empty() {
+            return;
+        }
+        for (database, key) in ready {
+            while serve_first(database, &key).is_some() {}
+        }
+    }
+}
+
+fn serve_first(database: usize, key: &[u8]) -> Option<()> {
+    let hash = hash_key(key);
+    let mut held = Locks::new(database);
+    let waiter = lock_shard(hash, &mut held)?.first_waiter(key)?;
+    let shards = find_shards(&waiter.name, &waiter.request)?;
+    keys::lock(shards.into_iter(), &mut held)?;
+    let is_ready = lock_shard(hash, &mut held)?.has_kind(key, waiter.kind);
+    let sender = is_ready.then(|| waiter.leave(&mut held)).flatten();
+    if let Some(sender) = sender {
+        let mut reply = Vec::new();
+        let (name, request) = (&waiter.name, &waiter.request);
+        try_now(name, request, waiter.protocol, &mut held, &mut reply)?;
+        drop(held);
+        let _ = sender.send(reply);
+    }
+    Some(())
+}
+
+fn try_now(
+    name: &[u8],
+    request: &[Key],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<bool> {
+    let start = replies.len();
+    let last = request.len() - 1;
+    match name {
+        b"BLPOP" | b"BRPOP" => {
+            let in_front = name == b"BLPOP";
+            lists::pop_from(&request[1..last], in_front, None, protocol, held, replies)?
+        }
+        b"BLMOVE" | b"BRPOPLPUSH" => {
+            let ends: [&[u8]; 2] = match name {
+                b"BLMOVE" => [&request[3], &request[4]],
+                _ => [b"RIGHT", b"LEFT"],
+            };
+            lists::move_value([&request[1], &request[2]], ends, protocol, held, replies)?
+        }
+        b"BLMPOP" => lists::pop_first(&request[2], &request[3..], protocol, held, replies)?,
+        b"BZMPOP" => sorted_set_algebra::pop_first(&request[2..], protocol, held, replies)?,
+        _ => {
+            let (keys, reversed) = (&request[1..last], name == b"BZPOPMAX");
+            sorted_set_algebra::pop_from(keys, reversed, None, protocol, held, replies)?
+        }
+    }
+    Some(!NOTHING.contains(&&replies[start..]))
+}
+
+fn read<'a>(name: &[u8], request: &'a [Key]) -> Outcome<(&'a [Key], &'static str, Duration)> {
+    let last = request.len() - 1;
+    let (keys, kind, timeout) = match name {
+        b"BLPOP" | b"BRPOP" => (&request[1..last], "list", last),
+        b"BLMOVE" => {
+            lists::read_ends([&request[3], &request[4]])?;
+            (&request[1..2], "list", last)
+        }
+        b"BRPOPLPUSH" => (&request[1..2], "list", last),
+        b"BLMPOP" => (lists::read_pop(&request[2], &request[3..])?.0, "list", 1),
+        b"BZMPOP" => (sorted_set_algebra::read_pop(&request[2..])?.0, "zset", 1),
+        _ => (&request[1..last], "zset", last),
+    };
+    Ok((keys, kind, read_timeout(&request[timeout])?))
+}
+
+fn read_timeout(text: &[u8]) -> Outcome<Duration> {
+    let time = (read_float(text).ok_or(NOT_A_TIMEOUT)? * 1000.0).ceil();
+    if time < 0.0 {
+        Err(NEGATIVE)
+    } else if time >= (i64::MAX - now()) as f64 {
+        Err(TOO_LONG)
+    } else if time == 0.0 {
+        Ok(Duration::MAX)
+    } else {
+        Ok(Duration::from_millis(time as u64))
+    }
+}
+
+pub fn run(
+    name: &[u8],
+    request: &mut [Key],
+    client: &mut Client,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let Some(shards) = find_shards(name, request) else {
+        wrong_number(name, replies);
+        return Some(());
+    };
+    let (keys, kind, timeout) = match read(name, request) {
+        Ok(read) => read,
+        Err(error) => {
+            replies.extend(error.as_bytes());
+            return Some(());
+        }
+    };
+    let is_alone = held.is_empty();
+    keys::lock(shards.into_iter(), held)?;
+    let start = replies.len();
+    if try_now(name, request, client.protocol, held, replies)? || !is_alone {
+        return Some(());
+    }
+    replies.truncate(start);
+    let (sender, receiver) = oneshot::channel();
+    let waiter = Arc::new(Waiter {
+        name: name.into(),
+        keys: keys.to_vec(),
+        request: request.iter_mut().map(mem::take).collect(),
+        kind,
+        protocol: client.protocol,
+        database: held.database,
+        sender: Mutex::new(Some(sender)),
+    });
+    for key in &waiter.keys {
+        let mut table = lock_shard(hash_key(key), held)?;
+        let waiters = table.waiting.entry(key.clone()).or_default();
+        waiters.push(waiter.clone());
+    }
+    client.waiting = Some(Waiting {
+        waiter,
+        receiver,
+        timeout,
+    });
+    Some(())
+}

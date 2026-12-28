@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::mem;
 
+use crate::blocking::nothing;
 use crate::commands::split_keys;
 use crate::lists::read_pick;
 use crate::sets::{check_length, choose_positions};
@@ -263,7 +264,12 @@ fn write_member(
     Some(())
 }
 
-fn pop_first(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+pub fn pop_first(
+    words: &[Key],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
     let (keys, reversed, count) = match read_pop(words) {
         Ok(read) => read,
         Err(error) => {
@@ -271,14 +277,37 @@ fn pop_first(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u
             return Some(());
         }
     };
+    pop_from(keys, reversed, Some(count), protocol, held, replies)
+}
+
+pub fn pop_from(
+    keys: &[Key],
+    reversed: bool,
+    count: Option<usize>,
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
     let is_alone = held.is_empty();
     lock_all(keys.iter(), held)?;
     let mut popped = Ok(None);
     for key in keys {
         popped = change(key, held, |set| {
-            replies.extend(b"*2\r\n");
+            replies.extend(if count.is_some() {
+                b"*2\r\n"
+            } else {
+                b"*3\r\n"
+            });
             bulk(key, replies)?;
-            set.pop(count, reversed, true, protocol, replies)
+            let mut members = Vec::new();
+            let most = count.unwrap_or(1);
+            let removed = set.pop(most, reversed, count.is_some(), protocol, &mut members);
+            let shown = match count {
+                Some(_) => &members,
+                None => members.strip_prefix(b"*2\r\n")?,
+            };
+            replies.extend(shown);
+            removed
         })?;
         if !matches!(popped, Ok(None)) {
             break;
@@ -289,14 +318,13 @@ fn pop_first(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u
     }
     match popped {
         Ok(Some(removed)) => drop(removed?),
-        Ok(None) if protocol == 3 => missing(protocol, replies),
-        Ok(None) => replies.extend(b"*-1\r\n"),
+        Ok(None) => replies.extend(nothing(protocol).as_bytes()),
         Err(error) => replies.extend(error.as_bytes()),
     }
     Some(())
 }
 
-fn read_pop(words: &[Key]) -> Outcome<(&[Key], bool, usize)> {
+pub fn read_pop(words: &[Key]) -> Outcome<(&[Key], bool, usize)> {
     parse_number(&words[0], 1..=i64::MAX).ok_or(NO_KEYS_TO_POP)?;
     let (keys, options) = split_keys(&words[0], &words[1..], SYNTAX_ERROR)?;
     let (side, options) = options.split_first().ok_or(SYNTAX_ERROR)?;

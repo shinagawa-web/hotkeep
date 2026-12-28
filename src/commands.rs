@@ -5,10 +5,10 @@ use crate::{
     server, sort,
 };
 use KeyPlaces::{
-    All, AllNotInMulti, AllShards, Counted, CountedPairs, EverySecond, First, FirstTwo, NotInMulti,
-    Nothing, Second, Sorted, TargetAndCounted,
+    All, AllButLast, AllNotInMulti, AllShards, Counted, CountedPairs, EverySecond, First, FirstTwo,
+    NotInMulti, Nothing, Second, Sorted, TargetAndCounted, TimeoutAndCounted,
 };
-use Kind::{Connections, Hashes, Keys, Lists, Server, Sets, SortedSets, Strings};
+use Kind::{Blocking, Connections, Hashes, Keys, Lists, Server, Sets, SortedSets, Strings};
 
 const MANY: usize = usize::MAX;
 const NO_KEYS: &str = "-ERR numkeys should be greater than 0\r\n";
@@ -23,6 +23,7 @@ pub enum Kind {
     Sets,
     SortedSets,
     Server,
+    Blocking,
 }
 
 pub enum KeyPlaces {
@@ -31,10 +32,12 @@ pub enum KeyPlaces {
     Second,
     FirstTwo,
     All,
+    AllButLast,
     EverySecond,
     Counted,
     CountedPairs,
     TargetAndCounted,
+    TimeoutAndCounted,
     AllShards,
     Sorted,
     NotInMulti,
@@ -234,6 +237,15 @@ commands! {
         b"MEMORY" => (Server, 2..=MANY, Second),
         b"OBJECT" => (Server, 2..=MANY, Second),
         b"TIME" => (Server, 1..=1, Nothing),
+
+        b"BLMOVE" => (Blocking, 6..=6, FirstTwo),
+        b"BLMPOP" => (Blocking, 5..=MANY, TimeoutAndCounted),
+        b"BLPOP" => (Blocking, 3..=MANY, AllButLast),
+        b"BRPOP" => (Blocking, 3..=MANY, AllButLast),
+        b"BRPOPLPUSH" => (Blocking, 4..=4, FirstTwo),
+        b"BZMPOP" => (Blocking, 5..=MANY, TimeoutAndCounted),
+        b"BZPOPMAX" => (Blocking, 3..=MANY, AllButLast),
+        b"BZPOPMIN" => (Blocking, 3..=MANY, AllButLast),
 }
 
 pub fn split_keys<'a>(
@@ -243,6 +255,11 @@ pub fn split_keys<'a>(
 ) -> Outcome<(&'a [Key], &'a [Key])> {
     let count = parse_number(count, 1..=i64::MAX).ok_or(NO_KEYS)?;
     arguments.split_at_checked(count as usize).ok_or(too_few)
+}
+
+fn find_counted(words: &[Key]) -> &[Key] {
+    let split = split_keys(&words[0], &words[1..], "");
+    split.unwrap_or_default().0
 }
 
 pub fn count_pair_words(count: &[u8], words: &[Key]) -> Outcome<usize> {
@@ -266,19 +283,16 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
         Second => (request.get(2..3).unwrap_or_default(), 1),
         FirstTwo => (&request[1..3], 1),
         All => (&request[1..], 1),
+        AllButLast => (&request[1..request.len() - 1], 1),
         EverySecond => (&request[1..], 2),
-        Counted => match split_keys(&request[1], &request[2..], "") {
-            Ok((keys, _)) => (keys, 1),
-            Err(_) => (&[][..], 1),
-        },
+        Counted => (find_counted(&request[1..]), 1),
+        TimeoutAndCounted => (find_counted(&request[2..]), 1),
         CountedPairs => {
             let length = count_pair_words(&request[1], &request[2..]).unwrap_or(0);
             (&request[2..2 + length], 2)
         }
         TargetAndCounted => {
-            let keys = split_keys(&request[2], &request[3..], "")
-                .unwrap_or_default()
-                .0;
+            let keys = find_counted(&request[2..]);
             let keys = request[1..2].iter().take(keys.len()).chain(keys);
             return Some(keys.map(|key| find_shard(hash_key(key))).collect());
         }

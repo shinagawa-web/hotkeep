@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::mem;
 
+use crate::blocking::nothing;
 use crate::commands::split_keys;
 use crate::keys::NO_KEY;
 use crate::sets::{COUNT_OUT_OF_RANGE, check_length, choose_positions};
@@ -404,6 +405,14 @@ pub fn push_present(
     reply_number(pushed, replies)
 }
 
+pub fn read_ends(ends: [&[u8]; 2]) -> Outcome<[bool; 2]> {
+    let is_known =
+        |end: &&[u8]| end.eq_ignore_ascii_case(b"LEFT") || end.eq_ignore_ascii_case(b"RIGHT");
+    let in_front = ends.map(|end| end.eq_ignore_ascii_case(b"LEFT"));
+    let all_known = ends.iter().all(is_known);
+    all_known.then_some(in_front).ok_or(SYNTAX_ERROR)
+}
+
 pub fn move_value(
     keys: [&[u8]; 2],
     ends: [&[u8]; 2],
@@ -411,13 +420,10 @@ pub fn move_value(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let [from_front, to_front] = ends.map(|end| end.eq_ignore_ascii_case(b"LEFT"));
-    if !ends
-        .iter()
-        .all(|end| end.eq_ignore_ascii_case(b"LEFT") || end.eq_ignore_ascii_case(b"RIGHT"))
-    {
-        return reply_text(SYNTAX_ERROR, replies);
-    }
+    let [from_front, to_front] = match read_ends(ends) {
+        Ok(ends) => ends,
+        Err(error) => return reply_text(error, replies),
+    };
     lock_all(keys.iter(), held)?;
     let [source, target] = keys;
     let moved = if source == target {
@@ -450,7 +456,7 @@ pub fn move_value(
     Some(())
 }
 
-fn pop_first(
+pub fn pop_first(
     count: &[u8],
     arguments: &[Key],
     protocol: i64,
@@ -461,9 +467,23 @@ fn pop_first(
         Ok(options) => options,
         Err(error) => return reply_text(error, replies),
     };
+    pop_from(keys, in_front, Some(most), protocol, held, replies)
+}
+
+pub fn pop_from(
+    keys: &[Key],
+    in_front: bool,
+    most: Option<usize>,
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
     lock_all(keys.iter(), held)?;
     for key in keys {
-        match take(key, most, in_front, held)? {
+        match take(key, most.unwrap_or(1), in_front, held)? {
+            Ok(Some(values)) if most.is_none() => {
+                return bulks('*', 2, [key, &values[0]].iter(), replies);
+            }
             Ok(Some(values)) => {
                 replies.extend(b"*2\r\n");
                 bulk(key, replies)?;
@@ -473,10 +493,10 @@ fn pop_first(
             Err(error) => return reply_text(error, replies),
         }
     }
-    reply_text(if protocol == 3 { "_\r\n" } else { "*-1\r\n" }, replies)
+    reply_text(nothing(protocol), replies)
 }
 
-fn read_pop<'a>(count: &[u8], arguments: &'a [Key]) -> Outcome<(&'a [Key], bool, usize)> {
+pub fn read_pop<'a>(count: &[u8], arguments: &'a [Key]) -> Outcome<(&'a [Key], bool, usize)> {
     let (keys, options) = split_keys(count, arguments, SYNTAX_ERROR)?;
     let (side, options) = options.split_first().ok_or(SYNTAX_ERROR)?;
     let in_front = side.eq_ignore_ascii_case(b"LEFT");
