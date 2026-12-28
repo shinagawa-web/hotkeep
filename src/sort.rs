@@ -101,11 +101,18 @@ impl Options<'_> {
             Group::SortedSet(set) => set.in_order().map(|(name, _)| name).collect(),
             Group::Hash(_) => return Err(WRONG_TYPE),
         };
+        let has_order = !self.keeps_order || !matches!(group, Group::Set(_));
+        if !has_order && self.target.is_some() {
+            elements.sort_unstable();
+        }
+        if self.descending && (has_order || self.target.is_some()) {
+            elements.reverse();
+        }
         if !self.keeps_order {
             self.sort(&mut elements, held)?;
-        }
-        if self.descending && (!self.keeps_order || matches!(group, Group::SortedSet(_))) {
-            elements.reverse();
+            if self.descending {
+                elements.reverse();
+            }
         }
         let selected = elements.into_iter().skip(self.start).take(self.count);
         Ok(selected.collect())
@@ -114,7 +121,7 @@ impl Options<'_> {
     fn sort<'a>(&self, elements: &mut Vec<&'a [u8]>, held: &'a Locks) -> Outcome<()> {
         let pattern = self.by.map_or(b"#".as_slice(), |pattern| pattern);
         if self.alpha {
-            elements.sort_by_cached_key(|element| (find_value(pattern, element, held), *element));
+            elements.sort_by_cached_key(|element| find_value(pattern, element, held));
             return Ok(());
         }
         let scored = elements.iter().map(|element| {
