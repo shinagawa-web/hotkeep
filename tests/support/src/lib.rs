@@ -4,7 +4,8 @@ mod many;
 mod server;
 
 pub use commands::{
-    MISSING, OK, bulk, check, exchange, expect_fields, get, hgetall, request, run, set,
+    MISSING, OK, bulk, check, exchange, expect_fields, expect_seconds_left, get, hgetall, request,
+    run, set,
 };
 pub use connection::{
     Connection, connect, on_connection, on_connections, then_disconnect, then_reset, until_closed,

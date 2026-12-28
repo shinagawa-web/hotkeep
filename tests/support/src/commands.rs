@@ -42,6 +42,17 @@ pub fn check(steps: &[(&str, &[u8])]) {
     });
 }
 
+pub fn expect_seconds_left(connection: &mut Connection, key: &str, most: u64) {
+    connection.send(&request(&[b"TTL", key.as_bytes()]));
+    let reply = connection.receive_exactly(format!(":{most}\r\n").len());
+    let text = String::from_utf8_lossy(&reply);
+    let seconds = text.trim_start_matches(':').trim_end().parse();
+    assert!(
+        seconds.is_ok_and(|seconds| (most - 1000..=most).contains(&seconds)),
+        "expected at most {most} seconds left, received {text:?}"
+    );
+}
+
 pub fn hgetall(
     connection: &mut Connection,
     key: &[u8],
