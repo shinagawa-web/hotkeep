@@ -3,17 +3,18 @@ use std::mem;
 
 use crate::sorted_set::{NOT_A_FLOAT, read_score};
 use crate::{
-    Key, LENGTH_LIMIT, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, SetOptions, SetReply,
-    Value, WRONG_TYPE, add, bits, bulk, change_stored, decimal, find_range, from_start, get,
-    get_and_remove, hash_key, lock_shard, missing, now, parse_number, read_expiry, read_options,
-    read_positions, set, set_all, strings_with_options, wrong_number,
+    Item, Key, LENGTH_LIMIT, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, SetOptions,
+    SetReply, Table, Value, WRONG_TYPE, add, bit_fields, bit_operations, bits, bulk, change_stored,
+    decimal, find_range, from_start, get, get_and_remove, hash_key, lock_shard, missing, now,
+    parse_number, read_expiry, read_options, read_positions, set, set_all, strings_with_options,
+    wrong_number,
 };
 
 pub const NOT_FINITE: &str = "-ERR increment would produce NaN or Infinity\r\n";
 const BAD_OFFSET: &str = "-ERR offset is out of range\r\n";
 const TOO_LONG: &str = "-ERR string exceeds maximum allowed size (proto-max-bulk-len)\r\n";
 
-fn read_text(
+pub fn read_text(
     key: &[u8],
     held: &mut Locks,
     replies: &mut Vec<u8>,
@@ -87,42 +88,54 @@ fn write(
 ) -> Option<()> {
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
-    let before = match shard.get(hash, key).map(|item| &item.value) {
-        Some(Value::Text(text)) => Some(text.len()),
+    let length = match shard.get(hash, key).map(|item| &item.value) {
+        Some(Value::Text(text)) => text.len(),
         Some(Value::Group(_)) => {
             replies.extend(WRONG_TYPE.as_bytes());
             return Some(());
         }
-        None => None,
+        None => 0,
     };
-    let length = before.unwrap_or(0);
     let start = position.unwrap_or(length);
     let end = start.saturating_add(added.len());
     if end > LENGTH_LIMIT as usize {
         replies.extend(TOO_LONG.as_bytes());
         return Some(());
     }
-    let mut replaced = None;
-    if before.is_none() {
-        replaced = shard.insert(hash, key.into(), Value::Text(Key::default()), NEVER);
-    }
-    let found = shard.find(hash, key)?;
-    let item = &mut shard.rows.items[found];
-    let memory = item.memory();
-    let after = length.max(end);
-    if let Value::Text(text) = &mut item.value {
-        let mut bytes = mem::take(text).into_vec();
-        bytes.reserve_exact(after - length);
-        bytes.resize(after, 0);
-        bytes[start..end].copy_from_slice(added);
-        *text = bytes.into();
-    }
-    change_stored(memory, item.memory());
+    let replaced = change_text(&mut shard, hash, key, end, |text| {
+        text[start..end].copy_from_slice(added);
+    })?;
     shard.mark_changed(key);
     drop(shard);
     drop(replaced);
-    replies.extend(format!(":{after}\r\n").into_bytes());
+    replies.extend(format!(":{}\r\n", length.max(end)).into_bytes());
     Some(())
+}
+
+pub fn change_text(
+    table: &mut Table,
+    hash: u64,
+    key: &[u8],
+    least: usize,
+    change: impl FnOnce(&mut [u8]),
+) -> Option<Option<Item>> {
+    let mut replaced = None;
+    if table.get(hash, key).is_none() {
+        replaced = table.insert(hash, key.into(), Value::Text(Key::default()), NEVER);
+    }
+    let found = table.find(hash, key)?;
+    let item = &mut table.rows.items[found];
+    let memory = item.memory();
+    if let Value::Text(text) = &mut item.value {
+        let mut bytes = mem::take(text).into_vec();
+        let length = bytes.len().max(least);
+        bytes.reserve_exact(length - bytes.len());
+        bytes.resize(length, 0);
+        change(&mut bytes);
+        *text = bytes.into();
+    }
+    change_stored(memory, item.memory());
+    Some(replaced)
 }
 
 pub fn add_float(
@@ -316,6 +329,13 @@ pub fn run(
         | (b"GETBIT", [_, _, _])
         | (b"BITCOUNT", [_, _, ..])
         | (b"BITPOS", [_, _, _, ..]) => bits::run(name, &request[1], &request[2..], held, replies)?,
+        (b"BITOP", [_, operation, target, sources @ ..]) if !sources.is_empty() => {
+            bit_operations::store(operation, target, sources, held, replies)?
+        }
+        (b"BITFIELD" | b"BITFIELD_RO", [_, key, words @ ..]) => {
+            let only_reads = name == b"BITFIELD_RO";
+            bit_fields::run(key, words, only_reads, protocol, held, replies)?
+        }
         (b"LCS", [_, _, _, ..]) => {
             crate::lcs::run(&request[1..3], &request[3..], protocol, held, replies)?
         }
