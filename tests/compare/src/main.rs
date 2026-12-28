@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use std::{env, fs, process};
 
 use Argument::{
-    Change, Count, Field, Fields, Key, Keys, Options, Pairs, Position, Protocol, SetName,
-    Subcommand, Text, Texts, Time,
+    AddOptions, Change, Count, Field, Fields, Key, Keys, Least, Most, Options, Pairs, Position,
+    Protocol, RangeOptions, Score, ScoreOptions, ScoredFields, ScoredTexts, SetName, Subcommand,
+    Text, Texts, Time,
 };
 
 const SEQUENCES: u64 = 600;
@@ -20,7 +21,7 @@ const SHORTEN_TIME: Duration = Duration::from_secs(20);
 const SHOWN: usize = 20;
 const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 
-const COMMANDS: [(usize, &[u8], &[Argument]); 63] = [
+const COMMANDS: [(usize, &[u8], &[Argument]); 76] = [
     (2, b"PING", &[]),
     (1, b"PING", &[Text]),
     (6, b"GET", &[Key]),
@@ -74,6 +75,19 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 63] = [
     (12, b"SISMEMBER", &[Key, Field]),
     (6, b"SCARD", &[Key]),
     (16, b"SPOP", &[Key, Count]),
+    (96, b"ZADD", &[Key, ScoredFields]),
+    (24, b"ZADD", &[Key, ScoredTexts]),
+    (48, b"ZADD", &[Key, AddOptions, ScoredFields]),
+    (16, b"ZADD", &[Key, AddOptions, Score, Field]),
+    (8, b"ZREM", &[Key, Fields]),
+    (2, b"ZREM", &[Key, Texts]),
+    (12, b"ZSCORE", &[Key, Field]),
+    (6, b"ZCARD", &[Key]),
+    (24, b"ZINCRBY", &[Key, Score, Field]),
+    (12, b"ZRANK", &[Key, Field]),
+    (2, b"ZRANK", &[Key, Text]),
+    (32, b"ZRANGE", &[Key, Position, Position, RangeOptions]),
+    (48, b"ZRANGEBYSCORE", &[Key, Least, Most, ScoreOptions]),
     (1, b"INFO", &[]),
     (1, b"INFO", &[Text]),
     (1, b"QUIT", &[]),
@@ -86,7 +100,7 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 63] = [
     (1, b"\xff\0x", &[Text]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 7] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 12] = [
     KnownDifference {
         command: "HELLO",
         reason: "each server describes itself, only the protocol must be the same",
@@ -125,6 +139,11 @@ const KNOWN_DIFFERENCES: [KnownDifference; 7] = [
         reason: "the order of the members is not fixed, everything else must be the same",
         is_expected: |valkey, hotkeep| is_same_sorted(valkey, hotkeep, 1),
     },
+    longer_scores("ZADD"),
+    longer_scores("ZINCRBY"),
+    longer_scores("ZSCORE"),
+    longer_scores("ZRANGE"),
+    longer_scores("ZRANGEBYSCORE"),
 ];
 
 const KEYS: [&[u8]; 8] = [
@@ -268,6 +287,91 @@ const TIMES: [&[u8]; 25] = [
     b"0100000",
     b"100000.0",
 ];
+const ADD_OPTIONS: [&[u8]; 6] = [b"NX", b"XX", b"GT", b"LT", b"CH", b"INCR"];
+const SCORES: [&str; 63] = [
+    "0",
+    "0",
+    "0",
+    "1",
+    "1",
+    "1",
+    "1",
+    "1",
+    "1",
+    "2",
+    "2",
+    "2",
+    "2",
+    "3",
+    "3",
+    "-1",
+    "-1",
+    "1.5",
+    "1.5",
+    "-2.5",
+    "0.1",
+    "0.2",
+    "1e2",
+    "1E+2",
+    "-1e-3",
+    "1e-5",
+    "1.5e-7",
+    "123456789012",
+    "1e15",
+    "1e17",
+    "1e20",
+    "1e21",
+    "1.5e300",
+    "0.30000000000000004",
+    "1234567.8901234567",
+    "9007199254740993",
+    "4611686018427387904",
+    "4611686018427388000",
+    "9223372036854775807",
+    "-9223372036854775808",
+    "1.7976931348623157e308",
+    "-1.7976931348623157e308",
+    "2.2250738585072014e-308",
+    "5e-324",
+    "-5e-324",
+    "-0",
+    "-0",
+    "-0.0",
+    "inf",
+    "inf",
+    "+inf",
+    "-inf",
+    "-inf",
+    "Infinity",
+    "-INF",
+    "0x10",
+    "0x1.8p1",
+    "-0XfF",
+    "0x1p-1022",
+    "+1",
+    "01",
+    ".5",
+    "5.",
+];
+const WRONG_SCORES: [&str; 17] = [
+    "1.7976931348623159e308",
+    "1e-400",
+    "1e400",
+    "0x",
+    ".",
+    "1e",
+    "1.0.0",
+    "--1",
+    "1,5",
+    "infinit",
+    "nan",
+    "-nan",
+    "text",
+    "",
+    "1 ",
+    "1\n",
+    "two words",
+];
 const TEXTS: [&[u8]; 26] = [
     b"",
     b"text",
@@ -299,16 +403,24 @@ const TEXTS: [&[u8]; 26] = [
 
 #[derive(Clone, Copy)]
 enum Argument {
+    AddOptions,
     Change,
     Count,
     Field,
     Fields,
     Key,
     Keys,
+    Least,
+    Most,
     Options,
     Pairs,
     Position,
     Protocol,
+    RangeOptions,
+    Score,
+    ScoreOptions,
+    ScoredFields,
+    ScoredTexts,
     SetName,
     Subcommand,
     Text,
@@ -468,6 +580,39 @@ fn is_same_sorted(valkey: &[u8], hotkeep: &[u8], parts: usize) -> bool {
     sorted.is_some() && sorted == sort_fields(hotkeep, parts)
 }
 
+const fn longer_scores(command: &'static str) -> KnownDifference {
+    KnownDifference {
+        command,
+        reason: "Valkey writes some scores with more digits, the numbers must be the same",
+        is_expected: has_longer_scores,
+    }
+}
+
+fn has_longer_scores(valkey: &[u8], hotkeep: &[u8]) -> bool {
+    let [valkey, hotkeep] =
+        [valkey, hotkeep].map(|reply| reply.split(|byte| *byte == b'\n').collect::<Vec<_>>());
+    valkey.len() == hotkeep.len()
+        && valkey.iter().zip(&hotkeep).all(|(valkey, hotkeep)| {
+            valkey == hotkeep
+                || valkey.starts_with(b"$") && hotkeep.starts_with(b"$")
+                || is_longer_score(valkey, hotkeep)
+        })
+}
+
+fn is_longer_score(valkey: &[u8], hotkeep: &[u8]) -> bool {
+    let scores = read_score(valkey).zip(read_score(hotkeep));
+    scores.is_some_and(|((valkey, long), (hotkeep, short))| valkey == hotkeep && long > short)
+}
+
+fn read_score(line: &[u8]) -> Option<(f64, usize)> {
+    let text = str::from_utf8(line)
+        .ok()?
+        .trim_end()
+        .trim_start_matches(',');
+    let digits = text.split('e').next()?.replace(['-', '.'], "");
+    Some((text.parse().ok()?, digits.trim_matches('0').len()))
+}
+
 fn request(words: &[Vec<u8>]) -> Vec<u8> {
     let mut request = format!("*{}\r\n", words.len()).into_bytes();
     for word in words {
@@ -494,12 +639,46 @@ fn any_case(random: &mut Random, word: &[u8]) -> Vec<u8> {
     word
 }
 
+fn any_score(random: &mut Random) -> Vec<u8> {
+    let kind = random.below(32);
+    let bits = random.0;
+    let score = match kind {
+        0..4 => format!("{:e}", f64::from_bits(bits)),
+        4..8 => {
+            let digits = bits % 10u64.pow(1 + random.below(18) as u32);
+            let sign = random.pick(&["", "-"]);
+            format!("{sign}{digits}e{}", random.below(50) as i32 - 30)
+        }
+        8 => random.pick(&WRONG_SCORES).to_string(),
+        _ => random.pick(&SCORES).to_string(),
+    };
+    score.into_bytes()
+}
+
+fn any_limit(random: &mut Random, widest: &[u8]) -> Vec<u8> {
+    let mut limit = match random.below(2) {
+        0 => widest.to_vec(),
+        _ => any_score(random),
+    };
+    if random.below(3) == 0 {
+        limit.insert(0, b'(');
+    }
+    limit
+}
+
 fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
     let weighted = COMMANDS.iter().flat_map(|command| vec![command; command.0]);
     let (_, name, arguments) = random.pick(&weighted.collect::<Vec<_>>());
     let mut words = vec![any_case(random, name)];
     for argument in *arguments {
         match argument {
+            AddOptions => {
+                for option in ADD_OPTIONS {
+                    if random.below(2) == 0 {
+                        words.push(any_case(random, option));
+                    }
+                }
+            }
             Change => words.push(random.pick(&CHANGES).to_vec()),
             Count => words.push(random.pick(&COUNTS).to_vec()),
             Field => words.push(random.pick(&FIELDS).to_vec()),
@@ -514,6 +693,8 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                     words.push(random.pick(&KEYS).to_vec());
                 }
             }
+            Least => words.push(any_limit(random, b"-inf")),
+            Most => words.push(any_limit(random, b"+inf")),
             Options => {
                 for _ in 0..1 + random.below(3) {
                     let option = random.pick(&OPTIONS);
@@ -534,6 +715,33 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
             }
             Position => words.push(random.pick(&POSITIONS).to_vec()),
             Protocol => words.push(random.pick(&PROTOCOLS).to_vec()),
+            RangeOptions => {
+                for option in [b"REV".as_slice(), b"WITHSCORES"] {
+                    if random.below(2) == 0 {
+                        words.push(any_case(random, option));
+                    }
+                }
+            }
+            Score => words.push(any_score(random)),
+            ScoreOptions => {
+                if random.below(2) == 0 {
+                    words.push(any_case(random, b"WITHSCORES"));
+                }
+                if random.below(3) == 0 {
+                    words.push(any_case(random, b"LIMIT"));
+                    words.push(random.pick(&POSITIONS).to_vec());
+                    words.push(random.pick(&POSITIONS).to_vec());
+                }
+            }
+            ScoredFields | ScoredTexts => {
+                for _ in 0..1 + random.below(4) {
+                    words.push(any_score(random));
+                    words.push(match argument {
+                        ScoredFields => random.pick(&FIELDS).to_vec(),
+                        _ => random.pick(&TEXTS).to_vec(),
+                    });
+                }
+            }
             SetName => {
                 words.push(any_case(random, b"SETNAME"));
                 words.push(random.pick(&NAMES).to_vec());
@@ -605,12 +813,13 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
         }));
     }
     for key in KEYS {
-        let reads: [&[&[u8]]; 5] = [
+        let reads: [&[&[u8]]; 6] = [
             &[b"GET", key],
             &[b"TTL", key],
             &[b"HGETALL", key],
             &[b"LRANGE", key, b"0", b"-1"],
             &[b"SMEMBERS", key],
+            &[b"ZRANGE", key, b"0", b"-1", b"WITHSCORES"],
         ];
         for words in reads {
             steps.push(Step {
