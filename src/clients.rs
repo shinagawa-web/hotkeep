@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use tokio::task::AbortHandle;
 
 use crate::blocking::Waiting;
+use crate::channels::Subscriptions;
 use crate::{ERROR_LIMIT, Key, SYNTAX_ERROR, bulk, check_client_name, missing, shorten, show_text};
 
 const SUBCOMMANDS: [(&str, usize); 10] = [
@@ -34,6 +37,8 @@ pub struct Client {
     pub protocol: i64,
     pub database: usize,
     pub waiting: Option<Waiting>,
+    pub task: Arc<OnceLock<AbortHandle>>,
+    pub subscriptions: Option<Subscriptions>,
 }
 
 impl Client {
@@ -44,6 +49,8 @@ impl Client {
             protocol: 2,
             database: 0,
             waiting: None,
+            task: Arc::default(),
+            subscriptions: None,
         };
         client.change(2, None);
         client

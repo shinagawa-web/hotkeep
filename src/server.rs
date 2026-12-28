@@ -6,8 +6,8 @@ use crate::commands::{self, Command, KeyPlaces::*, NAMES};
 use crate::sorted_set::SortedSet;
 use crate::{
     CLOCK, DATABASES, ERROR_LIMIT, Group, Hash, Item, Key, List, Locks, MEMORY_LIMIT, NOT_A_NUMBER,
-    Outcome, REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk, bulks, hash_key, lock_shard,
-    missing, parse_number, scan, set_kind, shorten, wrong_number,
+    Outcome, REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk, bulks, channels, hash_key,
+    lock_shard, missing, parse_number, scan, set_kind, shorten, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
@@ -51,8 +51,11 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
     let upper = subcommand.to_ascii_uppercase();
     let lengths = match (name, &*upper) {
         (b"TIME" | b"LASTSAVE", _) => return Ok(()),
-        (b"ACL", b"WHOAMI") | (b"COMMAND", b"COUNT") | (b"OBJECT", b"HELP") => 2..=2,
-        (b"COMMAND", b"INFO") => 2..=MANY,
+        (b"ACL", b"WHOAMI")
+        | (b"COMMAND", b"COUNT")
+        | (b"OBJECT", b"HELP")
+        | (b"PUBSUB", b"NUMPAT") => 2..=2,
+        (b"COMMAND", b"INFO") | (b"PUBSUB", b"CHANNELS" | b"NUMSUB") => 2..=MANY,
         (b"CONFIG", b"GET") | (b"MEMORY", b"USAGE") => 3..=MANY,
         (b"OBJECT", b"ENCODING" | b"FREQ" | b"IDLETIME" | b"REFCOUNT") => 3..=3,
         _ => {
@@ -235,6 +238,7 @@ pub fn run(
         (b"OBJECT", subcommand, [_, _, key]) => {
             describe_key(subcommand, key, protocol, held, replies)?
         }
+        (b"PUBSUB", _, [_, _, ..]) => channels::describe(request, replies)?,
         (b"COMMAND", b"COUNT", _) => write!(replies, ":{}\r\n", NAMES.len()).ok()?,
         (b"COMMAND", _, [_, _, names @ ..]) if !names.is_empty() => {
             describe_commands(names.iter(), protocol, replies)?
