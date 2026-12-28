@@ -152,7 +152,7 @@ fn find_value<'a>(pattern: &[u8], element: &'a [u8], held: &'a Locks) -> Option<
     match (&held[&find_shard(hash)].get(hash, &key)?.value, arrow) {
         (Value::Text(text), None) => Some(text),
         (Value::Group(group), Some(arrow)) if let Group::Hash(fields) = &**group => {
-            fields.get_unexpired(&after[arrow + 2..])
+            fields.get(&after[arrow + 2..])
         }
         _ => None,
     }

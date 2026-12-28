@@ -87,6 +87,7 @@ pub fn run(
             })?;
         }
         (b"HSETNX", [_, key, field, value]) => change_hash(key, true, held, replies, |hash| {
+            hash.remove_if_expired(field);
             if hash.get(field).is_some() {
                 return Err(":0\r\n");
             }
@@ -124,6 +125,7 @@ pub fn run(
         }
         (b"HINCRBY", [_, key, field, step]) => match parse_number(step, i64::MIN..=i64::MAX) {
             Some(step) => change_hash(key, true, held, replies, |hash| {
+                hash.remove_if_expired(field);
                 let before = hash.get(field);
                 let sum = add_step(before, step, "-ERR hash value is not an integer\r\n")?;
                 hash.insert(&mut [mem::take(field), sum.to_string().into_bytes().into()]);
