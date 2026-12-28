@@ -2,6 +2,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::io::Write;
 use std::mem;
 
+use crate::commands::split_keys;
+use crate::lists::{limit, reply_number};
 use crate::{
     Group, Key, Locks, NEVER, NOT_A_COUNT, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Set, Value,
     WRONG_TYPE, bulk, bulks, change_set, find_shard, hash_key, lock_all, lock_shard, missing,
@@ -13,6 +15,9 @@ const REPEATED_BYTES: usize = 64 * 1024 * 1024;
 
 pub const COUNT_OUT_OF_RANGE: &str = "-ERR value is out of range, value must between \
     -9223372036854775807 and 9223372036854775807\r\n";
+
+const TOO_FEW_KEYS: &str = "-ERR Number of keys can't be greater than number of args\r\n";
+const NEGATIVE_LIMIT: &str = "-ERR LIMIT can't be negative\r\n";
 
 impl Set {
     fn name_at(&self, position: usize) -> &[u8] {
@@ -211,6 +216,47 @@ fn combine_names<'a>(command: &[u8], mut sets: Vec<&'a Set>) -> Option<Vec<&'a [
     Some(first.names().filter(is_wanted).collect())
 }
 
+fn count_shared(
+    count: &[u8],
+    arguments: &[Key],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let shared = match read_shared(count, arguments) {
+        Ok((sources, most)) => {
+            lock_all(sources.iter(), held)?;
+            count_names(sources, most, held)
+        }
+        Err(error) => Err(error),
+    };
+    reply_number(shared.map(Some), replies)
+}
+
+fn read_shared<'a>(count: &[u8], arguments: &'a [Key]) -> Outcome<(&'a [Key], usize)> {
+    let (sources, options) = split_keys(count, arguments, TOO_FEW_KEYS)?;
+    let mut most = usize::MAX;
+    for option in options.chunks(2) {
+        most = match option {
+            [name, number] if name.eq_ignore_ascii_case(b"LIMIT") => {
+                limit(parse_number(number, 0..=i64::MAX).ok_or(NEGATIVE_LIMIT)? as u64)
+            }
+            _ => return Err(SYNTAX_ERROR),
+        };
+    }
+    Ok((sources, most))
+}
+
+fn count_names(sources: &[Key], most: usize, held: &Locks) -> Outcome<usize> {
+    let empty = Set::default();
+    let sets = sources
+        .iter()
+        .map(|key| Ok(find_set(key, held)?.unwrap_or(&empty)));
+    let mut sets = sets.collect::<Outcome<Vec<_>>>()?;
+    sets.sort_by_key(|set| set.len());
+    let is_shared = |name: &&[u8]| sets[1..].iter().all(|set| set.contains(name));
+    Ok(sets[0].names().filter(is_shared).take(most).count())
+}
+
 fn find_set<'a>(key: &[u8], held: &'a Locks) -> Outcome<Option<&'a Set>> {
     let hash = hash_key(key);
     let item = held[&find_shard(hash)].get(hash, key);
@@ -284,6 +330,9 @@ pub fn run(
         (b"SMOVE", [_, from, to, member]) => move_member(from, to, member, held, replies)?,
         (b"SINTER" | b"SUNION" | b"SDIFF", [_, sources @ ..]) if !sources.is_empty() => {
             combine(name, None, sources, protocol, held, replies)?
+        }
+        (b"SINTERCARD", [_, count, arguments @ ..]) if !arguments.is_empty() => {
+            count_shared(count, arguments, held, replies)?
         }
         (b"SINTERSTORE" | b"SUNIONSTORE" | b"SDIFFSTORE", [_, target, sources @ ..])
             if !sources.is_empty() =>
