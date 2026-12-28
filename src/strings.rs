@@ -1,10 +1,12 @@
+use std::io::Write;
 use std::mem;
 
 use crate::sorted_set::{NOT_A_FLOAT, read_score};
 use crate::{
-    Key, LENGTH_LIMIT, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Value, WRONG_TYPE, bulk,
-    change_stored, find_range, from_start, hash_key, lock_shard, missing, now, parse_number,
-    read_expiry, read_positions,
+    Key, LENGTH_LIMIT, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, SetOptions, SetReply,
+    Value, WRONG_TYPE, add, bulk, change_stored, find_range, from_start, get, get_and_remove,
+    hash_key, lock_shard, missing, now, parse_number, read_expiry, read_options, read_positions,
+    set, set_all, wrong_number,
 };
 
 pub const NOT_FINITE: &str = "-ERR increment would produce NaN or Infinity\r\n";
@@ -209,4 +211,79 @@ fn read_new_expiry(options: &[Key]) -> Result<Option<i64>, String> {
         Some((_, None)) => Ok(Some(NEVER)),
         None => Ok(None),
     }
+}
+
+pub fn run(
+    name: &[u8],
+    request: &mut [Key],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    match (name, &mut *request) {
+        (b"MGET", [_, _, ..]) => {
+            replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
+            for key in &request[1..] {
+                get(name, key, protocol, held, replies)?;
+            }
+        }
+        (b"INCR", [_, key]) => add(key, 1, held, replies)?,
+        (b"DECR", [_, key]) => add(key, -1, held, replies)?,
+        (b"INCRBY" | b"DECRBY", [_, key, step]) => match parse_number(step, i64::MIN..=i64::MAX) {
+            Some(step) if name == b"INCRBY" => add(key, step, held, replies)?,
+            Some(i64::MIN) => replies.extend(b"-ERR decrement would overflow\r\n"),
+            Some(step) => add(key, -step, held, replies)?,
+            None => replies.extend(NOT_A_NUMBER.as_bytes()),
+        },
+        (b"SET", [_, key, value, options @ ..]) => {
+            let options = read_options(options);
+            set(key, value, options, protocol, held, replies)?;
+        }
+        (b"SETEX" | b"PSETEX", [_, key, time, value]) => {
+            let (unit, command) = if name == b"SETEX" {
+                (1000, "setex")
+            } else {
+                (1, "psetex")
+            };
+            let options = read_expiry(time, unit, now(), 1, command).map(|expiry| SetOptions {
+                expiry: Some(expiry),
+                ..SetOptions::default()
+            });
+            set(key, value, options, protocol, held, replies)?;
+        }
+        (b"SETNX", [_, key, value]) => {
+            let options = SetOptions {
+                condition: Some(false),
+                reply: SetReply::Number,
+                ..SetOptions::default()
+            };
+            set(key, value, Ok(options), protocol, held, replies)?;
+        }
+        (b"MSET", [_, pairs @ ..]) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
+            set_all(pairs.as_chunks_mut().0, false, held)?;
+            replies.extend(b"+OK\r\n");
+        }
+        (b"MSETNX", [_, pairs @ ..]) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
+            let is_set = set_all(pairs.as_chunks_mut().0, true, held)?;
+            write!(replies, ":{}\r\n", i32::from(is_set)).ok()?;
+        }
+        (b"GETSET", [_, key, value]) => {
+            let options = SetOptions {
+                reply: SetReply::Before,
+                ..SetOptions::default()
+            };
+            set(key, value, Ok(options), protocol, held, replies)?;
+        }
+        (b"GETEX", [_, key, options @ ..]) => {
+            get_and_expire(key, options, protocol, held, replies)?
+        }
+        (b"STRLEN", [_, key]) => length(key, held, replies)?,
+        (b"APPEND", [_, key, added]) => append(key, added, held, replies)?,
+        (b"INCRBYFLOAT", [_, key, step]) => add_float(key, step, held, replies)?,
+        (b"GETRANGE", [_, key, first, last]) => part(key, first, last, held, replies)?,
+        (b"SETRANGE", [_, key, position, added]) => write_at(key, position, added, held, replies)?,
+        (b"GETDEL", [_, key]) => get_and_remove(key, protocol, held, replies)?,
+        _ => wrong_number(name, replies),
+    }
+    Some(())
 }

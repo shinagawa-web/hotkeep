@@ -25,10 +25,13 @@ use tokio::net::TcpStream;
 use tokio::runtime::Builder;
 use tokio::time::{sleep, timeout};
 
+use commands::Kind::{Hashes, Lists, Sets, SortedSets, Strings};
 use packed::Packed;
 use sorted_set::SortedSet;
 use watch::{Mark, Watching};
 
+mod commands;
+mod hashes;
 mod keys;
 mod lists;
 mod packed;
@@ -1399,15 +1402,8 @@ async fn answer(
         return Some(());
     }
     if let Some(open) = transaction {
-        if let Some(keys) = find_keys(name, request) {
-            let keys = keys
-                .iter()
-                .step_by(1 + usize::from(name.starts_with(b"MSET")));
-            open.shards
-                .extend(keys.map(|key| find_shard(hash_key(key))));
-            if keys::needs_all_shards(name) {
-                open.shards.extend(0..SHARDS);
-            }
+        if let Some(shards) = commands::find_shards(name, request) {
+            open.shards.extend(shards);
             request[0] = name.into();
             request.shrink_to_fit();
             open.queue(mem::take(request))?;
@@ -1443,62 +1439,6 @@ async fn answer(
     run(name, request, protocol, &mut Locks::new(), replies)
 }
 
-fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
-    match (name, request.len()) {
-        (b"PING" | b"INFO" | b"HELLO", _) | (b"ECHO", 2) | (b"UNWATCH", 1) => Some(&[]),
-        (b"SCAN" | b"AUTH", 2..) | (b"SELECT", 2) => Some(&[]),
-        (b"CLIENT", 3) if request[1].eq_ignore_ascii_case(b"SETNAME") => Some(&[]),
-        (b"GET" | b"INCR" | b"DECR" | b"TTL" | b"HGETALL" | b"HLEN" | b"HKEYS" | b"HVALS", 2)
-        | (b"LLEN" | b"SMEMBERS" | b"SCARD" | b"ZCARD", 2)
-        | (b"ZREM" | b"ZRANK", 3..)
-        | (b"ZSCORE", 3)
-        | (b"HSCAN", 3..)
-        | (b"ZREVRANK" | b"ZMSCORE" | b"ZSCAN", 3..)
-        | (b"ZPOPMIN" | b"ZPOPMAX", 2..)
-        | (b"ZREVRANGEBYSCORE", 4..)
-        | (b"ZREMRANGEBYRANK", 4)
-        | (b"ZINCRBY", 4)
-        | (b"ZADD" | b"ZRANGE" | b"ZRANGEBYSCORE", 4..)
-        | (b"ZREVRANGE", 4..)
-        | (b"ZCOUNT" | b"ZREMRANGEBYSCORE", 4)
-        | (b"LINDEX", 3)
-        | (b"LRANGE" | b"LTRIM", 4)
-        | (b"LPOP" | b"RPOP" | b"SPOP", 2..)
-        | (b"LPUSH" | b"RPUSH" | b"SADD" | b"SREM" | b"SISMEMBER", 3..)
-        | (b"INCRBY" | b"DECRBY" | b"HGET" | b"HEXISTS", 3)
-        | (b"HINCRBY" | b"HSETNX" | b"SETEX", 4)
-        | (b"HMGET" | b"HDEL", 3..)
-        | (b"HSET" | b"HMSET", 4..)
-        | (b"GETDEL" | b"PTTL" | b"PERSIST" | b"TYPE", 2)
-        | (b"SETNX", 3)
-        | (b"STRLEN", 2)
-        | (b"GETEX", 2..)
-        | (b"APPEND" | b"GETSET" | b"INCRBYFLOAT", 3)
-        | (b"PSETEX" | b"GETRANGE" | b"SETRANGE", 4)
-        | (b"HINCRBYFLOAT" | b"LSET" | b"LREM", 4)
-        | (b"HSTRLEN", 3)
-        | (b"HRANDFIELD", 2..)
-        | (b"LINSERT", 5)
-        | (b"LPOS" | b"LPUSHX" | b"RPUSHX", 3..)
-        | (b"SET" | b"EXPIRE" | b"PEXPIRE", 3..) => Some(&request[1..2]),
-        (b"KEYS", 2) | (b"DBSIZE" | b"RANDOMKEY", 1) | (b"FLUSHALL" | b"FLUSHDB", _) => Some(&[]),
-        (b"EXPIRETIME" | b"PEXPIRETIME", 2) | (b"EXPIREAT" | b"PEXPIREAT", 3..) => {
-            Some(&request[1..2])
-        }
-        (b"RENAME" | b"RENAMENX", 3) | (b"COPY", 3..) => Some(&request[1..3]),
-        (b"TOUCH", 2..) => Some(&request[1..]),
-        (b"MGET" | b"EXISTS" | b"DEL" | b"UNLINK", 2..) | (b"MSET" | b"MSETNX", 3..) => {
-            Some(&request[1..])
-        }
-        (b"SMISMEMBER" | b"SSCAN", 3..) | (b"SRANDMEMBER", 2..) => Some(&request[1..2]),
-        (b"SMOVE", 4) => Some(&request[1..3]),
-        (b"SINTER" | b"SUNION" | b"SDIFF", 2..)
-        | (b"SINTERSTORE" | b"SUNIONSTORE" | b"SDIFFSTORE", 3..) => Some(&request[1..]),
-        (b"LMOVE", 5) | (b"RPOPLPUSH", 3) => Some(&request[1..3]),
-        _ => None,
-    }
-}
-
 fn run(
     name: &[u8],
     request: &mut [Key],
@@ -1506,6 +1446,18 @@ fn run(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
+    if let (b"GET", [_, key]) = (name, &*request) {
+        return get(name, key, *protocol, held, replies);
+    }
+    let kind = commands::find(name).map(|(kind, ..)| kind);
+    match kind {
+        Some(Strings) => return strings::run(name, request, *protocol, held, replies),
+        Some(Hashes) => return hashes::run(name, request, *protocol, held, replies),
+        Some(Lists) => return lists::run(name, request, *protocol, held, replies),
+        Some(Sets) => return sets::run(name, request, *protocol, held, replies),
+        Some(SortedSets) => return sorted_set::run(name, request, *protocol, held, replies),
+        _ => {}
+    }
     match (name, &mut *request) {
         (b"POST" | b"HOST:", _) => return None,
         (b"PING", [_]) => replies.extend(b"+PONG\r\n"),
@@ -1540,13 +1492,6 @@ fn run(
         }
         (b"UNWATCH", [_]) => replies.extend(b"+OK\r\n"),
         (b"DISCARD", [_]) => replies.extend(b"-ERR DISCARD without MULTI\r\n"),
-        (b"GET", [_, key]) => get(name, key, *protocol, held, replies)?,
-        (b"MGET", [_, _, ..]) => {
-            replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
-            for key in &request[1..] {
-                get(name, key, *protocol, held, replies)?;
-            }
-        }
         (b"EXISTS" | b"TOUCH", [_, _, ..]) => {
             let mut found = 0;
             for key in &request[1..] {
@@ -1555,228 +1500,7 @@ fn run(
             }
             replies.extend(format!(":{found}\r\n").into_bytes());
         }
-        (b"INCR", [_, key]) => add(key, 1, held, replies)?,
-        (b"DECR", [_, key]) => add(key, -1, held, replies)?,
-        (b"INCRBY" | b"DECRBY", [_, key, step]) => match parse_number(step, i64::MIN..=i64::MAX) {
-            Some(step) if name == b"INCRBY" => add(key, step, held, replies)?,
-            Some(i64::MIN) => replies.extend(b"-ERR decrement would overflow\r\n"),
-            Some(step) => add(key, -step, held, replies)?,
-            None => replies.extend(NOT_A_NUMBER.as_bytes()),
-        },
-        (b"HGET" | b"HEXISTS", [_, _, _])
-        | (b"HMGET", [_, _, _, ..])
-        | (b"HGETALL" | b"HLEN" | b"HKEYS" | b"HVALS", [_, _]) => {
-            read_hash(name, request, *protocol, held, replies)?
-        }
-        (b"HSET" | b"HMSET", [_, key, fields @ ..])
-            if !fields.is_empty() && fields.len() % 2 == 0 =>
-        {
-            let mut replaced = Vec::new();
-            change_hash(key, true, held, replies, |hash| {
-                hash.reserve(fields);
-                for pair in fields.as_chunks_mut().0 {
-                    replaced.extend(hash.insert(pair));
-                }
-                let added = (fields.len() / 2 - replaced.len()) as i64;
-                Ok((name == b"HSET").then_some(added))
-            })?;
-        }
-        (b"HSETNX", [_, key, field, value]) => change_hash(key, true, held, replies, |hash| {
-            if hash.get(field).is_some() {
-                return Err(":0\r\n");
-            }
-            hash.insert(&mut [mem::take(field), mem::take(value)]);
-            Ok(Some(1))
-        })?,
-        (b"HDEL", [_, key, fields @ ..]) if !fields.is_empty() => {
-            let mut removed = Vec::new();
-            change_hash(key, false, held, replies, |hash| {
-                removed.extend(fields.iter().filter_map(|field| hash.remove(field)));
-                Ok(Some(removed.len() as i64))
-            })?;
-        }
-        (b"HINCRBY", [_, key, field, step]) => match parse_number(step, i64::MIN..=i64::MAX) {
-            Some(step) => change_hash(key, true, held, replies, |hash| {
-                let before = hash.get(field);
-                let sum = add_step(before, step, "-ERR hash value is not an integer\r\n")?;
-                hash.insert(&mut [mem::take(field), sum.to_string().into_bytes().into()]);
-                Ok(Some(sum))
-            })?,
-            None => replies.extend(NOT_A_NUMBER.as_bytes()),
-        },
-        (b"LPUSH" | b"RPUSH", [_, key, values @ ..]) if !values.is_empty() => {
-            push(key, values, name == b"LPUSH", held, replies)?
-        }
-        (b"LPOP" | b"RPOP", [_, key]) => match take(key, 1, name == b"LPOP", held)? {
-            Ok(Some(values)) => bulk(&values[0], replies)?,
-            Ok(None) => missing(*protocol, replies),
-            Err(error) => replies.extend(error.as_bytes()),
-        },
-        (b"LPOP" | b"RPOP", [_, key, count]) => {
-            let taken = match parse_number(count, 0..=i64::MAX) {
-                Some(count) => take(key, count as usize, name == b"LPOP", held)?,
-                None => Err(NOT_A_COUNT),
-            };
-            match taken {
-                Ok(Some(values)) => bulks('*', values.len(), values.iter(), replies)?,
-                Ok(None) if *protocol == 2 => replies.extend(b"*-1\r\n"),
-                Ok(None) => missing(*protocol, replies),
-                Err(error) => replies.extend(error.as_bytes()),
-            }
-        }
-        (b"LLEN", [_, key]) => read_list(key, held, replies, |list, replies| {
-            write!(replies, ":{}\r\n", list.len()).ok()
-        })?,
-        (b"LINDEX", [_, key, position]) => read_list(key, held, replies, |list, replies| {
-            match parse_number(position, i64::MIN..=i64::MAX) {
-                None if list.len() > 0 => replies.extend(NOT_A_NUMBER.as_bytes()),
-                position => match position.and_then(|position| {
-                    list.get(from_start(position, list.len()).try_into().ok()?)
-                }) {
-                    Some(value) => bulk(value, replies)?,
-                    None => missing(*protocol, replies),
-                },
-            }
-            Some(())
-        })?,
-        (b"LRANGE" | b"LTRIM", [_, key, first, last]) => match read_positions(first, last) {
-            Some(positions) if name == b"LRANGE" => {
-                read_list(key, held, replies, |list, replies| {
-                    list.write(find_range(positions, list.len()), replies)
-                })?
-            }
-            Some(positions) => trim(key, positions, held, replies)?,
-            None => replies.extend(NOT_A_NUMBER.as_bytes()),
-        },
-        (b"SADD" | b"SREM", [_, key, names @ ..]) if !names.is_empty() => {
-            let mut removed = Vec::new();
-            let changed = change_set(key, name == b"SADD", held, |set| {
-                if name == b"SADD" {
-                    set.reserve(names);
-                    return names
-                        .iter_mut()
-                        .map(|name| usize::from(set.add(name)))
-                        .sum();
-                }
-                removed.extend(names.iter().filter_map(|name| set.remove(name)));
-                removed.len()
-            })?;
-            match changed {
-                Ok(count) => write!(replies, ":{}\r\n", count.unwrap_or(0)).ok()?,
-                Err(error) => replies.extend(error.as_bytes()),
-            }
-        }
-        (b"SMEMBERS", [_, key]) => read_set(key, held, replies, |set, replies| {
-            set.write(set_kind(*protocol), replies)
-        })?,
-        (b"SISMEMBER", [_, key, member]) => read_set(key, held, replies, |set, replies| {
-            write!(replies, ":{}\r\n", i32::from(set.contains(member))).ok()
-        })?,
-        (b"SCARD", [_, key]) => read_set(key, held, replies, |set, replies| {
-            write!(replies, ":{}\r\n", set.len()).ok()
-        })?,
-        (b"SPOP", [_, key]) => match change_set(key, false, held, |set| set.pop(1))? {
-            Ok(Some(names)) => bulk(&names[0], replies)?,
-            Ok(None) => missing(*protocol, replies),
-            Err(error) => replies.extend(error.as_bytes()),
-        },
-        (b"SPOP", [_, key, count]) => {
-            let popped = match parse_number(count, 0..=i64::MAX) {
-                Some(count) => change_set(key, false, held, |set| set.pop(count as usize))?,
-                None => Err(NOT_A_COUNT),
-            };
-            match popped {
-                Ok(names) => {
-                    let names = names.unwrap_or_default();
-                    bulks(set_kind(*protocol), names.len(), names.iter(), replies)?;
-                }
-                Err(error) => replies.extend(error.as_bytes()),
-            }
-        }
-        (b"SISMEMBER" | b"SPOP", [_, _, _, _, ..]) | (b"ZRANK", [_, _, _, _]) => {
-            replies.extend(SYNTAX_ERROR.as_bytes())
-        }
-        (b"ZREVRANK", [_, _, _, _]) | (b"ZPOPMIN" | b"ZPOPMAX", [_, _, _, _, ..]) => {
-            replies.extend(SYNTAX_ERROR.as_bytes())
-        }
-        (b"SMISMEMBER", [_, key, names @ ..]) if !names.is_empty() => {
-            sets::contains_each(key, names, held, replies)?
-        }
-        (b"SRANDMEMBER", [_, key, options @ ..]) => {
-            sets::random_members(key, options, *protocol, held, replies)?
-        }
-        (b"SMOVE", [_, from, to, member]) => sets::move_member(from, to, member, held, replies)?,
-        (b"SINTER" | b"SUNION" | b"SDIFF", [_, sources @ ..]) if !sources.is_empty() => {
-            sets::combine(name, None, sources, *protocol, held, replies)?
-        }
-        (b"SINTERSTORE" | b"SUNIONSTORE" | b"SDIFFSTORE", [_, target, sources @ ..])
-            if !sources.is_empty() =>
-        {
-            sets::combine(name, Some(target), sources, *protocol, held, replies)?
-        }
-        (b"ZADD", [_, key, words @ ..]) if words.len() > 1 => {
-            sorted_set::add(name, key, words, *protocol, held, replies)?
-        }
-        (b"ZINCRBY", [_, key, pair @ ..]) if pair.len() == 2 => {
-            sorted_set::add(name, key, pair, *protocol, held, replies)?
-        }
-        (b"ZREM", [_, key, names @ ..]) if !names.is_empty() => {
-            sorted_set::remove(key, names, held, replies)?
-        }
-        (b"ZCARD", [_, key]) => sorted_set::count(key, held, replies)?,
-        (b"ZSCORE", [_, key, member]) => sorted_set::score(key, member, *protocol, held, replies)?,
-        (b"ZRANK" | b"ZREVRANK", [_, key, member]) => {
-            sorted_set::rank(key, member, name == b"ZREVRANK", *protocol, held, replies)?
-        }
-        (b"ZMSCORE", [_, key, names @ ..]) if !names.is_empty() => {
-            sorted_set::scores(key, names, *protocol, held, replies)?
-        }
-        (b"ZPOPMIN" | b"ZPOPMAX", [_, key, count @ ..]) => {
-            sorted_set::pop(name, key, count.first(), *protocol, held, replies)?
-        }
-        (b"ZREMRANGEBYRANK", [_, key, first, last]) => {
-            sorted_set::remove_positions(key, first, last, held, replies)?
-        }
-        (b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGE" | b"ZREVRANGEBYSCORE", [_, _, _, _, ..]) => {
-            sorted_set::range(name, request, *protocol, held, replies)?
-        }
-        (b"ZCOUNT", [_, key, least, most]) => {
-            sorted_set::count_between(key, least, most, held, replies)?
-        }
-        (b"ZREMRANGEBYSCORE", [_, key, least, most]) => {
-            sorted_set::remove_between(key, least, most, held, replies)?
-        }
         (b"SCAN", [_, cursor, options @ ..]) => scan::keys(cursor, options, held, replies)?,
-        (b"HSCAN" | b"SSCAN" | b"ZSCAN", [_, key, cursor, options @ ..]) => {
-            scan::fields(name, key, cursor, options, held, replies)?
-        }
-        (b"HINCRBYFLOAT", [_, key, field, step]) => {
-            lists::add_float(key, field, step, held, replies)?
-        }
-        (b"HSTRLEN", [_, key, field]) => lists::value_length(key, field, held, replies)?,
-        (b"HRANDFIELD", [_, key, options @ ..]) => {
-            lists::pick(key, options, *protocol, held, replies)?
-        }
-        (b"LSET", [_, key, position, value]) => {
-            lists::replace(key, position, value, held, replies)?
-        }
-        (b"LREM", [_, key, count, value]) => lists::remove(key, count, value, held, replies)?,
-        (b"LINSERT", [_, key, side, next_to, value]) => {
-            lists::insert(key, side, next_to, value, held, replies)?
-        }
-        (b"LPOS", [_, key, value, options @ ..]) => {
-            lists::find(key, value, options, *protocol, held, replies)?
-        }
-        (b"LPUSHX" | b"RPUSHX", [_, key, values @ ..]) if !values.is_empty() => {
-            lists::push_present(key, values, name == b"LPUSHX", held, replies)?
-        }
-        (b"LMOVE", [_, source, target, from, to]) => {
-            lists::move_value([source, target], [from, to], *protocol, held, replies)?
-        }
-        (b"RPOPLPUSH", [_, source, target]) => {
-            let ends: [&[u8]; 2] = [b"RIGHT", b"LEFT"];
-            lists::move_value([source, target], ends, *protocol, held, replies)?
-        }
         (b"DEL" | b"UNLINK", [_, _, ..]) => {
             if request.len() > 2 {
                 lock_all(request[1..].iter(), held)?;
@@ -1789,56 +1513,6 @@ fn run(
             }
             replies.extend(format!(":{deleted}\r\n").into_bytes());
         }
-        (b"SET", [_, key, value, options @ ..]) => {
-            let options = read_options(options);
-            set(key, value, options, *protocol, held, replies)?;
-        }
-        (b"SETEX" | b"PSETEX", [_, key, time, value]) => {
-            let (unit, command) = if name == b"SETEX" {
-                (1000, "setex")
-            } else {
-                (1, "psetex")
-            };
-            let options = read_expiry(time, unit, now(), 1, command).map(|expiry| SetOptions {
-                expiry: Some(expiry),
-                ..SetOptions::default()
-            });
-            set(key, value, options, *protocol, held, replies)?;
-        }
-        (b"SETNX", [_, key, value]) => {
-            let options = SetOptions {
-                condition: Some(false),
-                reply: SetReply::Number,
-                ..SetOptions::default()
-            };
-            set(key, value, Ok(options), *protocol, held, replies)?;
-        }
-        (b"MSET", [_, pairs @ ..]) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
-            set_all(pairs.as_chunks_mut().0, false, held)?;
-            replies.extend(b"+OK\r\n");
-        }
-        (b"MSETNX", [_, pairs @ ..]) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
-            let is_set = set_all(pairs.as_chunks_mut().0, true, held)?;
-            write!(replies, ":{}\r\n", i32::from(is_set)).ok()?;
-        }
-        (b"GETSET", [_, key, value]) => {
-            let options = SetOptions {
-                reply: SetReply::Before,
-                ..SetOptions::default()
-            };
-            set(key, value, Ok(options), *protocol, held, replies)?;
-        }
-        (b"GETEX", [_, key, options @ ..]) => {
-            strings::get_and_expire(key, options, *protocol, held, replies)?
-        }
-        (b"STRLEN", [_, key]) => strings::length(key, held, replies)?,
-        (b"APPEND", [_, key, added]) => strings::append(key, added, held, replies)?,
-        (b"INCRBYFLOAT", [_, key, step]) => strings::add_float(key, step, held, replies)?,
-        (b"GETRANGE", [_, key, first, last]) => strings::part(key, first, last, held, replies)?,
-        (b"SETRANGE", [_, key, position, added]) => {
-            strings::write_at(key, position, added, held, replies)?
-        }
-        (b"GETDEL", [_, key]) => get_and_remove(key, *protocol, held, replies)?,
         (b"TYPE", [_, key]) => {
             let hash = hash_key(key);
             let shard = lock_shard(hash, held)?;
@@ -1895,31 +1569,7 @@ fn run(
         (b"DBSIZE", [_]) => keys::count(held, replies)?,
         (b"RANDOMKEY", [_]) => keys::choose(*protocol, held, replies)?,
         (b"FLUSHALL" | b"FLUSHDB", [_, options @ ..]) => keys::remove_all(options, held, replies)?,
-        (
-            b"PING" | b"ECHO" | b"GET" | b"MGET" | b"EXISTS" | b"SET" | b"DEL" | b"INCR" | b"DECR"
-            | b"INCRBY" | b"DECRBY" | b"EXPIRE" | b"TTL" | b"MULTI" | b"HSET" | b"HGET" | b"HMGET"
-            | b"HGETALL" | b"HDEL" | b"HEXISTS" | b"HLEN" | b"HINCRBY" | b"HMSET" | b"HSETNX"
-            | b"HKEYS" | b"HVALS" | b"SETEX" | b"CLIENT" | b"LPUSH" | b"RPUSH" | b"LPOP" | b"RPOP"
-            | b"LLEN" | b"LRANGE" | b"LINDEX" | b"LTRIM" | b"SADD" | b"SREM" | b"SMEMBERS"
-            | b"SISMEMBER" | b"SCARD" | b"SPOP" | b"ZADD" | b"ZREM" | b"ZSCORE" | b"ZCARD"
-            | b"ZINCRBY" | b"ZRANK" | b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGE" | b"ZCOUNT"
-            | b"ZREMRANGEBYSCORE" | b"MSET" | b"SETNX" | b"GETDEL" | b"PEXPIRE" | b"PTTL"
-            | b"PERSIST" | b"TYPE" | b"UNLINK" | b"DISCARD" | b"WATCH" | b"UNWATCH" | b"SCAN"
-            | b"HSCAN" | b"SELECT" | b"ZREVRANK" | b"ZMSCORE" | b"ZPOPMIN" | b"ZPOPMAX"
-            | b"ZREVRANGEBYSCORE" | b"ZREMRANGEBYRANK" | b"ZSCAN" | b"EXPIREAT" | b"PEXPIREAT"
-            | b"EXPIRETIME" | b"PEXPIRETIME" | b"RENAME" | b"RENAMENX" | b"COPY" | b"TOUCH"
-            | b"RANDOMKEY" | b"DBSIZE" | b"KEYS" | b"APPEND" | b"STRLEN" | b"GETEX" | b"GETSET"
-            | b"MSETNX" | b"PSETEX" | b"INCRBYFLOAT" | b"GETRANGE" | b"SETRANGE" | b"SMISMEMBER"
-            | b"SRANDMEMBER" | b"SMOVE" | b"SINTER" | b"SUNION" | b"SDIFF" | b"SINTERSTORE"
-            | b"SUNIONSTORE" | b"SDIFFSTORE" | b"SSCAN" | b"HINCRBYFLOAT" | b"HSTRLEN"
-            | b"HRANDFIELD" | b"LSET" | b"LREM" | b"LINSERT" | b"LPOS" | b"LPUSHX" | b"RPUSHX"
-            | b"LMOVE" | b"RPOPLPUSH",
-            _,
-        ) => {
-            replies.extend(b"-ERR wrong number of arguments for '");
-            replies.extend(name.to_ascii_lowercase());
-            replies.extend(b"' command\r\n");
-        }
+        _ if kind.is_some() => wrong_number(name, replies),
         _ => replies.extend(unknown_command(&request[0], &request[1..])),
     }
     Some(())
@@ -2514,6 +2164,12 @@ fn describe_server(protocol: i64) -> Vec<u8> {
         &format!("$5\r\nproto\r\n:{protocol}\r\n"),
     ];
     fields.join("\r\n").into_bytes()
+}
+
+fn wrong_number(name: &[u8], replies: &mut Vec<u8>) {
+    replies.extend(b"-ERR wrong number of arguments for '");
+    replies.extend(name.to_ascii_lowercase());
+    replies.extend(b"' command\r\n");
 }
 
 fn unknown_command(name: &[u8], arguments: &[Key]) -> Vec<u8> {

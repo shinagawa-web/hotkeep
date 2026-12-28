@@ -3,9 +3,9 @@ use std::io::Write;
 use std::mem;
 
 use crate::{
-    Group, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Set, Value, WRONG_TYPE, bulk,
-    bulks, change_set, find_shard, hash_key, lock_all, lock_shard, missing, parse_number, random,
-    read_set, set_kind,
+    Group, Key, Locks, NEVER, NOT_A_COUNT, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Set, Value,
+    WRONG_TYPE, bulk, bulks, change_set, find_shard, hash_key, lock_all, lock_shard, missing,
+    parse_number, random, read_set, scan, set_kind, wrong_number,
 };
 
 const MOST_REPEATED: i64 = 1_000_000;
@@ -219,4 +219,81 @@ fn find_set<'a>(key: &[u8], held: &'a Locks) -> Outcome<Option<&'a Set>> {
         Some(_) => Err(WRONG_TYPE),
         None => Ok(None),
     }
+}
+
+pub fn run(
+    name: &[u8],
+    request: &mut [Key],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    match (name, &mut *request) {
+        (b"SADD" | b"SREM", [_, key, names @ ..]) if !names.is_empty() => {
+            let mut removed = Vec::new();
+            let changed = change_set(key, name == b"SADD", held, |set| {
+                if name == b"SADD" {
+                    set.reserve(names);
+                    return names
+                        .iter_mut()
+                        .map(|name| usize::from(set.add(name)))
+                        .sum();
+                }
+                removed.extend(names.iter().filter_map(|name| set.remove(name)));
+                removed.len()
+            })?;
+            match changed {
+                Ok(count) => write!(replies, ":{}\r\n", count.unwrap_or(0)).ok()?,
+                Err(error) => replies.extend(error.as_bytes()),
+            }
+        }
+        (b"SMEMBERS", [_, key]) => read_set(key, held, replies, |set, replies| {
+            set.write(set_kind(protocol), replies)
+        })?,
+        (b"SISMEMBER", [_, key, member]) => read_set(key, held, replies, |set, replies| {
+            write!(replies, ":{}\r\n", i32::from(set.contains(member))).ok()
+        })?,
+        (b"SCARD", [_, key]) => read_set(key, held, replies, |set, replies| {
+            write!(replies, ":{}\r\n", set.len()).ok()
+        })?,
+        (b"SPOP", [_, key]) => match change_set(key, false, held, |set| set.pop(1))? {
+            Ok(Some(names)) => bulk(&names[0], replies)?,
+            Ok(None) => missing(protocol, replies),
+            Err(error) => replies.extend(error.as_bytes()),
+        },
+        (b"SPOP", [_, key, count]) => {
+            let popped = match parse_number(count, 0..=i64::MAX) {
+                Some(count) => change_set(key, false, held, |set| set.pop(count as usize))?,
+                None => Err(NOT_A_COUNT),
+            };
+            match popped {
+                Ok(names) => {
+                    let names = names.unwrap_or_default();
+                    bulks(set_kind(protocol), names.len(), names.iter(), replies)?;
+                }
+                Err(error) => replies.extend(error.as_bytes()),
+            }
+        }
+        (b"SISMEMBER" | b"SPOP", [_, _, _, _, ..]) => replies.extend(SYNTAX_ERROR.as_bytes()),
+        (b"SMISMEMBER", [_, key, names @ ..]) if !names.is_empty() => {
+            contains_each(key, names, held, replies)?
+        }
+        (b"SRANDMEMBER", [_, key, options @ ..]) => {
+            random_members(key, options, protocol, held, replies)?
+        }
+        (b"SMOVE", [_, from, to, member]) => move_member(from, to, member, held, replies)?,
+        (b"SINTER" | b"SUNION" | b"SDIFF", [_, sources @ ..]) if !sources.is_empty() => {
+            combine(name, None, sources, protocol, held, replies)?
+        }
+        (b"SINTERSTORE" | b"SUNIONSTORE" | b"SDIFFSTORE", [_, target, sources @ ..])
+            if !sources.is_empty() =>
+        {
+            combine(name, Some(target), sources, protocol, held, replies)?
+        }
+        (b"SSCAN", [_, key, cursor, options @ ..]) => {
+            scan::fields(name, key, cursor, options, held, replies)?
+        }
+        _ => wrong_number(name, replies),
+    }
+    Some(())
 }
