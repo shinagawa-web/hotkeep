@@ -1,12 +1,13 @@
 use std::fmt::NumBuffer;
 use std::io::Write;
 use std::iter::from_fn;
+use std::mem;
 use std::ops::Range;
 
 use crate::{
-    Group, Key, Locks, NOT_A_COUNT, NOT_A_NUMBER, Outcome, Packed, Row, Rows, SYNTAX_ERROR,
-    WRONG_TYPE, allocated, bulk, change_group, find_range, hash_key, lock_shard, missing,
-    parse_number, read_positions, scan, wrong_number,
+    Group, Key, Locks, NEVER, NOT_A_COUNT, NOT_A_NUMBER, Outcome, Packed, Row, Rows, SYNTAX_ERROR,
+    Value, WRONG_TYPE, allocated, bulk, change_group, find_range, hash_key, lock_all, lock_shard,
+    missing, parse_number, read_positions, scan, wrong_number,
 };
 
 const SORTED_SET_MEMORY: usize = 80;
@@ -16,6 +17,11 @@ const LARGEST_WHOLE: u64 = 1 << 62;
 
 pub const NOT_A_FLOAT: &str = "-ERR value is not a valid float\r\n";
 const NOT_A_LIMIT: &str = "-ERR min or max is not a float\r\n";
+const NOT_A_NAME: &str = "-ERR min or max not valid string range item\r\n";
+const LIMIT_ALONE: &str = "-ERR syntax error, LIMIT is only supported in combination with \
+    either BYSCORE or BYLEX\r\n";
+const SCORES_BY_NAME: &str =
+    "-ERR syntax error, WITHSCORES not supported in combination with BYLEX\r\n";
 const NOT_A_SCORE: &str = "-ERR resulting score is not a number (NaN)\r\n";
 const NX_AND_XX: &str = "-ERR XX and NX options at the same time are not compatible\r\n";
 const GT_LT_NX: &str = "-ERR GT, LT, and/or NX options at the same time are not compatible\r\n";
@@ -56,19 +62,30 @@ struct AddOptions {
     incr: bool,
 }
 
-struct Limit {
-    score: f64,
-    is_open: bool,
+enum Limit<'a> {
+    Start,
+    End,
+    Score(f64, bool),
+    Name(&'a [u8], bool),
 }
 
-enum Wanted {
+type Limits<'a> = (Limit<'a>, Limit<'a>);
+
+#[derive(PartialEq)]
+enum By {
+    Position,
+    Score,
+    Name,
+}
+
+enum Wanted<'a> {
     First(usize),
     Positions((i64, i64)),
-    Scores(Limit, Limit, (i64, i64)),
+    Between(Limits<'a>, (i64, i64)),
 }
 
-struct Selection {
-    wanted: Wanted,
+struct Selection<'a> {
+    wanted: Wanted<'a>,
     reversed: bool,
     with_scores: bool,
     in_pairs: bool,
@@ -152,6 +169,28 @@ impl SortedSet {
         }
     }
 
+    fn rank_of_name(&self, name: &[u8], after_equal: bool) -> usize {
+        let is_before = before(name, after_equal);
+        match self {
+            SortedSet::Small(packed) => {
+                let before = pairs(packed).take_while(|(other, _)| is_before(other));
+                before.count()
+            }
+            SortedSet::Large(large) => large.rank(
+                large.search(|place| is_before(&large.members.items[place.position as usize].name)),
+            ),
+        }
+    }
+
+    fn rank_of_limit(&self, limit: &Limit, is_least: bool) -> usize {
+        match *limit {
+            Limit::Start => 0,
+            Limit::End => self.len(),
+            Limit::Score(score, is_open) => self.rank_of_score(score, is_open == is_least),
+            Limit::Name(name, is_open) => self.rank_of_name(name, is_open == is_least),
+        }
+    }
+
     fn reserve(&mut self, added: &[Key], scores: &[f64]) {
         if let SortedSet::Small(packed) = self
             && packed.len() == 0
@@ -213,9 +252,28 @@ impl SortedSet {
         }
     }
 
-    fn between(&self, least: &Limit, most: &Limit) -> Range<usize> {
-        let end = self.rank_of_score(most.score, !most.is_open);
-        self.rank_of_score(least.score, least.is_open).min(end)..end
+    fn copy(&self, range: Range<usize>) -> Option<SortedSet> {
+        let mut copy = SortedSet::default();
+        match self {
+            SortedSet::Small(packed) => {
+                let mut packed = packed.clone();
+                packed.remove(range.end * 2, packed.len() - range.end * 2);
+                packed.remove(0, range.start * 2);
+                copy = SortedSet::Small(packed);
+            }
+            SortedSet::Large(large) => {
+                for (name, score) in large.in_order(range) {
+                    copy.add(&mut name.into(), score, &AddOptions::default())
+                        .ok()?;
+                }
+            }
+        }
+        Some(copy)
+    }
+
+    fn between(&self, (least, most): &Limits) -> Range<usize> {
+        let end = self.rank_of_limit(most, false);
+        self.rank_of_limit(least, true).min(end)..end
     }
 
     fn select(&self, selection: &Selection) -> Range<usize> {
@@ -230,8 +288,8 @@ impl SortedSet {
         turn(match &selection.wanted {
             Wanted::First(count) => 0..length.min(*count),
             Wanted::Positions(positions) => find_range(*positions, length),
-            Wanted::Scores(least, most, (skipped, count)) => {
-                let Range { start, end } = turn(self.between(least, most));
+            Wanted::Between(limits, (skipped, count)) => {
+                let Range { start, end } = turn(self.between(limits));
                 let skipped = usize::try_from(*skipped).unwrap_or(usize::MAX);
                 let start = start.saturating_add(skipped).min(end);
                 let count = usize::try_from(*count).unwrap_or(usize::MAX);
@@ -276,12 +334,7 @@ impl SortedSet {
                 write_members(members, selection, protocol, replies)
             }
             SortedSet::Large(large) => {
-                let order = large.blocks.iter().flatten();
-                let members = order.skip(range.start).take(range.len()).map(|place| {
-                    let member = &large.members.items[place.position as usize];
-                    (&*member.name, member.score)
-                });
-                write_members(members, selection, protocol, replies)
+                write_members(large.in_order(range), selection, protocol, replies)
             }
         }
     }
@@ -318,16 +371,27 @@ impl LargeSortedSet {
         self.members.find(hash_key(name) as u32, name)
     }
 
+    fn in_order(&self, range: Range<usize>) -> impl Iterator<Item = (&[u8], f64)> {
+        let order = self.blocks.iter().flatten();
+        order.skip(range.start).take(range.len()).map(|place| {
+            let member = &self.members.items[place.position as usize];
+            (&*member.name, member.score)
+        })
+    }
+
     fn find_place(&self, score: f64, is_before: impl Fn(&Scored) -> bool) -> (usize, usize) {
         let rounded = score as f32;
-        let is_before = |place: &Place| {
+        self.search(|place| {
             place.rounded < rounded
                 || (place.rounded == rounded
                     && is_before(&self.members.items[place.position as usize]))
-        };
+        })
+    }
+
+    fn search(&self, is_before: impl Fn(&Place) -> bool) -> (usize, usize) {
         let last = self.blocks.len() - 1;
         let block =
-            self.blocks[..last].partition_point(|block| block.last().is_some_and(is_before));
+            self.blocks[..last].partition_point(|block| block.last().is_some_and(&is_before));
         (block, self.blocks[block].partition_point(is_before))
     }
 
@@ -409,7 +473,7 @@ impl LargeSortedSet {
                 self.members.items[position].score = score;
                 self.put_in_order(position);
             } else {
-                self.insert(std::mem::take(name), score, hash);
+                self.insert(mem::take(name), score, hash);
             }
         }
         Ok(added)
@@ -438,8 +502,8 @@ impl LargeSortedSet {
     }
 }
 
-fn before(score: f64, after_equal: bool) -> impl Fn(f64) -> bool {
-    move |other| other < score || (after_equal && other == score)
+fn before<T: PartialOrd>(wanted: T, after_equal: bool) -> impl Fn(T) -> bool {
+    move |other| other < wanted || (after_equal && other == wanted)
 }
 
 fn pairs(packed: &Packed) -> impl Iterator<Item = (&[u8], f64)> {
@@ -576,16 +640,15 @@ pub fn remove(key: &[u8], names: &[Key], held: &mut Locks, replies: &mut Vec<u8>
     })
 }
 
-pub fn remove_between(
+fn remove_between(
     key: &[u8],
-    least: &[u8],
-    most: &[u8],
+    limits: Outcome<Limits>,
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    match read_limits(least, most) {
-        Ok((least, most)) => take(key, held, replies, |set| {
-            set.remove_range(set.between(&least, &most))
+    match limits {
+        Ok(limits) => take(key, held, replies, |set| {
+            set.remove_range(set.between(&limits))
         })?,
         Err(error) => replies.extend(error.as_bytes()),
     }
@@ -663,16 +726,15 @@ fn take(
     Some(())
 }
 
-pub fn count_between(
+fn count_between(
     key: &[u8],
-    least: &[u8],
-    most: &[u8],
+    limits: Outcome<Limits>,
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    match read_limits(least, most) {
-        Ok((least, most)) => read(key, held, replies, |set, replies| {
-            write!(replies, ":{}\r\n", set.between(&least, &most).len()).ok()
+    match limits {
+        Ok(limits) => read(key, held, replies, |set, replies| {
+            write!(replies, ":{}\r\n", set.between(&limits).len()).ok()
         })?,
         Err(error) => replies.extend(error.as_bytes()),
     }
@@ -713,20 +775,35 @@ pub fn scores(
 }
 
 pub fn rank(
+    command: &[u8],
     key: &[u8],
     name: &[u8],
-    reversed: bool,
+    option: Option<&Key>,
     protocol: i64,
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
+    if option.is_some_and(|option| !option.eq_ignore_ascii_case(b"WITHSCORE")) {
+        replies.extend(SYNTAX_ERROR.as_bytes());
+        return Some(());
+    }
     read(key, held, replies, |set, replies| {
-        match set.rank(name) {
-            Some(rank) if reversed => write!(replies, ":{}\r\n", set.len() - 1 - rank).ok()?,
-            Some(rank) => replies.extend(format!(":{rank}\r\n").into_bytes()),
-            None => missing(protocol, replies),
+        let Some(mut rank) = set.rank(name) else {
+            if option.is_some() && protocol == 2 {
+                replies.extend(b"*-1\r\n");
+            } else {
+                missing(protocol, replies);
+            }
+            return Some(());
+        };
+        if command == b"ZREVRANK" {
+            rank = set.len() - 1 - rank;
         }
-        Some(())
+        if option.is_some() {
+            write!(replies, "*2\r\n:{rank}\r\n").ok()?;
+            return reply_score(set.score(name), protocol, replies);
+        }
+        write!(replies, ":{rank}\r\n").ok()
     })
 }
 
@@ -744,6 +821,47 @@ pub fn range(
         Err(error) => replies.extend(error.as_bytes()),
     }
     Some(())
+}
+
+fn store(
+    target: &mut Key,
+    source: &[u8],
+    words: &[Key],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let selection = match read_selection(b"ZRANGESTORE", words, 2) {
+        Ok(selection) => selection,
+        Err(error) => {
+            replies.extend(error.as_bytes());
+            return Some(());
+        }
+    };
+    let is_alone = held.is_empty();
+    lock_all([&**target, source].into_iter(), held)?;
+    let mut copy = None;
+    read(source, held, replies, |set, _| {
+        copy = Some(set.copy(set.select(&selection))?);
+        Some(())
+    })?;
+    let Some(set) = copy else {
+        return Some(());
+    };
+    let count = set.len();
+    let hash = hash_key(target);
+    let mut table = lock_shard(hash, held)?;
+    let replaced = if count == 0 {
+        table.remove(hash, target)
+    } else {
+        let value = Value::Group(Box::new(Group::SortedSet(set)));
+        table.insert(hash, mem::take(target), value, NEVER)
+    };
+    drop(table);
+    if is_alone {
+        held.clear();
+    }
+    drop(replaced);
+    write!(replies, ":{count}\r\n").ok()
 }
 
 fn read(
@@ -817,8 +935,13 @@ fn read_add_options(words: &[Key], options: &mut AddOptions) -> Outcome<usize> {
     Ok(start)
 }
 
-fn read_selection(name: &[u8], words: &[Key], protocol: i64) -> Outcome<Selection> {
-    let by_score = name.ends_with(b"BYSCORE");
+fn read_selection<'a>(name: &[u8], words: &'a [Key], protocol: i64) -> Outcome<Selection<'a>> {
+    let takes_all = name == b"ZRANGE" || name == b"ZRANGESTORE";
+    let mut by = match name {
+        b"ZRANGEBYSCORE" | b"ZREVRANGEBYSCORE" => By::Score,
+        b"ZRANGEBYLEX" | b"ZREVRANGEBYLEX" => By::Name,
+        _ => By::Position,
+    };
     let mut reversed = name.starts_with(b"ZREVRANGE");
     let mut with_scores = false;
     let mut limit = (0, -1);
@@ -826,21 +949,27 @@ fn read_selection(name: &[u8], words: &[Key], protocol: i64) -> Outcome<Selectio
     while let [word, after @ ..] = rest {
         rest = after;
         match (word.to_ascii_uppercase().as_slice(), after) {
-            (b"WITHSCORES", _) => with_scores = true,
-            (b"REV", _) if name == b"ZRANGE" => reversed = true,
-            (b"LIMIT", [skipped, count, after @ ..]) if by_score => {
+            (b"WITHSCORES", _) if name != b"ZRANGESTORE" => with_scores = true,
+            (b"REV", _) if takes_all && !reversed => reversed = true,
+            (b"BYSCORE", _) if takes_all && by == By::Position => by = By::Score,
+            (b"BYLEX", _) if takes_all && by == By::Position => by = By::Name,
+            (b"LIMIT", [skipped, count, after @ ..]) => {
                 limit = read_positions(skipped, count).ok_or(NOT_A_NUMBER)?;
                 rest = after;
             }
             _ => return Err(SYNTAX_ERROR),
         }
     }
-    let wanted = if by_score {
-        let (least, most) = (usize::from(reversed), usize::from(!reversed));
-        let (least, most) = read_limits(&words[least], &words[most])?;
-        Wanted::Scores(least, most, limit)
-    } else {
-        Wanted::Positions(read_positions(&words[0], &words[1]).ok_or(NOT_A_NUMBER)?)
+    let least = &words[usize::from(reversed)];
+    let most = &words[usize::from(!reversed)];
+    let wanted = match by {
+        By::Position if limit.1 != -1 => return Err(LIMIT_ALONE),
+        By::Position => {
+            Wanted::Positions(read_positions(&words[0], &words[1]).ok_or(NOT_A_NUMBER)?)
+        }
+        By::Score => Wanted::Between(read_limits(least, most)?, limit),
+        By::Name if with_scores => return Err(SCORES_BY_NAME),
+        By::Name => Wanted::Between(read_names(least, most)?, limit),
     };
     Ok(Selection {
         wanted,
@@ -850,17 +979,30 @@ fn read_selection(name: &[u8], words: &[Key], protocol: i64) -> Outcome<Selectio
     })
 }
 
-fn read_limits(least: &[u8], most: &[u8]) -> Outcome<(Limit, Limit)> {
+fn read_limits<'a>(least: &[u8], most: &[u8]) -> Outcome<Limits<'a>> {
     let limits = read_limit(least).zip(read_limit(most));
     limits.ok_or(NOT_A_LIMIT)
 }
 
-fn read_limit(text: &[u8]) -> Option<Limit> {
+fn read_limit<'a>(text: &[u8]) -> Option<Limit<'a>> {
     let score = text.strip_prefix(b"(");
-    Some(Limit {
-        score: read_float(score.unwrap_or(text))?,
-        is_open: score.is_some(),
-    })
+    let is_open = score.is_some();
+    Some(Limit::Score(read_float(score.unwrap_or(text))?, is_open))
+}
+
+fn read_names<'a>(least: &'a [u8], most: &'a [u8]) -> Outcome<Limits<'a>> {
+    let limits = read_name(least).zip(read_name(most));
+    limits.ok_or(NOT_A_NAME)
+}
+
+fn read_name(text: &[u8]) -> Option<Limit<'_>> {
+    match text {
+        b"-" => Some(Limit::Start),
+        b"+" => Some(Limit::End),
+        [b'[', name @ ..] => Some(Limit::Name(name, false)),
+        [b'(', name @ ..] => Some(Limit::Name(name, true)),
+        _ => None,
+    }
 }
 
 pub fn read_score(text: &[u8]) -> Option<f64> {
@@ -935,9 +1077,7 @@ pub fn run(
     replies: &mut Vec<u8>,
 ) -> Option<()> {
     match (name, &mut *request) {
-        (b"ZRANK" | b"ZREVRANK", [_, _, _, _]) | (b"ZPOPMIN" | b"ZPOPMAX", [_, _, _, _, ..]) => {
-            replies.extend(SYNTAX_ERROR.as_bytes())
-        }
+        (b"ZPOPMIN" | b"ZPOPMAX", [_, _, _, _, ..]) => replies.extend(SYNTAX_ERROR.as_bytes()),
         (b"ZADD", [_, key, words @ ..]) if words.len() > 1 => {
             add(name, key, words, protocol, held, replies)?
         }
@@ -947,8 +1087,8 @@ pub fn run(
         (b"ZREM", [_, key, names @ ..]) if !names.is_empty() => remove(key, names, held, replies)?,
         (b"ZCARD", [_, key]) => count(key, held, replies)?,
         (b"ZSCORE", [_, key, member]) => score(key, member, protocol, held, replies)?,
-        (b"ZRANK" | b"ZREVRANK", [_, key, member]) => {
-            rank(key, member, name == b"ZREVRANK", protocol, held, replies)?
+        (b"ZRANK" | b"ZREVRANK", [_, key, member, option @ ..]) if option.len() < 2 => {
+            rank(name, key, member, option.first(), protocol, held, replies)?
         }
         (b"ZMSCORE", [_, key, names @ ..]) if !names.is_empty() => {
             scores(key, names, protocol, held, replies)?
@@ -959,12 +1099,25 @@ pub fn run(
         (b"ZREMRANGEBYRANK", [_, key, first, last]) => {
             remove_positions(key, first, last, held, replies)?
         }
-        (b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGE" | b"ZREVRANGEBYSCORE", [_, _, _, _, ..]) => {
-            range(name, request, protocol, held, replies)?
+        (
+            b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZRANGEBYLEX" | b"ZREVRANGE" | b"ZREVRANGEBYSCORE"
+            | b"ZREVRANGEBYLEX",
+            [_, _, _, _, ..],
+        ) => range(name, request, protocol, held, replies)?,
+        (b"ZRANGESTORE", [_, target, source, words @ ..]) if words.len() > 1 => {
+            store(target, source, words, held, replies)?
         }
-        (b"ZCOUNT", [_, key, least, most]) => count_between(key, least, most, held, replies)?,
+        (b"ZCOUNT", [_, key, least, most]) => {
+            count_between(key, read_limits(least, most), held, replies)?
+        }
+        (b"ZLEXCOUNT", [_, key, least, most]) => {
+            count_between(key, read_names(least, most), held, replies)?
+        }
         (b"ZREMRANGEBYSCORE", [_, key, least, most]) => {
-            remove_between(key, least, most, held, replies)?
+            remove_between(key, read_limits(least, most), held, replies)?
+        }
+        (b"ZREMRANGEBYLEX", [_, key, least, most]) => {
+            remove_between(key, read_names(least, most), held, replies)?
         }
         (b"ZSCAN", [_, key, cursor, options @ ..]) => {
             scan::fields(name, key, cursor, options, held, replies)?
