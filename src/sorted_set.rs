@@ -7,7 +7,7 @@ use std::ops::Range;
 use crate::{
     Group, Key, Locks, NEVER, NOT_A_COUNT, NOT_A_NUMBER, Outcome, Packed, Row, Rows, SYNTAX_ERROR,
     Value, WRONG_TYPE, allocated, bulk, change_group, find_range, hash_key, lock_all, lock_shard,
-    missing, parse_number, read_positions, scan, wrong_number,
+    missing, parse_number, read_positions, scan, sorted_set_algebra,
 };
 
 const SORTED_SET_MEMORY: usize = 80;
@@ -142,11 +142,70 @@ impl SortedSet {
         }
     }
 
-    fn score(&self, name: &[u8]) -> Option<f64> {
+    pub fn score(&self, name: &[u8]) -> Option<f64> {
         match self {
             SortedSet::Small(packed) => Some(score_at(packed, packed.find::<2>(name)?)),
             SortedSet::Large(large) => Some(large.members.items[large.find(name)?].score),
         }
+    }
+
+    pub fn member(&self, position: usize) -> Option<(&[u8], f64)> {
+        match self {
+            SortedSet::Small(packed) => pairs(packed).nth(position),
+            SortedSet::Large(large) => {
+                let member = large.members.items.get(position)?;
+                Some((&member.name, member.score))
+            }
+        }
+    }
+
+    pub fn members(&self) -> Box<dyn Iterator<Item = (&[u8], f64)> + '_> {
+        match self {
+            SortedSet::Small(packed) => Box::new(pairs(packed)),
+            SortedSet::Large(large) => {
+                let members = large.members.items.iter();
+                Box::new(members.map(|member| (&*member.name, member.score)))
+            }
+        }
+    }
+
+    pub fn from_sorted(members: &[(&[u8], f64)]) -> SortedSet {
+        let scores: Vec<_> = members
+            .iter()
+            .map(|(_, score)| score.to_le_bytes())
+            .collect();
+        let pairs = members.iter().zip(&scores);
+        let entries = pairs.flat_map(|((name, score), bytes)| [*name, &bytes[zeros(*score)..]]);
+        let entries: Vec<_> = entries.collect();
+        let mut packed = Packed::default();
+        if packed.has_room(&entries) {
+            packed.insert(0, &entries);
+            return SortedSet::Small(packed);
+        }
+        let mut large = LargeSortedSet::default();
+        for (name, score) in members {
+            large.insert((*name).into(), *score, hash_key(name) as u32);
+        }
+        SortedSet::Large(Box::new(large))
+    }
+
+    pub fn pop(
+        &mut self,
+        count: usize,
+        reversed: bool,
+        in_pairs: bool,
+        protocol: i64,
+        replies: &mut Vec<u8>,
+    ) -> Option<Vec<Key>> {
+        let selection = Selection {
+            wanted: Wanted::First(count),
+            reversed,
+            with_scores: true,
+            in_pairs,
+        };
+        let range = self.select(&selection);
+        self.write(range.clone(), &selection, protocol, replies)?;
+        Some(self.remove_range(range))
     }
 
     fn rank(&self, name: &[u8]) -> Option<usize> {
@@ -683,16 +742,10 @@ pub fn pop(
         replies.extend(NOT_A_COUNT.as_bytes());
         return Some(());
     };
-    let selection = Selection {
-        wanted: Wanted::First(wanted as usize),
-        reversed: name == b"ZPOPMAX",
-        with_scores: true,
-        in_pairs: protocol == 3 && count.is_some(),
-    };
+    let reversed = name == b"ZPOPMAX";
+    let in_pairs = protocol == 3 && count.is_some();
     let popped = change(key, held, |set| {
-        let range = set.select(&selection);
-        set.write(range.clone(), &selection, protocol, replies)?;
-        Some(set.remove_range(range))
+        set.pop(wanted as usize, reversed, in_pairs, protocol, replies)
     })?;
     match popped {
         Ok(Some(removed)) => drop(removed?),
@@ -702,7 +755,7 @@ pub fn pop(
     Some(())
 }
 
-fn change<T>(
+pub fn change<T>(
     key: &[u8],
     held: &mut Locks,
     change: impl FnOnce(&mut SortedSet) -> T,
@@ -864,7 +917,7 @@ fn store(
     write!(replies, ":{count}\r\n").ok()
 }
 
-fn read(
+pub fn read(
     key: &[u8],
     held: &mut Locks,
     replies: &mut Vec<u8>,
@@ -1031,7 +1084,7 @@ pub fn read_float(text: &[u8]) -> Option<f64> {
     (!digits.starts_with('+')).then_some(number)
 }
 
-fn reply_score(score: Option<f64>, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+pub fn reply_score(score: Option<f64>, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let Some(score) = score else {
         missing(protocol, replies);
         return Some(());
@@ -1122,7 +1175,7 @@ pub fn run(
         (b"ZSCAN", [_, key, cursor, options @ ..]) => {
             scan::fields(name, key, cursor, options, held, replies)?
         }
-        _ => wrong_number(name, replies),
+        _ => sorted_set_algebra::run(name, request, protocol, held, replies)?,
     }
     Some(())
 }

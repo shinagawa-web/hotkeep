@@ -1,7 +1,9 @@
 use std::ops::RangeInclusive;
 
 use crate::{Key, Outcome, SHARDS, find_shard, hash_key, parse_number};
-use KeyPlaces::{All, AllShards, Counted, EverySecond, First, FirstTwo, NotInMulti, Nothing};
+use KeyPlaces::{
+    All, AllShards, Counted, EverySecond, First, FirstTwo, NotInMulti, Nothing, TargetAndCounted,
+};
 use Kind::{Connections, Hashes, Keys, Lists, Sets, SortedSets, Strings};
 
 const MANY: usize = usize::MAX;
@@ -24,6 +26,7 @@ pub enum KeyPlaces {
     All,
     EverySecond,
     Counted,
+    TargetAndCounted,
     AllShards,
     NotInMulti,
 }
@@ -144,11 +147,18 @@ pub fn find(name: &[u8]) -> Option<(Kind, RangeInclusive<usize>, KeyPlaces)> {
         b"ZADD" => (SortedSets, 4..=MANY, First),
         b"ZCARD" => (SortedSets, 2..=2, First),
         b"ZCOUNT" => (SortedSets, 4..=4, First),
+        b"ZDIFF" => (SortedSets, 3..=MANY, Counted),
+        b"ZDIFFSTORE" => (SortedSets, 4..=MANY, TargetAndCounted),
         b"ZINCRBY" => (SortedSets, 4..=4, First),
+        b"ZINTER" => (SortedSets, 3..=MANY, Counted),
+        b"ZINTERCARD" => (SortedSets, 3..=MANY, Counted),
+        b"ZINTERSTORE" => (SortedSets, 4..=MANY, TargetAndCounted),
         b"ZLEXCOUNT" => (SortedSets, 4..=4, First),
+        b"ZMPOP" => (SortedSets, 4..=MANY, Counted),
         b"ZMSCORE" => (SortedSets, 3..=MANY, First),
         b"ZPOPMAX" => (SortedSets, 2..=MANY, First),
         b"ZPOPMIN" => (SortedSets, 2..=MANY, First),
+        b"ZRANDMEMBER" => (SortedSets, 2..=MANY, First),
         b"ZRANGE" => (SortedSets, 4..=MANY, First),
         b"ZRANGEBYLEX" => (SortedSets, 4..=MANY, First),
         b"ZRANGEBYSCORE" => (SortedSets, 4..=MANY, First),
@@ -164,6 +174,8 @@ pub fn find(name: &[u8]) -> Option<(Kind, RangeInclusive<usize>, KeyPlaces)> {
         b"ZREVRANK" => (SortedSets, 3..=MANY, First),
         b"ZSCAN" => (SortedSets, 3..=MANY, First),
         b"ZSCORE" => (SortedSets, 3..=3, First),
+        b"ZUNION" => (SortedSets, 3..=MANY, Counted),
+        b"ZUNIONSTORE" => (SortedSets, 4..=MANY, TargetAndCounted),
 
         _ => return None,
     })
@@ -194,6 +206,11 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
             Ok((keys, _)) => (keys, 1),
             Err(_) => (&[][..], 1),
         },
+        TargetAndCounted => {
+            let keys = split_keys(&request[2], &request[3..], "").unwrap_or_default().0;
+            let keys = request[1..2].iter().take(keys.len()).chain(keys);
+            return Some(keys.map(|key| find_shard(hash_key(key))).collect());
+        }
         AllShards => return Some((0..SHARDS).collect()),
         NotInMulti => return None,
     };

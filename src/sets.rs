@@ -27,7 +27,7 @@ impl Set {
         }
     }
 
-    fn names(&self) -> Box<dyn Iterator<Item = &[u8]> + '_> {
+    pub fn names(&self) -> Box<dyn Iterator<Item = &[u8]> + '_> {
         match self {
             Set::Small(packed) => Box::new(packed.entries(0)),
             Set::Large(large) => Box::new(large.members.items.iter().map(|member| &*member.name)),
