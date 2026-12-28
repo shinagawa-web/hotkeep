@@ -1,0 +1,10 @@
+[package]
+name = "client"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+redis = "=1.8.6"
