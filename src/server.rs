@@ -175,14 +175,14 @@ fn describe_command(
     };
     let (first, last, step) = match places {
         Nothing | AllShards | NotInMulti | Counted => (0, 0, 0),
-        First | TargetAndCounted => (1, 1, 1),
+        First | Sorted | TargetAndCounted => (1, 1, 1),
         Second => (2, 2, 1),
         FirstTwo => (1, 2, 1),
         All | AllNotInMulti => (1, -1, 1),
         EverySecond => (1, -1, 2),
     };
     let flags = match places {
-        Counted | TargetAndCounted => "1\r\n+movablekeys",
+        Counted | Sorted | TargetAndCounted => "1\r\n+movablekeys",
         _ => "0",
     };
     replies.extend(b"*6\r\n");

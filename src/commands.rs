@@ -1,9 +1,9 @@
 use std::ops::RangeInclusive;
 
-use crate::{Key, Outcome, SHARDS, find_shard, hash_key, parse_number, server};
+use crate::{Key, Outcome, SHARDS, clients, find_shard, hash_key, parse_number, server, sort};
 use KeyPlaces::{
     All, AllNotInMulti, AllShards, Counted, EverySecond, First, FirstTwo, NotInMulti, Nothing,
-    Second, TargetAndCounted,
+    Second, Sorted, TargetAndCounted,
 };
 use Kind::{Connections, Hashes, Keys, Lists, Server, Sets, SortedSets, Strings};
 
@@ -31,6 +31,7 @@ pub enum KeyPlaces {
     Counted,
     TargetAndCounted,
     AllShards,
+    Sorted,
     NotInMulti,
     AllNotInMulti,
 }
@@ -52,7 +53,7 @@ macro_rules! commands {
 
 commands! {
         b"AUTH" => (Connections, 2..=MANY, Nothing),
-        b"CLIENT" => (Connections, 3..=3, Nothing),
+        b"CLIENT" => (Connections, 2..=MANY, Nothing),
         b"DISCARD" => (Connections, 1..=1, NotInMulti),
         b"ECHO" => (Connections, 2..=2, Nothing),
         b"EXEC" => (Connections, 1..=1, NotInMulti),
@@ -61,6 +62,7 @@ commands! {
         b"MULTI" => (Connections, 1..=1, NotInMulti),
         b"PING" => (Connections, 1..=MANY, Nothing),
         b"QUIT" => (Connections, 1..=MANY, NotInMulti),
+        b"RESET" => (Connections, 1..=1, NotInMulti),
         b"SELECT" => (Connections, 2..=2, Nothing),
         b"UNWATCH" => (Connections, 1..=1, Nothing),
         b"WATCH" => (Connections, 2..=MANY, AllNotInMulti),
@@ -84,6 +86,8 @@ commands! {
         b"RENAME" => (Keys, 3..=3, FirstTwo),
         b"RENAMENX" => (Keys, 3..=3, FirstTwo),
         b"SCAN" => (Keys, 2..=MANY, AllShards),
+        b"SORT" => (Keys, 2..=MANY, Sorted),
+        b"SORT_RO" => (Keys, 2..=MANY, Sorted),
         b"TOUCH" => (Keys, 2..=MANY, All),
         b"TTL" => (Keys, 2..=2, First),
         b"TYPE" => (Keys, 2..=2, First),
@@ -216,7 +220,7 @@ pub fn split_keys<'a>(
 
 pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
     let (kind, lengths, places) = find(name)?;
-    let is_refused = name == b"CLIENT" && !request.get(1)?.eq_ignore_ascii_case(b"SETNAME")
+    let is_refused = name == b"CLIENT" && clients::check(request.get(1)?, request.len()).is_err()
         || matches!(kind, Server) && server::check(name, request).is_err();
     if is_refused || !lengths.contains(&request.len()) {
         return None;
@@ -240,6 +244,7 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
             return Some(keys.map(|key| find_shard(hash_key(key))).collect());
         }
         AllShards => return Some((0..SHARDS).collect()),
+        Sorted => return Some(sort::find_shards(name, &request[1], &request[2..])),
         NotInMulti | AllNotInMulti => return None,
     };
     let keys = keys.iter().step_by(step);
