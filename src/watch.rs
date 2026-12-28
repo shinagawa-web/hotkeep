@@ -4,17 +4,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::{
-    Key, Locks, REMOVED_TOGETHER, REQUEST_LIMIT, SHARDS, Table, find_shard, find_table, hash_key,
-    lock_table,
+    Key, Locks, REQUEST_LIMIT, SHARDS, Table, find_shard, find_table, hash_key, lock_table, now,
 };
 
 const WATCH_MEMORY: u64 = 256;
 
-pub type Mark = Arc<AtomicBool>;
+pub type Mark = (Arc<AtomicBool>, i64);
 
 #[derive(Default)]
 pub struct Watching {
-    changed: Mark,
+    changed: Arc<AtomicBool>,
     keys: BTreeSet<(usize, Key)>,
     memory: u64,
 }
@@ -32,11 +31,12 @@ impl Watching {
             self.memory += key.len() as u64 * 2 + WATCH_MEMORY;
             (self.memory <= REQUEST_LIMIT).then_some(())?;
             let mut table = find_table(number)?.lock().ok()?;
-            table.get_current(hash, key, usize::MAX);
+            let start = now();
+            table.get_current(hash, key);
             let expired = table.find_expired(hash, key);
             let removed = expired.map(|position| table.remove_at(position));
             let marks = table.watched.entry(key.clone()).or_default();
-            marks.push(self.changed.clone());
+            marks.push((self.changed.clone(), start));
             drop(table);
             drop(removed);
             self.keys.insert(watched);
@@ -53,10 +53,10 @@ impl Watching {
         for (number, key) in mem::take(&mut self.keys) {
             let hash = hash_key(&key);
             let mut table = lock_table(number, held)?;
-            table.get_current(hash, &key, REMOVED_TOGETHER);
+            table.get_current(hash, &key);
             expired |= table.find_expired(hash, &key).is_some();
             if let Some(marks) = table.watched.get_mut(&key) {
-                marks.retain(|mark| !Arc::ptr_eq(mark, &self.changed));
+                marks.retain(|(mark, _)| !Arc::ptr_eq(mark, &self.changed));
                 if marks.is_empty() {
                     table.watched.remove(&key);
                 }
@@ -81,9 +81,16 @@ impl Table {
 
     pub fn mark_changed(&mut self, key: &[u8]) {
         if !self.watched.is_empty() {
-            for mark in self.watched.remove(key).unwrap_or_default() {
+            for (mark, _) in self.watched.remove(key).unwrap_or_default() {
                 mark.store(true, Relaxed);
             }
+        }
+    }
+
+    pub fn mark_expired(&self, key: &[u8], last: i64) {
+        let marks = self.watched.get(key).into_iter().flatten();
+        for (mark, _) in marks.filter(|(_, start)| *start < last) {
+            mark.store(true, Relaxed);
         }
     }
 }

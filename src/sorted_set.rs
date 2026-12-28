@@ -377,7 +377,7 @@ impl SortedSet {
                 Some(0)
             }
             SortedSet::Large(large) => {
-                let show = |member: &Scored| show(&member.name, member.score);
+                let show = |_, member: &Scored| show(&member.name, member.score);
                 let (next, _) = large.members.walk(from, count, show)?;
                 Some(next % (1 << 32))
             }

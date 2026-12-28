@@ -10,6 +10,8 @@ use crate::{
     lists, now, read_expiry,
 };
 
+type Show<'a> = dyn FnMut(&[u8], &[u8]) -> Option<()> + 'a;
+
 const MISSING: i64 = -2;
 const WITHOUT_EXPIRY: i64 = -1;
 const REFUSED: i64 = 0;
@@ -54,6 +56,26 @@ impl ExpiringHash {
             return first.map(|(_, position)| *position as usize);
         }
         self.times.iter().position(|time| is_past(*time, now))
+    }
+
+    fn last_expired(&self, now: i64) -> Option<i64> {
+        if self.is_large() {
+            let mut expired = self.order.range(..=(now, u32::MAX));
+            return expired.next_back().map(|(expiry, _)| *expiry);
+        }
+        let times = self.times.iter().copied();
+        times.filter(|time| is_past(*time, now)).max()
+    }
+
+    pub fn visit(&self, now: i64, show: &mut Show) -> Option<()> {
+        let mut times = self.times.iter();
+        let mut show_unexpired = |field: &[u8], value: &[u8]| {
+            if is_past(*times.next()?, now) {
+                return Some(());
+            }
+            show(field, value)
+        };
+        self.fields.visit(now, &mut show_unexpired)
     }
 
     fn has_ended(&self) -> bool {
@@ -136,8 +158,21 @@ impl Hash {
         (!self.has_expired(position)).then_some(position)
     }
 
-    pub fn count_unexpired(&self) -> usize {
-        let now = now();
+    pub fn reading_time(&self) -> i64 {
+        match self {
+            Hash::Expiring(_) => now(),
+            _ => NEVER,
+        }
+    }
+
+    pub fn find_all_unexpired(&self) -> Option<Vec<usize>> {
+        let now = self.reading_time();
+        let count = self.count_unexpired(now);
+        let unexpired = (0..self.len()).filter(|place| !is_past(self.expiry(*place), now));
+        (count < self.len()).then(|| unexpired.collect())
+    }
+
+    pub fn count_unexpired(&self, now: i64) -> usize {
         let expired = match self {
             Hash::Expiring(expiring) if is_past(expiring.first(), now) => {
                 let times = expiring.times.iter();
@@ -210,7 +245,7 @@ impl Value {
 }
 
 impl Table {
-    pub fn get_current(&mut self, hash: u64, key: &[u8], most: usize) -> Option<&Item> {
+    pub fn get_current(&mut self, hash: u64, key: &[u8]) -> Option<&Item> {
         let position = self.find(hash, key)?;
         let item = &self.rows.items[position];
         let first = item.value.first_expiry();
@@ -221,7 +256,7 @@ impl Table {
                 return self.rows.items.get(position);
             }
             if first <= now && item.is_present() {
-                self.remove_fields(position, now, most);
+                self.remove_fields(position, now, REMOVED_TOGETHER);
             }
         }
         self.item_at(position)
@@ -230,13 +265,15 @@ impl Table {
     fn remove_fields(&mut self, position: usize, now: i64, most: usize) -> Vec<Value> {
         let item = &mut self.rows.items[position];
         let (memory, before) = (item.memory(), item.value.first_expiry());
+        let expiring = item.value.expiring();
+        let last = expiring.and_then(|hash| hash.last_expired(now));
         let removed = item.value.remove_expired(now, most);
-        if !removed.is_empty() {
+        if let Some(last) = last {
             let key = item.key.clone();
             change_stored(memory, item.memory());
             let after = item.value.first_expiry();
             change_expiry(&mut self.field_expiries, &key, before, after);
-            self.mark_changed(&key);
+            self.mark_expired(&key, last);
         }
         removed
     }
@@ -381,7 +418,7 @@ pub fn show(
     };
     let start = if name.ends_with(b"TTL") { now() } else { 0 };
     let in_milliseconds = name.starts_with(b"HP");
-    lists::read_fields(key, REMOVED_TOGETHER, held, replies, |hash, replies| {
+    lists::read_fields(key, held, replies, |hash, replies| {
         let positions = fields.iter().map(|field| hash.find_unexpired(field));
         let times = positions.map(|position| match position.map(|place| hash.expiry(place)) {
             None => MISSING,

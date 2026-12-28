@@ -1,5 +1,6 @@
 use std::io::Write;
 
+use crate::field_expiry::is_past;
 use crate::{
     ERROR_LIMIT, FREE, Group, Hash, Key, Locks, NOT_A_NUMBER, Row, Rows, SHARDS, SYNTAX_ERROR, Set,
     WRONG_TYPE, bulk, hash_key, lock_shard, parse_number, shorten,
@@ -53,12 +54,13 @@ impl<T: Row> Rows<T> {
         &self,
         from: u32,
         count: usize,
-        mut show: impl FnMut(&T) -> Option<()>,
+        mut show: impl FnMut(usize, &T) -> Option<()>,
     ) -> Option<(u64, usize)> {
         let slots = self.index.len();
         if slots == 0 {
-            for item in self.items.iter().filter(|item| item.hash() >= from) {
-                show(item)?;
+            let items = self.items.iter().enumerate();
+            for (position, item) in items.filter(|(_, item)| item.hash() >= from) {
+                show(position, item)?;
             }
             return Some((1 << 32, self.items.len()));
         }
@@ -73,9 +75,10 @@ impl<T: Row> Rows<T> {
             slot += 1;
             if content != FREE {
                 looked += 1;
-                let item = &self.items[(content & self.position_bits()) as usize];
+                let position = (content & self.position_bits()) as usize;
+                let item = &self.items[position];
                 if hashes.contains(&item.hash().into()) {
-                    show(item)?;
+                    show(position, item)?;
                 }
             }
         }
@@ -98,7 +101,7 @@ pub fn keys(cursor: &[u8], options: &[Key], held: &mut Locks, replies: &mut Vec<
     while cursor < end && left > 0 {
         let table = lock_shard(cursor, held)?;
         let count = left.min(MOST_IN_LOCK);
-        let (next, looked) = table.rows.walk(cursor as u32, count, |item| {
+        let (next, looked) = table.rows.walk(cursor as u32, count, |_, item| {
             let is_wanted = item.is_present()
                 && options.kind.is_none_or(|kind| kind == item.value.kind())
                 && options.matches(&item.key);
@@ -135,10 +138,7 @@ pub fn fields(
         b"SSCAN" => "set",
         _ => "zset",
     };
-    let group = match shard
-        .get_current(hash, key, usize::MAX)
-        .map(|item| item.value.group())
-    {
+    let group = match shard.get_current(hash, key).map(|item| item.value.group()) {
         Some(Ok(group)) if group.kind() == kind => group,
         Some(_) => {
             replies.extend(WRONG_TYPE.as_bytes());
@@ -172,19 +172,23 @@ pub fn fields(
     } else if let Group::Set(Set::Large(large)) = group {
         let walked = large
             .members
-            .walk(from, count, |member| show(&member.name, b""))?;
+            .walk(from, count, |_, member| show(&member.name, b""))?;
         next = walked.0 % (1 << 32);
     } else if let Group::Set(Set::Small(packed)) = group {
         packed.entries(0).try_for_each(|name| show(name, b""))?;
     } else if let Group::Hash(hash) = group
         && let Hash::Large(large) = hash.plain()
     {
-        let walked = large
-            .fields
-            .walk(from, count, |field| show(&field.name, &field.value))?;
+        let now = hash.reading_time();
+        let walked = large.fields.walk(from, count, |position, field| {
+            if is_past(hash.expiry(position), now) {
+                return Some(());
+            }
+            show(&field.name, &field.value)
+        })?;
         next = walked.0 % (1 << 32);
     } else if let Group::Hash(fields) = group {
-        fields.visit(show)?;
+        fields.visit(fields.reading_time(), show)?;
     }
     found.write(next, replies)
 }
