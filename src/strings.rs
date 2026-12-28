@@ -4,9 +4,9 @@ use std::mem;
 use crate::sorted_set::{NOT_A_FLOAT, read_score};
 use crate::{
     Key, LENGTH_LIMIT, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, SetOptions, SetReply,
-    Value, WRONG_TYPE, add, bulk, change_stored, find_range, from_start, get, get_and_remove,
-    hash_key, lock_shard, missing, now, parse_number, read_expiry, read_options, read_positions,
-    set, set_all, wrong_number,
+    Value, WRONG_TYPE, add, bulk, change_stored, decimal, find_range, from_start, get,
+    get_and_remove, hash_key, lock_shard, missing, now, parse_number, read_expiry, read_options,
+    read_positions, set, set_all, wrong_number,
 };
 
 pub const NOT_FINITE: &str = "-ERR increment would produce NaN or Infinity\r\n";
@@ -143,7 +143,7 @@ pub fn add_float(
     };
     match sum(before, step) {
         Ok(sum) => {
-            let text = sum.to_string().into_bytes();
+            let text = sum.into_bytes();
             bulk(&text, replies)?;
             shard.insert(hash, mem::take(key), Value::Text(text.into()), expiry);
         }
@@ -152,10 +152,9 @@ pub fn add_float(
     Some(())
 }
 
-fn sum(before: &[u8], step: &[u8]) -> Outcome<f64> {
-    let before = read_score(before).ok_or(NOT_A_FLOAT)?;
-    let sum = before + read_score(step).ok_or(NOT_A_FLOAT)?;
-    sum.is_finite().then_some(sum).ok_or(NOT_FINITE)
+fn sum(before: &[u8], step: &[u8]) -> Outcome<String> {
+    let near = read_score(before).ok_or(NOT_A_FLOAT)? + read_score(step).ok_or(NOT_A_FLOAT)?;
+    decimal::add(before, step, near)
 }
 
 pub fn get_and_expire(

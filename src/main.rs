@@ -31,6 +31,7 @@ use sorted_set::SortedSet;
 use watch::{Mark, Watching};
 
 mod commands;
+mod decimal;
 mod hashes;
 mod keys;
 mod lists;
@@ -1530,21 +1531,26 @@ fn run(
             let changed = expires && shard.expire(hash, key, NEVER);
             write!(replies, ":{}\r\n", i32::from(changed)).ok()?;
         }
-        (b"EXPIRE" | b"PEXPIRE" | b"EXPIREAT" | b"PEXPIREAT", [_, _, _, option, ..]) => {
+        (b"EXPIRE" | b"PEXPIRE" | b"EXPIREAT" | b"PEXPIREAT", [_, _, _, options @ ..])
+            if let Some(option) = keys::find_unknown(options) =>
+        {
             let text = option.split(|byte| *byte == 0).next()?;
             let last = text.iter().rposition(|byte| !b"\r\n".contains(byte));
             replies.extend(b"-ERR Unsupported option ");
             replies.extend(shorten(text, last.map_or(0, |last| last + 1)));
             replies.extend(b"\r\n");
         }
-        (b"EXPIRE" | b"PEXPIRE", [_, key, time]) => match read_new_expiry(name, time) {
-            Ok(expiry) => {
-                let hash = hash_key(key);
-                let found = i32::from(lock_shard(hash, held)?.expire(hash, key, expiry));
-                replies.extend(format!(":{found}\r\n").into_bytes());
+        (b"EXPIRE" | b"PEXPIRE" | b"EXPIREAT" | b"PEXPIREAT", [_, _, _, options @ ..])
+            if let Some(error) = keys::find_conflict(options) =>
+        {
+            replies.extend(error.as_bytes())
+        }
+        (b"EXPIRE" | b"PEXPIRE", [_, key, time, options @ ..]) => {
+            match read_new_expiry(name, time) {
+                Ok(expiry) => keys::expire(key, expiry, options, held, replies)?,
+                Err(error) => replies.extend(error.into_bytes()),
             }
-            Err(error) => replies.extend(error.into_bytes()),
-        },
+        }
         (b"TTL" | b"PTTL", [_, key]) => {
             let hash = hash_key(key);
             let left = match lock_shard(hash, held)?
@@ -1558,8 +1564,8 @@ fn run(
             };
             replies.extend(format!(":{left}\r\n").into_bytes());
         }
-        (b"EXPIREAT" | b"PEXPIREAT", [_, key, time]) => {
-            keys::expire_at(name, key, time, held, replies)?
+        (b"EXPIREAT" | b"PEXPIREAT", [_, key, time, options @ ..]) => {
+            keys::expire_at(name, key, time, options, held, replies)?
         }
         (b"EXPIRETIME" | b"PEXPIRETIME", [_, key]) => keys::expiry_time(name, key, held, replies)?,
         (b"RENAME" | b"RENAMENX", [_, from, to]) => {

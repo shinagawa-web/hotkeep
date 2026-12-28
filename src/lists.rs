@@ -6,10 +6,9 @@ use crate::commands::split_keys;
 use crate::keys::NO_KEY;
 use crate::sets::{COUNT_OUT_OF_RANGE, check_length, choose_positions};
 use crate::sorted_set::{NOT_A_FLOAT, read_float};
-use crate::strings::NOT_FINITE;
 use crate::{
     Group, Hash, Key, LargeList, List, Locks, NOT_A_COUNT, NOT_A_NUMBER, Outcome, SYNTAX_ERROR,
-    WRONG_TYPE, allocated, bulk, bulks, change_group, change_list, find_range, from_start,
+    WRONG_TYPE, allocated, bulk, bulks, change_group, change_list, decimal, find_range, from_start,
     hash_key, lock_all, lock_shard, missing, parse_number, push, random, read_list, read_positions,
     take, trim, wrong_number,
 };
@@ -195,7 +194,7 @@ pub fn add_float(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let step = match read_float(step) {
+    let near_step = match read_float(step) {
         Some(step) if step.is_finite() => step,
         Some(_) if !step.iter().any(u8::is_ascii_digit) => {
             return reply_text(STEP_NOT_FINITE, replies);
@@ -207,12 +206,9 @@ pub fn add_float(
         let Group::Hash(hash) = group else {
             return Err(WRONG_TYPE);
         };
-        let before = hash.get(field).map_or(Some(0.0), read_float);
-        let sum = before.ok_or(VALUE_NOT_A_FLOAT)? + step + 0.0;
-        if !sum.is_finite() {
-            return Err(NOT_FINITE);
-        }
-        let sum = sum.to_string();
+        let before = hash.get(field).unwrap_or(b"0");
+        let near = read_float(before).ok_or(VALUE_NOT_A_FLOAT)? + near_step;
+        let sum = decimal::add(before, step, near)?;
         hash.insert(&mut [mem::take(field), sum.as_bytes().into()]);
         Ok((sum, true))
     })?;
