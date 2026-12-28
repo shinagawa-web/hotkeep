@@ -625,7 +625,7 @@ async fn read_request(mut input: Take<impl AsyncBufRead + Unpin>) -> io::Result<
             .ok_or_else(|| protocol_error("invalid bulk length"))?;
         input.set_limit(input.limit().saturating_sub(ARGUMENT_MEMORY));
         let length = usize::try_from(length).map_err(io::Error::other)?;
-        let mut part = Vec::new();
+        let mut part = Vec::with_capacity(length.min(PIECE * 4));
         while part.len() < length {
             let start = part.len();
             part.resize(length.min(start + PIECE), 0);
