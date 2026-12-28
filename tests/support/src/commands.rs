@@ -8,6 +8,14 @@ pub fn bulk(bytes: &[u8]) -> Vec<u8> {
     [length.as_bytes(), bytes, b"\r\n"].concat()
 }
 
+pub fn array(values: &[impl AsRef<[u8]>]) -> Vec<u8> {
+    let mut array = format!("*{}\r\n", values.len()).into_bytes();
+    for value in values {
+        array.extend(bulk(value.as_ref()));
+    }
+    array
+}
+
 pub fn request(arguments: &[&[u8]]) -> Vec<u8> {
     let mut request = format!("*{}\r\n", arguments.len()).into_bytes();
     for argument in arguments {
@@ -51,6 +59,11 @@ pub fn expect_seconds_left(connection: &mut Connection, key: &str, most: u64) {
         seconds.is_ok_and(|seconds| (most - 1000..=most).contains(&seconds)),
         "expected at most {most} seconds left, received {text:?}"
     );
+}
+
+pub fn expect_list(connection: &mut Connection, key: &[u8], values: &[impl AsRef<[u8]>]) {
+    let lrange = request(&[b"LRANGE", key, b"0", b"-1"]);
+    exchange(connection, &lrange, &array(values));
 }
 
 pub fn hgetall(
