@@ -6,7 +6,7 @@ use std::mem;
 use crate::{
     DATABASES, Item, Key, Locks, MEMORY_LIMIT, NEVER, NO_DATABASE, NOT_A_NUMBER, Outcome, Row,
     Rows, SHARDS, SYNTAX_ERROR, Table, bulk, change_stored, find_shard, find_table, hash_key,
-    lock_shard, lock_table, missing, now, parse_number, random, scan, select,
+    lock_shard, lock_table, missing, now, parse_number, random, scan, select, shorten,
 };
 
 pub const NO_KEY: &str = "-ERR no such key\r\n";
@@ -17,13 +17,14 @@ const NOT_WITH_NX: &str =
 const GT_AND_LT: &str = "-ERR GT and LT options at the same time are not compatible\r\n";
 const EXPIRY_OPTIONS: [&[u8]; 4] = [b"NX", b"XX", b"GT", b"LT"];
 
-type Contents = (Rows<Item>, BTreeSet<(i64, Key)>);
+type Contents = (Rows<Item>, BTreeSet<(i64, Key)>, BTreeSet<(i64, Key)>);
 
 impl Table {
     fn exchange(&mut self, contents: &mut Contents) {
         self.mark_all_changed();
         mem::swap(&mut self.rows, &mut contents.0);
         mem::swap(&mut self.expiries, &mut contents.1);
+        mem::swap(&mut self.field_expiries, &mut contents.2);
         self.mark_all_changed();
     }
 
@@ -83,6 +84,15 @@ pub fn find_unknown(options: &[Key]) -> Option<&Key> {
     options.iter().find(|option| !is_known(option))
 }
 
+pub fn refuse_option(option: &[u8], replies: &mut Vec<u8>) -> Option<()> {
+    let text = option.split(|byte| *byte == 0).next()?;
+    let last = text.iter().rposition(|byte| !b"\r\n".contains(byte));
+    replies.extend(b"-ERR Unsupported option ");
+    replies.extend(shorten(text, last.map_or(0, |last| last + 1)));
+    replies.extend(b"\r\n");
+    Some(())
+}
+
 pub fn find_conflict(options: &[Key]) -> Option<&'static str> {
     match read_conditions(options) {
         [true, xx, gt, lt] if xx || gt || lt => Some(NOT_WITH_NX),
@@ -91,11 +101,19 @@ pub fn find_conflict(options: &[Key]) -> Option<&'static str> {
     }
 }
 
-fn read_conditions(options: &[Key]) -> [bool; 4] {
+pub fn read_conditions(options: &[Key]) -> [bool; 4] {
     EXPIRY_OPTIONS.map(|name| {
         let mut options = options.iter();
         options.any(|option| option.eq_ignore_ascii_case(name))
     })
+}
+
+pub fn allows([nx, xx, gt, lt]: [bool; 4], before: i64, expiry: i64) -> bool {
+    if before == NEVER {
+        !xx && !gt
+    } else {
+        !nx && !(gt && expiry <= before) && !(lt && expiry >= before)
+    }
 }
 
 pub fn expire(
@@ -105,18 +123,13 @@ pub fn expire(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let [nx, xx, gt, lt] = read_conditions(options);
-    let allows = |before: i64| {
-        if before == NEVER {
-            !xx && !gt
-        } else {
-            !nx && !(gt && expiry <= before) && !(lt && expiry >= before)
-        }
-    };
+    let conditions = read_conditions(options);
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
-    let allowed =
-        options.is_empty() || shard.get(hash, key).is_some_and(|item| allows(item.expiry));
+    let allowed = options.is_empty()
+        || shard
+            .get(hash, key)
+            .is_some_and(|item| allows(conditions, item.expiry, expiry));
     let changed = allowed && shard.expire(hash, key, expiry);
     drop(shard);
     write!(replies, ":{}\r\n", i32::from(changed)).ok()
@@ -346,6 +359,7 @@ fn read_present<T>(shard: usize, held: &mut Locks, read: impl FnOnce(&Table) -> 
     let now = now();
     let mut removed = Vec::new();
     let mut table = lock_shard((shard as u64) << 32, held)?;
+    removed.extend(table.remove_ended_hashes(now));
     loop {
         let expired = table.remove_expired(now);
         if expired.is_empty() {
