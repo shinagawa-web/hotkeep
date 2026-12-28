@@ -872,7 +872,7 @@ pub fn read_score(text: &[u8]) -> Option<f64> {
     (!too_large && !too_small).then_some(score)
 }
 
-fn read_float(text: &[u8]) -> Option<f64> {
+pub fn read_float(text: &[u8]) -> Option<f64> {
     let text = str::from_utf8(text).ok()?;
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
     let digits = digits.strip_prefix("0x").or(digits.strip_prefix("0X"));

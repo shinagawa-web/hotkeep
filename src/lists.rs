@@ -1,0 +1,450 @@
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::mem;
+
+use crate::keys::NO_KEY;
+use crate::sets::{COUNT_OUT_OF_RANGE, check_length, choose_positions};
+use crate::sorted_set::{NOT_A_FLOAT, read_float};
+use crate::strings::NOT_FINITE;
+use crate::{
+    Group, Hash, Key, LargeList, List, Locks, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, WRONG_TYPE,
+    allocated, bulk, change_group, change_list, from_start, hash_key, lock_all, lock_shard,
+    missing, parse_number, random, read_list, take,
+};
+
+const STEP_NOT_FINITE: &str = "-ERR value is NaN or Infinity\r\n";
+const VALUE_NOT_A_FLOAT: &str = "-ERR hash value is not a float\r\n";
+const TOO_MANY: &str = "-ERR value is out of range\r\n";
+const NO_POSITION: &str = "-ERR index out of range\r\n";
+const RANK_ZERO: &str = "-ERR RANK can't be zero: use 1 to start from the first match, \
+    2 from the second ... or use negative to start from the end of the list\r\n";
+const NEGATIVE_COUNT: &str = "-ERR COUNT can't be negative\r\n";
+const NEGATIVE_MAXLEN: &str = "-ERR MAXLEN can't be negative\r\n";
+
+struct Search {
+    rank: i64,
+    count: Option<usize>,
+    most: usize,
+}
+
+impl Hash {
+    fn pair(&self, position: usize) -> Option<(&[u8], &[u8])> {
+        match self {
+            Hash::Small(packed) if position * 2 < packed.len() => {
+                let place = position * 2;
+                Some((packed.entry(place), packed.entry(place + 1)))
+            }
+            Hash::Small(_) => None,
+            Hash::Large(large) => {
+                let field = large.fields.items.get(position)?;
+                Some((&field.name, &field.value))
+            }
+        }
+    }
+}
+
+impl List {
+    fn enlarge_for(&mut self, value: &Key) {
+        if matches!(self, List::Small(packed) if !packed.has_room(&[value])) {
+            let mut large = LargeList::default();
+            large.push(&mut self.take(0..self.len()), false);
+            *self = List::Large(Box::new(large));
+        }
+    }
+
+    fn replace(&mut self, position: usize, value: &mut Key) {
+        self.enlarge_for(value);
+        match self {
+            List::Small(packed) => packed.replace(position..position + 1, &[value]),
+            List::Large(large) => {
+                large.memory += allocated(value.len());
+                mem::swap(&mut large.values[position], value);
+                large.memory -= allocated(value.len());
+            }
+        }
+    }
+
+    fn insert(&mut self, position: usize, value: &mut Key) {
+        self.enlarge_for(value);
+        match self {
+            List::Small(packed) => packed.insert(position, &[value]),
+            List::Large(large) => {
+                large.memory += allocated(value.len());
+                large.values.insert(position, mem::take(value));
+            }
+        }
+    }
+
+    fn find(&self, wanted: &[u8], from_end: bool, most: usize) -> impl Iterator<Item = usize> {
+        let length = self.len();
+        (0..most.min(length))
+            .map(move |distance| place(distance, from_end, length))
+            .filter(move |position| self.get(*position) == Some(wanted))
+    }
+
+    fn take_equal(&mut self, wanted: &[u8], from_end: bool, most: usize) -> Vec<Key> {
+        let length = self.len();
+        let List::Large(large) = self else {
+            let found = self.find(wanted, from_end, length).take(most);
+            let found = found.collect::<BTreeSet<_>>().into_iter().rev();
+            return found
+                .flat_map(|position| self.take(position..position + 1))
+                .collect();
+        };
+        let mut kept = 0;
+        for distance in 0..length {
+            let position = place(distance, from_end, length);
+            if distance - kept == most || *large.values[position] != *wanted {
+                large.values.swap(position, place(kept, from_end, length));
+                kept += 1;
+            }
+        }
+        large.take(if from_end {
+            0..length - kept
+        } else {
+            kept..length
+        })
+    }
+
+    fn take_end(&mut self, in_front: bool) -> Vec<Key> {
+        let position = place(0, !in_front, self.len());
+        self.take(position..position + 1)
+    }
+}
+
+fn place(distance: usize, from_end: bool, length: usize) -> usize {
+    if from_end {
+        length - 1 - distance
+    } else {
+        distance
+    }
+}
+
+fn read_whole(text: &[u8]) -> Outcome<i64> {
+    let number = parse_number(text, i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER)?;
+    if number == i64::MIN {
+        return Err(COUNT_OUT_OF_RANGE);
+    }
+    Ok(number)
+}
+
+fn limit(count: u64) -> usize {
+    if count == 0 {
+        usize::MAX
+    } else {
+        count as usize
+    }
+}
+
+fn reply_number(result: Outcome<Option<usize>>, replies: &mut Vec<u8>) -> Option<()> {
+    match result {
+        Ok(number) => write!(replies, ":{}\r\n", number.unwrap_or(0)).ok(),
+        Err(error) => reply_text(error, replies),
+    }
+}
+
+fn reply_text(text: &str, replies: &mut Vec<u8>) -> Option<()> {
+    replies.extend(text.as_bytes());
+    Some(())
+}
+
+fn read_fields(
+    key: &[u8],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+    read: impl FnOnce(&Hash, &mut Vec<u8>) -> Option<()>,
+) -> Option<()> {
+    let hash = hash_key(key);
+    let shard = lock_shard(hash, held)?;
+    match shard.get(hash, key).map(|item| item.value.group()) {
+        Some(Ok(Group::Hash(hash))) => read(hash, replies),
+        Some(_) => reply_text(WRONG_TYPE, replies),
+        None => read(&Hash::default(), replies),
+    }
+}
+
+fn change_present<T>(
+    key: &[u8],
+    held: &mut Locks,
+    change: impl FnOnce(&mut List) -> Outcome<T>,
+) -> Option<Outcome<Option<T>>> {
+    change_group(key, None, held, |group| match group {
+        Group::List(list) => Ok((change(list)?, true)),
+        _ => Err(WRONG_TYPE),
+    })
+}
+
+pub fn value_length(
+    key: &[u8],
+    field: &[u8],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    read_fields(key, held, replies, |hash, replies| {
+        reply_number(Ok(hash.get(field).map(<[u8]>::len)), replies)
+    })
+}
+
+pub fn add_float(
+    key: &[u8],
+    field: &mut Key,
+    step: &[u8],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let step = match read_float(step) {
+        Some(step) if step.is_finite() => step,
+        Some(_) => return reply_text(STEP_NOT_FINITE, replies),
+        None => return reply_text(NOT_A_FLOAT, replies),
+    };
+    let new = || Group::Hash(Hash::default());
+    let changed = change_group(key, Some(new), held, |group| {
+        let Group::Hash(hash) = group else {
+            return Err(WRONG_TYPE);
+        };
+        let before = hash.get(field).map_or(Some(0.0), read_float);
+        let sum = before.ok_or(VALUE_NOT_A_FLOAT)? + step + 0.0;
+        if !sum.is_finite() {
+            return Err(NOT_FINITE);
+        }
+        let sum = sum.to_string();
+        hash.insert(&mut [mem::take(field), sum.as_bytes().into()]);
+        Ok((sum, true))
+    })?;
+    match changed {
+        Ok(sum) => bulk(sum?.as_bytes(), replies),
+        Err(error) => reply_text(error, replies),
+    }
+}
+
+pub fn pick(
+    key: &[u8],
+    options: &[Key],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let (count, with_values) = match read_pick(options) {
+        Ok(options) => options,
+        Err(error) => return reply_text(error, replies),
+    };
+    read_fields(key, held, replies, |hash, replies| {
+        let Some(count) = count else {
+            match hash.pair(random() % hash.len().max(1)) {
+                Some((field, _)) => bulk(field, replies)?,
+                None => missing(protocol, replies),
+            }
+            return Some(());
+        };
+        let positions = choose_positions(count, hash.len())?;
+        let in_pairs = with_values && protocol == 3;
+        let parts = 1 + usize::from(with_values && !in_pairs);
+        let start = replies.len();
+        write!(replies, "*{}\r\n", positions.len() * parts).ok()?;
+        for position in positions {
+            let (field, value) = hash.pair(position)?;
+            if in_pairs {
+                replies.extend(b"*2\r\n");
+            }
+            bulk(field, replies)?;
+            if with_values {
+                bulk(value, replies)?;
+            }
+            check_length(count, start, replies)?;
+        }
+        Some(())
+    })
+}
+
+fn read_pick(options: &[Key]) -> Outcome<(Option<i64>, bool)> {
+    let Some((count, options)) = options.split_first() else {
+        return Ok((None, false));
+    };
+    let count = read_whole(count)?;
+    let with_values = match options {
+        [] => false,
+        [option] if option.eq_ignore_ascii_case(b"WITHVALUES") => true,
+        _ => return Err(SYNTAX_ERROR),
+    };
+    if with_values && count.unsigned_abs() > i64::MAX as u64 / 2 {
+        return Err(TOO_MANY);
+    }
+    Ok((Some(count), with_values))
+}
+
+pub fn replace(
+    key: &[u8],
+    position: &[u8],
+    value: &mut Key,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let replaced = change_present(key, held, |list| {
+        let position = parse_number(position, i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER)?;
+        let position = usize::try_from(from_start(position, list.len()));
+        let position = position.ok().filter(|position| *position < list.len());
+        list.replace(position.ok_or(NO_POSITION)?, value);
+        Ok("+OK\r\n")
+    })?;
+    let reply = replaced.map_or_else(|error| error, |done| done.unwrap_or(NO_KEY));
+    reply_text(reply, replies)
+}
+
+pub fn remove(
+    key: &[u8],
+    count: &[u8],
+    value: &[u8],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let removed = match read_whole(count) {
+        Ok(count) => change_list(key, false, held, |list| {
+            list.take_equal(value, count < 0, limit(count.unsigned_abs()))
+        })?,
+        Err(error) => Err(error),
+    };
+    let count = removed.map(|removed| removed.map(|removed| removed.len()));
+    reply_number(count, replies)
+}
+
+pub fn insert(
+    key: &[u8],
+    side: &[u8],
+    next_to: &[u8],
+    value: &mut Key,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let after = side.eq_ignore_ascii_case(b"AFTER");
+    if !after && !side.eq_ignore_ascii_case(b"BEFORE") {
+        return reply_text(SYNTAX_ERROR, replies);
+    }
+    let inserted = change_present(key, held, |list| {
+        let found = list.find(next_to, false, list.len()).next();
+        list.insert(found.ok_or(":-1\r\n")? + usize::from(after), value);
+        Ok(list.len())
+    })?;
+    reply_number(inserted, replies)
+}
+
+pub fn find(
+    key: &[u8],
+    value: &[u8],
+    options: &[Key],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let Search { rank, count, most } = match read_search(options) {
+        Ok(search) => search,
+        Err(error) => return reply_text(error, replies),
+    };
+    read_list(key, held, replies, |list, replies| {
+        let skipped = rank.unsigned_abs() as usize - 1;
+        let mut found = list.find(value, rank < 0, most).skip(skipped);
+        let Some(count) = count else {
+            match found.next() {
+                Some(position) => write!(replies, ":{position}\r\n").ok()?,
+                None => missing(protocol, replies),
+            }
+            return Some(());
+        };
+        let found = found.take(count).collect::<Vec<_>>();
+        write!(replies, "*{}\r\n", found.len()).ok()?;
+        for position in found {
+            write!(replies, ":{position}\r\n").ok()?;
+        }
+        Some(())
+    })
+}
+
+fn read_search(options: &[Key]) -> Outcome<Search> {
+    let mut search = Search {
+        rank: 1,
+        count: None,
+        most: usize::MAX,
+    };
+    for option in options.chunks(2) {
+        let [name, number] = option else {
+            return Err(SYNTAX_ERROR);
+        };
+        let positive = parse_number(number, 0..=i64::MAX).map(|number| limit(number as u64));
+        match name.to_ascii_uppercase().as_slice() {
+            b"RANK" => search.rank = read_whole(number)?,
+            b"COUNT" => search.count = Some(positive.ok_or(NEGATIVE_COUNT)?),
+            b"MAXLEN" => search.most = positive.ok_or(NEGATIVE_MAXLEN)?,
+            _ => return Err(SYNTAX_ERROR),
+        }
+        if search.rank == 0 {
+            return Err(RANK_ZERO);
+        }
+    }
+    Ok(search)
+}
+
+pub fn push_present(
+    key: &[u8],
+    values: &mut [Key],
+    in_front: bool,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let pushed = change_list(key, false, held, |list| {
+        list.push(values, in_front);
+        list.len()
+    })?;
+    reply_number(pushed, replies)
+}
+
+pub fn move_value(
+    keys: [&[u8]; 2],
+    ends: [&[u8]; 2],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let [from_front, to_front] = ends.map(|end| end.eq_ignore_ascii_case(b"LEFT"));
+    if !ends
+        .iter()
+        .all(|end| end.eq_ignore_ascii_case(b"LEFT") || end.eq_ignore_ascii_case(b"RIGHT"))
+    {
+        return reply_text(SYNTAX_ERROR, replies);
+    }
+    lock_all(keys.iter(), held)?;
+    let [source, target] = keys;
+    let moved = if source == target {
+        change_present(source, held, |list| {
+            let mut taken = list.take_end(from_front);
+            bulk(&taken[0], replies);
+            list.push(&mut taken, to_front);
+            Ok(())
+        })?
+    } else {
+        let taken = match (kind(source, held)?, kind(target, held)?) {
+            ("none", _) => Ok(None),
+            ("list", "list" | "none") => take(source, 1, from_front, held)?,
+            _ => Err(WRONG_TYPE),
+        };
+        match taken {
+            Ok(Some(mut taken)) => {
+                bulk(&taken[0], replies)?;
+                change_list(target, true, held, |list| list.push(&mut taken, to_front))?
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        }
+    };
+    match moved {
+        Ok(Some(())) => {}
+        Ok(None) => missing(protocol, replies),
+        Err(error) => replies.extend(error.as_bytes()),
+    }
+    Some(())
+}
+
+fn kind(key: &[u8], held: &mut Locks) -> Option<&'static str> {
+    let hash = hash_key(key);
+    let shard = lock_shard(hash, held)?;
+    let item = shard.get(hash, key);
+    Some(item.map_or("none", |item| item.value.kind()))
+}
