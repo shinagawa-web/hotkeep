@@ -38,33 +38,8 @@ impl ExpiringHash {
         EXPIRING_MEMORY + self.fields.memory() + times + self.order.len() * ORDER_MEMORY
     }
 
-    fn is_large(&self) -> bool {
-        matches!(self.fields, Hash::Large(_))
-    }
-
     fn first(&self) -> i64 {
-        if self.is_large() {
-            return self.order.first().map_or(NEVER, |(expiry, _)| *expiry);
-        }
-        let times = self.times.iter().copied();
-        times.filter(|time| *time != NEVER).min().unwrap_or(NEVER)
-    }
-
-    fn first_expired(&self, now: i64) -> Option<usize> {
-        if self.is_large() {
-            let first = self.order.first().filter(|(expiry, _)| *expiry <= now);
-            return first.map(|(_, position)| *position as usize);
-        }
-        self.times.iter().position(|time| is_past(*time, now))
-    }
-
-    fn last_expired(&self, now: i64) -> Option<i64> {
-        if self.is_large() {
-            let mut expired = self.order.range(..=(now, u32::MAX));
-            return expired.next_back().map(|(expiry, _)| *expiry);
-        }
-        let times = self.times.iter().copied();
-        times.filter(|time| is_past(*time, now)).max()
+        self.order.first().map_or(NEVER, |(expiry, _)| *expiry)
     }
 
     pub fn visit(&self, now: i64, show: &mut Show) -> Option<()> {
@@ -78,28 +53,15 @@ impl ExpiringHash {
         self.fields.visit(now, &mut show_unexpired)
     }
 
-    fn has_ended(&self) -> bool {
-        if self.is_large() {
-            let last = self.order.last();
-            return self.order.len() == self.times.len()
-                && last.is_some_and(|(expiry, _)| *expiry <= now());
-        }
-        let now = now();
-        self.times.iter().all(|time| is_past(*time, now))
-    }
-
     fn change(&mut self, position: usize, expiry: i64) {
         let before = mem::replace(&mut self.times[position], expiry);
-        if self.is_large() {
-            self.order.remove(&(before, position as u32));
-            if expiry != NEVER {
-                self.order.insert((expiry, position as u32));
-            }
+        self.order.remove(&(before, position as u32));
+        if expiry != NEVER {
+            self.order.insert((expiry, position as u32));
         }
     }
 
     pub fn insert(&mut self, pair: &mut [Key; 2]) -> (usize, Option<Key>) {
-        let was_large = self.is_large();
         let (position, replaced) = self.fields.insert(pair);
         if replaced.is_none() {
             if self.times.len() == self.times.capacity() {
@@ -107,24 +69,16 @@ impl ExpiringHash {
             }
             self.times.push(NEVER);
         }
-        if self.is_large() && !was_large {
-            let times = self.times.iter().copied().zip(0..);
-            self.order = times.filter(|(time, _)| *time != NEVER).collect();
-        }
         (position, replaced)
     }
 
     pub fn remove_at(&mut self, position: usize) -> Key {
-        if self.is_large() {
-            let last = self.times.len() - 1;
-            let expiry = self.times[last];
-            self.change(last, NEVER);
-            self.times.swap_remove(position);
-            if position < last {
-                self.change(position, expiry);
-            }
-        } else {
-            self.times.remove(position);
+        let last = self.times.len() - 1;
+        let expiry = self.times[last];
+        self.change(last, NEVER);
+        self.times.swap_remove(position);
+        if position < last {
+            self.change(position, expiry);
         }
         if self.times.len() < self.times.capacity() / 4 {
             self.times.shrink_to(self.times.len() * 2);
@@ -143,6 +97,7 @@ impl Hash {
 
     pub fn expiry(&self, position: usize) -> i64 {
         match self {
+            Hash::Timed(packed) => packed.times().nth(position).unwrap_or(NEVER),
             Hash::Expiring(expiring) => expiring.times[position],
             _ => NEVER,
         }
@@ -160,7 +115,7 @@ impl Hash {
 
     pub fn reading_time(&self) -> i64 {
         match self {
-            Hash::Expiring(_) => now(),
+            Hash::Timed(_) | Hash::Expiring(_) => now(),
             _ => NEVER,
         }
     }
@@ -174,6 +129,7 @@ impl Hash {
 
     pub fn count_unexpired(&self, now: i64) -> usize {
         let expired = match self {
+            Hash::Timed(packed) => packed.times().filter(|time| is_past(*time, now)).count(),
             Hash::Expiring(expiring) if is_past(expiring.first(), now) => {
                 let times = expiring.times.iter();
                 times.filter(|time| is_past(**time, now)).count()
@@ -192,49 +148,115 @@ impl Hash {
         (is_new, replaced)
     }
 
+    pub fn keep_times(&mut self, times: Vec<i64>) {
+        let order = times.iter().copied().zip(0..);
+        *self = Hash::Expiring(Box::new(ExpiringHash {
+            order: order.filter(|(time, _)| *time != NEVER).collect(),
+            times,
+            fields: mem::take(self),
+        }));
+    }
+
     pub fn expire(&mut self, position: usize, expiry: i64) {
         if self.expiry(position) == expiry {
             return;
         }
-        let mut expiring = match mem::take(self) {
-            Hash::Expiring(expiring) => expiring,
-            fields => Box::new(ExpiringHash {
-                times: vec![NEVER; fields.len()],
-                fields,
-                order: BTreeSet::new(),
-            }),
-        };
-        expiring.change(position, expiry);
-        *self = if expiring.first() == NEVER {
-            expiring.fields
-        } else {
-            Hash::Expiring(expiring)
-        };
-    }
-}
-
-impl Value {
-    fn expiring(&self) -> Option<&ExpiringHash> {
         match self {
-            Value::Group(group) if let Group::Hash(Hash::Expiring(expiring)) = &**group => {
-                Some(expiring)
+            Hash::Small(packed) => {
+                packed.add_times(packed.len() / 2);
+                *self = Hash::Timed(mem::take(packed));
+            }
+            Hash::Large(large) => {
+                let times = vec![NEVER; large.fields.items.len()];
+                self.keep_times(times);
+            }
+            _ => {}
+        }
+        if let Hash::Timed(packed) = self {
+            packed.set_time(position, expiry);
+            if packed.times().all(|time| time == NEVER) {
+                let count = packed.len() / 3;
+                packed.remove(count * 2, count);
+                *self = Hash::Small(mem::take(packed));
+            }
+        } else if let Hash::Expiring(expiring) = self {
+            expiring.change(position, expiry);
+            if expiring.order.is_empty() {
+                *self = mem::take(&mut expiring.fields);
+            }
+        }
+    }
+
+    fn first(&self) -> i64 {
+        match self {
+            Hash::Timed(packed) => {
+                let times = packed.times().filter(|time| *time != NEVER);
+                times.min().unwrap_or(NEVER)
+            }
+            Hash::Expiring(expiring) => expiring.first(),
+            _ => NEVER,
+        }
+    }
+
+    fn first_expired(&self, now: i64) -> Option<usize> {
+        match self {
+            Hash::Timed(packed) => packed.times().position(|time| is_past(time, now)),
+            Hash::Expiring(expiring) => {
+                let first = expiring.order.first();
+                let first = first.filter(|(expiry, _)| *expiry <= now);
+                first.map(|(_, position)| *position as usize)
             }
             _ => None,
         }
     }
 
+    fn last_expired(&self, now: i64) -> Option<i64> {
+        let mut last = None;
+        if let Hash::Timed(packed) = self {
+            last = packed.times().filter(|time| is_past(*time, now)).max();
+        } else if let Hash::Expiring(expiring) = self {
+            let expired = expiring.order.range(..=(now, u32::MAX)).next_back();
+            last = expired.map(|(expiry, _)| *expiry);
+        }
+        last
+    }
+
+    fn has_ended(&self) -> bool {
+        match self {
+            Hash::Timed(packed) => {
+                let now = now();
+                packed.times().all(|time| is_past(time, now))
+            }
+            Hash::Expiring(expiring) => {
+                let last = expiring.order.last();
+                expiring.order.len() == expiring.times.len()
+                    && last.is_some_and(|(expiry, _)| *expiry <= now())
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Value {
+    fn hash(&self) -> Option<&Hash> {
+        match self {
+            Value::Group(group) if let Group::Hash(hash) = &**group => Some(hash),
+            _ => None,
+        }
+    }
+
     pub fn first_expiry(&self) -> i64 {
-        self.expiring().map_or(NEVER, ExpiringHash::first)
+        self.hash().map_or(NEVER, Hash::first)
     }
 
     pub fn has_ended(&self) -> bool {
-        self.expiring().is_some_and(ExpiringHash::has_ended)
+        self.hash().is_some_and(Hash::has_ended)
     }
 
     fn remove_expired(&mut self, now: i64, most: usize) -> Vec<Value> {
         let mut removed = Vec::new();
         while removed.len() < most
-            && let Some(position) = self.expiring().and_then(|hash| hash.first_expired(now))
+            && let Some(position) = self.hash().and_then(|hash| hash.first_expired(now))
             && let Value::Group(group) = self
             && let Group::Hash(hash) = &mut **group
         {
@@ -265,8 +287,8 @@ impl Table {
     fn remove_fields(&mut self, position: usize, now: i64, most: usize) -> Vec<Value> {
         let item = &mut self.rows.items[position];
         let (memory, before) = (item.memory(), item.value.first_expiry());
-        let expiring = item.value.expiring();
-        let last = expiring.and_then(|hash| hash.last_expired(now));
+        let hash = item.value.hash();
+        let last = hash.and_then(|hash| hash.last_expired(now));
         let removed = item.value.remove_expired(now, most);
         if let Some(last) = last {
             let key = item.key.clone();
