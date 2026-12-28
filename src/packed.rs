@@ -44,9 +44,11 @@ impl Packed {
     pub fn find<const STEP: usize>(&self, wanted: &[u8]) -> Option<usize> {
         let mut start = 0;
         for (position, lengths) in self.lengths().as_chunks::<STEP>().0.iter().enumerate() {
-            let entry = &self.0[start..][..usize::from(lengths[0])];
-            if entry.last() == wanted.last() && entry == wanted {
-                return Some(position * STEP);
+            if usize::from(lengths[0]) == wanted.len() {
+                let entry = &self.0[start..][..wanted.len()];
+                if entry.last() == wanted.last() && entry == wanted {
+                    return Some(position * STEP);
+                }
             }
             start += sum(lengths);
         }

@@ -406,7 +406,11 @@ impl Hash {
     }
 
     fn get(&self, field: &[u8]) -> Option<&[u8]> {
-        let position = self.find_unexpired(field)?;
+        self.get_at(field, self.reading_time())
+    }
+
+    fn get_at(&self, field: &[u8], now: i64) -> Option<&[u8]> {
+        let position = self.find_unexpired(field, now)?;
         Some(self.value(position))
     }
 
@@ -1839,7 +1843,7 @@ fn read_hash(
     };
     let now = fields.map_or(NEVER, Hash::reading_time);
     let count = || fields.map_or(0, |fields| fields.count_unexpired(now));
-    let find = |field: &Key| fields.and_then(|fields| fields.get(field));
+    let find = |field: &Key| fields.and_then(|fields| fields.get_at(field, now));
     match name {
         b"HLEN" => {
             write!(replies, ":{}\r\n", count()).ok()?;

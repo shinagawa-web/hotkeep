@@ -108,9 +108,9 @@ impl Hash {
         expiry != NEVER && expiry <= now()
     }
 
-    pub fn find_unexpired(&self, field: &[u8]) -> Option<usize> {
+    pub fn find_unexpired(&self, field: &[u8], now: i64) -> Option<usize> {
         let position = self.find(field)?;
-        (!self.has_expired(position)).then_some(position)
+        (!is_past(self.expiry(position), now)).then_some(position)
     }
 
     pub fn reading_time(&self) -> i64 {
@@ -331,6 +331,7 @@ impl Table {
 fn change(
     key: &[u8],
     fields: &[Key],
+    now: i64,
     held: &mut Locks,
     change: impl Fn(&mut Hash, usize) -> i64,
 ) -> Option<Outcome<Vec<i64>>> {
@@ -338,10 +339,12 @@ fn change(
         let Group::Hash(hash) = group else {
             return Err(WRONG_TYPE);
         };
-        let results = fields.iter().map(|field| match hash.find_unexpired(field) {
-            Some(position) => change(hash, position),
-            None => MISSING,
-        });
+        let results = fields
+            .iter()
+            .map(|field| match hash.find_unexpired(field, now) {
+                Some(position) => change(hash, position),
+                None => MISSING,
+            });
         let results = results.collect::<Vec<_>>();
         let is_changed = results.iter().any(|result| *result > REFUSED);
         Ok((results, is_changed))
@@ -398,7 +401,7 @@ pub fn expire(
         }
     };
     let conditions = keys::read_conditions(options);
-    let results = change(key, fields, held, |hash, position| {
+    let results = change(key, fields, now, held, |hash, position| {
         if !keys::allows(conditions, hash.expiry(position), expiry) {
             REFUSED
         } else if expiry <= now {
@@ -414,7 +417,7 @@ pub fn expire(
 
 pub fn persist(key: &[u8], words: &[Key], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let results = match read_fields(words) {
-        Ok(fields) => change(key, fields, held, |hash, position| {
+        Ok(fields) => change(key, fields, now(), held, |hash, position| {
             if hash.expiry(position) == NEVER {
                 return WITHOUT_EXPIRY;
             }
@@ -438,10 +441,11 @@ pub fn show(
         Err(WRONG_COUNT) => return reply(Err(SYNTAX_ERROR), replies),
         Err(error) => return reply(Err(error), replies),
     };
-    let start = if name.ends_with(b"TTL") { now() } else { 0 };
+    let now = now();
+    let start = if name.ends_with(b"TTL") { now } else { 0 };
     let in_milliseconds = name.starts_with(b"HP");
     lists::read_fields(key, held, replies, |hash, replies| {
-        let positions = fields.iter().map(|field| hash.find_unexpired(field));
+        let positions = fields.iter().map(|field| hash.find_unexpired(field, now));
         let times = positions.map(|position| match position.map(|place| hash.expiry(place)) {
             None => MISSING,
             Some(NEVER) => WITHOUT_EXPIRY,

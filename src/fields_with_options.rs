@@ -107,7 +107,8 @@ pub fn get(
         }
     };
     let after = new_expiry(&expiry);
-    let removes = after.is_some_and(|after| is_past(after, now()));
+    let now = now();
+    let removes = after.is_some_and(|after| is_past(after, now));
     let mut values = Vec::new();
     let mut removed = Vec::new();
     let changed = change_group(key, None, held, |group| {
@@ -116,7 +117,7 @@ pub fn get(
         };
         let mut is_changed = false;
         for field in fields {
-            let position = hash.find_unexpired(field);
+            let position = hash.find_unexpired(field, now);
             values.push(position.map(|position| Key::from(hash.value(position))));
             if let (Some(position), Some(after)) = (position, after) {
                 if removes {
