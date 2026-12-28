@@ -122,7 +122,7 @@ impl SortedSet {
 
     fn score(&self, name: &[u8]) -> Option<f64> {
         match self {
-            SortedSet::Small(packed) => Some(score_at(packed, packed.find(name, 2)?)),
+            SortedSet::Small(packed) => Some(score_at(packed, packed.find::<2>(name)?)),
             SortedSet::Large(large) => Some(large.members.items[large.find(name)?].score),
         }
     }
@@ -165,7 +165,7 @@ impl SortedSet {
     ) -> Outcome<Option<(f64, bool)>> {
         if let SortedSet::Small(packed) = self
             && !packed.has_room(&[name, SCORE_ROOM])
-            && packed.find(name, 2).is_none()
+            && packed.find::<2>(name).is_none()
         {
             let mut large = LargeSortedSet::default();
             for (name, score) in pairs(packed) {
@@ -182,7 +182,7 @@ impl SortedSet {
     fn remove(&mut self, name: &[u8]) -> Option<Key> {
         match self {
             SortedSet::Small(packed) => {
-                packed.remove(packed.find(name, 2)?, 2);
+                packed.remove(packed.find::<2>(name)?, 2);
                 Some(Key::default())
             }
             SortedSet::Large(large) => large.remove(name),
@@ -357,7 +357,7 @@ impl LargeSortedSet {
 }
 
 fn pairs(packed: &Packed) -> impl Iterator<Item = (&[u8], f64)> {
-    let mut entries = packed.entries(packed.place(0));
+    let mut entries = packed.entries(0);
     from_fn(move || Some((entries.next()?, from_bytes(entries.next()?))))
 }
 
@@ -366,7 +366,7 @@ fn from_bytes(bytes: &[u8]) -> f64 {
 }
 
 fn score_at(packed: &Packed, place: usize) -> f64 {
-    from_bytes(packed.entry(packed.skip(place, 1)))
+    from_bytes(packed.entry(place + 1))
 }
 
 fn add_to_packed(
@@ -375,21 +375,19 @@ fn add_to_packed(
     score: f64,
     options: &AddOptions,
 ) -> Outcome<Option<(f64, bool)>> {
-    let found = packed.find(name, 2);
+    let found = packed.find::<2>(name);
     let added = options.apply(found.map(|place| score_at(packed, place)), score)?;
     if let Some((after, true)) = added {
         let score = after + 0.0;
         let bytes = score.to_le_bytes();
         if let Some(place) = found {
-            let start = packed.skip(place, 1);
-            packed.replace(start..packed.skip(start, 1), 1, &[bytes]);
+            packed.replace(place + 1..place + 2, &[bytes]);
         }
         let before = pairs(packed)
             .take_while(|(other, other_score)| (*other_score, *other) <= (score, name));
-        let position = before.count();
-        let place = packed.place(position * 2);
+        let place = before.count() * 2;
         match found {
-            Some(start) => packed.shift(start..packed.skip(start, 2), place),
+            Some(start) => packed.shift(start..start + 2, place),
             None => packed.insert(place, &[name, &bytes]),
         }
     }

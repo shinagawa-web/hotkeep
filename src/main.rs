@@ -244,8 +244,8 @@ impl Hash {
     fn get(&self, field: &[u8]) -> Option<&[u8]> {
         match self {
             Hash::Small(packed) => {
-                let place = packed.find(field, 2)?;
-                Some(packed.entry(packed.skip(place, 1)))
+                let place = packed.find::<2>(field)?;
+                Some(packed.entry(place + 1))
             }
             Hash::Large(large) => large.fields.get(field).map(Deref::deref),
         }
@@ -254,7 +254,7 @@ impl Hash {
     fn visit(&self, mut show: impl FnMut(&[u8], &[u8]) -> Option<()>) -> Option<()> {
         match self {
             Hash::Small(packed) => {
-                let mut entries = packed.entries(packed.place(0));
+                let mut entries = packed.entries(0);
                 while let Some(field) = entries.next() {
                     show(field, entries.next()?)?;
                 }
@@ -289,12 +289,11 @@ impl Hash {
         }
         match self {
             Hash::Small(packed) => {
-                let Some(place) = packed.find(&pair[0], 2) else {
-                    packed.insert(packed.end(), pair);
+                let Some(place) = packed.find::<2>(&pair[0]) else {
+                    packed.insert(packed.len(), pair);
                     return None;
                 };
-                let value = packed.skip(place, 1);
-                packed.replace(value..packed.skip(value, 1), 1, &pair[1..]);
+                packed.replace(place + 1..place + 2, &pair[1..]);
                 Some(Key::default())
             }
             Hash::Large(large) => {
@@ -307,7 +306,7 @@ impl Hash {
     fn remove(&mut self, field: &[u8]) -> Option<Key> {
         match self {
             Hash::Small(packed) => {
-                let place = packed.find(field, 2)?;
+                let place = packed.find::<2>(field)?;
                 packed.remove(place, 2);
                 Some(Key::default())
             }
@@ -361,9 +360,7 @@ impl List {
 
     fn get(&self, position: usize) -> Option<&[u8]> {
         match self {
-            List::Small(packed) if position < packed.len() => {
-                Some(packed.entry(packed.place(position)))
-            }
+            List::Small(packed) if position < packed.len() => Some(packed.entry(position)),
             List::Small(_) => None,
             List::Large(large) => large.values.get(position).map(Deref::deref),
         }
@@ -373,7 +370,7 @@ impl List {
         let count = range.len();
         match self {
             List::Small(packed) => {
-                let entries = packed.entries(packed.place(range.start));
+                let entries = packed.entries(range.start);
                 bulks('*', count, entries.take(count), replies)
             }
             List::Large(large) => bulks('*', count, large.values.range(range), replies),
@@ -383,17 +380,16 @@ impl List {
     fn push(&mut self, values: &mut [Key], in_front: bool) {
         if let List::Small(packed) = self {
             if packed.has_room(values) {
-                let mut place = packed.place(0);
                 if in_front {
                     values.reverse();
+                    packed.insert(0, values);
                 } else {
-                    place = packed.end();
+                    packed.insert(packed.len(), values);
                 }
-                packed.insert(place, values);
                 return;
             }
             let mut large = LargeList::default();
-            let before = packed.entries(packed.place(0)).map(Key::from);
+            let before = packed.entries(0).map(Key::from);
             large.push(&mut before.collect::<Vec<_>>(), false);
             *self = List::Large(Box::new(large));
         }
@@ -406,9 +402,9 @@ impl List {
         match self {
             List::Small(packed) => {
                 let count = range.len();
-                let start = packed.place(range.start);
-                let taken = packed.entries(start).take(count).map(Key::from).collect();
-                packed.remove(start, count);
+                let entries = packed.entries(range.start).take(count);
+                let taken = entries.map(Key::from).collect();
+                packed.remove(range.start, count);
                 taken
             }
             List::Large(large) => large.take(range),
@@ -461,16 +457,14 @@ impl Set {
 
     fn contains(&self, name: &[u8]) -> bool {
         match self {
-            Set::Small(packed) => packed.find(name, 1).is_some(),
+            Set::Small(packed) => packed.find::<1>(name).is_some(),
             Set::Large(large) => large.find(name).is_some(),
         }
     }
 
     fn write(&self, kind: char, replies: &mut Vec<u8>) -> Option<()> {
         match self {
-            Set::Small(packed) => {
-                bulks(kind, packed.len(), packed.entries(packed.place(0)), replies)
-            }
+            Set::Small(packed) => bulks(kind, packed.len(), packed.entries(0), replies),
             Set::Large(large) => {
                 let names = large.members.items.iter().map(|member| &member.name);
                 bulks(kind, names.len(), names, replies)
@@ -487,13 +481,13 @@ impl Set {
     fn add(&mut self, name: &mut Key) -> bool {
         match self {
             Set::Small(packed) => {
-                let is_new = packed.find(name, 1).is_none();
+                let is_new = packed.find::<1>(name).is_none();
                 let added = slice::from_ref(name);
                 if is_new && packed.has_room(added) {
-                    packed.insert(packed.end(), added);
+                    packed.insert(packed.len(), added);
                 } else if is_new {
                     let mut large = LargeSet::default();
-                    for name in packed.entries(packed.place(0)) {
+                    for name in packed.entries(0) {
                         large.add(&mut name.into());
                     }
                     large.add(name);
@@ -508,7 +502,7 @@ impl Set {
     fn remove(&mut self, name: &[u8]) -> Option<Key> {
         match self {
             Set::Small(packed) => {
-                packed.remove(packed.find(name, 1)?, 1);
+                packed.remove(packed.find::<1>(name)?, 1);
                 Some(Key::default())
             }
             Set::Large(large) => Some(large.remove_at(large.find(name)?)),
@@ -518,9 +512,8 @@ impl Set {
     fn remove_at(&mut self, position: usize) -> Key {
         match self {
             Set::Small(packed) => {
-                let place = packed.place(position);
-                let name = packed.entry(place).into();
-                packed.remove(place, 1);
+                let name = packed.entry(position).into();
+                packed.remove(position, 1);
                 name
             }
             Set::Large(large) => large.remove_at(position),
