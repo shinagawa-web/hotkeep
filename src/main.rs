@@ -27,6 +27,7 @@ use tokio::time::{sleep, timeout};
 
 use clients::Client;
 use commands::Kind::{Hashes, Lists, Server, Sets, SortedSets, Strings};
+use field_expiry::ExpiringHash;
 use packed::Packed;
 use sorted_set::SortedSet;
 use watch::{Mark, Watching};
@@ -34,6 +35,7 @@ use watch::{Mark, Watching};
 mod clients;
 mod commands;
 mod decimal;
+mod field_expiry;
 mod hashes;
 mod keys;
 mod lcs;
@@ -132,6 +134,7 @@ struct Rows<T> {
 struct Table {
     rows: Rows<Item>,
     expiries: BTreeSet<(i64, Key)>,
+    field_expiries: BTreeSet<(i64, Key)>,
     watched: BTreeMap<Key, Vec<Mark>>,
 }
 
@@ -151,6 +154,7 @@ struct Transaction {
 enum Hash {
     Small(Packed),
     Large(Box<LargeHash>),
+    Expiring(Box<ExpiringHash>),
 }
 
 #[derive(Clone, Default)]
@@ -326,6 +330,7 @@ impl Hash {
         match self {
             Hash::Small(packed) => packed.len() / 2,
             Hash::Large(large) => large.fields.items.len(),
+            Hash::Expiring(expiring) => expiring.fields.len(),
         }
     }
 
@@ -333,6 +338,7 @@ impl Hash {
         match self {
             Hash::Small(packed) => packed.memory(),
             Hash::Large(large) => HASH_MEMORY + large.fields.room() + large.memory,
+            Hash::Expiring(expiring) => expiring.memory(),
         }
     }
 
@@ -346,6 +352,7 @@ impl Hash {
                 let position = large.find(hash_key(field) as u32, field)?;
                 Some(&large.fields.items[position].value)
             }
+            Hash::Expiring(expiring) => expiring.fields.get(field),
         }
     }
 
@@ -362,6 +369,7 @@ impl Hash {
                     show(&field.name, &field.value)?;
                 }
             }
+            Hash::Expiring(expiring) => return expiring.fields.visit(show),
         }
         Some(())
     }
@@ -398,10 +406,12 @@ impl Hash {
                 let [field, value] = pair;
                 large.insert(mem::take(field), mem::take(value))
             }
+            Hash::Expiring(expiring) => expiring.fields.insert(pair),
         }
     }
 
     fn remove(&mut self, field: &[u8]) -> Option<Key> {
+        self.forget_expiry(field);
         match self {
             Hash::Small(packed) => {
                 let place = packed.find::<2>(field)?;
@@ -409,6 +419,7 @@ impl Hash {
                 Some(Key::default())
             }
             Hash::Large(large) => large.remove(field),
+            Hash::Expiring(expiring) => expiring.fields.remove(field),
         }
     }
 }
@@ -706,20 +717,17 @@ impl Value {
 impl Item {
     fn memory(&self) -> usize {
         let key = allocated(self.key.len());
-        let expiry = if self.expiry == NEVER {
-            0
-        } else {
-            EXPIRY_MEMORY + key
-        };
+        let expiries =
+            usize::from(self.expiry != NEVER) + usize::from(self.value.first_expiry() != NEVER);
         let value = match &self.value {
             Value::Text(text) => allocated(text.len()),
             Value::Group(group) => group.memory(),
         };
-        ENTRY_MEMORY + key + value + expiry
+        ENTRY_MEMORY + key + value + expiries * (EXPIRY_MEMORY + key)
     }
 
     fn is_present(&self) -> bool {
-        self.expiry == NEVER || self.expiry > now()
+        (self.expiry == NEVER || self.expiry > now()) && !self.value.has_ended()
     }
 }
 
@@ -879,7 +887,11 @@ impl Table {
     }
 
     fn get(&self, hash: u64, key: &[u8]) -> Option<&Item> {
-        let item = Some(&self.rows.items[self.find(hash, key)?]);
+        self.item_at(self.find(hash, key)?)
+    }
+
+    fn item_at(&self, position: usize) -> Option<&Item> {
+        let item = Some(&self.rows.items[position]);
         let item = item.filter(|item| item.is_present())?;
         item.used.store(CLOCK.load(Relaxed), Relaxed);
         Some(item)
@@ -897,6 +909,11 @@ impl Table {
         };
         let before = found.map_or(NEVER, |position| self.rows.items[position].expiry);
         change_expiry(&mut self.expiries, &item.key, before, expiry);
+        let before = found.map_or(NEVER, |position| {
+            self.rows.items[position].value.first_expiry()
+        });
+        let after = item.value.first_expiry();
+        change_expiry(&mut self.field_expiries, &item.key, before, after);
         let memory = item.memory();
         if let Some(position) = found {
             let replaced = mem::replace(&mut self.rows.items[position], item);
@@ -916,6 +933,8 @@ impl Table {
     fn remove_at(&mut self, position: usize) -> Item {
         let item = self.rows.remove_at(position);
         change_expiry(&mut self.expiries, &item.key, item.expiry, NEVER);
+        let first = item.value.first_expiry();
+        change_expiry(&mut self.field_expiries, &item.key, first, NEVER);
         change_stored(item.memory(), 0);
         self.mark_changed(&item.key);
         item
@@ -1023,8 +1042,11 @@ fn remove_expired() {
         let mut more = false;
         for shard in DATA.iter() {
             let table = shard.0.lock().ok();
-            let removed = table.map(|mut table| table.remove_expired(now));
-            more |= removed.is_some_and(|removed| removed.len() == REMOVED_TOGETHER);
+            let removed = table
+                .map(|mut table| (table.remove_expired(now), table.remove_expired_fields(now)));
+            more |= removed.is_some_and(|(items, fields)| {
+                items.len() == REMOVED_TOGETHER || fields.len() == REMOVED_TOGETHER
+            });
         }
         if !more {
             thread::sleep(REMOVE_PAUSE);
@@ -1567,11 +1589,7 @@ fn run(
         (b"EXPIRE" | b"PEXPIRE" | b"EXPIREAT" | b"PEXPIREAT", [_, _, _, options @ ..])
             if let Some(option) = keys::find_unknown(options) =>
         {
-            let text = option.split(|byte| *byte == 0).next()?;
-            let last = text.iter().rposition(|byte| !b"\r\n".contains(byte));
-            replies.extend(b"-ERR Unsupported option ");
-            replies.extend(shorten(text, last.map_or(0, |last| last + 1)));
-            replies.extend(b"\r\n");
+            keys::refuse_option(option, replies)?
         }
         (b"EXPIRE" | b"PEXPIRE" | b"EXPIREAT" | b"PEXPIREAT", [_, _, _, options @ ..])
             if let Some(error) = keys::find_conflict(options) =>
@@ -1665,8 +1683,8 @@ fn read_hash(
     replies: &mut Vec<u8>,
 ) -> Option<()> {
     let hash = hash_key(&request[1]);
-    let shard = lock_shard(hash, held)?;
-    let item = shard.get(hash, &request[1]);
+    let mut shard = lock_shard(hash, held)?;
+    let item = shard.get_current(hash, &request[1]);
     let fields = match item.map(|item| item.value.group()) {
         Some(Ok(Group::Hash(hash))) => Some(hash),
         Some(_) => {
@@ -1764,7 +1782,7 @@ fn change_group<T>(
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
     let mut removed = None;
-    if shard.get(hash, key).is_none() {
+    if shard.get_current(hash, key).is_none() {
         let Some(new) = new else {
             return Some(Ok(None));
         };
@@ -1772,7 +1790,7 @@ fn change_group<T>(
     }
     let position = shard.find(hash, key)?;
     let item = &mut shard.rows.items[position];
-    let memory = item.memory();
+    let (memory, first) = (item.memory(), item.value.first_expiry());
     let Value::Group(group) = &mut item.value else {
         return Some(Err(WRONG_TYPE));
     };
@@ -1780,6 +1798,8 @@ fn change_group<T>(
     let changed = change(group);
     let after = group.len();
     change_stored(memory, item.memory());
+    let new_first = item.value.first_expiry();
+    change_expiry(&mut shard.field_expiries, key, first, new_first);
     if after == 0 {
         removed = Some(shard.remove_at(position));
     } else if before != after || matches!(changed, Ok((_, true))) {

@@ -35,7 +35,7 @@ impl Value {
             Value::Group(group) => &**group,
         };
         let (is_small, large) = match group {
-            Group::Hash(hash) => (matches!(hash, Hash::Small(_)), "hashtable"),
+            Group::Hash(hash) => (matches!(hash.plain(), Hash::Small(_)), "hashtable"),
             Group::List(list) => (matches!(list, List::Small(_)), "quicklist"),
             Group::Set(set) => (matches!(set, Set::Small(_)), "hashtable"),
             Group::SortedSet(set) => (matches!(set, SortedSet::Small(_)), "skiplist"),

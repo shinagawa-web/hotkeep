@@ -3,10 +3,11 @@ use std::mem;
 
 use crate::{
     Group, Key, Locks, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, WRONG_TYPE, add_step, bulk,
-    change_group, change_hash, lists, missing, parse_number, read_hash, scan, wrong_number,
+    change_group, change_hash, field_expiry, lists, missing, parse_number, read_hash, scan,
+    wrong_number,
 };
 
-const WRONG_COUNT: &str =
+pub const WRONG_COUNT: &str =
     "-ERR numfields should be greater than 0 and match the provided number of fields\r\n";
 
 fn get_and_remove(
@@ -46,13 +47,13 @@ fn get_and_remove(
     Some(())
 }
 
-fn read_fields(options: &[Key]) -> Outcome<&[Key]> {
+pub fn read_fields(options: &[Key]) -> Outcome<&[Key]> {
     let (start, fields) = options.split_at(2);
     if !start[0].eq_ignore_ascii_case(b"FIELDS") {
         return Err(SYNTAX_ERROR);
     }
     let count = parse_number(&start[1], i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER)?;
-    if count != fields.len() as i64 {
+    if fields.is_empty() || count != fields.len() as i64 {
         return Err(WRONG_COUNT);
     }
     Ok(fields)
@@ -78,6 +79,7 @@ pub fn run(
             change_hash(key, true, held, replies, |hash| {
                 hash.reserve(fields);
                 for pair in fields.as_chunks_mut().0 {
+                    hash.forget_expiry(&pair[0]);
                     replaced.extend(hash.insert(pair));
                 }
                 let added = (fields.len() / 2 - replaced.len()) as i64;
@@ -100,6 +102,19 @@ pub fn run(
         }
         (b"HGETDEL", [_, key, options @ ..]) if options.len() > 2 => {
             get_and_remove(key, options, protocol, held, replies)?
+        }
+        (b"HEXPIRE" | b"HPEXPIRE" | b"HEXPIREAT" | b"HPEXPIREAT", [_, key, time, words @ ..])
+            if words.len() > 2 =>
+        {
+            field_expiry::expire(name, key, time, words, held, replies)?
+        }
+        (b"HTTL" | b"HPTTL" | b"HEXPIRETIME" | b"HPEXPIRETIME", [_, key, words @ ..])
+            if words.len() > 2 =>
+        {
+            field_expiry::show(name, key, words, held, replies)?
+        }
+        (b"HPERSIST", [_, key, words @ ..]) if words.len() > 2 => {
+            field_expiry::persist(key, words, held, replies)?
         }
         (b"HINCRBY", [_, key, field, step]) => match parse_number(step, i64::MIN..=i64::MAX) {
             Some(step) => change_hash(key, true, held, replies, |hash| {

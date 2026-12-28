@@ -26,6 +26,7 @@ impl Watching {
             (self.memory <= REQUEST_LIMIT).then_some(())?;
             let hash = hash_key(key);
             let mut table = DATA[find_shard(hash)].0.lock().ok()?;
+            table.get_current(hash, key);
             let expired = table.find_expired(hash, key);
             let removed = expired.map(|position| table.remove_at(position));
             let marks = table.watched.entry(key.clone()).or_default();
@@ -46,6 +47,7 @@ impl Watching {
         for key in mem::take(&mut self.keys) {
             let hash = hash_key(&key);
             let mut table = lock_shard(hash, held)?;
+            table.get_current(hash, &key);
             expired |= table.find_expired(hash, &key).is_some();
             if let Some(marks) = table.watched.get_mut(&key) {
                 marks.retain(|mark| !Arc::ptr_eq(mark, &self.changed));
@@ -66,7 +68,7 @@ impl Drop for Watching {
 }
 
 impl Table {
-    fn find_expired(&self, hash: u64, key: &[u8]) -> Option<usize> {
+    pub fn find_expired(&self, hash: u64, key: &[u8]) -> Option<usize> {
         let position = self.find(hash, key)?;
         (!self.rows.items[position].is_present()).then_some(position)
     }
