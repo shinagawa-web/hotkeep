@@ -147,12 +147,12 @@ impl SortedSet {
         }
     }
 
-    fn reserve(&mut self, added: &[Key]) {
+    fn reserve(&mut self, added: &[Key], scores: &[f64]) {
         if let SortedSet::Small(packed) = self
             && packed.len() == 0
         {
-            let names = added.iter().skip(1).step_by(2);
-            let entries = names.flat_map(|name| [name, SCORE_ROOM]);
+            let names = added.iter().skip(1).step_by(2).zip(scores);
+            let entries = names.flat_map(|(name, score)| [name, &SCORE_ROOM[zeros(*score)..]]);
             packed.reserve(&entries.collect::<Vec<_>>());
         }
     }
@@ -362,7 +362,15 @@ fn pairs(packed: &Packed) -> impl Iterator<Item = (&[u8], f64)> {
 }
 
 fn from_bytes(bytes: &[u8]) -> f64 {
-    bytes.try_into().map_or(0.0, f64::from_le_bytes)
+    let shorter = |_| {
+        let add = |bits, byte: &u8| (bits >> 8) | (u64::from(*byte) << 56);
+        f64::from_bits(bytes.iter().fold(0, add))
+    };
+    bytes.try_into().map_or_else(shorter, f64::from_le_bytes)
+}
+
+fn zeros(score: f64) -> usize {
+    score.to_bits().trailing_zeros() as usize / 8
 }
 
 fn score_at(packed: &Packed, place: usize) -> f64 {
@@ -379,7 +387,7 @@ fn add_to_packed(
     let added = options.apply(found.map(|place| score_at(packed, place)), score)?;
     if let Some((after, true)) = added {
         let score = after + 0.0;
-        let bytes = score.to_le_bytes();
+        let bytes = &score.to_le_bytes()[zeros(score)..];
         if let Some(place) = found {
             packed.replace(place + 1..place + 2, &[bytes]);
         }
@@ -388,7 +396,7 @@ fn add_to_packed(
         let place = before.count() * 2;
         match found {
             Some(start) => packed.shift(start..start + 2, place),
-            None => packed.insert(place, &[name, &bytes]),
+            None => packed.insert(place, &[name, bytes]),
         }
     }
     Ok(added)
@@ -454,7 +462,7 @@ pub fn add(
         let Group::SortedSet(set) = group else {
             return Err(WRONG_TYPE);
         };
-        set.reserve(pairs);
+        set.reserve(pairs, &scores);
         let before = set.len();
         let mut changes = 0;
         let mut last = None;
