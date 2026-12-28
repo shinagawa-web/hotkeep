@@ -2,7 +2,7 @@ use std::io::Write;
 use std::mem;
 
 use crate::{
-    Group, Key, Locks, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, WRONG_TYPE, add_step, bulk,
+    Group, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, WRONG_TYPE, add_step, bulk,
     change_group, change_hash, field_expiry, fields_with_options, lists, missing, parse_number,
     read_hash, scan, wrong_number,
 };
@@ -77,21 +77,21 @@ pub fn run(
         {
             let mut replaced = Vec::new();
             change_hash(key, true, held, replies, |hash| {
+                let mut added = 0;
                 hash.reserve(fields);
                 for pair in fields.as_chunks_mut().0 {
-                    hash.forget_expiry(&pair[0]);
-                    replaced.extend(hash.insert(pair));
+                    let (is_new, before) = hash.set(pair, Some(NEVER));
+                    added += i64::from(is_new);
+                    replaced.extend(before);
                 }
-                let added = (fields.len() / 2 - replaced.len()) as i64;
                 Ok((name == b"HSET").then_some(added))
             })?;
         }
         (b"HSETNX", [_, key, field, value]) => change_hash(key, true, held, replies, |hash| {
-            hash.remove_if_expired(field);
             if hash.get(field).is_some() {
                 return Err(":0\r\n");
             }
-            hash.insert(&mut [mem::take(field), mem::take(value)]);
+            hash.set(&mut [mem::take(field), mem::take(value)], None);
             Ok(Some(1))
         })?,
         (b"HDEL", [_, key, fields @ ..]) if !fields.is_empty() => {
@@ -125,10 +125,12 @@ pub fn run(
         }
         (b"HINCRBY", [_, key, field, step]) => match parse_number(step, i64::MIN..=i64::MAX) {
             Some(step) => change_hash(key, true, held, replies, |hash| {
-                hash.remove_if_expired(field);
                 let before = hash.get(field);
                 let sum = add_step(before, step, "-ERR hash value is not an integer\r\n")?;
-                hash.insert(&mut [mem::take(field), sum.to_string().into_bytes().into()]);
+                hash.set(
+                    &mut [mem::take(field), sum.to_string().into_bytes().into()],
+                    None,
+                );
                 Ok(Some(sum))
             })?,
             None => replies.extend(NOT_A_NUMBER.as_bytes()),

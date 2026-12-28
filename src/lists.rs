@@ -211,11 +211,10 @@ pub fn add_float(
         let Group::Hash(hash) = group else {
             return Err(WRONG_TYPE);
         };
-        hash.remove_if_expired(field);
         let before = hash.get(field).unwrap_or(b"0");
         let near = read_float(before).ok_or(VALUE_NOT_A_FLOAT)? + near_step;
         let sum = decimal::add(before, step, near)?;
-        hash.insert(&mut [mem::take(field), sum.as_bytes().into()]);
+        hash.set(&mut [mem::take(field), sum.as_bytes().into()], None);
         Ok((sum, true))
     })?;
     match changed {
