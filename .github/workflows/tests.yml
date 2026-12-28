@@ -89,7 +89,6 @@ jobs:
 
   fuzz:
     name: Fuzz
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -103,5 +102,6 @@ jobs:
       - run: rustup toolchain install 1.100.1 --profile minimal
       - run: cargo +1.100.1 build --locked --package hotkeep --package fuzz
       - run: target/debug/fuzz
+        if: github.event_name == 'pull_request'
         env:
           SERVER_BIN: target/debug/hotkeep
