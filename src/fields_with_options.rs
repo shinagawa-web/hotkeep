@@ -1,5 +1,6 @@
 use std::io::Write;
 
+use crate::field_expiry::is_past;
 use crate::hashes::{WRONG_COUNT, read_fields};
 use crate::strings::read_end;
 use crate::strings_with_options::{CONDITIONS, choose};
@@ -35,11 +36,7 @@ impl NewFields<'_> {
         let mut replaced = Vec::new();
         hash.reserve(self.pairs.as_flattened());
         for pair in self.pairs.iter_mut() {
-            hash.remove_if_expired(&pair[0]);
-            if let Some(expiry) = expiry {
-                set_expiry(hash, &pair[0], expiry);
-            }
-            replaced.extend(hash.insert(pair));
+            replaced.extend(hash.set(pair, expiry).1);
         }
         replaced
     }
@@ -52,18 +49,6 @@ impl NewFields<'_> {
 
 fn new_expiry(expiry: &Expiry) -> Option<i64> {
     expiry.as_ref().ok().copied().flatten()
-}
-
-fn is_past(expiry: Option<i64>, now: i64) -> bool {
-    expiry.is_some_and(|expiry| expiry != NEVER && expiry <= now)
-}
-
-fn set_expiry(hash: &mut Hash, field: &[u8], expiry: i64) {
-    if expiry == NEVER {
-        hash.forget_expiry(field);
-    } else {
-        hash.expire(field, expiry);
-    }
 }
 
 fn split(words: &mut [Key]) -> Outcome<(&mut [Key], &mut [Key])> {
@@ -122,7 +107,7 @@ pub fn get(
         }
     };
     let after = new_expiry(&expiry);
-    let removes = is_past(after, now());
+    let removes = after.is_some_and(|after| is_past(after, now()));
     let mut values = Vec::new();
     let mut removed = Vec::new();
     let changed = change_group(key, None, held, |group| {
@@ -131,12 +116,15 @@ pub fn get(
         };
         let mut is_changed = false;
         for field in fields {
-            values.push(hash.get(field).map(Key::from));
-            if removes {
-                removed.extend(hash.remove(field));
-            } else if let (Some(before), Some(after)) = (hash.expiry(field), after) {
-                is_changed |= before.max(after) != NEVER;
-                set_expiry(hash, field, after);
+            let position = hash.find_unexpired(field);
+            values.push(position.map(|position| Key::from(hash.value(position))));
+            if let (Some(position), Some(after)) = (position, after) {
+                if removes {
+                    removed.push(hash.remove_at(position));
+                } else {
+                    is_changed |= hash.expiry(position).max(after) != NEVER;
+                    hash.expire(position, after);
+                }
             }
         }
         Ok(((), is_changed))
@@ -164,7 +152,7 @@ pub fn set(key: &[u8], words: &mut [Key], held: &mut Locks, replies: &mut Vec<u8
             return Some(());
         }
     };
-    let removes = is_past(new_expiry(&new.expiry), now());
+    let removes = new_expiry(&new.expiry).is_some_and(|expiry| is_past(expiry, now()));
     let needs_key = [new.key_exists, new.fields_exist].contains(&Some(true));
     let creates = new.expiry.is_ok() && !removes && !needs_key;
     let create = creates.then_some((|| Group::Hash(Hash::default())) as fn() -> Group);

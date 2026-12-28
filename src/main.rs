@@ -382,18 +382,25 @@ impl Hash {
         }
     }
 
-    fn get(&self, field: &[u8]) -> Option<&[u8]> {
+    fn find(&self, field: &[u8]) -> Option<usize> {
         match self {
-            Hash::Small(packed) => {
-                let place = packed.find::<2>(field)?;
-                Some(packed.entry(place + 1))
-            }
-            Hash::Large(large) => {
-                let position = large.find(hash_key(field) as u32, field)?;
-                Some(&large.fields.items[position].value)
-            }
-            Hash::Expiring(expiring) => expiring.get(field),
+            Hash::Small(packed) => Some(packed.find::<2>(field)? / 2),
+            Hash::Large(large) => large.fields.find(hash_key(field) as u32, field),
+            Hash::Expiring(expiring) => expiring.fields.find(field),
         }
+    }
+
+    fn value(&self, position: usize) -> &[u8] {
+        match self {
+            Hash::Small(packed) => packed.entry(position * 2 + 1),
+            Hash::Large(large) => &large.fields.items[position].value,
+            Hash::Expiring(expiring) => expiring.fields.value(position),
+        }
+    }
+
+    fn get(&self, field: &[u8]) -> Option<&[u8]> {
+        let position = self.find_unexpired(field)?;
+        Some(self.value(position))
     }
 
     fn visit(&self, mut show: impl FnMut(&[u8], &[u8]) -> Option<()>) -> Option<()> {
@@ -429,7 +436,7 @@ impl Hash {
         *self = Hash::Large(Box::new(large));
     }
 
-    fn insert(&mut self, pair: &mut [Key; 2]) -> Option<Key> {
+    fn insert(&mut self, pair: &mut [Key; 2]) -> (usize, Option<Key>) {
         if matches!(self, Hash::Small(packed) if !packed.has_room(pair)) {
             self.enlarge();
         }
@@ -437,57 +444,58 @@ impl Hash {
             Hash::Small(packed) => {
                 let Some(place) = packed.find::<2>(&pair[0]) else {
                     packed.insert(packed.len(), pair);
-                    return None;
+                    return (packed.len() / 2 - 1, None);
                 };
                 packed.replace(place + 1..place + 2, &pair[1..]);
-                Some(Key::default())
+                (place / 2, Some(Key::default()))
             }
             Hash::Large(large) => {
                 let [field, value] = pair;
                 large.insert(mem::take(field), mem::take(value))
             }
-            Hash::Expiring(expiring) => expiring.fields.insert(pair),
+            Hash::Expiring(expiring) => expiring.insert(pair),
         }
     }
 
     fn remove(&mut self, field: &[u8]) -> Option<Key> {
-        self.forget_expiry(field);
+        let position = self.find(field)?;
+        let is_present = !self.has_expired(position);
+        let removed = self.remove_at(position);
+        is_present.then_some(removed)
+    }
+
+    fn remove_at(&mut self, position: usize) -> Key {
+        self.expire(position, NEVER);
         match self {
             Hash::Small(packed) => {
-                let place = packed.find::<2>(field)?;
-                packed.remove(place, 2);
-                Some(Key::default())
+                packed.remove(position * 2, 2);
+                Key::default()
             }
-            Hash::Large(large) => large.remove(field),
-            Hash::Expiring(expiring) => expiring.fields.remove(field),
+            Hash::Large(large) => large.remove_at(position),
+            Hash::Expiring(expiring) => expiring.remove_at(position),
         }
     }
 }
 
 impl LargeHash {
-    fn find(&self, hash: u32, name: &[u8]) -> Option<usize> {
-        self.fields.find(hash, name)
-    }
-
-    fn insert(&mut self, name: Key, value: Key) -> Option<Key> {
+    fn insert(&mut self, name: Key, value: Key) -> (usize, Option<Key>) {
         let hash = hash_key(&name) as u32;
         self.memory += allocated(value.len());
-        if let Some(position) = self.find(hash, &name) {
+        if let Some(position) = self.fields.find(hash, &name) {
             let replaced = mem::replace(&mut self.fields.items[position].value, value);
             self.memory -= allocated(replaced.len());
-            return Some(replaced);
+            return (position, Some(replaced));
         }
         self.memory += allocated(name.len());
         self.fields.push(Field { name, value, hash });
-        None
+        (self.fields.items.len() - 1, None)
     }
 
-    fn remove(&mut self, name: &[u8]) -> Option<Key> {
-        let position = self.find(hash_key(name) as u32, name)?;
+    fn remove_at(&mut self, position: usize) -> Key {
         let field = self.fields.remove_at(position);
         self.fields.shrink();
         self.memory -= allocated(field.name.len()) + allocated(field.value.len());
-        Some(field.value)
+        field.value
     }
 }
 
