@@ -3,6 +3,7 @@ use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 
+use crate::blocking::Waiting;
 use crate::{ERROR_LIMIT, Key, SYNTAX_ERROR, bulk, check_client_name, missing, shorten, show_text};
 
 const SUBCOMMANDS: [(&str, usize); 10] = [
@@ -32,6 +33,7 @@ pub struct Client {
     pub id: u64,
     pub protocol: i64,
     pub database: usize,
+    pub waiting: Option<Waiting>,
 }
 
 impl Client {
@@ -41,6 +43,7 @@ impl Client {
             id,
             protocol: 2,
             database: 0,
+            waiting: None,
         };
         client.change(2, None);
         client

@@ -11,7 +11,7 @@ use std::num::{NonZeroU16, NonZeroUsize};
 use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
 use std::pin::pin;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
-use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
 use std::{array, env, mem, slice, thread};
@@ -25,14 +25,16 @@ use tokio::net::TcpStream;
 use tokio::runtime::Builder;
 use tokio::time::{sleep, timeout};
 
+use blocking::Waiter;
 use clients::Client;
-use commands::Kind::{Hashes, Lists, Server, Sets, SortedSets, Strings};
+use commands::Kind::{Blocking, Hashes, Lists, Server, Sets, SortedSets, Strings};
 use field_expiry::ExpiringHash;
 use packed::Packed;
 use sorted_set::SortedSet;
 use watch::{Mark, Watching};
 
 mod bits;
+mod blocking;
 mod clients;
 mod commands;
 mod decimal;
@@ -140,6 +142,7 @@ struct Table {
     expiries: BTreeSet<(i64, Key)>,
     field_expiries: BTreeSet<(i64, Key)>,
     watched: BTreeMap<Key, Vec<Mark>>,
+    waiting: BTreeMap<Key, Vec<Arc<Waiter>>>,
     replaced: Vec<Item>,
 }
 
@@ -978,6 +981,7 @@ impl Table {
 
     fn insert(&mut self, hash: u64, key: Key, value: Value, expiry: i64) -> Option<Item> {
         self.mark_changed(&key);
+        self.note_ready(&key);
         let found = self.find(hash, &key);
         let item = Item {
             key,
@@ -1319,6 +1323,7 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
                 None
             }
         };
+        blocking::serve_ready();
         request.clear();
         request.shrink_to(KEPT_ARGUMENTS);
         make_room().await;
@@ -1328,8 +1333,12 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
             let _ = timeout(CLOSE_LIMIT, copy(&mut input, &mut sink())).await;
             return Ok(());
         }
-        if replies.len() >= REPLIES_LIMIT {
+        let waiting = client.waiting.take();
+        if waiting.is_some() || replies.len() >= REPLIES_LIMIT {
             send(&mut output, &mut replies).await?;
+        }
+        if let Some(waiting) = waiting {
+            waiting.wait(input.get_ref(), &mut replies).await?;
         }
     }
 }
@@ -1647,6 +1656,7 @@ fn run(
         Some(Sets) => return sets::run(name, request, *protocol, held, replies),
         Some(SortedSets) => return sorted_set::run(name, request, *protocol, held, replies),
         Some(Server) => return server::run(name, request, *protocol, held, replies),
+        Some(Blocking) => return blocking::run(name, request, client, held, replies),
         _ => {}
     }
     match (name, &mut *request) {
