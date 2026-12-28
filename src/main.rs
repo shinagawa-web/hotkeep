@@ -1,4 +1,3 @@
-use std::collections::btree_map::Entry;
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
@@ -30,6 +29,7 @@ use packed::Packed;
 use sorted_set::SortedSet;
 use watch::{Mark, Watching};
 
+mod keys;
 mod packed;
 mod scan;
 mod sorted_set;
@@ -57,7 +57,7 @@ const BULK_EXTRA: usize = 32;
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
-const NEVER: i64 = i64::MAX;
+const NEVER: i64 = i64::MIN;
 const REMOVED_TOGETHER: usize = 16;
 const REMOVE_PAUSE: Duration = Duration::from_millis(100);
 
@@ -133,50 +133,56 @@ struct Transaction {
     failed: bool,
 }
 
+#[derive(Clone)]
 enum Hash {
     Small(Packed),
     Large(Box<LargeHash>),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct LargeHash {
     fields: Rows<Field>,
     memory: usize,
 }
 
+#[derive(Clone)]
 enum List {
     Small(Packed),
     Large(Box<LargeList>),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct LargeList {
     values: VecDeque<Key>,
     memory: usize,
 }
 
+#[derive(Clone)]
 struct Field {
     name: Key,
     value: Key,
     hash: u32,
 }
 
+#[derive(Clone)]
 struct Member {
     name: Key,
     hash: u32,
 }
 
+#[derive(Clone)]
 enum Set {
     Small(Packed),
     Large(Box<LargeSet>),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct LargeSet {
     members: Rows<Member>,
     memory: usize,
 }
 
+#[derive(Clone)]
 enum Group {
     Hash(Hash),
     List(List),
@@ -184,6 +190,7 @@ enum Group {
     SortedSet(SortedSet),
 }
 
+#[derive(Clone)]
 enum Value {
     Text(Box<[u8]>),
     Group(Box<Group>),
@@ -1393,7 +1400,7 @@ async fn answer(
             let keys = keys.iter().step_by(1 + usize::from(name == b"MSET"));
             open.shards
                 .extend(keys.map(|key| find_shard(hash_key(key))));
-            if name == b"SCAN" {
+            if keys::needs_all_shards(name) {
                 open.shards.extend(0..SHARDS);
             }
             request[0] = name.into();
@@ -1460,6 +1467,12 @@ fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
         | (b"GETDEL" | b"PTTL" | b"PERSIST" | b"TYPE", 2)
         | (b"SETNX", 3)
         | (b"SET" | b"EXPIRE" | b"PEXPIRE", 3..) => Some(&request[1..2]),
+        (b"KEYS", 2) | (b"DBSIZE" | b"RANDOMKEY", 1) | (b"FLUSHALL" | b"FLUSHDB", _) => Some(&[]),
+        (b"EXPIRETIME" | b"PEXPIRETIME", 2) | (b"EXPIREAT" | b"PEXPIREAT", 3..) => {
+            Some(&request[1..2])
+        }
+        (b"RENAME" | b"RENAMENX", 3) | (b"COPY", 3..) => Some(&request[1..3]),
+        (b"TOUCH", 2..) => Some(&request[1..]),
         (b"MGET" | b"EXISTS" | b"DEL" | b"UNLINK", 2..) | (b"MSET", 3..) => Some(&request[1..]),
         _ => None,
     }
@@ -1513,7 +1526,7 @@ fn run(
                 get(name, key, *protocol, held, replies)?;
             }
         }
-        (b"EXISTS", [_, _, ..]) => {
+        (b"EXISTS" | b"TOUCH", [_, _, ..]) => {
             let mut found = 0;
             for key in &request[1..] {
                 let hash = hash_key(key);
@@ -1750,7 +1763,7 @@ fn run(
             let changed = expires && shard.expire(hash, key, NEVER);
             write!(replies, ":{}\r\n", i32::from(changed)).ok()?;
         }
-        (b"EXPIRE" | b"PEXPIRE", [_, _, _, option, ..]) => {
+        (b"EXPIRE" | b"PEXPIRE" | b"EXPIREAT" | b"PEXPIREAT", [_, _, _, option, ..]) => {
             let text = option.split(|byte| *byte == 0).next()?;
             let last = text.iter().rposition(|byte| !b"\r\n".contains(byte));
             replies.extend(b"-ERR Unsupported option ");
@@ -1778,6 +1791,18 @@ fn run(
             };
             replies.extend(format!(":{left}\r\n").into_bytes());
         }
+        (b"EXPIREAT" | b"PEXPIREAT", [_, key, time]) => {
+            keys::expire_at(name, key, time, held, replies)?
+        }
+        (b"EXPIRETIME" | b"PEXPIRETIME", [_, key]) => keys::expiry_time(name, key, held, replies)?,
+        (b"RENAME" | b"RENAMENX", [_, from, to]) => {
+            keys::rename(from, to, name == b"RENAMENX", held, replies)?
+        }
+        (b"COPY", [_, from, to, options @ ..]) => keys::copy(from, to, options, held, replies)?,
+        (b"KEYS", [_, pattern]) => keys::find(pattern, held, replies)?,
+        (b"DBSIZE", [_]) => keys::count(held, replies)?,
+        (b"RANDOMKEY", [_]) => keys::choose(*protocol, held, replies)?,
+        (b"FLUSHALL" | b"FLUSHDB", [_, options @ ..]) => keys::remove_all(options, held, replies)?,
         (
             b"PING" | b"ECHO" | b"GET" | b"MGET" | b"EXISTS" | b"SET" | b"DEL" | b"INCR" | b"DECR"
             | b"INCRBY" | b"DECRBY" | b"EXPIRE" | b"TTL" | b"MULTI" | b"HSET" | b"HGET" | b"HMGET"
@@ -1789,7 +1814,9 @@ fn run(
             | b"ZREMRANGEBYSCORE" | b"MSET" | b"SETNX" | b"GETDEL" | b"PEXPIRE" | b"PTTL"
             | b"PERSIST" | b"TYPE" | b"UNLINK" | b"DISCARD" | b"WATCH" | b"UNWATCH" | b"SCAN"
             | b"HSCAN" | b"SELECT" | b"ZREVRANK" | b"ZMSCORE" | b"ZPOPMIN" | b"ZPOPMAX"
-            | b"ZREVRANGEBYSCORE" | b"ZREMRANGEBYRANK" | b"ZSCAN",
+            | b"ZREVRANGEBYSCORE" | b"ZREMRANGEBYRANK" | b"ZSCAN" | b"EXPIREAT" | b"PEXPIREAT"
+            | b"EXPIRETIME" | b"PEXPIRETIME" | b"RENAME" | b"RENAMENX" | b"COPY" | b"TOUCH"
+            | b"RANDOMKEY" | b"DBSIZE" | b"KEYS",
             _,
         ) => {
             replies.extend(b"-ERR wrong number of arguments for '");
@@ -2141,11 +2168,7 @@ fn set(
 
 fn set_all(pairs: &mut [[Key; 2]], held: &mut Locks) -> Option<()> {
     let shards = pairs.iter().map(|[key, _]| find_shard(hash_key(key)));
-    for shard in shards.collect::<BTreeSet<_>>() {
-        if let Entry::Vacant(place) = held.entry(shard) {
-            place.insert(DATA[shard].0.lock().ok()?);
-        }
-    }
+    keys::lock(shards, held)?;
     for [key, value] in pairs {
         let hash = hash_key(key);
         let value = Value::Text(mem::take(value));

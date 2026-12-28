@@ -1,0 +1,227 @@
+use std::collections::BTreeSet;
+use std::collections::btree_map::Entry;
+use std::io::Write;
+use std::mem;
+
+use crate::{
+    DATA, Key, Locks, MEMORY_LIMIT, NEVER, NOT_A_NUMBER, Outcome, Row, Rows, SHARDS, SYNTAX_ERROR,
+    Table, bulk, change_stored, find_shard, hash_key, lock_shard, missing, now, parse_number,
+    random, scan,
+};
+
+const NO_KEY: &str = "-ERR no such key\r\n";
+const SAME_KEY: &str = "-ERR source and destination objects are the same\r\n";
+const BAD_TIME: &str = "-ERR invalid expire time in 'expireat' command\r\n";
+
+impl<T: Row + Clone> Clone for Rows<T> {
+    fn clone(&self) -> Self {
+        let mut rows = Rows {
+            items: self.items.clone(),
+            index: Vec::new(),
+        };
+        rows.build_index();
+        rows
+    }
+}
+
+pub fn needs_all_shards(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"SCAN" | b"KEYS" | b"DBSIZE" | b"RANDOMKEY" | b"FLUSHALL" | b"FLUSHDB"
+    )
+}
+
+pub fn lock(shards: impl Iterator<Item = usize>, held: &mut Locks) -> Option<()> {
+    for shard in shards.collect::<BTreeSet<_>>() {
+        if let Entry::Vacant(place) = held.entry(shard) {
+            place.insert(DATA[shard].0.lock().ok()?);
+        }
+    }
+    Some(())
+}
+
+pub fn expire_at(
+    name: &[u8],
+    key: &[u8],
+    time: &[u8],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let unit = if name == b"EXPIREAT" { 1000 } else { 1 };
+    let time = parse_number(time, i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER);
+    match time.and_then(|time| time.checked_mul(unit).ok_or(BAD_TIME)) {
+        Ok(expiry) => {
+            let hash = hash_key(key);
+            let found = lock_shard(hash, held)?.expire(hash, key, expiry.max(0));
+            write!(replies, ":{}\r\n", i32::from(found)).ok()?;
+        }
+        Err(error) => replies.extend(error.as_bytes()),
+    }
+    Some(())
+}
+
+pub fn expiry_time(name: &[u8], key: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+    let hash = hash_key(key);
+    let shard = lock_shard(hash, held)?;
+    let time = match shard.get(hash, key).map(|item| item.expiry) {
+        Some(NEVER) => -1,
+        Some(expiry) if name == b"PEXPIRETIME" => expiry,
+        Some(expiry) => (expiry / 500 + 1) / 2,
+        None => -2,
+    };
+    write!(replies, ":{time}\r\n").ok()
+}
+
+pub fn rename(
+    from: &[u8],
+    to: &mut Key,
+    only_new: bool,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    match put(from, to, true, !only_new, held)? {
+        Ok(is_put) if only_new => write!(replies, ":{}\r\n", i32::from(is_put)).ok()?,
+        Ok(_) => replies.extend(b"+OK\r\n"),
+        Err(error) => replies.extend(error.as_bytes()),
+    }
+    Some(())
+}
+
+pub fn copy(
+    from: &[u8],
+    to: &mut Key,
+    options: &[Key],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let is_replace = |option: &Key| option.eq_ignore_ascii_case(b"REPLACE");
+    if !options.iter().all(is_replace) {
+        replies.extend(SYNTAX_ERROR.as_bytes());
+    } else if *from == **to {
+        replies.extend(SAME_KEY.as_bytes());
+    } else {
+        let is_put = put(from, to, false, !options.is_empty(), held)?;
+        write!(replies, ":{}\r\n", i32::from(is_put == Ok(true))).ok()?;
+    }
+    Some(())
+}
+
+fn put(
+    from: &[u8],
+    to: &mut Key,
+    moves: bool,
+    replaces: bool,
+    held: &mut Locks,
+) -> Option<Outcome<bool>> {
+    let is_alone = held.is_empty();
+    let (old, new) = (hash_key(from), hash_key(to));
+    lock([old, new].into_iter().map(find_shard), held)?;
+    let is_taken = lock_shard(new, held)?.get(new, to).is_some();
+    let mut shard = lock_shard(old, held)?;
+    let Some(item) = shard.get(old, from) else {
+        return Some(Err(NO_KEY));
+    };
+    if *from == **to || is_taken && !replaces {
+        return Some(Ok(false));
+    }
+    let expiry = item.expiry;
+    let value = if moves {
+        shard.remove(old, from)?.value
+    } else {
+        item.value.clone()
+    };
+    let replaced = lock_shard(new, held)?.insert(new, mem::take(to), value, expiry);
+    if is_alone {
+        held.clear();
+    }
+    drop(replaced);
+    Some(Ok(true))
+}
+
+pub fn find(pattern: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+    let mut count = 0;
+    let mut bulks = Vec::new();
+    for shard in 0..SHARDS {
+        let table = lock_shard((shard as u64) << 32, held)?;
+        for item in &table.rows.items {
+            if scan::matches(pattern, &item.key) && item.is_present() {
+                count += 1;
+                bulk(&item.key, &mut bulks)?;
+            }
+        }
+    }
+    write!(replies, "*{count}\r\n").ok()?;
+    replies.extend(bulks);
+    Some(())
+}
+
+pub fn count(held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+    let mut count = 0;
+    for shard in 0..SHARDS {
+        count += read_present(shard, held, |table| table.rows.items.len())?;
+    }
+    write!(replies, ":{count}\r\n").ok()
+}
+
+pub fn choose(protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+    let mut count = 0;
+    let mut chosen = None;
+    for shard in 0..SHARDS {
+        read_present(shard, held, |table| {
+            let items = &table.rows.items;
+            count += items.len();
+            if random() % count.max(1) < items.len() {
+                chosen = Some(items[random() % items.len()].key.clone());
+            }
+        })?;
+    }
+    match chosen {
+        Some(key) => bulk(&key, replies)?,
+        None => missing(protocol, replies),
+    }
+    Some(())
+}
+
+fn read_present<T>(shard: usize, held: &mut Locks, read: impl FnOnce(&Table) -> T) -> Option<T> {
+    let now = now();
+    let mut removed = Vec::new();
+    let mut table = lock_shard((shard as u64) << 32, held)?;
+    loop {
+        let expired = table.remove_expired(now);
+        if expired.is_empty() {
+            return Some(read(&table));
+        }
+        removed.extend(expired);
+    }
+}
+
+pub fn remove_all(options: &[Key], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+    let is_mode = |option: &Key| {
+        option.eq_ignore_ascii_case(b"ASYNC") || option.eq_ignore_ascii_case(b"SYNC")
+    };
+    if options.len() > 1 || !options.iter().all(is_mode) {
+        replies.extend(SYNTAX_ERROR.as_bytes());
+        return Some(());
+    }
+    let is_alone = held.is_empty();
+    lock(0..SHARDS, held)?;
+    let mut removed = Vec::new();
+    for table in held.values_mut() {
+        let watched = table.watched.keys();
+        let changed = watched.filter(|key| table.find(hash_key(key), key).is_some());
+        for key in changed.cloned().collect::<Vec<_>>() {
+            table.mark_changed(&key);
+        }
+        if MEMORY_LIMIT.get().is_some() {
+            let items = table.rows.items.iter();
+            change_stored(items.map(|item| item.memory()).sum(), 0);
+        }
+        removed.push((mem::take(&mut table.rows), mem::take(&mut table.expiries)));
+    }
+    if is_alone {
+        held.clear();
+    }
+    drop(removed);
+    replies.extend(b"+OK\r\n");
+    Some(())
+}

@@ -218,7 +218,7 @@ fn read_options<'a>(words: &'a [Key], name: &[u8]) -> Result<Options<'a>, Vec<u8
     Ok(options)
 }
 
-fn matches(mut pattern: &[u8], mut text: &[u8]) -> bool {
+pub fn matches(mut pattern: &[u8], mut text: &[u8]) -> bool {
     let mut retry = None;
     loop {
         if let Some(rest) = pattern.strip_prefix(b"*") {
