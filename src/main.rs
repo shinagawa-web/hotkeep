@@ -403,7 +403,7 @@ impl Hash {
         Some(self.value(position))
     }
 
-    fn visit(&self, mut show: impl FnMut(&[u8], &[u8]) -> Option<()>) -> Option<()> {
+    fn visit(&self, now: i64, mut show: impl FnMut(&[u8], &[u8]) -> Option<()>) -> Option<()> {
         match self {
             Hash::Small(packed) => {
                 let mut entries = packed.entries(0);
@@ -416,7 +416,7 @@ impl Hash {
                     show(&field.name, &field.value)?;
                 }
             }
-            Hash::Expiring(expiring) => return expiring.fields.visit(show),
+            Hash::Expiring(expiring) => return expiring.visit(now, &mut show),
         }
         Some(())
     }
@@ -429,7 +429,7 @@ impl Hash {
 
     fn enlarge(&mut self) {
         let mut large = LargeHash::default();
-        self.visit(|field, value| {
+        self.visit(NEVER, |field, value| {
             large.insert(field.into(), value.into());
             Some(())
         });
@@ -1797,12 +1797,7 @@ fn read_hash(
 ) -> Option<()> {
     let hash = hash_key(&request[1]);
     let mut shard = lock_shard(hash, held)?;
-    let most = if matches!(name, b"HGETALL" | b"HKEYS" | b"HVALS") {
-        usize::MAX
-    } else {
-        REMOVED_TOGETHER
-    };
-    let item = shard.get_current(hash, &request[1], most);
+    let item = shard.get_current(hash, &request[1]);
     let fields = match item.map(|item| item.value.group()) {
         Some(Ok(Group::Hash(hash))) => Some(hash),
         Some(_) => {
@@ -1811,12 +1806,12 @@ fn read_hash(
         }
         None => None,
     };
-    let count = fields.map_or(0, Hash::len);
+    let now = fields.map_or(NEVER, Hash::reading_time);
+    let count = || fields.map_or(0, |fields| fields.count_unexpired(now));
     let find = |field: &Key| fields.and_then(|fields| fields.get(field));
     match name {
         b"HLEN" => {
-            let count = fields.map_or(0, Hash::count_unexpired);
-            write!(replies, ":{count}\r\n").ok()?;
+            write!(replies, ":{}\r\n", count()).ok()?;
         }
         b"HEXISTS" => {
             let found = i32::from(find(&request[2]).is_some());
@@ -1824,21 +1819,21 @@ fn read_hash(
         }
         b"HGETALL" => {
             if protocol == 3 {
-                write!(replies, "%{count}\r\n").ok()?;
+                write!(replies, "%{}\r\n", count()).ok()?;
             } else {
-                write!(replies, "*{}\r\n", count * 2).ok()?;
+                write!(replies, "*{}\r\n", count() * 2).ok()?;
             }
             fields.map_or(Some(()), |fields| {
-                fields.visit(|field, value| {
+                fields.visit(now, |field, value| {
                     bulk(field, replies)?;
                     bulk(value, replies)
                 })
             })?;
         }
         b"HKEYS" | b"HVALS" => {
-            write!(replies, "*{count}\r\n").ok()?;
+            write!(replies, "*{}\r\n", count()).ok()?;
             fields.map_or(Some(()), |fields| {
-                fields.visit(|field, value| {
+                fields.visit(now, |field, value| {
                     bulk(if name == b"HKEYS" { field } else { value }, replies)
                 })
             })?;
@@ -1903,7 +1898,7 @@ fn change_group<T>(
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
     let mut removed = None;
-    if shard.get_current(hash, key, REMOVED_TOGETHER).is_none() {
+    if shard.get_current(hash, key).is_none() {
         let Some(new) = new else {
             return Some(Ok(None));
         };

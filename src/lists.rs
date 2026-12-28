@@ -7,10 +7,10 @@ use crate::keys::NO_KEY;
 use crate::sets::{COUNT_OUT_OF_RANGE, check_length, choose_positions};
 use crate::sorted_set::{NOT_A_FLOAT, read_float};
 use crate::{
-    Group, Hash, Key, LargeList, List, Locks, NOT_A_COUNT, NOT_A_NUMBER, Outcome, REMOVED_TOGETHER,
-    SYNTAX_ERROR, WRONG_TYPE, allocated, bulk, bulks, change_group, change_list, decimal,
-    find_range, from_start, hash_key, lock_all, lock_shard, missing, parse_number, push, random,
-    read_list, read_positions, take, trim, wrong_number,
+    Group, Hash, Key, LargeList, List, Locks, NOT_A_COUNT, NOT_A_NUMBER, Outcome, SYNTAX_ERROR,
+    WRONG_TYPE, allocated, bulk, bulks, change_group, change_list, decimal, find_range, from_start,
+    hash_key, lock_all, lock_shard, missing, parse_number, push, random, read_list, read_positions,
+    take, trim, wrong_number,
 };
 
 const STEP_NOT_FINITE: &str = "-ERR value is NaN or Infinity\r\n";
@@ -153,17 +153,13 @@ fn reply_text(text: &str, replies: &mut Vec<u8>) -> Option<()> {
 
 pub fn read_fields(
     key: &[u8],
-    most: usize,
     held: &mut Locks,
     replies: &mut Vec<u8>,
     read: impl FnOnce(&Hash, &mut Vec<u8>) -> Option<()>,
 ) -> Option<()> {
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
-    match shard
-        .get_current(hash, key, most)
-        .map(|item| item.value.group())
-    {
+    match shard.get_current(hash, key).map(|item| item.value.group()) {
         Some(Ok(Group::Hash(hash))) => read(hash, replies),
         Some(_) => reply_text(WRONG_TYPE, replies),
         None => read(&Hash::default(), replies),
@@ -187,7 +183,7 @@ pub fn value_length(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    read_fields(key, REMOVED_TOGETHER, held, replies, |hash, replies| {
+    read_fields(key, held, replies, |hash, replies| {
         reply_number(Ok(hash.get(field).map(<[u8]>::len)), replies)
     })
 }
@@ -234,21 +230,27 @@ pub fn pick(
         Ok(options) => options,
         Err(error) => return reply_text(error, replies),
     };
-    read_fields(key, usize::MAX, held, replies, |hash, replies| {
+    read_fields(key, held, replies, |hash, replies| {
+        let unexpired = hash.find_all_unexpired();
+        let length = unexpired.as_ref().map_or(hash.len(), Vec::len);
+        let pair = |position| match &unexpired {
+            Some(places) => hash.pair(*places.get(position)?),
+            None => hash.pair(position),
+        };
         let Some(count) = count else {
-            match hash.pair(random() % hash.len().max(1)) {
+            match pair(random() % length.max(1)) {
                 Some((field, _)) => bulk(field, replies)?,
                 None => missing(protocol, replies),
             }
             return Some(());
         };
-        let positions = choose_positions(count, hash.len())?;
+        let positions = choose_positions(count, length)?;
         let in_pairs = with_values && protocol == 3;
         let parts = 1 + usize::from(with_values && !in_pairs);
         let start = replies.len();
         write!(replies, "*{}\r\n", positions.len() * parts).ok()?;
         for position in positions {
-            let (field, value) = hash.pair(position)?;
+            let (field, value) = pair(position)?;
             if in_pairs {
                 replies.extend(b"*2\r\n");
             }
