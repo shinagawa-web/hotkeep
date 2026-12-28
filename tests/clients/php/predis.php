@@ -37,5 +37,8 @@ out('flushdb', fn() => $r->flushdb());
 sendAll(function ($words) use ($r) {
     $failed = false;
     $reply = $r->executeRaw($words, $failed);
-    return $failed ? new Predis\Response\Error($reply) : $reply;
+    if ($failed) {
+        throw new Exception($reply);
+    }
+    return $reply;
 });

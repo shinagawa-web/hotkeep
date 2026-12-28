@@ -52,6 +52,7 @@ def report(results, clients):
     cases = read_cases()
     differences = {}
     unknown_to_valkey = set()
+    failed_on_valkey = {name: set() for name in sent}
     complete = True
     print("| Client | Cases | Different | Methods | Different |\n|---|---|---|---|---|")
     for client in clients:
@@ -65,6 +66,8 @@ def report(results, clients):
         different_cases = set()
         for name, command in sent.items():
             case = cases[int(name.split(".")[0])]
+            if valkey[name].startswith("ERR: "):
+                failed_on_valkey[name].add(client)
             if "unknown command" in valkey[name] or "unknown subcommand" in valkey[name]:
                 unknown_to_valkey.add(command)
             # Only the first difference of a case counts, the later ones can follow from it.
@@ -84,10 +87,15 @@ def report(results, clients):
         print(f"| {cell(case)} | {names} | {cell(found[0][1])} | {cell(found[0][2])} |")
     if unknown_to_valkey:
         print("\nValkey does not know these commands, so they compare nothing: " + ", ".join(sorted(unknown_to_valkey)))
+    # An error of the client itself is the same on both servers and would hide a difference.
+    for name, failed in failed_on_valkey.items():
+        if 0 < len(failed) < len(clients):
+            print(f"\n{sent[name]} fails on Valkey only with some clients: " + ", ".join(sorted(failed)))
+            complete = False
     return complete
 
 
 if sys.argv[1] == "commands":
     print("\n".join(f"{name}\t{command}" for name, command in commands()))
 elif not report(Path(sys.argv[2]), sys.argv[3:]):
-    sys.exit("a client did not finish")
+    sys.exit("a client did not finish, or failed on Valkey where others did not")

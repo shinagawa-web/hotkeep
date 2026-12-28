@@ -5,7 +5,7 @@ import io.lettuce.core.ScanIterator;
 import io.lettuce.core.SetArgs;
 import io.lettuce.core.api.sync.RedisCommands;
 import io.lettuce.core.codec.StringCodec;
-import io.lettuce.core.output.ObjectOutput;
+import io.lettuce.core.output.NestedMultiOutput;
 import io.lettuce.core.protocol.CommandArgs;
 import io.lettuce.core.protocol.ProtocolKeyword;
 import java.time.Duration;
@@ -63,7 +63,7 @@ class LettuceClient extends Output {
             for (String argument : arguments) {
                 words.add(argument);
             }
-            return r.dispatch(new Name(name), new ObjectOutput<>(StringCodec.UTF8), words);
+            return r.dispatch(new Name(name), new NestedMultiOutput<>(StringCodec.UTF8), words);
         });
         System.exit(0);
     }
