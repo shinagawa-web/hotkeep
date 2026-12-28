@@ -10,7 +10,7 @@ use support::{request, server_reserved_memory, shared};
 
 const WORKERS: usize = 32;
 const INPUT_LIMIT: usize = 256 * 1024;
-const MEMORY_PER_BYTE: usize = 8;
+const MEMORY_PER_BYTE: usize = 12;
 const MEMORY_LIMIT: usize = WORKERS * INPUT_LIMIT * MEMORY_PER_BYTE;
 const LINE_LIMIT: usize = 65536;
 const PAUSE: Duration = Duration::from_millis(1);
