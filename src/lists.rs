@@ -7,9 +7,10 @@ use crate::sets::{COUNT_OUT_OF_RANGE, check_length, choose_positions};
 use crate::sorted_set::{NOT_A_FLOAT, read_float};
 use crate::strings::NOT_FINITE;
 use crate::{
-    Group, Hash, Key, LargeList, List, Locks, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, WRONG_TYPE,
-    allocated, bulk, change_group, change_list, from_start, hash_key, lock_all, lock_shard,
-    missing, parse_number, random, read_list, take,
+    Group, Hash, Key, LargeList, List, Locks, NOT_A_COUNT, NOT_A_NUMBER, Outcome, SYNTAX_ERROR,
+    WRONG_TYPE, allocated, bulk, bulks, change_group, change_list, find_range, from_start,
+    hash_key, lock_all, lock_shard, missing, parse_number, push, random, read_list, read_positions,
+    take, trim, wrong_number,
 };
 
 const STEP_NOT_FINITE: &str = "-ERR value is NaN or Infinity\r\n";
@@ -447,4 +448,79 @@ fn kind(key: &[u8], held: &mut Locks) -> Option<&'static str> {
     let shard = lock_shard(hash, held)?;
     let item = shard.get(hash, key);
     Some(item.map_or("none", |item| item.value.kind()))
+}
+
+pub fn run(
+    name: &[u8],
+    request: &mut [Key],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    match (name, &mut *request) {
+        (b"LPUSH" | b"RPUSH", [_, key, values @ ..]) if !values.is_empty() => {
+            push(key, values, name == b"LPUSH", held, replies)?
+        }
+        (b"LPOP" | b"RPOP", [_, key]) => match take(key, 1, name == b"LPOP", held)? {
+            Ok(Some(values)) => bulk(&values[0], replies)?,
+            Ok(None) => missing(protocol, replies),
+            Err(error) => replies.extend(error.as_bytes()),
+        },
+        (b"LPOP" | b"RPOP", [_, key, count]) => {
+            let taken = match parse_number(count, 0..=i64::MAX) {
+                Some(count) => take(key, count as usize, name == b"LPOP", held)?,
+                None => Err(NOT_A_COUNT),
+            };
+            match taken {
+                Ok(Some(values)) => bulks('*', values.len(), values.iter(), replies)?,
+                Ok(None) if protocol == 2 => replies.extend(b"*-1\r\n"),
+                Ok(None) => missing(protocol, replies),
+                Err(error) => replies.extend(error.as_bytes()),
+            }
+        }
+        (b"LLEN", [_, key]) => read_list(key, held, replies, |list, replies| {
+            write!(replies, ":{}\r\n", list.len()).ok()
+        })?,
+        (b"LINDEX", [_, key, position]) => read_list(key, held, replies, |list, replies| {
+            match parse_number(position, i64::MIN..=i64::MAX) {
+                None if list.len() > 0 => replies.extend(NOT_A_NUMBER.as_bytes()),
+                position => match position.and_then(|position| {
+                    list.get(from_start(position, list.len()).try_into().ok()?)
+                }) {
+                    Some(value) => bulk(value, replies)?,
+                    None => missing(protocol, replies),
+                },
+            }
+            Some(())
+        })?,
+        (b"LRANGE" | b"LTRIM", [_, key, first, last]) => match read_positions(first, last) {
+            Some(positions) if name == b"LRANGE" => {
+                read_list(key, held, replies, |list, replies| {
+                    list.write(find_range(positions, list.len()), replies)
+                })?
+            }
+            Some(positions) => trim(key, positions, held, replies)?,
+            None => replies.extend(NOT_A_NUMBER.as_bytes()),
+        },
+        (b"LSET", [_, key, position, value]) => replace(key, position, value, held, replies)?,
+        (b"LREM", [_, key, count, value]) => remove(key, count, value, held, replies)?,
+        (b"LINSERT", [_, key, side, next_to, value]) => {
+            insert(key, side, next_to, value, held, replies)?
+        }
+        (b"LPOS", [_, key, value, options @ ..]) => {
+            find(key, value, options, protocol, held, replies)?
+        }
+        (b"LPUSHX" | b"RPUSHX", [_, key, values @ ..]) if !values.is_empty() => {
+            push_present(key, values, name == b"LPUSHX", held, replies)?
+        }
+        (b"LMOVE", [_, source, target, from, to]) => {
+            move_value([source, target], [from, to], protocol, held, replies)?
+        }
+        (b"RPOPLPUSH", [_, source, target]) => {
+            let ends: [&[u8]; 2] = [b"RIGHT", b"LEFT"];
+            move_value([source, target], ends, protocol, held, replies)?
+        }
+        _ => wrong_number(name, replies),
+    }
+    Some(())
 }

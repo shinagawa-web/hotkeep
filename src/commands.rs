@@ -1,0 +1,180 @@
+use std::ops::RangeInclusive;
+
+use crate::{Key, SHARDS, find_shard, hash_key};
+use KeyPlaces::{All, AllShards, EverySecond, First, FirstTwo, NotInMulti, Nothing};
+use Kind::{Connections, Hashes, Keys, Lists, Sets, SortedSets, Strings};
+
+const MANY: usize = usize::MAX;
+
+pub enum Kind {
+    Connections,
+    Keys,
+    Strings,
+    Hashes,
+    Lists,
+    Sets,
+    SortedSets,
+}
+
+pub enum KeyPlaces {
+    Nothing,
+    First,
+    FirstTwo,
+    All,
+    EverySecond,
+    AllShards,
+    NotInMulti,
+}
+
+pub fn find(name: &[u8]) -> Option<(Kind, RangeInclusive<usize>, KeyPlaces)> {
+    Some(match name {
+        b"AUTH" => (Connections, 2..=MANY, Nothing),
+        b"CLIENT" => (Connections, 3..=3, Nothing),
+        b"DISCARD" => (Connections, 1..=1, NotInMulti),
+        b"ECHO" => (Connections, 2..=2, Nothing),
+        b"HELLO" => (Connections, 1..=MANY, Nothing),
+        b"INFO" => (Connections, 1..=MANY, Nothing),
+        b"MULTI" => (Connections, 1..=1, NotInMulti),
+        b"PING" => (Connections, 1..=MANY, Nothing),
+        b"QUIT" => (Connections, 1..=MANY, NotInMulti),
+        b"SELECT" => (Connections, 2..=2, Nothing),
+        b"UNWATCH" => (Connections, 1..=1, Nothing),
+        b"WATCH" => (Connections, 2..=MANY, NotInMulti),
+
+        b"COPY" => (Keys, 3..=MANY, FirstTwo),
+        b"DBSIZE" => (Keys, 1..=1, AllShards),
+        b"DEL" => (Keys, 2..=MANY, All),
+        b"EXISTS" => (Keys, 2..=MANY, All),
+        b"EXPIRE" => (Keys, 3..=MANY, First),
+        b"EXPIREAT" => (Keys, 3..=MANY, First),
+        b"EXPIRETIME" => (Keys, 2..=2, First),
+        b"FLUSHALL" => (Keys, 1..=MANY, AllShards),
+        b"FLUSHDB" => (Keys, 1..=MANY, AllShards),
+        b"KEYS" => (Keys, 2..=2, AllShards),
+        b"PERSIST" => (Keys, 2..=2, First),
+        b"PEXPIRE" => (Keys, 3..=MANY, First),
+        b"PEXPIREAT" => (Keys, 3..=MANY, First),
+        b"PEXPIRETIME" => (Keys, 2..=2, First),
+        b"PTTL" => (Keys, 2..=2, First),
+        b"RANDOMKEY" => (Keys, 1..=1, AllShards),
+        b"RENAME" => (Keys, 3..=3, FirstTwo),
+        b"RENAMENX" => (Keys, 3..=3, FirstTwo),
+        b"SCAN" => (Keys, 2..=MANY, AllShards),
+        b"TOUCH" => (Keys, 2..=MANY, All),
+        b"TTL" => (Keys, 2..=2, First),
+        b"TYPE" => (Keys, 2..=2, First),
+        b"UNLINK" => (Keys, 2..=MANY, All),
+
+        b"APPEND" => (Strings, 3..=3, First),
+        b"DECR" => (Strings, 2..=2, First),
+        b"DECRBY" => (Strings, 3..=3, First),
+        b"GET" => (Strings, 2..=2, First),
+        b"GETDEL" => (Strings, 2..=2, First),
+        b"GETEX" => (Strings, 2..=MANY, First),
+        b"GETRANGE" => (Strings, 4..=4, First),
+        b"GETSET" => (Strings, 3..=3, First),
+        b"INCR" => (Strings, 2..=2, First),
+        b"INCRBY" => (Strings, 3..=3, First),
+        b"INCRBYFLOAT" => (Strings, 3..=3, First),
+        b"MGET" => (Strings, 2..=MANY, All),
+        b"MSET" => (Strings, 3..=MANY, EverySecond),
+        b"MSETNX" => (Strings, 3..=MANY, EverySecond),
+        b"PSETEX" => (Strings, 4..=4, First),
+        b"SET" => (Strings, 3..=MANY, First),
+        b"SETEX" => (Strings, 4..=4, First),
+        b"SETNX" => (Strings, 3..=3, First),
+        b"SETRANGE" => (Strings, 4..=4, First),
+        b"STRLEN" => (Strings, 2..=2, First),
+
+        b"HDEL" => (Hashes, 3..=MANY, First),
+        b"HEXISTS" => (Hashes, 3..=3, First),
+        b"HGET" => (Hashes, 3..=3, First),
+        b"HGETALL" => (Hashes, 2..=2, First),
+        b"HINCRBY" => (Hashes, 4..=4, First),
+        b"HINCRBYFLOAT" => (Hashes, 4..=4, First),
+        b"HKEYS" => (Hashes, 2..=2, First),
+        b"HLEN" => (Hashes, 2..=2, First),
+        b"HMGET" => (Hashes, 3..=MANY, First),
+        b"HMSET" => (Hashes, 4..=MANY, First),
+        b"HRANDFIELD" => (Hashes, 2..=MANY, First),
+        b"HSCAN" => (Hashes, 3..=MANY, First),
+        b"HSET" => (Hashes, 4..=MANY, First),
+        b"HSETNX" => (Hashes, 4..=4, First),
+        b"HSTRLEN" => (Hashes, 3..=3, First),
+        b"HVALS" => (Hashes, 2..=2, First),
+
+        b"LINDEX" => (Lists, 3..=3, First),
+        b"LINSERT" => (Lists, 5..=5, First),
+        b"LLEN" => (Lists, 2..=2, First),
+        b"LMOVE" => (Lists, 5..=5, FirstTwo),
+        b"LPOP" => (Lists, 2..=MANY, First),
+        b"LPOS" => (Lists, 3..=MANY, First),
+        b"LPUSH" => (Lists, 3..=MANY, First),
+        b"LPUSHX" => (Lists, 3..=MANY, First),
+        b"LRANGE" => (Lists, 4..=4, First),
+        b"LREM" => (Lists, 4..=4, First),
+        b"LSET" => (Lists, 4..=4, First),
+        b"LTRIM" => (Lists, 4..=4, First),
+        b"RPOP" => (Lists, 2..=MANY, First),
+        b"RPOPLPUSH" => (Lists, 3..=3, FirstTwo),
+        b"RPUSH" => (Lists, 3..=MANY, First),
+        b"RPUSHX" => (Lists, 3..=MANY, First),
+
+        b"SADD" => (Sets, 3..=MANY, First),
+        b"SCARD" => (Sets, 2..=2, First),
+        b"SDIFF" => (Sets, 2..=MANY, All),
+        b"SDIFFSTORE" => (Sets, 3..=MANY, All),
+        b"SINTER" => (Sets, 2..=MANY, All),
+        b"SINTERSTORE" => (Sets, 3..=MANY, All),
+        b"SISMEMBER" => (Sets, 3..=MANY, First),
+        b"SMEMBERS" => (Sets, 2..=2, First),
+        b"SMISMEMBER" => (Sets, 3..=MANY, First),
+        b"SMOVE" => (Sets, 4..=4, FirstTwo),
+        b"SPOP" => (Sets, 2..=MANY, First),
+        b"SRANDMEMBER" => (Sets, 2..=MANY, First),
+        b"SREM" => (Sets, 3..=MANY, First),
+        b"SSCAN" => (Sets, 3..=MANY, First),
+        b"SUNION" => (Sets, 2..=MANY, All),
+        b"SUNIONSTORE" => (Sets, 3..=MANY, All),
+
+        b"ZADD" => (SortedSets, 4..=MANY, First),
+        b"ZCARD" => (SortedSets, 2..=2, First),
+        b"ZCOUNT" => (SortedSets, 4..=4, First),
+        b"ZINCRBY" => (SortedSets, 4..=4, First),
+        b"ZMSCORE" => (SortedSets, 3..=MANY, First),
+        b"ZPOPMAX" => (SortedSets, 2..=MANY, First),
+        b"ZPOPMIN" => (SortedSets, 2..=MANY, First),
+        b"ZRANGE" => (SortedSets, 4..=MANY, First),
+        b"ZRANGEBYSCORE" => (SortedSets, 4..=MANY, First),
+        b"ZRANK" => (SortedSets, 3..=MANY, First),
+        b"ZREM" => (SortedSets, 3..=MANY, First),
+        b"ZREMRANGEBYRANK" => (SortedSets, 4..=4, First),
+        b"ZREMRANGEBYSCORE" => (SortedSets, 4..=4, First),
+        b"ZREVRANGE" => (SortedSets, 4..=MANY, First),
+        b"ZREVRANGEBYSCORE" => (SortedSets, 4..=MANY, First),
+        b"ZREVRANK" => (SortedSets, 3..=MANY, First),
+        b"ZSCAN" => (SortedSets, 3..=MANY, First),
+        b"ZSCORE" => (SortedSets, 3..=3, First),
+
+        _ => return None,
+    })
+}
+
+pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
+    let (_, lengths, places) = find(name)?;
+    let is_refused = name == b"CLIENT" && !request.get(1)?.eq_ignore_ascii_case(b"SETNAME");
+    if is_refused || !lengths.contains(&request.len()) {
+        return None;
+    }
+    let (keys, step) = match places {
+        Nothing => (&[][..], 1),
+        First => (&request[1..2], 1),
+        FirstTwo => (&request[1..3], 1),
+        All => (&request[1..], 1),
+        EverySecond => (&request[1..], 2),
+        AllShards => return Some((0..SHARDS).collect()),
+        NotInMulti => return None,
+    };
+    let keys = keys.iter().step_by(step);
+    Some(keys.map(|key| find_shard(hash_key(key))).collect())
+}

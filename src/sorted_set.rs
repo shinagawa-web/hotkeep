@@ -6,7 +6,7 @@ use std::ops::Range;
 use crate::{
     Group, Key, Locks, NOT_A_COUNT, NOT_A_NUMBER, Outcome, Packed, Row, Rows, SYNTAX_ERROR,
     WRONG_TYPE, allocated, bulk, change_group, find_range, hash_key, lock_shard, missing,
-    parse_number, read_positions,
+    parse_number, read_positions, scan, wrong_number,
 };
 
 const SORTED_SET_MEMORY: usize = 80;
@@ -925,4 +925,51 @@ fn show_score(score: f64) -> String {
         return score.to_string();
     }
     format!("{digits}e{power:+}")
+}
+
+pub fn run(
+    name: &[u8],
+    request: &mut [Key],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    match (name, &mut *request) {
+        (b"ZRANK" | b"ZREVRANK", [_, _, _, _]) | (b"ZPOPMIN" | b"ZPOPMAX", [_, _, _, _, ..]) => {
+            replies.extend(SYNTAX_ERROR.as_bytes())
+        }
+        (b"ZADD", [_, key, words @ ..]) if words.len() > 1 => {
+            add(name, key, words, protocol, held, replies)?
+        }
+        (b"ZINCRBY", [_, key, pair @ ..]) if pair.len() == 2 => {
+            add(name, key, pair, protocol, held, replies)?
+        }
+        (b"ZREM", [_, key, names @ ..]) if !names.is_empty() => remove(key, names, held, replies)?,
+        (b"ZCARD", [_, key]) => count(key, held, replies)?,
+        (b"ZSCORE", [_, key, member]) => score(key, member, protocol, held, replies)?,
+        (b"ZRANK" | b"ZREVRANK", [_, key, member]) => {
+            rank(key, member, name == b"ZREVRANK", protocol, held, replies)?
+        }
+        (b"ZMSCORE", [_, key, names @ ..]) if !names.is_empty() => {
+            scores(key, names, protocol, held, replies)?
+        }
+        (b"ZPOPMIN" | b"ZPOPMAX", [_, key, count @ ..]) => {
+            pop(name, key, count.first(), protocol, held, replies)?
+        }
+        (b"ZREMRANGEBYRANK", [_, key, first, last]) => {
+            remove_positions(key, first, last, held, replies)?
+        }
+        (b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGE" | b"ZREVRANGEBYSCORE", [_, _, _, _, ..]) => {
+            range(name, request, protocol, held, replies)?
+        }
+        (b"ZCOUNT", [_, key, least, most]) => count_between(key, least, most, held, replies)?,
+        (b"ZREMRANGEBYSCORE", [_, key, least, most]) => {
+            remove_between(key, least, most, held, replies)?
+        }
+        (b"ZSCAN", [_, key, cursor, options @ ..]) => {
+            scan::fields(name, key, cursor, options, held, replies)?
+        }
+        _ => wrong_number(name, replies),
+    }
+    Some(())
 }

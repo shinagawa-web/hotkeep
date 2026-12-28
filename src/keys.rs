@@ -24,13 +24,6 @@ impl<T: Row + Clone> Clone for Rows<T> {
     }
 }
 
-pub fn needs_all_shards(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"SCAN" | b"KEYS" | b"DBSIZE" | b"RANDOMKEY" | b"FLUSHALL" | b"FLUSHDB"
-    )
-}
-
 pub fn lock(shards: impl Iterator<Item = usize>, held: &mut Locks) -> Option<()> {
     for shard in shards.collect::<BTreeSet<_>>() {
         if let Entry::Vacant(place) = held.entry(shard) {
