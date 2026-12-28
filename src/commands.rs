@@ -207,7 +207,9 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
             Err(_) => (&[][..], 1),
         },
         TargetAndCounted => {
-            let keys = split_keys(&request[2], &request[3..], "").unwrap_or_default().0;
+            let keys = split_keys(&request[2], &request[3..], "")
+                .unwrap_or_default()
+                .0;
             let keys = request[1..2].iter().take(keys.len()).chain(keys);
             return Some(keys.map(|key| find_shard(hash_key(key))).collect());
         }
