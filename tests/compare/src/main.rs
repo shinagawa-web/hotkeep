@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 use std::{env, fs, process};
 
 use Argument::{
-    Any, Change, CopyOptions, Count, Counted, Cursor, Database, Field, Fields, GetOptions, Key,
-    Keys, Least, Limit, Most, NamePairs, One, Options, Pairs, Pattern, PlaceOptions, Position,
-    Protocol, ScanOptions, Score, ScoredFields, ScoredTexts, SetName, Subcommand, Text, Texts,
-    Time, UniqueTime, User, Weights,
+    Any, Change, CopyOptions, Count, Counted, CountedFields, CountedPairs, Cursor, Database, Field,
+    Fields, GetOptions, Key, Keys, Least, Limit, Most, NamePairs, Numbers, One, Options, Pairs,
+    Pattern, PlaceOptions, Position, Protocol, ScanOptions, Score, ScoredFields, ScoredTexts,
+    SetName, Several, SortOptions, Subcommand, Text, Texts, Time, UniqueTime, User, Weights, Word,
 };
 
 const SEQUENCES: u64 = 600;
@@ -24,7 +24,7 @@ const MOST_IN_WALK: usize = 10_000;
 const FAR: u64 = 10_000_000_000;
 const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 
-const COMMANDS: [(usize, &[u8], &[Argument]); 209] = [
+const COMMANDS: [(usize, &[u8], &[Argument]); 242] = [
     (2, b"PING", &[]),
     (1, b"PING", &[Text]),
     (6, b"GET", &[Key]),
@@ -418,6 +418,59 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 209] = [
     ),
     (2, b"SET", &[SAME_SCORE, Text]),
     (6, b"DEL", &[SAME_SCORE]),
+    (12, b"SET", &[One(&NUMBERS), One(&STEPS)]),
+    (12, b"SET", &[One(&WORD_KEYS), Word]),
+    (16, b"HSET", &[One(&HASH_KEYS), Field, One(&STEPS)]),
+    (16, b"RPUSH", &[LIST, Numbers]),
+    (16, b"SADD", &[SET, Numbers]),
+    (4, b"DEL", &[One(&[LIST_KEY, SET_KEY])]),
+    (16, b"SORT", &[LIST, SortOptions]),
+    (16, b"SORT", &[SET, SortOptions]),
+    (16, b"SORT", &[Key, SortOptions]),
+    (16, b"SORT", &[Key, One(&[b"ALPHA"]), SortOptions]),
+    (8, b"SORT_RO", &[LIST, SortOptions]),
+    (8, b"SORT_RO", &[SET, SortOptions]),
+    (8, b"SORT_RO", &[Key, One(&[b"ALPHA"]), SortOptions]),
+    (16, b"DELEX", &[Key, One(&EQUAL_OPTIONS), Text]),
+    (
+        8,
+        b"DELEX",
+        &[One(&NUMBERS), One(&EQUAL_OPTIONS), One(&STEPS)],
+    ),
+    (16, b"INCREX", &[Key, Several(&STEP_OPTIONS)]),
+    (24, b"INCREX", &[One(&NUMBERS), Several(&STEP_OPTIONS)]),
+    (24, b"MSETEX", &[CountedPairs, Several(&PAIR_OPTIONS)]),
+    (
+        24,
+        b"LCS",
+        &[One(&WORD_KEYS), One(&WORD_KEYS), Several(&LCS_OPTIONS)],
+    ),
+    (8, b"LCS", &[Key, Key, Several(&LCS_OPTIONS)]),
+    (24, b"HGETDEL", &[Key, One(&FIELDS_WORDS), CountedFields]),
+    (2, b"RESET", &[]),
+    (6, b"CLIENT", &[One(&[b"GETNAME"])]),
+    (
+        6,
+        b"CLIENT",
+        &[One(&[b"SETINFO"]), One(&INFO_NAMES), One(&NAMES)],
+    ),
+    (
+        6,
+        b"CLIENT",
+        &[One(&[b"NO-EVICT", b"NO-TOUCH"]), One(&SWITCHES)],
+    ),
+    (6, b"OBJECT", &[One(&[b"REFCOUNT"]), Key]),
+    (2, b"OBJECT", &[Subcommand]),
+    (2, b"LASTSAVE", &[]),
+    (2, b"ACL", &[One(&[b"WHOAMI"])]),
+    (2, b"ACL", &[Subcommand]),
+    (6, b"MEMORY", &[One(&[b"USAGE"]), Key]),
+    (
+        6,
+        b"MEMORY",
+        &[One(&[b"USAGE"]), Key, One(&[b"SAMPLES"]), Position],
+    ),
+    (2, b"MEMORY", &[Subcommand]),
     (1, b"INFO", &[]),
     (1, b"INFO", &[Text]),
     (1, b"QUIT", &[]),
@@ -430,7 +483,7 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 209] = [
     (1, b"\xff\0x", &[Text]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 43] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 50] = [
     KnownDifference {
         command: "HELLO",
         reason: "each server describes itself, only the protocol must be the same",
@@ -546,7 +599,82 @@ const KNOWN_DIFFERENCES: [KnownDifference; 43] = [
         reason: "hotkeep has no streams and refuses the name of this type",
         is_expected: |_, _, hotkeep| hotkeep == b"-ERR unknown type name 'stream'\r\n",
     },
+    KnownDifference {
+        command: "LASTSAVE",
+        reason: "each server has its own time, only the form must be the same",
+        is_expected: |_, valkey, hotkeep| time_between(valkey, hotkeep).is_some(),
+    },
+    KnownDifference {
+        command: "MEMORY",
+        reason: "each server uses its own memory, only the form must be the same",
+        is_expected: |_, valkey, hotkeep| time_between(valkey, hotkeep).is_some(),
+    },
+    KnownDifference {
+        command: "INCREX",
+        reason: "as for INCRBYFLOAT, in the sum and in the step",
+        is_expected: |words, valkey, hotkeep| {
+            let sums = split_replies(valkey, 2).zip(split_replies(hotkeep, 2));
+            has_word(words, b"BYFLOAT")
+                && sums.is_some_and(|(valkey, hotkeep)| {
+                    let sum = read_sum(&hotkeep[0]);
+                    let mut pairs = valkey.iter().zip(&hotkeep);
+                    pairs.all(|(valkey, hotkeep)| is_rounded(valkey, hotkeep, sum))
+                })
+        },
+    },
+    KnownDifference {
+        command: "OBJECT",
+        reason: "in Valkey the queued command that wrote a value holds it until EXEC ends",
+        is_expected: |words, valkey, hotkeep| {
+            has_word(words, b"REFCOUNT") && valkey == b":2\r\n" && hotkeep == b":1\r\n"
+        },
+    },
+    KnownDifference {
+        command: "DBSIZE",
+        reason: "Valkey counts keys that MSETEX wrote with an end in the past until it cleans up",
+        is_expected: |_, valkey, hotkeep| {
+            time_between(valkey, hotkeep).is_some() && read_time(valkey) > read_time(hotkeep)
+        },
+    },
+    any_set_order("SORT"),
+    any_set_order("SORT_RO"),
 ];
+
+const LIST: Argument = One(&[LIST_KEY]);
+const LIST_KEY: &[u8] = b"#1";
+const SET: Argument = One(&[SET_KEY]);
+const SET_KEY: &[u8] = b"#2";
+const NUMBERS: [&[u8]; 6] = [b"1", b"2", b"3", b"10", b"-1", b"1.5"];
+const HASH_KEYS: [&[u8]; 4] = [b"01", b"02", b"03", b"010"];
+const WORD_KEYS: [&[u8]; 3] = [b"!1", b"!2", b"!3"];
+const PATTERNS: [&[u8]; 12] = [
+    b"*", b"*", b"0*->a", b"0*->a", b"0*->", b"*->a", b"#", b"1", b"text", b"", b"**", b"!*",
+];
+const SORT_OPTIONS: [&[u8]; 9] = [
+    b"ASC", b"DESC", b"ALPHA", b"LIMIT", b"BY", b"BY", b"GET", b"GET", b"STORE",
+];
+const EQUAL_OPTIONS: [&[u8]; 6] = [b"IFEQ", b"IFEQ", b"IFNE", b"IFNE", b"text", b""];
+const STEP_OPTIONS: [&[u8]; 14] = [
+    b"BYINT",
+    b"BYINT",
+    b"BYFLOAT",
+    b"LBOUND",
+    b"UBOUND",
+    b"SATURATE",
+    b"NX",
+    b"XX",
+    b"EX",
+    b"PX",
+    b"EXAT",
+    b"PXAT",
+    b"PERSIST",
+    b"ENX",
+];
+const PAIR_OPTIONS: [&[u8]; 7] = [b"NX", b"XX", b"EX", b"PX", b"EXAT", b"PXAT", b"KEEPTTL"];
+const LCS_OPTIONS: [&[u8]; 5] = [b"LEN", b"IDX", b"IDX", b"MINMATCHLEN", b"WITHMATCHLEN"];
+const FIELDS_WORDS: [&[u8]; 5] = [b"FIELDS", b"FIELDS", b"FIELDS", b"FIELDS", b"text"];
+const INFO_NAMES: [&[u8]; 4] = [b"LIB-NAME", b"LIB-VER", b"text", b""];
+const SWITCHES: [&[u8]; 4] = [b"ON", b"OFF", b"text", b""];
 
 const SAME_SCORE: Argument = One(&[SAME_SCORE_KEY]);
 const SAME_SCORE_KEY: &[u8] = b"SAME";
@@ -621,7 +749,9 @@ const SUBCOMMANDS: [&[u8]; 16] = [
     &[b'\n'; 5000],
     &[0; 5000],
 ];
-const OPTIONS: [&[u8]; 6] = [b"EX", b"PX", b"NX", b"XX", b"KEEPTTL", b"GET"];
+const OPTIONS: [&[u8]; 9] = [
+    b"EX", b"PX", b"NX", b"XX", b"KEEPTTL", b"GET", b"EXAT", b"PXAT", b"IFEQ",
+];
 const DATABASES: [&[u8]; 16] = [
     b"0",
     b"0",
@@ -953,6 +1083,8 @@ enum Argument {
     CopyOptions,
     Count,
     Counted,
+    CountedFields,
+    CountedPairs,
     Cursor,
     Database,
     Field,
@@ -964,6 +1096,7 @@ enum Argument {
     Limit,
     Most,
     NamePairs,
+    Numbers,
     One(&'static [&'static [u8]]),
     Options,
     Pairs,
@@ -976,6 +1109,8 @@ enum Argument {
     ScoredFields,
     ScoredTexts,
     SetName,
+    Several(&'static [&'static [u8]]),
+    SortOptions,
     Subcommand,
     Text,
     Texts,
@@ -983,6 +1118,7 @@ enum Argument {
     UniqueTime,
     User,
     Weights,
+    Word,
 }
 
 type IsExpected = fn(&[Vec<u8>], &[u8], &[u8]) -> bool;
@@ -1201,6 +1337,36 @@ fn is_choice(words: &[Vec<u8>]) -> bool {
 
 fn is_float_step(words: &[Vec<u8>]) -> bool {
     is_one_of(words, &["INCRBYFLOAT", "HINCRBYFLOAT"])
+        || is_one_of(words, &["INCREX"]) && has_word(words, b"BYFLOAT")
+}
+
+fn has_word(words: &[Vec<u8>], name: &[u8]) -> bool {
+    words.iter().any(|word| word.eq_ignore_ascii_case(name))
+}
+
+const fn any_set_order(command: &'static str) -> KnownDifference {
+    KnownDifference {
+        command,
+        reason: "the order of a set is not fixed without sorting or for equal texts, LIMIT picks any part",
+        is_expected: |words, valkey, hotkeep| {
+            let mut pairs = words.windows(2);
+            let is_any_order = pairs.any(|pair| {
+                pair[0].eq_ignore_ascii_case(b"BY")
+                    && (!pair[1].contains(&b'*') || has_word(words, b"ALPHA"))
+            });
+            let gets = words
+                .iter()
+                .filter(|word| word.eq_ignore_ascii_case(b"GET"));
+            let parts = gets.count().max(1);
+            let sorted = sort_fields(valkey, parts).zip(sort_fields(hotkeep, parts));
+            is_any_order
+                && words[1] != LIST_KEY
+                && !has_word(words, b"STORE")
+                && sorted.is_some_and(|(valkey, hotkeep)| {
+                    valkey == hotkeep || has_word(words, b"LIMIT") && valkey.0 == hotkeep.0
+                })
+        },
+    }
 }
 
 fn split_texts(reply: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
@@ -1294,18 +1460,21 @@ const fn rounded_sum(command: &'static str) -> KnownDifference {
     KnownDifference {
         command,
         reason: "Valkey rounds to 64 bits, the sequence ends when it is not the exact sum",
-        is_expected: |_, valkey, hotkeep| {
-            let sums = read_sum(valkey).zip(read_sum(hotkeep));
-            sums.is_some_and(|(valkey, hotkeep)| {
-                valkey.abs_diff(hotkeep) <= (hotkeep.unsigned_abs() >> 63) + 2
-            })
-        },
+        is_expected: |_, valkey, hotkeep| is_rounded(valkey, hotkeep, read_sum(hotkeep)),
     }
+}
+
+fn is_rounded(valkey: &[u8], hotkeep: &[u8], sum: Option<i128>) -> bool {
+    let numbers = read_sum(valkey).zip(read_sum(hotkeep)).zip(sum);
+    numbers.is_some_and(|((valkey, hotkeep), sum)| {
+        valkey.abs_diff(hotkeep) <= (sum.unsigned_abs() >> 63) + 2
+    })
 }
 
 fn read_sum(reply: &[u8]) -> Option<i128> {
     let (_, texts) = split_texts(reply);
-    let text = str::from_utf8(texts.first()?).ok()?;
+    let text = str::from_utf8(texts.first()?).ok()?.trim_end();
+    let text = text.trim_start_matches(',');
     let (whole, part) = text.split_once('.').unwrap_or((text, ""));
     format!("{whole}{part:0<17}").parse().ok()
 }
@@ -1462,6 +1631,21 @@ fn any_key(random: &mut Random, name: &[u8]) -> Vec<u8> {
     random.pick(keys).to_vec()
 }
 
+fn add_option(random: &mut Random, options: &[&[u8]], words: &mut Vec<Vec<u8>>) {
+    let option = random.pick(options);
+    words.push(any_case(random, option));
+    let values: &[&[u8]] = match option {
+        b"EX" | b"PX" => &TIMES,
+        b"EXAT" | b"PXAT" => &END_TIMES,
+        b"IFEQ" => &TEXTS,
+        b"BYINT" => &CHANGES,
+        b"BYFLOAT" => &STEPS,
+        b"LBOUND" | b"UBOUND" | b"MINMATCHLEN" => &POSITIONS,
+        _ => return,
+    };
+    words.push(random.pick(values).to_vec());
+}
+
 fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
     let weighted = COMMANDS.iter().flat_map(|command| vec![command; command.0]);
     let (_, name, arguments) = random.pick(&weighted.collect::<Vec<_>>());
@@ -1495,6 +1679,21 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                 });
                 for _ in 0..count {
                     words.push(any_key(random, name));
+                }
+            }
+            CountedFields | CountedPairs => {
+                let count = 1 + random.below(3);
+                words.push(match random.below(16) {
+                    0 => random.pick(&POSITIONS).to_vec(),
+                    _ => count.to_string().into_bytes(),
+                });
+                for _ in 0..count {
+                    if let CountedPairs = argument {
+                        words.push(any_key(random, name));
+                        words.push(random.pick(&TEXTS).to_vec());
+                    } else {
+                        words.push(random.pick(&FIELDS).to_vec());
+                    }
                 }
             }
             Cursor => words.push(random.pick(&CURSORS).to_vec()),
@@ -1538,6 +1737,11 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                     words.push(random.pick(&TEXTS).to_vec());
                 }
             }
+            Numbers => {
+                for _ in 0..1 + random.below(4) {
+                    words.push(random.pick(&NUMBERS).to_vec());
+                }
+            }
             One([SAME_SCORE_KEY]) => words.push(SAME_SCORE_KEY.to_vec()),
             One(choices) => {
                 let choice = random.pick(choices);
@@ -1545,11 +1749,7 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
             }
             Options => {
                 for _ in 0..1 + random.below(3) {
-                    let option = random.pick(&OPTIONS);
-                    words.push(any_case(random, option));
-                    if option == b"EX" || option == b"PX" {
-                        words.push(random.pick(&TIMES).to_vec());
-                    }
+                    add_option(random, &OPTIONS, &mut words);
                 }
             }
             Pairs => {
@@ -1604,6 +1804,29 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                 words.push(any_case(random, b"SETNAME"));
                 words.push(random.pick(&NAMES).to_vec());
             }
+            Several(options) => {
+                for _ in 0..random.below(5) {
+                    add_option(random, options, &mut words);
+                }
+            }
+            SortOptions => {
+                for _ in 0..random.below(5) {
+                    let option = random.pick(&SORT_OPTIONS);
+                    words.push(any_case(random, option));
+                    match option {
+                        b"LIMIT" => {
+                            words.push(random.pick(&POSITIONS).to_vec());
+                            words.push(random.pick(&POSITIONS).to_vec());
+                        }
+                        b"BY" | b"GET" => words.push(random.pick(&PATTERNS).to_vec()),
+                        b"STORE" => {
+                            let key = any_key(random, name);
+                            words.push(random.pick(&[&key[..], LIST_KEY]).to_vec());
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Subcommand => words.push(random.pick(&SUBCOMMANDS).to_vec()),
             Text => words.push(random.pick(&TEXTS).to_vec()),
             Texts => {
@@ -1619,6 +1842,7 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                     .into_bytes(),
             }),
             User => words.push(random.pick(&USERS).to_vec()),
+            Word => words.push(any_text(random, b"aAb", 100)),
             Weights => {
                 if random.below(3) == 0 {
                     let keys = words[1..].iter().rev();
@@ -1648,6 +1872,14 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
     if *name == b"ZADD" && words.get(1).is_some_and(|key| key == SAME_SCORE_KEY) {
         words.truncate(6);
     }
+    if *name == b"SORT" && words.len() > 2 && words[1] != LIST_KEY {
+        let store = words
+            .iter()
+            .position(|word| word.eq_ignore_ascii_case(b"STORE"));
+        if has_word(&words, b"ALPHA") && has_word(&words, b"BY") {
+            words.truncate(store.unwrap_or(words.len()));
+        }
+    }
     if *name == b"SPOP" && words.len() == 2 {
         words.pop();
     }
@@ -1666,7 +1898,11 @@ fn any_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
         let mut watch = vec![any_case(random, b"WATCH")];
         for _ in 0..1 + random.below(3) {
             let key = random.pick(&KEYS);
-            watch.push(random.pick(&[key, key, key, SAME_SCORE_KEY]).to_vec());
+            watch.push(
+                random
+                    .pick(&[key, key, key, SAME_SCORE_KEY, LIST_KEY, b"1"])
+                    .to_vec(),
+            );
         }
         commands.push_back(watch);
         if random.below(4) == 0 {
@@ -1711,7 +1947,10 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
             words,
         }));
     }
-    for key in KEYS.into_iter().chain([SAME_SCORE_KEY]) {
+    for key in KEYS
+        .into_iter()
+        .chain([SAME_SCORE_KEY, LIST_KEY, SET_KEY, b"1"])
+    {
         let reads: [&[&[u8]]; 7] = [
             &[b"GET", key],
             &[b"TTL", key],
@@ -1742,6 +1981,10 @@ fn is_exec(step: &Step) -> bool {
 
 fn is_discard(step: &Step) -> bool {
     step.words[0].eq_ignore_ascii_case(b"DISCARD")
+}
+
+fn is_reset(step: &Step) -> bool {
+    step.words[0].eq_ignore_ascii_case(b"RESET")
 }
 
 fn split_replies(reply: &[u8], count: usize) -> Option<Vec<Vec<u8>>> {
@@ -1844,7 +2087,11 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
             other_sum = has_float_step && valkey.1 != hotkeep.1;
             if valkey.1 == b"+QUEUED\r\n" {
                 queue.push(step);
-            } else if is_exec(step) || is_quit(step) || is_discard(step) && valkey.1 == b"+OK\r\n" {
+            } else if is_exec(step)
+                || is_quit(step)
+                || is_discard(step) && valkey.1 == b"+OK\r\n"
+                || is_reset(step) && valkey.1 == b"+RESET\r\n"
+            {
                 queue.clear();
             }
             if is_quit(step) {
