@@ -1,8 +1,9 @@
 use std::ops::RangeInclusive;
 
-use crate::{Key, Outcome, SHARDS, clients, find_shard, hash_key, parse_number};
+use crate::{Key, Outcome, SHARDS, clients, find_shard, hash_key, parse_number, sort};
 use KeyPlaces::{
-    All, AllShards, Counted, EverySecond, First, FirstTwo, NotInMulti, Nothing, TargetAndCounted,
+    All, AllShards, Counted, EverySecond, First, FirstTwo, NotInMulti, Nothing, Sorted,
+    TargetAndCounted,
 };
 use Kind::{Connections, Hashes, Keys, Lists, Sets, SortedSets, Strings};
 
@@ -28,6 +29,7 @@ pub enum KeyPlaces {
     Counted,
     TargetAndCounted,
     AllShards,
+    Sorted,
     NotInMulti,
 }
 
@@ -67,6 +69,8 @@ pub fn find(name: &[u8]) -> Option<(Kind, RangeInclusive<usize>, KeyPlaces)> {
         b"RENAME" => (Keys, 3..=3, FirstTwo),
         b"RENAMENX" => (Keys, 3..=3, FirstTwo),
         b"SCAN" => (Keys, 2..=MANY, AllShards),
+        b"SORT" => (Keys, 2..=MANY, Sorted),
+        b"SORT_RO" => (Keys, 2..=MANY, Sorted),
         b"TOUCH" => (Keys, 2..=MANY, All),
         b"TTL" => (Keys, 2..=2, First),
         b"TYPE" => (Keys, 2..=2, First),
@@ -216,6 +220,7 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
             return Some(keys.map(|key| find_shard(hash_key(key))).collect());
         }
         AllShards => return Some((0..SHARDS).collect()),
+        Sorted => return Some(sort::find_shards(name, &request[1], &request[2..])),
         NotInMulti => return None,
     };
     let keys = keys.iter().step_by(step);

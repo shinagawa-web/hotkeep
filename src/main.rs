@@ -40,6 +40,7 @@ mod lists;
 mod packed;
 mod scan;
 mod sets;
+mod sort;
 mod sorted_set;
 mod sorted_set_algebra;
 mod strings;
@@ -1588,6 +1589,9 @@ fn run(
         }
         (b"COPY", [_, from, to, options @ ..]) => keys::copy(from, to, options, held, replies)?,
         (b"KEYS", [_, pattern]) => keys::find(pattern, held, replies)?,
+        (b"SORT" | b"SORT_RO", [_, key, words @ ..]) => {
+            sort::run(name, key, words, *protocol, held, replies)?
+        }
         (b"DBSIZE", [_]) => keys::count(held, replies)?,
         (b"RANDOMKEY", [_]) => keys::choose(*protocol, held, replies)?,
         (b"FLUSHALL" | b"FLUSHDB", [_, options @ ..]) => keys::remove_all(options, held, replies)?,
