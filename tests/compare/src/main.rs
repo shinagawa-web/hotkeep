@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use std::{env, fs, process};
 
 use Argument::{
-    Change, Field, Fields, Key, Keys, Options, Pairs, Position, Protocol, SetName, Subcommand,
-    Text, Texts, Time,
+    Change, Count, Field, Fields, Key, Keys, Options, Pairs, Position, Protocol, SetName,
+    Subcommand, Text, Texts, Time,
 };
 
 const SEQUENCES: u64 = 600;
@@ -20,7 +20,7 @@ const SHORTEN_TIME: Duration = Duration::from_secs(20);
 const SHOWN: usize = 20;
 const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 
-const COMMANDS: [(usize, &[u8], &[Argument]); 54] = [
+const COMMANDS: [(usize, &[u8], &[Argument]); 63] = [
     (2, b"PING", &[]),
     (1, b"PING", &[Text]),
     (6, b"GET", &[Key]),
@@ -65,6 +65,15 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 54] = [
     (24, b"LRANGE", &[Key, Position, Position]),
     (8, b"LINDEX", &[Key, Position]),
     (8, b"LTRIM", &[Key, Position, Position]),
+    (28, b"SADD", &[Key, Texts]),
+    (32, b"SADD", &[Key, Fields]),
+    (3, b"SREM", &[Key, Texts]),
+    (8, b"SREM", &[Key, Fields]),
+    (16, b"SMEMBERS", &[Key]),
+    (2, b"SISMEMBER", &[Key, Text]),
+    (12, b"SISMEMBER", &[Key, Field]),
+    (6, b"SCARD", &[Key]),
+    (16, b"SPOP", &[Key, Count]),
     (1, b"INFO", &[]),
     (1, b"INFO", &[Text]),
     (1, b"QUIT", &[]),
@@ -77,7 +86,7 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 54] = [
     (1, b"\xff\0x", &[Text]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 5] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 7] = [
     KnownDifference {
         command: "HELLO",
         reason: "each server describes itself, only the protocol must be the same",
@@ -104,6 +113,16 @@ const KNOWN_DIFFERENCES: [KnownDifference; 5] = [
     KnownDifference {
         command: "HVALS",
         reason: "the order of the values is not fixed, everything else must be the same",
+        is_expected: |valkey, hotkeep| is_same_sorted(valkey, hotkeep, 1),
+    },
+    KnownDifference {
+        command: "SMEMBERS",
+        reason: "the order of the members is not fixed, everything else must be the same",
+        is_expected: |valkey, hotkeep| is_same_sorted(valkey, hotkeep, 1),
+    },
+    KnownDifference {
+        command: "SPOP",
+        reason: "the order of the members is not fixed, everything else must be the same",
         is_expected: |valkey, hotkeep| is_same_sorted(valkey, hotkeep, 1),
     },
 ];
@@ -170,6 +189,26 @@ const CHANGES: [&[u8]; 14] = [
     b"9223372036854775808",
     b"-9223372036854775809",
     b"+1",
+    b"text",
+    b"",
+];
+const COUNTS: [&[u8]; 18] = [
+    b"0",
+    b"0",
+    b"100",
+    b"100",
+    b"100",
+    b"100",
+    b"100",
+    b"100",
+    b"9223372036854775807",
+    b"9223372036854775808",
+    b"-0",
+    b"-1",
+    b"-9223372036854775808",
+    b"+1",
+    b"01",
+    b"1.0",
     b"text",
     b"",
 ];
@@ -261,6 +300,7 @@ const TEXTS: [&[u8]; 26] = [
 #[derive(Clone, Copy)]
 enum Argument {
     Change,
+    Count,
     Field,
     Fields,
     Key,
@@ -461,6 +501,7 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
     for argument in *arguments {
         match argument {
             Change => words.push(random.pick(&CHANGES).to_vec()),
+            Count => words.push(random.pick(&COUNTS).to_vec()),
             Field => words.push(random.pick(&FIELDS).to_vec()),
             Fields => {
                 for _ in 0..1 + random.below(4) {
@@ -516,6 +557,9 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
         }
         _ => {}
     }
+    if *name == b"SPOP" && words.len() == 2 {
+        words.pop();
+    }
     words
 }
 
@@ -561,11 +605,12 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
         }));
     }
     for key in KEYS {
-        let reads: [&[&[u8]]; 4] = [
+        let reads: [&[&[u8]]; 5] = [
             &[b"GET", key],
             &[b"TTL", key],
             &[b"HGETALL", key],
             &[b"LRANGE", key, b"0", b"-1"],
+            &[b"SMEMBERS", key],
         ];
         for words in reads {
             steps.push(Step {
