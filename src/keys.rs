@@ -9,7 +9,7 @@ use crate::{
     random, scan,
 };
 
-const NO_KEY: &str = "-ERR no such key\r\n";
+pub const NO_KEY: &str = "-ERR no such key\r\n";
 const SAME_KEY: &str = "-ERR source and destination objects are the same\r\n";
 const BAD_TIME: &str = "-ERR invalid expire time in 'expireat' command\r\n";
 

@@ -30,6 +30,7 @@ use sorted_set::SortedSet;
 use watch::{Mark, Watching};
 
 mod keys;
+mod lists;
 mod packed;
 mod scan;
 mod sets;
@@ -1474,6 +1475,11 @@ fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
         | (b"GETEX", 2..)
         | (b"APPEND" | b"GETSET" | b"INCRBYFLOAT", 3)
         | (b"PSETEX" | b"GETRANGE" | b"SETRANGE", 4)
+        | (b"HINCRBYFLOAT" | b"LSET" | b"LREM", 4)
+        | (b"HSTRLEN", 3)
+        | (b"HRANDFIELD", 2..)
+        | (b"LINSERT", 5)
+        | (b"LPOS" | b"LPUSHX" | b"RPUSHX", 3..)
         | (b"SET" | b"EXPIRE" | b"PEXPIRE", 3..) => Some(&request[1..2]),
         (b"KEYS", 2) | (b"DBSIZE" | b"RANDOMKEY", 1) | (b"FLUSHALL" | b"FLUSHDB", _) => Some(&[]),
         (b"EXPIRETIME" | b"PEXPIRETIME", 2) | (b"EXPIREAT" | b"PEXPIREAT", 3..) => {
@@ -1488,6 +1494,7 @@ fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
         (b"SMOVE", 4) => Some(&request[1..3]),
         (b"SINTER" | b"SUNION" | b"SDIFF", 2..)
         | (b"SINTERSTORE" | b"SUNIONSTORE" | b"SDIFFSTORE", 3..) => Some(&request[1..]),
+        (b"LMOVE", 5) | (b"RPOPLPUSH", 3) => Some(&request[1..3]),
         _ => None,
     }
 }
@@ -1743,6 +1750,33 @@ fn run(
         (b"HSCAN" | b"SSCAN" | b"ZSCAN", [_, key, cursor, options @ ..]) => {
             scan::fields(name, key, cursor, options, held, replies)?
         }
+        (b"HINCRBYFLOAT", [_, key, field, step]) => {
+            lists::add_float(key, field, step, held, replies)?
+        }
+        (b"HSTRLEN", [_, key, field]) => lists::value_length(key, field, held, replies)?,
+        (b"HRANDFIELD", [_, key, options @ ..]) => {
+            lists::pick(key, options, *protocol, held, replies)?
+        }
+        (b"LSET", [_, key, position, value]) => {
+            lists::replace(key, position, value, held, replies)?
+        }
+        (b"LREM", [_, key, count, value]) => lists::remove(key, count, value, held, replies)?,
+        (b"LINSERT", [_, key, side, next_to, value]) => {
+            lists::insert(key, side, next_to, value, held, replies)?
+        }
+        (b"LPOS", [_, key, value, options @ ..]) => {
+            lists::find(key, value, options, *protocol, held, replies)?
+        }
+        (b"LPUSHX" | b"RPUSHX", [_, key, values @ ..]) if !values.is_empty() => {
+            lists::push_present(key, values, name == b"LPUSHX", held, replies)?
+        }
+        (b"LMOVE", [_, source, target, from, to]) => {
+            lists::move_value([source, target], [from, to], *protocol, held, replies)?
+        }
+        (b"RPOPLPUSH", [_, source, target]) => {
+            let ends: [&[u8]; 2] = [b"RIGHT", b"LEFT"];
+            lists::move_value([source, target], ends, *protocol, held, replies)?
+        }
         (b"DEL" | b"UNLINK", [_, _, ..]) => {
             if request.len() > 2 {
                 lock_all(request[1..].iter(), held)?;
@@ -1877,7 +1911,9 @@ fn run(
             | b"RANDOMKEY" | b"DBSIZE" | b"KEYS" | b"APPEND" | b"STRLEN" | b"GETEX" | b"GETSET"
             | b"MSETNX" | b"PSETEX" | b"INCRBYFLOAT" | b"GETRANGE" | b"SETRANGE" | b"SMISMEMBER"
             | b"SRANDMEMBER" | b"SMOVE" | b"SINTER" | b"SUNION" | b"SDIFF" | b"SINTERSTORE"
-            | b"SUNIONSTORE" | b"SDIFFSTORE" | b"SSCAN",
+            | b"SUNIONSTORE" | b"SDIFFSTORE" | b"SSCAN" | b"HINCRBYFLOAT" | b"HSTRLEN"
+            | b"HRANDFIELD" | b"LSET" | b"LREM" | b"LINSERT" | b"LPOS" | b"LPUSHX" | b"RPUSHX"
+            | b"LMOVE" | b"RPOPLPUSH",
             _,
         ) => {
             replies.extend(b"-ERR wrong number of arguments for '");
