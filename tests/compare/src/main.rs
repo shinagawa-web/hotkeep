@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use std::{env, fs, process};
 
 use Argument::{
-    AddOptions, Change, Count, Cursor, Database, Field, Fields, Key, Keys, Least, Most, NamePairs,
-    Options, Pairs, Position, Protocol, RangeOptions, ScanOptions, Score, ScoreOptions,
-    ScoredFields, ScoredTexts, SetName, Subcommand, Text, Texts, Time, User,
+    AddOptions, Change, CopyOptions, Count, Cursor, Database, Field, Fields, GetOptions, Key, Keys,
+    Least, Most, NamePairs, One, Options, Pairs, Pattern, PlaceOptions, Position, Protocol,
+    RangeOptions, ScanOptions, Score, ScoreOptions, ScoredFields, ScoredTexts, SetName, Subcommand,
+    Text, Texts, Time, User,
 };
 
 const SEQUENCES: u64 = 600;
@@ -20,9 +21,10 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 const SHORTEN_TIME: Duration = Duration::from_secs(20);
 const SHOWN: usize = 20;
 const MOST_IN_WALK: usize = 10_000;
+const FAR: u64 = 10_000_000_000;
 const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 
-const COMMANDS: [(usize, &[u8], &[Argument]); 97] = [
+const COMMANDS: [(usize, &[u8], &[Argument]); 156] = [
     (2, b"PING", &[]),
     (1, b"PING", &[Text]),
     (6, b"GET", &[Key]),
@@ -59,6 +61,7 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 97] = [
     (24, b"HINCRBY", &[Key, Field, Change]),
     (28, b"LPUSH", &[Key, Texts]),
     (28, b"RPUSH", &[Key, Texts]),
+    (24, b"RPUSH", &[Key, Fields]),
     (3, b"LPOP", &[Key]),
     (3, b"LPOP", &[Key, Position]),
     (3, b"RPOP", &[Key]),
@@ -110,6 +113,68 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 97] = [
     (24, b"SCAN", &[Cursor, ScanOptions]),
     (16, b"HSET", &[Key, NamePairs]),
     (32, b"HSCAN", &[Key, Cursor, ScanOptions]),
+    (12, b"APPEND", &[Key, Text]),
+    (6, b"STRLEN", &[Key]),
+    (12, b"GETEX", &[Key, GetOptions]),
+    (6, b"GETSET", &[Key, Text]),
+    (6, b"MSETNX", &[Pairs]),
+    (6, b"PSETEX", &[Key, Time, Text]),
+    (16, b"INCRBYFLOAT", &[Key, One(&STEPS)]),
+    (12, b"GETRANGE", &[Key, Position, Position]),
+    (12, b"SETRANGE", &[Key, Position, Text]),
+    (8, b"EXPIREAT", &[Key, One(&END_TIMES)]),
+    (8, b"PEXPIREAT", &[Key, One(&END_TIMES)]),
+    (12, b"EXPIRETIME", &[Key]),
+    (12, b"PEXPIRETIME", &[Key]),
+    (8, b"RENAME", &[Key, Key]),
+    (8, b"RENAMENX", &[Key, Key]),
+    (16, b"COPY", &[Key, Key, CopyOptions]),
+    (4, b"TOUCH", &[Keys]),
+    (6, b"RANDOMKEY", &[]),
+    (6, b"DBSIZE", &[]),
+    (12, b"KEYS", &[Pattern]),
+    (4, b"KEYS", &[One(&[b"*"])]),
+    (1, b"FLUSHALL", &[]),
+    (1, b"FLUSHALL", &[One(&FLUSH_OPTIONS)]),
+    (1, b"FLUSHDB", &[]),
+    (1, b"FLUSHDB", &[One(&FLUSH_OPTIONS)]),
+    (16, b"HINCRBYFLOAT", &[Key, Field, One(&STEPS)]),
+    (8, b"HSTRLEN", &[Key, Field]),
+    (6, b"HRANDFIELD", &[Key]),
+    (12, b"HRANDFIELD", &[Key, One(&RANDOM_COUNTS)]),
+    (
+        12,
+        b"HRANDFIELD",
+        &[Key, One(&RANDOM_COUNTS), One(&[b"WITHVALUES"])],
+    ),
+    (12, b"LSET", &[Key, Position, Text]),
+    (12, b"LREM", &[Key, Position, Field]),
+    (16, b"LINSERT", &[Key, One(&PLACES), Field, Text]),
+    (24, b"LPOS", &[Key, Field, PlaceOptions]),
+    (8, b"LPUSHX", &[Key, Texts]),
+    (8, b"RPUSHX", &[Key, Texts]),
+    (16, b"LMOVE", &[Key, Key, One(&SIDES), One(&SIDES)]),
+    (12, b"RPOPLPUSH", &[Key, Key]),
+    (12, b"SMISMEMBER", &[Key, Fields]),
+    (8, b"SRANDMEMBER", &[Key]),
+    (16, b"SRANDMEMBER", &[Key, One(&RANDOM_COUNTS)]),
+    (16, b"SMOVE", &[Key, Key, Field]),
+    (12, b"SINTER", &[Keys]),
+    (12, b"SUNION", &[Keys]),
+    (12, b"SDIFF", &[Keys]),
+    (8, b"SINTERSTORE", &[Key, Keys]),
+    (8, b"SUNIONSTORE", &[Key, Keys]),
+    (8, b"SDIFFSTORE", &[Key, Keys]),
+    (24, b"SSCAN", &[Key, Cursor, ScanOptions]),
+    (12, b"ZREVRANK", &[Key, Field]),
+    (12, b"ZMSCORE", &[Key, Fields]),
+    (6, b"ZPOPMIN", &[Key]),
+    (8, b"ZPOPMIN", &[Key, Position]),
+    (6, b"ZPOPMAX", &[Key]),
+    (8, b"ZPOPMAX", &[Key, Position]),
+    (24, b"ZREVRANGEBYSCORE", &[Key, Most, Least, ScoreOptions]),
+    (12, b"ZREMRANGEBYRANK", &[Key, Position, Position]),
+    (32, b"ZSCAN", &[Key, Cursor, ScanOptions]),
     (1, b"INFO", &[]),
     (1, b"INFO", &[Text]),
     (1, b"QUIT", &[]),
@@ -122,7 +187,7 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 97] = [
     (1, b"\xff\0x", &[Text]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 21] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 44] = [
     KnownDifference {
         command: "HELLO",
         reason: "each server describes itself, only the protocol must be the same",
@@ -171,10 +236,64 @@ const KNOWN_DIFFERENCES: [KnownDifference; 21] = [
         command: "PTTL",
         reason: "the clock goes on between the two servers, up to a second is accepted",
         is_expected: |_, valkey, hotkeep| {
-            let times = read_time(valkey).zip(read_time(hotkeep));
-            times.is_some_and(|(valkey, hotkeep)| valkey.abs_diff(hotkeep) <= 1000)
+            time_between(valkey, hotkeep).is_some_and(|between| between <= 1000)
         },
     },
+    KnownDifference {
+        command: "PEXPIRETIME",
+        reason: "the clock goes on between the two servers, up to a second is accepted",
+        is_expected: |_, valkey, hotkeep| {
+            time_between(valkey, hotkeep).is_some_and(|between| between <= 1000)
+        },
+    },
+    KnownDifference {
+        command: "EXPIRETIME",
+        reason: "the clock goes on between the two servers, up to a second is accepted",
+        is_expected: |_, valkey, hotkeep| {
+            time_between(valkey, hotkeep).is_some_and(|between| between <= 1)
+        },
+    },
+    KnownDifference {
+        command: "TTL",
+        reason: "the clock goes on between the two servers, a second is accepted for a fixed end",
+        is_expected: |_, valkey, hotkeep| {
+            read_time(valkey) > Some(FAR) && time_between(valkey, hotkeep) == Some(1)
+        },
+    },
+    other_digits("ZMSCORE"),
+    other_digits("ZPOPMIN"),
+    other_digits("ZPOPMAX"),
+    other_digits("ZREVRANGEBYSCORE"),
+    fewer_digits("INCRBYFLOAT"),
+    fewer_digits("HINCRBYFLOAT"),
+    any_order("SINTER"),
+    any_order("SUNION"),
+    any_order("SDIFF"),
+    any_order("KEYS"),
+    KnownDifference {
+        command: "KEYS",
+        reason: "in Valkey a pattern of two or more stars does not match an empty name",
+        is_expected: |words, valkey, hotkeep| {
+            let [mut valkey, mut hotkeep] = [valkey, hotkeep].map(|reply| split_texts(reply).1);
+            hotkeep.retain(|key| !key.is_empty());
+            valkey.sort();
+            hotkeep.sort();
+            is_only_stars(&words[1]) && valkey == hotkeep
+        },
+    },
+    any_choice("SRANDMEMBER"),
+    any_choice("HRANDFIELD"),
+    any_choice("RANDOMKEY"),
+    other_order("SSCAN"),
+    KnownDifference {
+        command: "ZSCAN",
+        reason: "as for SCAN, and Valkey writes scores with 17 digits, the numbers must be the same",
+        is_expected: is_same_scan,
+    },
+    other_cursor("SSCAN"),
+    other_cursor("ZSCAN"),
+    only_stars("SSCAN"),
+    only_stars("ZSCAN"),
     other_order("SCAN"),
     other_order("HSCAN"),
     other_cursor("SCAN"),
@@ -397,6 +516,56 @@ const TIMES: [&[u8]; 25] = [
     b"0100000",
     b"100000.0",
 ];
+const END_TIMES: [&[u8]; 17] = [
+    b"32503680000",
+    b"32503680000",
+    b"32503680000",
+    b"32503680000000",
+    b"32503680000000",
+    b"32503680000000",
+    b"32503680000499",
+    b"9223372036854775",
+    b"9223372036854776",
+    b"9223372036854775807",
+    b"9223372036854775808",
+    b"1",
+    b"0",
+    b"-1",
+    b"-9223372036854775808",
+    b"text",
+    b"",
+];
+const STEPS: [&[u8]; 25] = [
+    b"0.25", b"0.25", b"-0.25", b"0.5", b"-0.75", b"1", b"-1", b"1.5", b"-2.25", b"3.0", b"1e2",
+    b"1.25e2", b"0x10", b"0", b"-0", b"+1", b"0.1", b"inf", b"-inf", b"nan", b"1e5000", b"text",
+    b"", b" 1", b"1 ",
+];
+const RANDOM_COUNTS: [&[u8]; 17] = [
+    b"0",
+    b"1",
+    b"1",
+    b"2",
+    b"2",
+    b"3",
+    b"100",
+    b"-1",
+    b"-2",
+    b"-5",
+    b"-100",
+    b"9223372036854775807",
+    b"9223372036854775808",
+    b"-9223372036854775808",
+    b"+1",
+    b"text",
+    b"",
+];
+const FLUSH_OPTIONS: [&[u8]; 4] = [b"ASYNC", b"SYNC", b"text", b""];
+const PLACES: [&[u8]; 8] = [
+    b"BEFORE", b"BEFORE", b"BEFORE", b"AFTER", b"AFTER", b"AFTER", b"text", b"",
+];
+const SIDES: [&[u8]; 10] = [
+    b"LEFT", b"LEFT", b"LEFT", b"LEFT", b"RIGHT", b"RIGHT", b"RIGHT", b"RIGHT", b"text", b"",
+];
 const ADD_OPTIONS: [&[u8]; 6] = [b"NX", b"XX", b"GT", b"LT", b"CH", b"INCR"];
 const SCORES: [&str; 63] = [
     "0",
@@ -515,18 +684,23 @@ const TEXTS: [&[u8]; 26] = [
 enum Argument {
     AddOptions,
     Change,
+    CopyOptions,
     Count,
     Cursor,
     Database,
     Field,
     Fields,
+    GetOptions,
     Key,
     Keys,
     Least,
     Most,
     NamePairs,
+    One(&'static [&'static [u8]]),
     Options,
     Pairs,
+    Pattern,
+    PlaceOptions,
     Position,
     Protocol,
     RangeOptions,
@@ -737,14 +911,132 @@ fn read_time(reply: &[u8]) -> Option<u64> {
     text.strip_prefix(':')?.trim_end().parse().ok()
 }
 
+fn time_between(valkey: &[u8], hotkeep: &[u8]) -> Option<u64> {
+    Some(read_time(valkey)?.abs_diff(read_time(hotkeep)?))
+}
+
+fn is_one_of(words: &[Vec<u8>], names: &[&str]) -> bool {
+    let mut names = names.iter();
+    names.any(|name| words[0].eq_ignore_ascii_case(name.as_bytes()))
+}
+
 fn is_scan(words: &[Vec<u8>]) -> bool {
-    words[0].eq_ignore_ascii_case(b"SCAN") || words[0].eq_ignore_ascii_case(b"HSCAN")
+    is_one_of(words, &["SCAN", "HSCAN", "SSCAN", "ZSCAN"])
+}
+
+fn is_choice(words: &[Vec<u8>]) -> bool {
+    is_one_of(words, &["SRANDMEMBER", "HRANDFIELD", "RANDOMKEY"])
+}
+
+fn is_float_step(words: &[Vec<u8>]) -> bool {
+    is_one_of(words, &["INCRBYFLOAT", "HINCRBYFLOAT"])
+}
+
+fn is_only_stars(pattern: &[u8]) -> bool {
+    pattern.len() > 1 && pattern.iter().all(|byte| *byte == b'*')
+}
+
+fn split_texts(reply: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let mut form = Vec::new();
+    let mut texts = Vec::new();
+    let mut rest = reply;
+    while let Some(end) = rest.iter().position(|byte| *byte == b'\n') {
+        let (line, after) = rest.split_at(end + 1);
+        rest = after;
+        let length = str::from_utf8(line).ok().and_then(|line| {
+            let length = line.strip_prefix('$')?.trim_end();
+            length.parse::<usize>().ok()
+        });
+        if let Some(length) = length {
+            form.push(b'$');
+            texts.push(rest[..length].to_vec());
+            rest = &rest[length + 2..];
+        } else {
+            form.extend(line);
+        }
+    }
+    (form, texts)
+}
+
+const fn any_order(command: &'static str) -> KnownDifference {
+    KnownDifference {
+        command,
+        reason: "the order is not fixed, everything else must be the same",
+        is_expected: |_, valkey, hotkeep| is_same_sorted(valkey, hotkeep, 1),
+    }
+}
+
+const fn any_choice(command: &'static str) -> KnownDifference {
+    KnownDifference {
+        command,
+        reason: "the choice is random, form and length must be the same and each part must exist",
+        is_expected: |words, valkey, hotkeep| {
+            let (form, texts) = split_texts(hotkeep);
+            let mut items: Vec<_> = texts.chunks(parts_of_choice(words)).collect();
+            let count = items.len();
+            items.sort();
+            items.dedup();
+            let may_repeat = words.get(2).is_some_and(|count| count.starts_with(b"-"));
+            split_texts(valkey).0 == form && (may_repeat || items.len() == count)
+        },
+    }
+}
+
+fn parts_of_choice(words: &[Vec<u8>]) -> usize {
+    if words.len() == 4 { 2 } else { 1 }
+}
+
+fn check_choice(
+    input: &mut BufReader<TcpStream>,
+    words: &[Vec<u8>],
+    reply: &[u8],
+) -> io::Result<()> {
+    let (_, chosen) = split_texts(reply);
+    if chosen.is_empty() {
+        return Ok(());
+    }
+    let parts = parts_of_choice(words);
+    let (name, argument) = match words.get(1) {
+        None => (b"KEYS".as_slice(), b"*".as_slice()),
+        Some(key) if is_one_of(words, &["SRANDMEMBER"]) => (b"SMEMBERS".as_slice(), &key[..]),
+        Some(key) if parts == 1 => (b"HKEYS".as_slice(), &key[..]),
+        Some(key) => (b"HGETALL".as_slice(), &key[..]),
+    };
+    let all = [name.to_vec(), argument.to_vec()];
+    input.get_mut().write_all(&request(&all))?;
+    let mut reply = Vec::new();
+    read_reply(input, &mut reply)?;
+    let (_, all) = split_texts(&reply);
+    let exists = |item| all.chunks(parts).any(|other| other == item);
+    if chosen.chunks(parts).all(exists) {
+        Ok(())
+    } else {
+        Err(io::Error::other("a part of it does not exist"))
+    }
+}
+
+const fn fewer_digits(command: &'static str) -> KnownDifference {
+    KnownDifference {
+        command,
+        reason: "Valkey calculates with more than 64 bits, the sequence ends when the sums differ",
+        is_expected: |_, valkey, hotkeep| {
+            let numbers = read_float(valkey).zip(read_float(hotkeep));
+            numbers.is_some_and(|(valkey, hotkeep)| {
+                (valkey - hotkeep).abs() <= valkey.abs() * f64::EPSILON
+            })
+        },
+    }
+}
+
+fn read_float(reply: &[u8]) -> Option<f64> {
+    let (_, texts) = split_texts(reply);
+    str::from_utf8(texts.first()?).ok()?.parse().ok()
 }
 
 fn parts_of_item(words: &[Vec<u8>]) -> usize {
     let mut options = words.iter();
     let no_values = options.any(|word| word.eq_ignore_ascii_case(b"NOVALUES"));
-    if words[0].eq_ignore_ascii_case(b"SCAN") || no_values {
+    if is_one_of(words, &["SCAN", "SSCAN"]) || no_values {
         1
     } else {
         2
@@ -795,17 +1087,33 @@ fn is_same_without_empty(words: &[Vec<u8>], valkey: &[u8], hotkeep: &[u8]) -> bo
     let mut pairs = words.windows(2).rev();
     let pattern = pairs.find(|pair| pair[0].eq_ignore_ascii_case(b"MATCH"));
     let scans = split_scan(words, valkey).zip(split_scan(words, hotkeep));
-    pattern.is_some_and(|pair| pair[1].len() > 1 && pair[1].iter().all(|byte| *byte == b'*'))
+    pattern.is_some_and(|pair| is_only_stars(&pair[1]))
         && scans.is_some_and(|(valkey, mut hotkeep)| {
             hotkeep.1.retain(|item| !item.starts_with(b"$0\r\n"));
-            valkey == hotkeep
+            valkey.0 == hotkeep.0 && is_same_items(words, &valkey.1, &hotkeep.1)
         })
+}
+
+fn is_same_items(words: &[Vec<u8>], valkey: &[Vec<u8>], hotkeep: &[Vec<u8>]) -> bool {
+    valkey == hotkeep
+        || is_one_of(words, &["ZSCAN"])
+            && valkey.len() == hotkeep.len()
+            && valkey.iter().zip(hotkeep).all(is_same_member)
+}
+
+fn is_same_member((valkey, hotkeep): (&Vec<u8>, &Vec<u8>)) -> bool {
+    let [valkey, hotkeep] = [valkey, hotkeep].map(|item| {
+        let (_, texts) = split_texts(item);
+        let score: Option<f64> = str::from_utf8(texts.get(1)?).ok()?.parse().ok();
+        Some((texts[0].clone(), score?))
+    });
+    valkey.is_some() && valkey == hotkeep
 }
 
 fn is_same_scan(words: &[Vec<u8>], valkey: &[u8], hotkeep: &[u8]) -> bool {
     let scans = split_scan(words, valkey).zip(split_scan(words, hotkeep));
     scans.is_some_and(|(valkey, hotkeep)| {
-        valkey.0 != b"0" || hotkeep.0 != b"0" || valkey.1 == hotkeep.1
+        valkey.0 != b"0" || hotkeep.0 != b"0" || is_same_items(words, &valkey.1, &hotkeep.1)
     })
 }
 
@@ -896,6 +1204,18 @@ fn any_text(random: &mut Random, bytes: &[u8], longest: usize) -> Vec<u8> {
     (0..length).map(|_| random.pick(bytes)).collect()
 }
 
+fn any_key(random: &mut Random, name: &[u8]) -> Vec<u8> {
+    let usual = match name.first() {
+        Some(b'H') => &KEYS[0..2],
+        Some(b'L' | b'R') => &KEYS[2..4],
+        Some(b'S') => &KEYS[4..6],
+        Some(b'Z') => &KEYS[6..8],
+        _ => &KEYS,
+    };
+    let keys = random.pick(&[usual, &KEYS]);
+    random.pick(keys).to_vec()
+}
+
 fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
     let weighted = COMMANDS.iter().flat_map(|command| vec![command; command.0]);
     let (_, name, arguments) = random.pick(&weighted.collect::<Vec<_>>());
@@ -910,6 +1230,15 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                 }
             }
             Change => words.push(random.pick(&CHANGES).to_vec()),
+            CopyOptions => {
+                if random.below(4) == 0 {
+                    words.push(any_case(random, b"DB"));
+                    words.push(random.pick(&DATABASES).to_vec());
+                }
+                if random.below(2) == 0 {
+                    words.push(any_case(random, b"REPLACE"));
+                }
+            }
             Count => words.push(random.pick(&COUNTS).to_vec()),
             Cursor => words.push(random.pick(&CURSORS).to_vec()),
             Database => words.push(random.pick(&DATABASES).to_vec()),
@@ -919,10 +1248,22 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                     words.push(random.pick(&FIELDS).to_vec());
                 }
             }
-            Key => words.push(random.pick(&KEYS).to_vec()),
+            GetOptions => {
+                for _ in 0..random.pick(&[0, 1, 1, 1, 1, 2]) {
+                    let options = [b"EX".as_slice(), b"PX", b"EXAT", b"PXAT", b"PERSIST"];
+                    let option = random.pick(&options);
+                    words.push(any_case(random, option));
+                    match option {
+                        b"EX" | b"PX" => words.push(random.pick(&TIMES).to_vec()),
+                        b"PERSIST" => {}
+                        _ => words.push(random.pick(&END_TIMES).to_vec()),
+                    }
+                }
+            }
+            Key => words.push(any_key(random, name)),
             Keys => {
                 for _ in 0..1 + random.below(4) {
-                    words.push(random.pick(&KEYS).to_vec());
+                    words.push(any_key(random, name));
                 }
             }
             Least => words.push(any_limit(random, b"-inf")),
@@ -932,6 +1273,10 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                     words.push(any_text(random, NAME_BYTES, 3));
                     words.push(random.pick(&TEXTS).to_vec());
                 }
+            }
+            One(choices) => {
+                let choice = random.pick(choices);
+                words.push(any_case(random, choice));
             }
             Options => {
                 for _ in 0..1 + random.below(3) {
@@ -949,6 +1294,15 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                 }
                 if random.below(16) == 0 {
                     words.pop();
+                }
+            }
+            Pattern => words.push(any_text(random, PATTERN_BYTES, 6)),
+            PlaceOptions => {
+                for option in [b"RANK".as_slice(), b"COUNT", b"MAXLEN"] {
+                    if random.below(3) == 0 {
+                        words.push(any_case(random, option));
+                        words.push(random.pick(&POSITIONS).to_vec());
+                    }
                 }
             }
             Position => words.push(random.pick(&POSITIONS).to_vec()),
@@ -1024,6 +1378,9 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
     }
     if *name == b"SPOP" && words.len() == 2 {
         words.pop();
+    }
+    if is_choice(&words) && words.len() > 2 && !RANDOM_COUNTS.contains(&&*words[2]) {
+        words.truncate(2);
     }
     words
 }
@@ -1126,8 +1483,14 @@ fn split_replies(reply: &[u8], count: usize) -> Option<Vec<Vec<u8>>> {
 fn is_same_exec(queued: &[&Step], valkey: &[u8], hotkeep: &[u8]) -> bool {
     let [valkey, hotkeep] = [valkey, hotkeep].map(|reply| split_replies(reply, queued.len()));
     valkey.zip(hotkeep).is_some_and(|(valkey, hotkeep)| {
-        let mut replies = queued.iter().zip(valkey.iter().zip(&hotkeep));
-        replies.all(|(step, (valkey, hotkeep))| is_same(&step.words, valkey, hotkeep))
+        let replies = queued.iter().zip(valkey.iter().zip(&hotkeep));
+        let other_sum = replies
+            .clone()
+            .position(|(step, (valkey, hotkeep))| is_float_step(&step.words) && valkey != hotkeep);
+        let compared = other_sum.map_or(queued.len(), |place| place + 1);
+        replies
+            .take(compared)
+            .all(|(step, (valkey, hotkeep))| is_same(&step.words, valkey, hotkeep))
     })
 }
 
@@ -1147,13 +1510,13 @@ fn shown(result: &io::Result<()>, reply: &[u8]) -> String {
     }
 }
 
-fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Option<Difference>> {
-    let mut delete = vec![b"DEL".to_vec()];
-    delete.extend(KEYS.map(<[u8]>::to_vec));
+fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Difference>> {
     let mut connections = Vec::new();
     for server in servers {
         let mut connection = server.connect()?;
-        connection.get_mut().write_all(&request(&delete))?;
+        connection
+            .get_mut()
+            .write_all(&request(&[b"FLUSHALL".to_vec()]))?;
         read_reply(&mut connection, &mut Vec::new())?;
         let opened: io::Result<Vec<_>> = (0..=CONNECTIONS).map(|_| server.connect()).collect();
         connections.push(opened?);
@@ -1161,13 +1524,18 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Option<Differenc
     let mut queued = [const { Vec::new() }; CONNECTIONS + 1];
     let mut position = 0;
     let groups = steps.chunk_by(|a, b| {
-        b.with_last && a.connection == b.connection && !is_quit(a) && !is_scan(&a.words)
+        b.with_last
+            && a.connection == b.connection
+            && !is_quit(a)
+            && !is_scan(&a.words)
+            && !is_choice(&a.words)
     });
     for group in groups {
         let requests: Vec<u8> = group.iter().flat_map(|step| request(&step.words)).collect();
         for server in &mut connections {
             let _ = server[group[0].connection].get_mut().write_all(&requests);
         }
+        let mut other_sum = false;
         for step in group {
             let [valkey, hotkeep] = [0, 1].map(|server| {
                 let mut reply = Vec::new();
@@ -1179,19 +1547,28 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Option<Differenc
                 if result.is_ok() && is_scan(&step.words) {
                     result = walk(input, &step.words, &mut reply);
                 }
+                if result.is_ok() && is_choice(&step.words) {
+                    result = check_choice(input, &step.words, &reply);
+                }
                 (result, reply)
             });
+            if other_sum {
+                continue;
+            }
             let complete = valkey.0.is_ok() && hotkeep.0.is_ok();
             let queue = &mut queued[step.connection];
             let same = is_same(&step.words, &valkey.1, &hotkeep.1)
                 || is_exec(step) && is_same_exec(queue, &valkey.1, &hotkeep.1);
             if !complete || !same {
-                return Ok(Some(Difference {
+                return Ok(Err(Difference {
                     position,
                     valkey: shown(&valkey.0, &valkey.1),
                     hotkeep: shown(&hotkeep.0, &hotkeep.1),
                 }));
             }
+            let has_float_step = is_float_step(&step.words)
+                || is_exec(step) && queue.iter().any(|step| is_float_step(&step.words));
+            other_sum = has_float_step && valkey.1 != hotkeep.1;
             if valkey.1 == b"+QUEUED\r\n" {
                 queue.push(step);
             } else if is_exec(step) || is_quit(step) || is_discard(step) && valkey.1 == b"+OK\r\n" {
@@ -1204,8 +1581,11 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Option<Differenc
             }
             position += 1;
         }
+        if other_sum {
+            break;
+        }
     }
-    Ok(None)
+    Ok(Ok(position))
 }
 
 fn shorten(
@@ -1220,7 +1600,7 @@ fn shorten(
         place -= 1;
         let mut fewer = steps.clone();
         fewer.remove(place);
-        if let Some(found) = compare(servers, &fewer)? {
+        if let Err(found) = compare(servers, &fewer)? {
             fewer.truncate(found.position + 1);
             place = fewer.len().min(place);
             *steps = fewer;
@@ -1254,12 +1634,14 @@ fn main() -> io::Result<ExitCode> {
     let mut commands = 0;
     for seed in 0..SEQUENCES {
         let mut steps = any_steps(&mut Random::new(seed));
-        if let Some(difference) = compare(&servers, &steps)? {
-            let difference = shorten(&servers, &mut steps, difference)?;
-            report(seed, &steps, &difference);
-            return Ok(ExitCode::FAILURE);
+        match compare(&servers, &steps)? {
+            Ok(compared) => commands += compared,
+            Err(difference) => {
+                let difference = shorten(&servers, &mut steps, difference)?;
+                report(seed, &steps, &difference);
+                return Ok(ExitCode::FAILURE);
+            }
         }
-        commands += steps.len();
     }
     for known in KNOWN_DIFFERENCES {
         println!("known difference in {}: {}", known.command, known.reason);
