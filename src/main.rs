@@ -1,4 +1,4 @@
-use std::collections::hash_map::{Entry, RandomState};
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::future::poll_fn;
@@ -45,7 +45,7 @@ const REMOVED_TOGETHER: usize = 16;
 const REMOVE_PAUSE: Duration = Duration::from_millis(100);
 
 const SAMPLES: usize = 8;
-const ENTRY_MEMORY: usize = 112;
+const ENTRY_MEMORY: usize = 68;
 const EXPIRY_MEMORY: usize = 58;
 const HASH_MEMORY: usize = 160;
 const FIELD_MEMORY: usize = 64;
@@ -54,13 +54,13 @@ const WRONG_TYPE: &str = "-WRONGTYPE Operation against a key holding the wrong k
 const NOT_A_NUMBER: &str = "-ERR value is not an integer or out of range\r\n";
 
 const SHARDS: usize = 64;
-const HASH_START: u64 = 0xcbf2_9ce4_8422_2325;
-const HASH_FACTOR: u64 = 0x0100_0000_01b3;
+const FREE: u32 = u32::MAX;
 
 #[global_allocator]
 static ALLOCATOR: Jemalloc = Jemalloc;
 
 static DATA: LazyLock<[Shard; SHARDS]> = LazyLock::new(|| array::from_fn(|_| Shard::default()));
+static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 static MEMORY_LIMIT: OnceLock<usize> = OnceLock::new();
 static STORED: Stored = Stored(AtomicUsize::new(0));
 static CLOCK: AtomicU32 = AtomicU32::new(0);
@@ -74,9 +74,9 @@ struct Shard(Mutex<Table>);
 
 #[derive(Default)]
 struct Table {
-    items: HashMap<Key, Item>,
+    items: Vec<Item>,
+    index: Vec<u32>,
     expiries: BTreeSet<(i64, Key)>,
-    samples: Vec<Key>,
 }
 
 enum Access<'a> {
@@ -103,10 +103,11 @@ enum Value {
 }
 
 struct Item {
+    key: Key,
     value: Value,
     expiry: i64,
     used: AtomicU32,
-    position: u32,
+    hash: u32,
 }
 
 impl Deref for Access<'_> {
@@ -174,8 +175,8 @@ impl Hash {
 }
 
 impl Item {
-    fn memory(&self, key: &[u8]) -> usize {
-        let key = allocated(key.len());
+    fn memory(&self) -> usize {
+        let key = allocated(self.key.len());
         let expiry = if self.expiry == NEVER {
             0
         } else {
@@ -185,7 +186,7 @@ impl Item {
             Value::Text(text) => allocated(text.len()),
             Value::Hash(hash) => HASH_MEMORY + hash.memory,
         };
-        ENTRY_MEMORY + 2 * key + value + expiry
+        ENTRY_MEMORY + key + value + expiry
     }
 
     fn is_present(&self) -> bool {
@@ -194,103 +195,148 @@ impl Item {
 }
 
 impl Table {
-    fn get(&self, key: &[u8]) -> Option<&Item> {
-        let item = self.items.get(key).filter(|item| item.is_present())?;
+    fn first_slot(&self, hash: u32) -> usize {
+        ((u64::from(hash) * self.index.len() as u64) >> 32) as usize
+    }
+
+    fn next_slot(&self, slot: usize) -> usize {
+        (slot + 1) % self.index.len()
+    }
+
+    fn find(&self, hash: u64, key: &[u8]) -> Option<usize> {
+        let hash = hash as u32;
+        let mut slot = self.first_slot(hash);
+        loop {
+            let position = *self.index.get(slot)? as usize;
+            let item = self.items.get(position)?;
+            if item.hash == hash && *item.key == *key {
+                return Some(position);
+            }
+            slot = self.next_slot(slot);
+        }
+    }
+
+    fn find_slot(&self, hash: u32, content: u32) -> usize {
+        let mut slot = self.first_slot(hash);
+        while self.index[slot] != content {
+            slot = self.next_slot(slot);
+        }
+        slot
+    }
+
+    fn free_slot(&mut self, mut free: usize) {
+        let length = self.index.len();
+        let mut slot = self.next_slot(free);
+        while let Some(item) = self.items.get(self.index[slot] as usize) {
+            let first = self.first_slot(item.hash);
+            if (slot + length - first) % length >= (slot + length - free) % length {
+                self.index[free] = self.index[slot];
+                free = slot;
+            }
+            slot = self.next_slot(slot);
+        }
+        self.index[free] = FREE;
+    }
+
+    fn build_index(&mut self) {
+        self.index = Vec::new();
+        self.index = vec![FREE; self.items.capacity() * 2];
+        for position in 0..self.items.len() {
+            let slot = self.find_slot(self.items[position].hash, FREE);
+            self.index[slot] = position as u32;
+        }
+    }
+
+    fn get(&self, hash: u64, key: &[u8]) -> Option<&Item> {
+        let item = Some(&self.items[self.find(hash, key)?]);
+        let item = item.filter(|item| item.is_present())?;
         item.used.store(CLOCK.load(Relaxed), Relaxed);
         Some(item)
     }
 
-    fn insert(&mut self, key: Key, value: Value, expiry: i64) -> Option<Item> {
-        let mut item = Item {
+    fn insert(&mut self, hash: u64, key: Key, value: Value, expiry: i64) -> Option<Item> {
+        let found = self.find(hash, &key);
+        let item = Item {
+            key,
             value,
             expiry,
             used: AtomicU32::new(CLOCK.load(Relaxed)),
-            position: self.samples.len() as u32,
+            hash: hash as u32,
         };
-        let memory = item.memory(&key);
-        match self.items.entry(key) {
-            Entry::Occupied(mut place) => {
-                item.position = place.get().position;
-                let replaced = place.insert(item);
-                change_expiry(&mut self.expiries, place.key(), replaced.expiry, expiry);
-                change_stored(replaced.memory(place.key()), memory);
-                Some(replaced)
-            }
-            Entry::Vacant(place) => {
-                change_expiry(&mut self.expiries, place.key(), NEVER, expiry);
-                change_stored(0, memory);
-                if MEMORY_LIMIT.get().is_some() {
-                    self.samples.push(place.key().clone());
-                }
-                place.insert(item);
-                None
-            }
+        let before = found.map_or(NEVER, |position| self.items[position].expiry);
+        change_expiry(&mut self.expiries, &item.key, before, expiry);
+        let memory = item.memory();
+        if let Some(position) = found {
+            let replaced = mem::replace(&mut self.items[position], item);
+            change_stored(replaced.memory(), memory);
+            return Some(replaced);
         }
+        change_stored(0, memory);
+        if self.items.len() == self.items.capacity() {
+            self.items.reserve_exact(self.items.len() / 4 + 4);
+            self.build_index();
+        }
+        let slot = self.find_slot(item.hash, FREE);
+        self.index[slot] = self.items.len() as u32;
+        self.items.push(item);
+        None
     }
 
-    fn remove(&mut self, key: &[u8]) -> Option<Item> {
-        let (_, item) = self.remove_entry(key)?;
-        change_expiry(&mut self.expiries, key, item.expiry, NEVER);
-        Some(item)
+    fn remove(&mut self, hash: u64, key: &[u8]) -> Option<Item> {
+        let position = self.find(hash, key)?;
+        Some(self.remove_at(position))
     }
 
-    fn remove_entry(&mut self, key: &[u8]) -> Option<(Key, Item)> {
-        let (key, item) = self.items.remove_entry(key)?;
-        change_stored(item.memory(&key), 0);
-        if MEMORY_LIMIT.get().is_some() {
-            let position = item.position as usize;
-            self.samples.swap_remove(position);
-            let moved = self.samples.get(position);
-            if let Some(moved) = moved.and_then(|key| self.items.get_mut(key)) {
-                moved.position = item.position;
-            }
-        }
-        Some((key, item))
+    fn remove_at(&mut self, position: usize) -> Item {
+        let last = self.items.len() - 1;
+        let free = self.find_slot(self.items[position].hash, position as u32);
+        let moved = self.find_slot(self.items[last].hash, last as u32);
+        self.index[moved] = position as u32;
+        let item = self.items.swap_remove(position);
+        self.free_slot(free);
+        change_expiry(&mut self.expiries, &item.key, item.expiry, NEVER);
+        change_stored(item.memory(), 0);
+        item
     }
 
     fn sample(&self) -> Option<(u32, usize)> {
-        let position = random() % self.samples.len().max(1);
-        let item = self.items.get(self.samples.get(position)?)?;
+        let position = random() % self.items.len().max(1);
+        let item = self.items.get(position)?;
         Some((item.used.load(Relaxed), position))
     }
 
     fn remove_sample(&mut self, used: u32, position: usize) -> Option<Item> {
-        let key = self.samples.get_mut(position)?;
-        let item = self.items.get(key);
+        let item = self.items.get(position);
         item.filter(|item| item.used.load(Relaxed) == used)?;
-        let key = mem::take(key);
-        let removed = self.remove(&key);
+        let removed = self.remove_at(position);
         if self.items.len() < self.items.capacity() / 4 {
             self.items.shrink_to(self.items.len() * 2);
-            self.samples.shrink_to(self.items.len() * 2);
+            self.build_index();
         }
-        removed
+        Some(removed)
     }
 
-    fn expire(&mut self, key: &[u8], expiry: i64) -> bool {
-        let item = self.items.get_mut(key).filter(|item| item.is_present());
-        let before = item.map(|item| {
-            let memory = item.memory(key);
-            let before = mem::replace(&mut item.expiry, expiry);
-            change_stored(memory, item.memory(key));
-            before
-        });
-        if let Some(before) = before {
-            change_expiry(&mut self.expiries, key, before, expiry);
-        }
-        before.is_some()
+    fn expire(&mut self, hash: u64, key: &[u8], expiry: i64) -> bool {
+        let found = self
+            .find(hash, key)
+            .map(|position| &mut self.items[position]);
+        let Some(item) = found.filter(|item| item.is_present()) else {
+            return false;
+        };
+        let memory = item.memory();
+        let before = mem::replace(&mut item.expiry, expiry);
+        change_stored(memory, item.memory());
+        change_expiry(&mut self.expiries, key, before, expiry);
+        true
     }
 
-    fn remove_expired(&mut self, now: i64) -> Vec<(Key, Item)> {
+    fn remove_expired(&mut self, now: i64) -> Vec<Item> {
         let mut removed = Vec::new();
         while removed.len() < REMOVED_TOGETHER
-            && self
-                .expiries
-                .first()
-                .is_some_and(|(expiry, _)| *expiry <= now)
+            && let Some((_, key)) = self.expiries.first().filter(|(expiry, _)| *expiry <= now)
         {
-            let first = self.expiries.pop_first();
-            removed.extend(first.and_then(|(_, key)| self.remove_entry(&key)));
+            let position = self.find(hash_key(key), key);
+            removed.extend(position.map(|position| self.remove_at(position)));
         }
         removed
     }
@@ -427,19 +473,20 @@ fn change_expiry(expiries: &mut BTreeSet<(i64, Key)>, key: &[u8], before: i64, a
     }
 }
 
-fn lock_shard<'a>(key: &[u8], held: &'a mut Locks) -> Option<Access<'a>> {
-    let shard = find_shard(key);
+fn lock_shard(hash: u64, held: &mut Locks) -> Option<Access<'_>> {
+    let shard = find_shard(hash);
     match held.get_mut(&shard) {
         Some(table) => Some(Access::Held(table)),
         None => DATA[shard].0.lock().ok().map(Access::Taken),
     }
 }
 
-fn find_shard(key: &[u8]) -> usize {
-    let hash = key.iter().fold(HASH_START, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(HASH_FACTOR)
-    });
-    (hash ^ (hash >> 32)) as usize % SHARDS
+fn hash_key(key: &[u8]) -> u64 {
+    HASHER.hash_one(key)
+}
+
+fn find_shard(hash: u64) -> usize {
+    (hash >> 32) as usize % SHARDS
 }
 
 async fn accept(listener: tokio::net::TcpListener) {
@@ -719,7 +766,8 @@ async fn answer(
     }
     if let Some(open) = transaction {
         if let Some(keys) = find_keys(&name, &request) {
-            open.shards.extend(keys.iter().map(|key| find_shard(key)));
+            open.shards
+                .extend(keys.iter().map(|key| find_shard(hash_key(key))));
             request[0] = name.into();
             request.shrink_to_fit();
             open.queue(request)?;
@@ -810,7 +858,8 @@ fn run(
         (b"EXISTS", [_, _, ..]) => {
             let mut found = 0;
             for key in &request[1..] {
-                found += usize::from(lock_shard(key, held)?.get(key).is_some());
+                let hash = hash_key(key);
+                found += usize::from(lock_shard(hash, held)?.get(hash, key).is_some());
             }
             replies.extend(format!(":{found}\r\n").into_bytes());
         }
@@ -857,19 +906,21 @@ fn run(
         (b"DEL", [_, _, ..]) => {
             let mut deleted = 0;
             for key in &request[1..] {
-                let removed = lock_shard(key, held)?.remove(key);
+                let hash = hash_key(key);
+                let removed = lock_shard(hash, held)?.remove(hash, key);
                 deleted += usize::from(removed.is_some_and(|item| item.is_present()));
             }
             replies.extend(format!(":{deleted}\r\n").into_bytes());
         }
         (b"SET", [_, key, value, options @ ..]) => match read_options(options) {
             Ok((expiry, condition)) => {
-                let mut shard = lock_shard(key, held)?;
-                if condition.is_some_and(|present| shard.get(key).is_some() != present) {
+                let hash = hash_key(key);
+                let mut shard = lock_shard(hash, held)?;
+                if condition.is_some_and(|present| shard.get(hash, key).is_some() != present) {
                     missing(*protocol, replies);
                 } else {
                     let replaced =
-                        shard.insert(mem::take(key), Value::Text(mem::take(value)), expiry);
+                        shard.insert(hash, mem::take(key), Value::Text(mem::take(value)), expiry);
                     drop(shard);
                     drop(replaced);
                     replies.extend(b"+OK\r\n");
@@ -886,13 +937,18 @@ fn run(
         }
         (b"EXPIRE", [_, key, time]) => match read_expiry(time, 1000, i64::MIN, "expire") {
             Ok(expiry) => {
-                let found = i32::from(lock_shard(key, held)?.expire(key, expiry));
+                let hash = hash_key(key);
+                let found = i32::from(lock_shard(hash, held)?.expire(hash, key, expiry));
                 replies.extend(format!(":{found}\r\n").into_bytes());
             }
             Err(error) => replies.extend(error.into_bytes()),
         },
         (b"TTL", [_, key]) => {
-            let seconds = match lock_shard(key, held)?.get(key).map(|item| item.expiry) {
+            let hash = hash_key(key);
+            let seconds = match lock_shard(hash, held)?
+                .get(hash, key)
+                .map(|item| item.expiry)
+            {
                 Some(NEVER) => -1,
                 Some(expiry) => (expiry - now()).saturating_add(500) / 1000,
                 None => -2,
@@ -937,7 +993,11 @@ fn get(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    match lock_shard(key, held)?.get(key).map(|item| &item.value) {
+    let hash = hash_key(key);
+    match lock_shard(hash, held)?
+        .get(hash, key)
+        .map(|item| &item.value)
+    {
         Some(Value::Text(text)) => bulk(text, replies)?,
         Some(Value::Hash(_)) if name == b"GET" => replies.extend(WRONG_TYPE.as_bytes()),
         _ => missing(protocol, replies),
@@ -952,8 +1012,9 @@ fn read_hash(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let shard = lock_shard(&request[1], held)?;
-    let fields = match shard.get(&request[1]).map(|item| &item.value) {
+    let hash = hash_key(&request[1]);
+    let shard = lock_shard(hash, held)?;
+    let fields = match shard.get(hash, &request[1]).map(|item| &item.value) {
         Some(Value::Hash(hash)) => Some(&hash.fields),
         Some(Value::Text(_)) => {
             replies.extend(WRONG_TYPE.as_bytes());
@@ -1001,22 +1062,24 @@ fn change_hash(
     replies: &mut Vec<u8>,
     change: impl FnOnce(&mut Hash) -> std::result::Result<i64, &'static str>,
 ) -> Option<()> {
-    let mut shard = lock_shard(key, held)?;
+    let hash = hash_key(key);
+    let mut shard = lock_shard(hash, held)?;
     let mut removed = None;
-    if shard.get(key).is_none() {
-        removed = shard.insert(key.into(), Value::Hash(Box::default()), NEVER);
+    if shard.get(hash, key).is_none() {
+        removed = shard.insert(hash, key.into(), Value::Hash(Box::default()), NEVER);
     }
-    let item = shard.items.get_mut(key)?;
-    let memory = item.memory(key);
-    let Value::Hash(hash) = &mut item.value else {
+    let position = shard.find(hash, key)?;
+    let item = &mut shard.items[position];
+    let memory = item.memory();
+    let Value::Hash(fields) = &mut item.value else {
         replies.extend(WRONG_TYPE.as_bytes());
         return Some(());
     };
-    let changed = change(hash);
-    let is_empty = hash.fields.is_empty();
-    change_stored(memory, item.memory(key));
+    let changed = change(fields);
+    let is_empty = fields.fields.is_empty();
+    change_stored(memory, item.memory());
     if is_empty {
-        shard.remove(key);
+        shard.remove_at(position);
     }
     drop(shard);
     drop(removed);
@@ -1079,8 +1142,9 @@ fn read_expiry(
 }
 
 fn add(key: &mut Key, step: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
-    let mut shard = lock_shard(key, held)?;
-    let (before, expiry) = match shard.get(key).map(|item| (&item.value, item.expiry)) {
+    let hash = hash_key(key);
+    let mut shard = lock_shard(hash, held)?;
+    let (before, expiry) = match shard.get(hash, key).map(|item| (&item.value, item.expiry)) {
         Some((Value::Text(text), expiry)) => (Some(text), expiry),
         Some((Value::Hash(_), _)) => {
             replies.extend(WRONG_TYPE.as_bytes());
@@ -1091,7 +1155,7 @@ fn add(key: &mut Key, step: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Opt
     match add_step(before.map(Deref::deref), step, NOT_A_NUMBER) {
         Ok(sum) => {
             let text = sum.to_string().into_bytes();
-            shard.insert(mem::take(key), Value::Text(text.into()), expiry);
+            shard.insert(hash, mem::take(key), Value::Text(text.into()), expiry);
             replies.extend(format!(":{sum}\r\n").into_bytes());
         }
         Err(error) => replies.extend(error.as_bytes()),
