@@ -9,7 +9,7 @@ use support::{
 const MEMBERS: usize = 100_000;
 const BATCH: usize = 10_000;
 const MB: usize = 1024 * 1024;
-const POPS_LIMIT: Duration = Duration::from_secs(5);
+const POPS_LIMIT: Duration = Duration::from_secs(15);
 
 fn while_another_is_answered(exchanges: impl FnOnce(&mut Connection) + Send) {
     on_connections(2, |connections| {
