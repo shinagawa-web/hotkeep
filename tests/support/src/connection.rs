@@ -56,12 +56,12 @@ pub fn then_reset(exchanges: impl FnOnce(&mut Connection)) {
     exchanges(&mut connection);
 }
 
-fn first_difference(expected: &[u8], received: &[u8]) -> usize {
+pub fn first_difference(expected: &[u8], received: &[u8]) -> usize {
     let same = expected.iter().zip(received).take_while(|(a, b)| a == b);
     same.count()
 }
 
-fn shown(bytes: &[u8], position: usize) -> String {
+pub fn shown(bytes: &[u8], position: usize) -> String {
     let length = bytes.len();
     if length <= SHORT {
         return format!("\"{}\"", bytes.escape_ascii());
