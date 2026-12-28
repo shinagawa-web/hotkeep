@@ -27,9 +27,11 @@ use tokio::time::{sleep, timeout};
 
 use packed::Packed;
 use sorted_set::SortedSet;
+use watch::{Mark, Watching};
 
 mod packed;
 mod sorted_set;
+mod watch;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Key = Box<[u8]>;
@@ -103,6 +105,7 @@ struct Rows<T> {
 struct Table {
     rows: Rows<Item>,
     expiries: BTreeSet<(i64, Key)>,
+    watched: BTreeMap<Key, Vec<Mark>>,
 }
 
 enum Access<'a> {
@@ -222,10 +225,21 @@ impl Transaction {
         Some(())
     }
 
-    fn run(self, protocol: &mut i64, replies: &mut Vec<u8>) -> Option<()> {
+    fn run(
+        mut self,
+        watching: &mut Watching,
+        protocol: &mut i64,
+        replies: &mut Vec<u8>,
+    ) -> Option<()> {
         let mut held = Locks::new();
+        self.shards.extend(watching.shards());
         for shard in self.shards {
             held.insert(shard, DATA[shard].0.lock().ok()?);
+        }
+        if watching.end(&mut held)? {
+            let reply = if *protocol == 3 { "_\r\n" } else { "*-1\r\n" };
+            replies.extend(reply.as_bytes());
+            return Some(());
         }
         replies.extend(format!("*{}\r\n", self.requests.len()).into_bytes());
         for mut request in self.requests {
@@ -581,12 +595,12 @@ impl Group {
             }
     }
 
-    fn is_empty(&self) -> bool {
+    fn len(&self) -> usize {
         match self {
-            Group::Hash(hash) => hash.len() == 0,
-            Group::List(list) => list.len() == 0,
-            Group::Set(set) => set.len() == 0,
-            Group::SortedSet(set) => set.len() == 0,
+            Group::Hash(hash) => hash.len(),
+            Group::List(list) => list.len(),
+            Group::Set(set) => set.len(),
+            Group::SortedSet(set) => set.len(),
         }
     }
 
@@ -781,6 +795,7 @@ impl Table {
     }
 
     fn insert(&mut self, hash: u64, key: Key, value: Value, expiry: i64) -> Option<Item> {
+        self.mark_changed(&key);
         let found = self.find(hash, &key);
         let item = Item {
             key,
@@ -811,6 +826,7 @@ impl Table {
         let item = self.rows.remove_at(position);
         change_expiry(&mut self.expiries, &item.key, item.expiry, NEVER);
         change_stored(item.memory(), 0);
+        self.mark_changed(&item.key);
         item
     }
 
@@ -839,6 +855,7 @@ impl Table {
         let before = mem::replace(&mut item.expiry, expiry);
         change_stored(memory, item.memory());
         change_expiry(&mut self.expiries, key, before, expiry);
+        self.mark_changed(key);
         true
     }
 
@@ -1021,6 +1038,7 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
     let mut input = BufReader::new(input);
     let mut protocol = 2;
     let mut transaction = None::<Transaction>;
+    let mut watching = Watching::default();
     let mut replies = Vec::new();
     let mut request = Vec::new();
     loop {
@@ -1058,6 +1076,7 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
                 answer(
                     &mut request,
                     &mut transaction,
+                    &mut watching,
                     &mut protocol,
                     &mut output,
                     &mut replies,
@@ -1274,6 +1293,7 @@ fn read_hexadecimal(text: &[u8]) -> Option<(u8, &[u8])> {
 async fn answer(
     request: &mut Vec<Key>,
     transaction: &mut Option<Transaction>,
+    watching: &mut Watching,
     protocol: &mut i64,
     output: &mut (impl AsyncWrite + Unpin),
     replies: &mut Vec<u8>,
@@ -1288,13 +1308,22 @@ async fn answer(
         match transaction.take() {
             None => replies.extend(b"-ERR EXEC without MULTI\r\n"),
             Some(open) if open.failed => {
+                watching.end(&mut Locks::new())?;
                 replies.extend(b"-EXECABORT Transaction discarded because of previous errors.\r\n")
             }
-            Some(_) if request.len() > 1 => replies.extend(
-                b"-EXECABORT Transaction discarded because of: invalid check condition syntax\r\n",
-            ),
-            Some(open) => open.run(protocol, replies)?,
+            Some(_) if request.len() > 1 => {
+                watching.end(&mut Locks::new())?;
+                replies.extend(
+                    b"-EXECABORT Transaction discarded because of: invalid check condition syntax\r\n",
+                )
+            }
+            Some(open) => open.run(watching, protocol, replies)?,
         }
+        return Some(());
+    }
+    if name == b"DISCARD" && request.len() == 1 && transaction.take().is_some() {
+        watching.end(&mut Locks::new())?;
+        replies.extend(b"+OK\r\n");
         return Some(());
     }
     if let Some(open) = transaction {
@@ -1318,6 +1347,12 @@ async fn answer(
         });
         replies.extend(b"+OK\r\n");
         return Some(());
+    } else if name == b"WATCH" && request.len() > 1 {
+        watching.add(&mut request[1..])?;
+        replies.extend(b"+OK\r\n");
+        return Some(());
+    } else if name == b"UNWATCH" && request.len() == 1 {
+        watching.end(&mut Locks::new())?;
     } else if name == b"MGET" && request.len() > 1 {
         replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
         for key in &request[1..] {
@@ -1333,7 +1368,7 @@ async fn answer(
 
 fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
     match (name, request.len()) {
-        (b"PING" | b"INFO" | b"HELLO", _) | (b"ECHO", 2) => Some(&[]),
+        (b"PING" | b"INFO" | b"HELLO", _) | (b"ECHO", 2) | (b"UNWATCH", 1) => Some(&[]),
         (b"CLIENT", 3) if request[1].eq_ignore_ascii_case(b"SETNAME") => Some(&[]),
         (b"GET" | b"INCR" | b"DECR" | b"TTL" | b"HGETALL" | b"HLEN" | b"HKEYS" | b"HVALS", 2)
         | (b"LLEN" | b"SMEMBERS" | b"SCARD" | b"ZCARD", 2)
@@ -1390,6 +1425,11 @@ fn run(
         (b"MULTI", [_]) => {
             replies.extend(b"-ERR Command 'multi' not allowed inside a transaction\r\n");
         }
+        (b"WATCH", [_, _, ..]) => {
+            replies.extend(b"-ERR Command 'watch' not allowed inside a transaction\r\n");
+        }
+        (b"UNWATCH", [_]) => replies.extend(b"+OK\r\n"),
+        (b"DISCARD", [_]) => replies.extend(b"-ERR DISCARD without MULTI\r\n"),
         (b"GET", [_, key]) => get(name, key, *protocol, held, replies)?,
         (b"MGET", [_, _, ..]) => {
             replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
@@ -1432,11 +1472,11 @@ fn run(
             })?;
         }
         (b"HSETNX", [_, key, field, value]) => change_hash(key, true, held, replies, |hash| {
-            let is_new = hash.get(field).is_none();
-            if is_new {
-                hash.insert(&mut [mem::take(field), mem::take(value)]);
+            if hash.get(field).is_some() {
+                return Err(":0\r\n");
             }
-            Ok(Some(is_new.into()))
+            hash.insert(&mut [mem::take(field), mem::take(value)]);
+            Ok(Some(1))
         })?,
         (b"HDEL", [_, key, fields @ ..]) if !fields.is_empty() => {
             let mut removed = Vec::new();
@@ -1653,7 +1693,7 @@ fn run(
             | b"SISMEMBER" | b"SCARD" | b"SPOP" | b"ZADD" | b"ZREM" | b"ZSCORE" | b"ZCARD"
             | b"ZINCRBY" | b"ZRANK" | b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGE" | b"ZCOUNT"
             | b"ZREMRANGEBYSCORE" | b"MSET" | b"SETNX" | b"GETDEL" | b"PEXPIRE" | b"PTTL"
-            | b"PERSIST" | b"TYPE" | b"UNLINK",
+            | b"PERSIST" | b"TYPE" | b"UNLINK" | b"DISCARD" | b"WATCH" | b"UNWATCH",
             _,
         ) => {
             replies.extend(b"-ERR wrong number of arguments for '");
@@ -1802,7 +1842,7 @@ fn change_group<T>(
     key: &[u8],
     new: Option<fn() -> Group>,
     held: &mut Locks,
-    change: impl FnOnce(&mut Group) -> Outcome<T>,
+    change: impl FnOnce(&mut Group) -> Outcome<(T, bool)>,
 ) -> Option<Outcome<Option<T>>> {
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
@@ -1819,15 +1859,18 @@ fn change_group<T>(
     let Value::Group(group) = &mut item.value else {
         return Some(Err(WRONG_TYPE));
     };
+    let before = group.len();
     let changed = change(group);
-    let is_empty = group.is_empty();
+    let after = group.len();
     change_stored(memory, item.memory());
-    if is_empty {
+    if after == 0 {
         removed = Some(shard.remove_at(position));
+    } else if before != after || matches!(changed, Ok((_, true))) {
+        shard.mark_changed(key);
     }
     drop(shard);
     drop(removed);
-    Some(changed.map(Some))
+    Some(changed.map(|(result, _)| Some(result)))
 }
 
 fn change_hash(
@@ -1839,7 +1882,7 @@ fn change_hash(
 ) -> Option<()> {
     let new = create.then_some((|| Group::Hash(Hash::default())) as fn() -> Group);
     let changed = change_group(key, new, held, |group| match group {
-        Group::Hash(hash) => change(hash),
+        Group::Hash(hash) => Ok((change(hash)?, create)),
         _ => Err(WRONG_TYPE),
     })?;
     match changed.map(|number| number.unwrap_or(Some(0))) {
@@ -1858,7 +1901,7 @@ fn change_list<T>(
 ) -> Option<Outcome<Option<T>>> {
     let new = create.then_some((|| Group::List(List::default())) as fn() -> Group);
     change_group(key, new, held, |group| match group {
-        Group::List(list) => Ok(change(list)),
+        Group::List(list) => Ok((change(list), false)),
         _ => Err(WRONG_TYPE),
     })
 }
@@ -1871,7 +1914,7 @@ fn change_set<T>(
 ) -> Option<Outcome<Option<T>>> {
     let new = create.then_some((|| Group::Set(Set::default())) as fn() -> Group);
     change_group(key, new, held, |group| match group {
-        Group::Set(set) => Ok(change(set)),
+        Group::Set(set) => Ok((change(set), false)),
         _ => Err(WRONG_TYPE),
     })
 }
