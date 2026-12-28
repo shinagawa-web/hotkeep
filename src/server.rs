@@ -11,6 +11,7 @@ use crate::{
 };
 
 const MANY: usize = usize::MAX;
+const SHORT: usize = 44;
 const NO_FREQUENCY: &str =
     "-ERR An LFU maxmemory policy is not selected, access frequency not tracked\r\n";
 const OBJECT_HELP: &str = "*5\r\n\
@@ -31,6 +32,7 @@ impl Value {
     fn encoding(&self) -> &'static str {
         let group = match self {
             Value::Text(text) if parse_number(text, i64::MIN..=i64::MAX).is_some() => return "int",
+            Value::Text(text) if text.len() <= SHORT => return "embstr",
             Value::Text(_) => return "raw",
             Value::Group(group) => &**group,
         };
