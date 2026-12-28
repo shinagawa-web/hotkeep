@@ -31,6 +31,7 @@ use sorted_set::SortedSet;
 use watch::{Mark, Watching};
 
 mod commands;
+mod decimal;
 mod hashes;
 mod keys;
 mod lists;
