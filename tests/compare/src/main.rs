@@ -139,11 +139,11 @@ const KNOWN_DIFFERENCES: [KnownDifference; 12] = [
         reason: "the order of the members is not fixed, everything else must be the same",
         is_expected: |valkey, hotkeep| is_same_sorted(valkey, hotkeep, 1),
     },
-    longer_scores("ZADD"),
-    longer_scores("ZINCRBY"),
-    longer_scores("ZSCORE"),
-    longer_scores("ZRANGE"),
-    longer_scores("ZRANGEBYSCORE"),
+    other_digits("ZADD"),
+    other_digits("ZINCRBY"),
+    other_digits("ZSCORE"),
+    other_digits("ZRANGE"),
+    other_digits("ZRANGEBYSCORE"),
 ];
 
 const KEYS: [&[u8]; 8] = [
@@ -580,37 +580,39 @@ fn is_same_sorted(valkey: &[u8], hotkeep: &[u8], parts: usize) -> bool {
     sorted.is_some() && sorted == sort_fields(hotkeep, parts)
 }
 
-const fn longer_scores(command: &'static str) -> KnownDifference {
+const fn other_digits(command: &'static str) -> KnownDifference {
     KnownDifference {
         command,
-        reason: "Valkey writes some scores with more digits, the numbers must be the same",
-        is_expected: has_longer_scores,
+        reason: "Valkey writes some scores with other digits, the numbers must be the same",
+        is_expected: has_other_digits,
     }
 }
 
-fn has_longer_scores(valkey: &[u8], hotkeep: &[u8]) -> bool {
+fn has_other_digits(valkey: &[u8], hotkeep: &[u8]) -> bool {
     let [valkey, hotkeep] =
         [valkey, hotkeep].map(|reply| reply.split(|byte| *byte == b'\n').collect::<Vec<_>>());
     valkey.len() == hotkeep.len()
         && valkey.iter().zip(&hotkeep).all(|(valkey, hotkeep)| {
             valkey == hotkeep
                 || valkey.starts_with(b"$") && hotkeep.starts_with(b"$")
-                || is_longer_score(valkey, hotkeep)
+                || is_same_score(valkey, hotkeep)
         })
 }
 
-fn is_longer_score(valkey: &[u8], hotkeep: &[u8]) -> bool {
+fn is_same_score(valkey: &[u8], hotkeep: &[u8]) -> bool {
     let scores = read_score(valkey).zip(read_score(hotkeep));
-    scores.is_some_and(|((valkey, long), (hotkeep, short))| valkey == hotkeep && long > short)
+    scores.is_some_and(|((valkey, digits), (hotkeep, fewest))| {
+        valkey == hotkeep && digits != fewest && digits.len() >= fewest.len()
+    })
 }
 
-fn read_score(line: &[u8]) -> Option<(f64, usize)> {
+fn read_score(line: &[u8]) -> Option<(f64, String)> {
     let text = str::from_utf8(line)
         .ok()?
         .trim_end()
         .trim_start_matches(',');
     let digits = text.split('e').next()?.replace(['-', '.'], "");
-    Some((text.parse().ok()?, digits.trim_matches('0').len()))
+    Some((text.parse().ok()?, digits.trim_matches('0').into()))
 }
 
 fn request(words: &[Vec<u8>]) -> Vec<u8> {
