@@ -25,6 +25,7 @@ use tokio::time::{sleep, timeout};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Key = Box<[u8]>;
+type SetOptions = std::result::Result<(i64, Option<bool>), String>;
 type Locks = BTreeMap<usize, MutexGuard<'static, Table>>;
 
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
@@ -800,11 +801,12 @@ async fn answer(
 fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
     match (name, request.len()) {
         (b"PING" | b"INFO" | b"HELLO", _) | (b"ECHO", 2) => Some(&[]),
-        (b"GET" | b"INCR" | b"DECR" | b"TTL" | b"HGETALL" | b"HLEN", 2)
+        (b"CLIENT", 3) if request[1].eq_ignore_ascii_case(b"SETNAME") => Some(&[]),
+        (b"GET" | b"INCR" | b"DECR" | b"TTL" | b"HGETALL" | b"HLEN" | b"HKEYS" | b"HVALS", 2)
         | (b"INCRBY" | b"DECRBY" | b"HGET" | b"HEXISTS", 3)
-        | (b"HINCRBY", 4)
+        | (b"HINCRBY" | b"HSETNX" | b"SETEX", 4)
         | (b"HMGET" | b"HDEL", 3..)
-        | (b"HSET", 4..)
+        | (b"HSET" | b"HMSET", 4..)
         | (b"SET" | b"EXPIRE", 3..) => Some(&request[1..2]),
         (b"MGET" | b"EXISTS" | b"DEL", 2..) => Some(&request[1..]),
         _ => None,
@@ -828,23 +830,17 @@ fn run(
             return None;
         }
         (b"HELLO", [_]) => replies.extend(describe_server(*protocol)),
-        (b"HELLO", [_, version, options @ ..]) => {
-            match (parse_number(version, i64::MIN..=i64::MAX), options.first()) {
-                (Some(2..=3), Some(option)) => {
-                    replies.extend(b"-ERR Syntax error in HELLO option '");
-                    replies.extend(shorten(option, option.len()));
-                    replies.extend(b"'\r\n");
-                }
-                (Some(version @ 2..=3), None) => {
-                    *protocol = version;
-                    replies.extend(describe_server(version));
-                }
-                (Some(_), _) => replies.extend(b"-NOPROTO unsupported protocol version\r\n"),
-                (None, _) => {
-                    replies.extend(b"-ERR Protocol version is not an integer or out of range\r\n");
-                }
+        (b"HELLO", [_, version, options @ ..]) => match read_hello(version, options) {
+            Ok(version) => {
+                *protocol = version;
+                replies.extend(describe_server(version));
             }
-        }
+            Err(error) => replies.extend(error),
+        },
+        (b"CLIENT", [_, subcommand, arguments @ ..]) => match check_client(subcommand, arguments) {
+            Ok(()) => replies.extend(b"+OK\r\n"),
+            Err(error) => replies.extend(error),
+        },
         (b"MULTI", [_]) => {
             replies.extend(b"-ERR Command 'multi' not allowed inside a transaction\r\n");
         }
@@ -873,21 +869,33 @@ fn run(
         },
         (b"HGET" | b"HEXISTS", [_, _, _])
         | (b"HMGET", [_, _, _, ..])
-        | (b"HGETALL" | b"HLEN", [_, _]) => read_hash(name, &request, *protocol, held, replies)?,
-        (b"HSET", [_, key, fields @ ..]) if !fields.is_empty() && fields.len() % 2 == 0 => {
+        | (b"HGETALL" | b"HLEN" | b"HKEYS" | b"HVALS", [_, _]) => {
+            read_hash(name, &request, *protocol, held, replies)?
+        }
+        (b"HSET" | b"HMSET", [_, key, fields @ ..])
+            if !fields.is_empty() && fields.len() % 2 == 0 =>
+        {
             let mut replaced = Vec::new();
             change_hash(key, held, replies, |hash| {
                 for [field, value] in fields.as_chunks_mut().0 {
                     replaced.extend(hash.insert(mem::take(field), mem::take(value)));
                 }
-                Ok((fields.len() / 2 - replaced.len()) as i64)
+                let added = (fields.len() / 2 - replaced.len()) as i64;
+                Ok((name == b"HSET").then_some(added))
             })?;
         }
+        (b"HSETNX", [_, key, field, value]) => change_hash(key, held, replies, |hash| {
+            let is_new = !hash.fields.contains_key(field);
+            if is_new {
+                hash.insert(mem::take(field), mem::take(value));
+            }
+            Ok(Some(is_new.into()))
+        })?,
         (b"HDEL", [_, key, fields @ ..]) if !fields.is_empty() => {
             let mut removed = Vec::new();
             change_hash(key, held, replies, |hash| {
                 removed.extend(fields.iter().filter_map(|field| hash.remove(field)));
-                Ok(removed.len() as i64)
+                Ok(Some(removed.len() as i64))
             })?;
         }
         (b"HINCRBY", [_, key, field, step]) => match parse_number(step, i64::MIN..=i64::MAX) {
@@ -899,7 +907,7 @@ fn run(
                     "-ERR hash value is not an integer\r\n",
                 )?;
                 hash.insert(mem::take(field), sum.to_string().into_bytes().into());
-                Ok(sum)
+                Ok(Some(sum))
             })?,
             None => replies.extend(NOT_A_NUMBER.as_bytes()),
         },
@@ -912,22 +920,14 @@ fn run(
             }
             replies.extend(format!(":{deleted}\r\n").into_bytes());
         }
-        (b"SET", [_, key, value, options @ ..]) => match read_options(options) {
-            Ok((expiry, condition)) => {
-                let hash = hash_key(key);
-                let mut shard = lock_shard(hash, held)?;
-                if condition.is_some_and(|present| shard.get(hash, key).is_some() != present) {
-                    missing(*protocol, replies);
-                } else {
-                    let replaced =
-                        shard.insert(hash, mem::take(key), Value::Text(mem::take(value)), expiry);
-                    drop(shard);
-                    drop(replaced);
-                    replies.extend(b"+OK\r\n");
-                }
-            }
-            Err(error) => replies.extend(error.into_bytes()),
-        },
+        (b"SET", [_, key, value, options @ ..]) => {
+            let options = read_options(options);
+            set(key, value, options, *protocol, held, replies)?;
+        }
+        (b"SETEX", [_, key, time, value]) => {
+            let options = read_expiry(time, 1000, 1, "setex").map(|expiry| (expiry, None));
+            set(key, value, options, *protocol, held, replies)?;
+        }
         (b"EXPIRE", [_, _, _, option, ..]) => {
             let text = option.split(|byte| *byte == 0).next()?;
             let last = text.iter().rposition(|byte| !b"\r\n".contains(byte));
@@ -958,7 +958,8 @@ fn run(
         (
             b"PING" | b"ECHO" | b"GET" | b"MGET" | b"EXISTS" | b"SET" | b"DEL" | b"INCR" | b"DECR"
             | b"INCRBY" | b"DECRBY" | b"EXPIRE" | b"TTL" | b"MULTI" | b"HSET" | b"HGET" | b"HMGET"
-            | b"HGETALL" | b"HDEL" | b"HEXISTS" | b"HLEN" | b"HINCRBY",
+            | b"HGETALL" | b"HDEL" | b"HEXISTS" | b"HLEN" | b"HINCRBY" | b"HMSET" | b"HSETNX"
+            | b"HKEYS" | b"HVALS" | b"SETEX" | b"CLIENT",
             _,
         ) => {
             replies.extend(b"-ERR wrong number of arguments for '");
@@ -1041,6 +1042,12 @@ fn read_hash(
                 bulk(value, replies)?;
             }
         }
+        b"HKEYS" | b"HVALS" => {
+            write!(replies, "*{count}\r\n").ok()?;
+            for (field, value) in fields.into_iter().flatten() {
+                bulk(if name == b"HKEYS" { field } else { value }, replies)?;
+            }
+        }
         _ => {
             if name == b"HMGET" {
                 write!(replies, "*{}\r\n", request.len() - 2).ok()?;
@@ -1060,7 +1067,7 @@ fn change_hash(
     key: &[u8],
     held: &mut Locks,
     replies: &mut Vec<u8>,
-    change: impl FnOnce(&mut Hash) -> std::result::Result<i64, &'static str>,
+    change: impl FnOnce(&mut Hash) -> std::result::Result<Option<i64>, &'static str>,
 ) -> Option<()> {
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
@@ -1084,7 +1091,8 @@ fn change_hash(
     drop(shard);
     drop(removed);
     match changed {
-        Ok(number) => write!(replies, ":{number}\r\n").ok()?,
+        Ok(Some(number)) => write!(replies, ":{number}\r\n").ok()?,
+        Ok(None) => replies.extend(b"+OK\r\n"),
         Err(error) => replies.extend(error.as_bytes()),
     }
     Some(())
@@ -1095,7 +1103,34 @@ fn missing(protocol: i64, replies: &mut Vec<u8>) {
     replies.extend(reply);
 }
 
-fn read_options(options: &[Key]) -> std::result::Result<(i64, Option<bool>), String> {
+fn set(
+    key: &mut Key,
+    value: &mut Key,
+    options: SetOptions,
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    match options {
+        Ok((expiry, condition)) => {
+            let hash = hash_key(key);
+            let mut shard = lock_shard(hash, held)?;
+            if condition.is_some_and(|present| shard.get(hash, key).is_some() != present) {
+                missing(protocol, replies);
+            } else {
+                let replaced =
+                    shard.insert(hash, mem::take(key), Value::Text(mem::take(value)), expiry);
+                drop(shard);
+                drop(replaced);
+                replies.extend(b"+OK\r\n");
+            }
+        }
+        Err(error) => replies.extend(error.into_bytes()),
+    }
+    Some(())
+}
+
+fn read_options(options: &[Key]) -> SetOptions {
     let mut time = None;
     let mut condition = None;
     let mut rest = options.iter();
@@ -1174,6 +1209,46 @@ fn add_step(
     };
     let sum = number.checked_add(step);
     sum.ok_or("-ERR increment or decrement would overflow\r\n")
+}
+
+fn read_hello(version: &[u8], options: &[Key]) -> std::result::Result<i64, Vec<u8>> {
+    let version = parse_number(version, i64::MIN..=i64::MAX)
+        .ok_or("-ERR Protocol version is not an integer or out of range\r\n")?;
+    if !(2..=3).contains(&version) {
+        return Err("-NOPROTO unsupported protocol version\r\n".into());
+    }
+    let mut rest = options.iter();
+    while let Some(option) = rest.next() {
+        let name = rest.next();
+        match name.filter(|_| option.eq_ignore_ascii_case(b"SETNAME")) {
+            Some(name) => check_client_name(name)?,
+            None => {
+                let shown = shorten(option, option.len());
+                return Err([b"-ERR Syntax error in HELLO option '", &*shown, b"'\r\n"].concat());
+            }
+        }
+    }
+    Ok(version)
+}
+
+fn check_client(subcommand: &[u8], arguments: &[Key]) -> std::result::Result<(), Vec<u8>> {
+    if !subcommand.eq_ignore_ascii_case(b"SETNAME") {
+        let shown = shorten(subcommand, ERROR_LIMIT);
+        let end = b"'. Try CLIENT HELP.\r\n";
+        return Err([b"-ERR unknown subcommand '", &*shown, end].concat());
+    }
+    match arguments {
+        [name] => Ok(check_client_name(name)?),
+        _ => Err("-ERR wrong number of arguments for 'client|setname' command\r\n".into()),
+    }
+}
+
+fn check_client_name(name: &[u8]) -> std::result::Result<(), &'static str> {
+    if name.iter().all(u8::is_ascii_graphic) {
+        Ok(())
+    } else {
+        Err("-ERR Client names cannot contain spaces, newlines or special characters.\r\n")
+    }
 }
 
 fn describe_server(protocol: i64) -> Vec<u8> {
