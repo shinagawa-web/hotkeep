@@ -55,8 +55,17 @@ compare() {
   done
 }
 
+list_commands() {
+  local kind
+  for kind in valkey hotkeep; do
+    start_servers "$kind"
+    docker run --rm --network "container:$server" "$valkey" valkey-cli --json COMMAND >"$results/commands.$kind"
+  done
+}
+
 build_image </dev/null
 build_server
+list_commands
 docker build --quiet --tag hotkeep-phpredis - <<EOF
 FROM $php
 RUN pecl install redis-6.4.0 </dev/null && docker-php-ext-enable redis
