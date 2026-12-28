@@ -17,7 +17,9 @@ var x = context.Background()
 func out(n string, f func() (any, error)) {
 	v, e := f()
 	s := fmt.Sprintf("%v", v)
-	if e != nil {
+	if e == redis.Nil {
+		s = "nil"
+	} else if e != nil {
 		s = "ERR: " + e.Error()
 	}
 	fmt.Println(n + "\t" + strings.ReplaceAll(s, "\n", "~"))
