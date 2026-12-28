@@ -1,0 +1,526 @@
+use std::ops::Range;
+
+use crate::{
+    Group, Key, Locks, NOT_A_NUMBER, Outcome, Row, Rows, SYNTAX_ERROR, WRONG_TYPE, allocated, bulk,
+    change_group, find_range, hash_key, lock_shard, missing, read_positions,
+};
+
+const SORTED_SET_MEMORY: usize = 144;
+const BLOCK_LIMIT: usize = 512;
+const LARGEST_WHOLE: f64 = 4611686018427387904.0;
+
+const NOT_A_FLOAT: &str = "-ERR value is not a valid float\r\n";
+const NOT_A_LIMIT: &str = "-ERR min or max is not a float\r\n";
+const NOT_A_SCORE: &str = "-ERR resulting score is not a number (NaN)\r\n";
+const NX_AND_XX: &str = "-ERR XX and NX options at the same time are not compatible\r\n";
+const GT_LT_NX: &str = "-ERR GT, LT, and/or NX options at the same time are not compatible\r\n";
+const ONE_PAIR: &str = "-ERR INCR option supports a single increment-element pair\r\n";
+
+struct Scored {
+    name: Key,
+    score: f64,
+    hash: u32,
+}
+
+pub struct SortedSet {
+    members: Rows<Scored>,
+    blocks: Vec<Vec<u32>>,
+    memory: usize,
+}
+
+#[derive(Default)]
+struct AddOptions {
+    nx: bool,
+    xx: bool,
+    gt: bool,
+    lt: bool,
+    ch: bool,
+    incr: bool,
+}
+
+struct Limit {
+    score: f64,
+    is_open: bool,
+}
+
+enum Wanted {
+    Positions((i64, i64)),
+    Scores(Limit, Limit, (i64, i64)),
+}
+
+struct Selection {
+    wanted: Wanted,
+    reversed: bool,
+    with_scores: bool,
+}
+
+impl Row for Scored {
+    fn key(&self) -> &[u8] {
+        &self.name
+    }
+
+    fn hash(&self) -> u32 {
+        self.hash
+    }
+}
+
+impl Default for SortedSet {
+    fn default() -> Self {
+        SortedSet {
+            members: Rows::default(),
+            blocks: vec![Vec::new()],
+            memory: 0,
+        }
+    }
+}
+
+impl SortedSet {
+    pub fn memory(&self) -> usize {
+        SORTED_SET_MEMORY + self.members.room() + room(&self.blocks) + self.memory
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.members.items.is_empty()
+    }
+
+    fn find(&self, name: &[u8]) -> Option<usize> {
+        self.members.find(hash_key(name) as u32, name)
+    }
+
+    fn find_place(&self, is_before: impl Fn(&Scored) -> bool) -> (usize, usize) {
+        let is_before = |position: &u32| is_before(&self.members.items[*position as usize]);
+        let last = self.blocks.len() - 1;
+        let block =
+            self.blocks[..last].partition_point(|block| block.last().is_some_and(is_before));
+        (block, self.blocks[block].partition_point(is_before))
+    }
+
+    fn place_of(&self, position: usize) -> (usize, usize) {
+        let member = &self.members.items[position];
+        self.find_place(|other| (other.score, &other.name) < (member.score, &member.name))
+    }
+
+    fn rank(&self, (block, place): (usize, usize)) -> usize {
+        self.blocks[..block].iter().map(Vec::len).sum::<usize>() + place
+    }
+
+    fn rank_of_score(&self, score: f64, after_equal: bool) -> usize {
+        self.rank(
+            self.find_place(|member| {
+                member.score < score || (after_equal && member.score == score)
+            }),
+        )
+    }
+
+    fn change_block(&mut self, block: usize, change: impl FnOnce(&mut Vec<u32>)) {
+        let block = &mut self.blocks[block];
+        self.memory -= room(block);
+        change(block);
+        self.memory += room(block);
+    }
+
+    fn put_in_order(&mut self, position: usize) {
+        let (block, place) = self.place_of(position);
+        self.change_block(block, |block| {
+            grow(block);
+            block.insert(place, position as u32);
+        });
+        if self.blocks[block].len() == BLOCK_LIMIT {
+            let mut second = Vec::new();
+            self.change_block(block, |block| {
+                second = block.split_off(BLOCK_LIMIT / 2);
+                block.shrink_to_fit();
+            });
+            self.memory += room(&second);
+            grow(&mut self.blocks);
+            self.blocks.insert(block + 1, second);
+        }
+    }
+
+    fn take_from_order(&mut self, (block, place): (usize, usize)) {
+        self.change_block(block, |block| {
+            block.remove(place);
+            shrink(block);
+        });
+        if self.blocks[block].is_empty() && self.blocks.len() > 1 {
+            self.memory -= room(&self.blocks.remove(block));
+            shrink(&mut self.blocks);
+        }
+    }
+
+    fn add(
+        &mut self,
+        name: &mut Key,
+        score: f64,
+        options: &AddOptions,
+    ) -> Outcome<Option<(f64, bool)>> {
+        let hash = hash_key(name) as u32;
+        let found = self.members.find(hash, name);
+        let before = found.map(|position| self.members.items[position].score);
+        if (options.nx && found.is_some()) || (options.xx && found.is_none()) {
+            return Ok(None);
+        }
+        let after = match before {
+            Some(before) if options.incr => before + score,
+            _ => score,
+        };
+        if after.is_nan() {
+            return Err(NOT_A_SCORE);
+        }
+        if before.is_some_and(|before| {
+            (options.gt && after <= before) || (options.lt && after >= before)
+        }) {
+            return Ok(None);
+        }
+        let is_changed = before != Some(after);
+        if is_changed {
+            let score = after + 0.0;
+            let position = found.unwrap_or(self.members.items.len());
+            if found.is_some() {
+                self.take_from_order(self.place_of(position));
+                self.members.items[position].score = score;
+            } else {
+                self.memory += allocated(name.len());
+                let name = std::mem::take(name);
+                self.members.push(Scored { name, score, hash });
+            }
+            self.put_in_order(position);
+        }
+        Ok(Some((after, is_changed)))
+    }
+
+    fn remove(&mut self, name: &[u8]) -> Option<Key> {
+        let position = self.find(name)?;
+        let place = self.place_of(position);
+        let (block, moved) = self.place_of(self.members.items.len() - 1);
+        self.blocks[block][moved] = position as u32;
+        self.take_from_order(place);
+        let member = self.members.remove_at(position);
+        self.members.shrink();
+        self.memory -= allocated(member.name.len());
+        Some(member.name)
+    }
+
+    fn select(&self, wanted: &Wanted) -> Range<usize> {
+        match wanted {
+            Wanted::Positions(positions) => find_range(*positions, self.members.items.len()),
+            Wanted::Scores(least, most, (skipped, count)) => {
+                let end = self.rank_of_score(most.score, !most.is_open);
+                let start = self.rank_of_score(least.score, least.is_open);
+                let skipped = usize::try_from(*skipped).unwrap_or(usize::MAX);
+                let start = start.saturating_add(skipped).min(end);
+                let count = usize::try_from(*count).unwrap_or(usize::MAX);
+                start..start.saturating_add(count).min(end)
+            }
+        }
+    }
+
+    fn write(&self, selection: &Selection, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+        let range = self.select(&selection.wanted);
+        let in_pairs = selection.with_scores && protocol == 3;
+        let is_flat = selection.with_scores && protocol == 2;
+        let length = range.len() * (1 + usize::from(is_flat));
+        replies.extend(format!("*{length}\r\n").into_bytes());
+        let order = self.blocks.iter().flatten();
+        let order: Box<dyn Iterator<Item = &u32>> = if selection.reversed {
+            Box::new(order.rev())
+        } else {
+            Box::new(order)
+        };
+        for position in order.skip(range.start).take(range.len()) {
+            let member = &self.members.items[*position as usize];
+            if in_pairs {
+                replies.extend(b"*2\r\n");
+            }
+            bulk(&member.name, replies)?;
+            if selection.with_scores {
+                reply_score(Some(member.score), protocol, replies)?;
+            }
+        }
+        Some(())
+    }
+}
+
+fn room<T>(list: &Vec<T>) -> usize {
+    allocated(list.capacity() * size_of::<T>())
+}
+
+fn grow<T>(list: &mut Vec<T>) {
+    if list.len() == list.capacity() {
+        list.reserve_exact(list.len() / 4 + 1);
+    }
+}
+
+fn shrink<T>(list: &mut Vec<T>) {
+    if list.len() < list.capacity() / 4 {
+        list.shrink_to(list.len() * 2);
+    }
+}
+
+pub fn add(
+    name: &[u8],
+    key: &[u8],
+    words: &mut [Key],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let (options, scores, pairs) = match read_pairs(name, words) {
+        Ok(read) => read,
+        Err(error) => {
+            replies.extend(error.as_bytes());
+            return Some(());
+        }
+    };
+    let new = (!options.xx).then_some((|| Group::SortedSet(Box::default())) as fn() -> Group);
+    let added = change_group(key, new, held, |group| {
+        let Group::SortedSet(set) = group else {
+            return Err(WRONG_TYPE);
+        };
+        let before = set.members.items.len();
+        let mut changes = 0;
+        let mut last = None;
+        for ([_, name], score) in pairs.as_chunks_mut().0.iter_mut().zip(scores) {
+            let added = set.add(name, score, &options)?;
+            changes += usize::from(added.is_some_and(|(_, is_changed)| is_changed));
+            last = added.map(|(score, _)| score);
+        }
+        let new = set.members.items.len() - before;
+        Ok((last, if options.ch { changes } else { new }))
+    })?;
+    match added.map(Option::unwrap_or_default) {
+        Ok((score, _)) if options.incr => reply_score(score, protocol, replies)?,
+        Ok((_, count)) => replies.extend(format!(":{count}\r\n").into_bytes()),
+        Err(error) => replies.extend(error.as_bytes()),
+    }
+    Some(())
+}
+
+pub fn remove(key: &[u8], names: &[Key], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+    let mut removed = Vec::new();
+    let changed = change_group(key, None, held, |group| {
+        let Group::SortedSet(set) = group else {
+            return Err(WRONG_TYPE);
+        };
+        removed.extend(names.iter().filter_map(|name| set.remove(name)));
+        Ok(())
+    })?;
+    match changed {
+        Ok(_) => replies.extend(format!(":{}\r\n", removed.len()).into_bytes()),
+        Err(error) => replies.extend(error.as_bytes()),
+    }
+    Some(())
+}
+
+pub fn count(key: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+    read(key, held, replies, |set, replies| {
+        replies.extend(format!(":{}\r\n", set.members.items.len()).into_bytes());
+        Some(())
+    })
+}
+
+pub fn score(
+    key: &[u8],
+    name: &[u8],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    read(key, held, replies, |set, replies| {
+        let score = set.find(name).map(|found| set.members.items[found].score);
+        reply_score(score, protocol, replies)
+    })
+}
+
+pub fn rank(
+    key: &[u8],
+    name: &[u8],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    read(key, held, replies, |set, replies| {
+        match set.find(name).map(|found| set.rank(set.place_of(found))) {
+            Some(rank) => replies.extend(format!(":{rank}\r\n").into_bytes()),
+            None => missing(protocol, replies),
+        }
+        Some(())
+    })
+}
+
+pub fn range(
+    name: &[u8],
+    request: &[Key],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    match read_selection(name == b"ZRANGEBYSCORE", &request[2..]) {
+        Ok(selection) => read(&request[1], held, replies, |set, replies| {
+            set.write(&selection, protocol, replies)
+        })?,
+        Err(error) => replies.extend(error.as_bytes()),
+    }
+    Some(())
+}
+
+fn read(
+    key: &[u8],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+    read: impl FnOnce(&SortedSet, &mut Vec<u8>) -> Option<()>,
+) -> Option<()> {
+    let hash = hash_key(key);
+    let shard = lock_shard(hash, held)?;
+    match shard.get(hash, key).map(|item| item.value.group()) {
+        Some(Ok(Group::SortedSet(set))) => read(set, replies),
+        Some(_) => {
+            replies.extend(WRONG_TYPE.as_bytes());
+            Some(())
+        }
+        None => read(&SortedSet::default(), replies),
+    }
+}
+
+fn read_pairs<'a>(
+    name: &[u8],
+    words: &'a mut [Key],
+) -> Outcome<(AddOptions, Vec<f64>, &'a mut [Key])> {
+    let mut options = AddOptions::default();
+    let mut start = 0;
+    if name == b"ZINCRBY" {
+        options.incr = true;
+    } else {
+        start = read_add_options(words, &mut options)?;
+    }
+    let pairs = &mut words[start..];
+    let scores = pairs.iter().step_by(2).map(|score| read_score(score));
+    let scores = scores.collect::<Option<_>>().ok_or(NOT_A_FLOAT)?;
+    Ok((options, scores, pairs))
+}
+
+fn read_add_options(words: &[Key], options: &mut AddOptions) -> Outcome<usize> {
+    let mut start = 0;
+    for word in words {
+        let option = match word.to_ascii_uppercase().as_slice() {
+            b"NX" => &mut options.nx,
+            b"XX" => &mut options.xx,
+            b"GT" => &mut options.gt,
+            b"LT" => &mut options.lt,
+            b"CH" => &mut options.ch,
+            b"INCR" => &mut options.incr,
+            _ => break,
+        };
+        *option = true;
+        start += 1;
+    }
+    let length = words.len() - start;
+    if length == 0 || length % 2 == 1 {
+        return Err(SYNTAX_ERROR);
+    }
+    if options.nx && options.xx {
+        return Err(NX_AND_XX);
+    }
+    if [options.nx, options.gt, options.lt]
+        .map(usize::from)
+        .iter()
+        .sum::<usize>()
+        > 1
+    {
+        return Err(GT_LT_NX);
+    }
+    if options.incr && length > 2 {
+        return Err(ONE_PAIR);
+    }
+    Ok(start)
+}
+
+fn read_selection(by_score: bool, words: &[Key]) -> Outcome<Selection> {
+    let mut reversed = false;
+    let mut with_scores = false;
+    let mut limit = (0, -1);
+    let mut rest = &words[2..];
+    while let [word, after @ ..] = rest {
+        rest = after;
+        match (word.to_ascii_uppercase().as_slice(), after) {
+            (b"WITHSCORES", _) => with_scores = true,
+            (b"REV", _) if !by_score => reversed = true,
+            (b"LIMIT", [skipped, count, after @ ..]) if by_score => {
+                limit = read_positions(skipped, count).ok_or(NOT_A_NUMBER)?;
+                rest = after;
+            }
+            _ => return Err(SYNTAX_ERROR),
+        }
+    }
+    let wanted = if by_score {
+        let least = read_limit(&words[0]).ok_or(NOT_A_LIMIT)?;
+        let most = read_limit(&words[1]).ok_or(NOT_A_LIMIT)?;
+        Wanted::Scores(least, most, limit)
+    } else {
+        Wanted::Positions(read_positions(&words[0], &words[1]).ok_or(NOT_A_NUMBER)?)
+    };
+    Ok(Selection {
+        wanted,
+        reversed,
+        with_scores,
+    })
+}
+
+fn read_limit(text: &[u8]) -> Option<Limit> {
+    let score = text.strip_prefix(b"(");
+    Some(Limit {
+        score: read_float(score.unwrap_or(text))?,
+        is_open: score.is_some(),
+    })
+}
+
+fn read_score(text: &[u8]) -> Option<f64> {
+    let score = read_float(text)?;
+    let digits = text.split(|byte| b"eEpP".contains(byte)).next()?;
+    let too_large = score.is_infinite() && digits.iter().any(u8::is_ascii_digit);
+    let is_more = |byte: &u8| byte.is_ascii_hexdigit() && *byte != b'0';
+    let too_small = score == 0.0 && digits.iter().any(is_more);
+    (!too_large && !too_small).then_some(score)
+}
+
+fn read_float(text: &[u8]) -> Option<f64> {
+    let text = str::from_utf8(text).ok()?;
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let digits = digits.strip_prefix("0x").or(digits.strip_prefix("0X"));
+    let Some(digits) = digits else {
+        return text.parse().ok().filter(|number: &f64| !number.is_nan());
+    };
+    let (digits, exponent) = digits.split_once(['p', 'P']).unwrap_or((digits, "0"));
+    let (whole, part) = digits.split_once('.').unwrap_or((digits, ""));
+    let digits = [whole, part].concat();
+    let number = u128::from_str_radix(&digits, 16).ok()? as f64;
+    let exponent = exponent.parse::<i32>().ok()?;
+    let number = number * 2f64.powi(exponent.saturating_sub(part.len() as i32 * 4));
+    let number = [number, -number][usize::from(text.starts_with('-'))];
+    (!digits.starts_with('+')).then_some(number)
+}
+
+fn reply_score(score: Option<f64>, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+    match score.map(show_score) {
+        Some(text) if protocol == 3 => replies.extend(format!(",{text}\r\n").into_bytes()),
+        Some(text) => bulk(text.as_bytes(), replies)?,
+        None => missing(protocol, replies),
+    }
+    Some(())
+}
+
+fn show_score(score: f64) -> String {
+    if score.fract() == 0.0 && score.abs() <= LARGEST_WHOLE {
+        return format!("{score:.0}");
+    }
+    let text = format!("{score:e}");
+    let Some((digits, exponent)) = text.split_once('e') else {
+        return text;
+    };
+    let power = exponent.parse::<i32>().unwrap_or(0);
+    let length = digits.bytes().filter(u8::is_ascii_digit).count() as i32;
+    if (-6..8).contains(&(power + 1 - length)) || power.abs() < 4 {
+        return score.to_string();
+    }
+    format!("{digits}e{power:+}")
+}

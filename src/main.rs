@@ -24,6 +24,10 @@ use tokio::net::TcpStream;
 use tokio::runtime::Builder;
 use tokio::time::{sleep, timeout};
 
+use sorted_set::SortedSet;
+
+mod sorted_set;
+
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Key = Box<[u8]>;
 type Outcome<T> = std::result::Result<T, &'static str>;
@@ -137,6 +141,7 @@ enum Group {
     Hash(Hash),
     List(List),
     Set(Set),
+    SortedSet(Box<SortedSet>),
 }
 
 enum Value {
@@ -281,6 +286,7 @@ impl Group {
                 LIST_MEMORY + room + list.memory
             }
             Group::Set(set) => SET_MEMORY + set.members.room() + set.memory,
+            Group::SortedSet(set) => set.memory(),
         }
     }
 
@@ -289,6 +295,7 @@ impl Group {
             Group::Hash(hash) => hash.fields.is_empty(),
             Group::List(list) => list.values.is_empty(),
             Group::Set(set) => set.members.items.is_empty(),
+            Group::SortedSet(set) => set.is_empty(),
         }
     }
 }
@@ -1006,7 +1013,11 @@ fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
         (b"PING" | b"INFO" | b"HELLO", _) | (b"ECHO", 2) => Some(&[]),
         (b"CLIENT", 3) if request[1].eq_ignore_ascii_case(b"SETNAME") => Some(&[]),
         (b"GET" | b"INCR" | b"DECR" | b"TTL" | b"HGETALL" | b"HLEN" | b"HKEYS" | b"HVALS", 2)
-        | (b"LLEN" | b"SMEMBERS" | b"SCARD", 2)
+        | (b"LLEN" | b"SMEMBERS" | b"SCARD" | b"ZCARD", 2)
+        | (b"ZREM" | b"ZRANK", 3..)
+        | (b"ZSCORE", 3)
+        | (b"ZINCRBY", 4)
+        | (b"ZADD" | b"ZRANGE" | b"ZRANGEBYSCORE", 4..)
         | (b"LINDEX", 3)
         | (b"LRANGE" | b"LTRIM", 4)
         | (b"LPOP" | b"RPOP" | b"SPOP", 2..)
@@ -1213,7 +1224,24 @@ fn run(
                 Err(error) => replies.extend(error.as_bytes()),
             }
         }
-        (b"SISMEMBER" | b"SPOP", [_, _, _, _, ..]) => replies.extend(SYNTAX_ERROR.as_bytes()),
+        (b"SISMEMBER" | b"SPOP", [_, _, _, _, ..]) | (b"ZRANK", [_, _, _, _]) => {
+            replies.extend(SYNTAX_ERROR.as_bytes())
+        }
+        (b"ZADD", [_, key, words @ ..]) if words.len() > 1 => {
+            sorted_set::add(name, key, words, *protocol, held, replies)?
+        }
+        (b"ZINCRBY", [_, key, pair @ ..]) if pair.len() == 2 => {
+            sorted_set::add(name, key, pair, *protocol, held, replies)?
+        }
+        (b"ZREM", [_, key, names @ ..]) if !names.is_empty() => {
+            sorted_set::remove(key, names, held, replies)?
+        }
+        (b"ZCARD", [_, key]) => sorted_set::count(key, held, replies)?,
+        (b"ZSCORE", [_, key, member]) => sorted_set::score(key, member, *protocol, held, replies)?,
+        (b"ZRANK", [_, key, member]) => sorted_set::rank(key, member, *protocol, held, replies)?,
+        (b"ZRANGE" | b"ZRANGEBYSCORE", [_, _, _, _, ..]) => {
+            sorted_set::range(name, request, *protocol, held, replies)?
+        }
         (b"DEL", [_, _, ..]) => {
             let mut deleted = 0;
             for key in &request[1..] {
@@ -1264,7 +1292,8 @@ fn run(
             | b"HGETALL" | b"HDEL" | b"HEXISTS" | b"HLEN" | b"HINCRBY" | b"HMSET" | b"HSETNX"
             | b"HKEYS" | b"HVALS" | b"SETEX" | b"CLIENT" | b"LPUSH" | b"RPUSH" | b"LPOP" | b"RPOP"
             | b"LLEN" | b"LRANGE" | b"LINDEX" | b"LTRIM" | b"SADD" | b"SREM" | b"SMEMBERS"
-            | b"SISMEMBER" | b"SCARD" | b"SPOP",
+            | b"SISMEMBER" | b"SCARD" | b"SPOP" | b"ZADD" | b"ZREM" | b"ZSCORE" | b"ZCARD"
+            | b"ZINCRBY" | b"ZRANK" | b"ZRANGE" | b"ZRANGEBYSCORE",
             _,
         ) => {
             replies.extend(b"-ERR wrong number of arguments for '");
