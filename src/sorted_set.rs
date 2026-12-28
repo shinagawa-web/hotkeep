@@ -14,7 +14,7 @@ const BLOCK_LIMIT: usize = 512;
 const SCORE_ROOM: &[u8] = &[0; 8];
 const LARGEST_WHOLE: u64 = 1 << 62;
 
-const NOT_A_FLOAT: &str = "-ERR value is not a valid float\r\n";
+pub const NOT_A_FLOAT: &str = "-ERR value is not a valid float\r\n";
 const NOT_A_LIMIT: &str = "-ERR min or max is not a float\r\n";
 const NOT_A_SCORE: &str = "-ERR resulting score is not a number (NaN)\r\n";
 const NX_AND_XX: &str = "-ERR XX and NX options at the same time are not compatible\r\n";
@@ -863,7 +863,7 @@ fn read_limit(text: &[u8]) -> Option<Limit> {
     })
 }
 
-fn read_score(text: &[u8]) -> Option<f64> {
+pub fn read_score(text: &[u8]) -> Option<f64> {
     let score = read_float(text)?;
     let digits = text.split(|byte| b"eEpP".contains(byte)).next()?;
     let too_large = score.is_infinite() && digits.iter().any(u8::is_ascii_digit);
