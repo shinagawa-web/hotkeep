@@ -46,7 +46,7 @@ const COUNT_LIMIT_BEFORE_LOGIN: i64 = 10;
 const LENGTH_LIMIT_BEFORE_LOGIN: i64 = 16384;
 const PIECE: usize = 65536;
 const LIST_PIECE: usize = 4096;
-const NAME_LIMIT: usize = 16;
+const NAME_LIMIT: usize = 17;
 const KEPT_ARGUMENTS: usize = 16;
 const LINE_LIMIT: u64 = 65536;
 const COUNT_LIMIT: i64 = 2147483647;
@@ -1441,6 +1441,10 @@ fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
         | (b"ZREM" | b"ZRANK", 3..)
         | (b"ZSCORE", 3)
         | (b"HSCAN", 3..)
+        | (b"ZREVRANK" | b"ZMSCORE" | b"ZSCAN", 3..)
+        | (b"ZPOPMIN" | b"ZPOPMAX", 2..)
+        | (b"ZREVRANGEBYSCORE", 4..)
+        | (b"ZREMRANGEBYRANK", 4)
         | (b"ZINCRBY", 4)
         | (b"ZADD" | b"ZRANGE" | b"ZRANGEBYSCORE", 4..)
         | (b"ZREVRANGE", 4..)
@@ -1658,6 +1662,9 @@ fn run(
         (b"SISMEMBER" | b"SPOP", [_, _, _, _, ..]) | (b"ZRANK", [_, _, _, _]) => {
             replies.extend(SYNTAX_ERROR.as_bytes())
         }
+        (b"ZREVRANK", [_, _, _, _]) | (b"ZPOPMIN" | b"ZPOPMAX", [_, _, _, _, ..]) => {
+            replies.extend(SYNTAX_ERROR.as_bytes())
+        }
         (b"ZADD", [_, key, words @ ..]) if words.len() > 1 => {
             sorted_set::add(name, key, words, *protocol, held, replies)?
         }
@@ -1669,8 +1676,19 @@ fn run(
         }
         (b"ZCARD", [_, key]) => sorted_set::count(key, held, replies)?,
         (b"ZSCORE", [_, key, member]) => sorted_set::score(key, member, *protocol, held, replies)?,
-        (b"ZRANK", [_, key, member]) => sorted_set::rank(key, member, *protocol, held, replies)?,
-        (b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGE", [_, _, _, _, ..]) => {
+        (b"ZRANK" | b"ZREVRANK", [_, key, member]) => {
+            sorted_set::rank(key, member, name == b"ZREVRANK", *protocol, held, replies)?
+        }
+        (b"ZMSCORE", [_, key, names @ ..]) if !names.is_empty() => {
+            sorted_set::scores(key, names, *protocol, held, replies)?
+        }
+        (b"ZPOPMIN" | b"ZPOPMAX", [_, key, count @ ..]) => {
+            sorted_set::pop(name, key, count.first(), *protocol, held, replies)?
+        }
+        (b"ZREMRANGEBYRANK", [_, key, first, last]) => {
+            sorted_set::remove_positions(key, first, last, held, replies)?
+        }
+        (b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGE" | b"ZREVRANGEBYSCORE", [_, _, _, _, ..]) => {
             sorted_set::range(name, request, *protocol, held, replies)?
         }
         (b"ZCOUNT", [_, key, least, most]) => {
@@ -1680,8 +1698,8 @@ fn run(
             sorted_set::remove_between(key, least, most, held, replies)?
         }
         (b"SCAN", [_, cursor, options @ ..]) => scan::keys(cursor, options, held, replies)?,
-        (b"HSCAN", [_, key, cursor, options @ ..]) => {
-            scan::fields(key, cursor, options, held, replies)?
+        (b"HSCAN" | b"ZSCAN", [_, key, cursor, options @ ..]) => {
+            scan::fields(name, key, cursor, options, held, replies)?
         }
         (b"DEL" | b"UNLINK", [_, _, ..]) => {
             let mut deleted = 0;
@@ -1770,7 +1788,8 @@ fn run(
             | b"ZINCRBY" | b"ZRANK" | b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGE" | b"ZCOUNT"
             | b"ZREMRANGEBYSCORE" | b"MSET" | b"SETNX" | b"GETDEL" | b"PEXPIRE" | b"PTTL"
             | b"PERSIST" | b"TYPE" | b"UNLINK" | b"DISCARD" | b"WATCH" | b"UNWATCH" | b"SCAN"
-            | b"HSCAN" | b"SELECT",
+            | b"HSCAN" | b"SELECT" | b"ZREVRANK" | b"ZMSCORE" | b"ZPOPMIN" | b"ZPOPMAX"
+            | b"ZREVRANGEBYSCORE" | b"ZREMRANGEBYRANK" | b"ZSCAN",
             _,
         ) => {
             replies.extend(b"-ERR wrong number of arguments for '");
