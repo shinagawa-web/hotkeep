@@ -238,7 +238,7 @@ pub fn add(
 fn read_pairs<'a>(
     count: &[u8],
     words: &'a mut [Key],
-) -> Result<(&'a mut [[Key; 2]], SetOptions), String> {
+) -> Result<(&'a mut [[Key; 2]], SetOptions<'static>), String> {
     let length = count_pair_words(count, words)?;
     let (pairs, options) = words.split_at_mut(length);
     let times: &[&[u8]] = &[b"EX", b"PX", b"EXAT", b"PXAT", b"KEEPTTL"];
