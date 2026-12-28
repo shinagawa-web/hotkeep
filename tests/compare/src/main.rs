@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use std::{env, fs, process};
 
 use Argument::{
-    Change, Field, Fields, Key, Keys, Options, Pairs, Protocol, SetName, Subcommand, Text, Time,
+    Change, Field, Fields, Key, Keys, Options, Pairs, Position, Protocol, SetName, Subcommand,
+    Text, Texts, Time,
 };
 
 const SEQUENCES: u64 = 600;
@@ -19,7 +20,7 @@ const SHORTEN_TIME: Duration = Duration::from_secs(20);
 const SHOWN: usize = 20;
 const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 
-const COMMANDS: [(usize, &[u8], &[Argument]); 44] = [
+const COMMANDS: [(usize, &[u8], &[Argument]); 54] = [
     (2, b"PING", &[]),
     (1, b"PING", &[Text]),
     (6, b"GET", &[Key]),
@@ -54,6 +55,16 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 44] = [
     (4, b"HEXISTS", &[Key, Field]),
     (4, b"HLEN", &[Key]),
     (24, b"HINCRBY", &[Key, Field, Change]),
+    (28, b"LPUSH", &[Key, Texts]),
+    (28, b"RPUSH", &[Key, Texts]),
+    (3, b"LPOP", &[Key]),
+    (3, b"LPOP", &[Key, Position]),
+    (3, b"RPOP", &[Key]),
+    (3, b"RPOP", &[Key, Position]),
+    (4, b"LLEN", &[Key]),
+    (24, b"LRANGE", &[Key, Position, Position]),
+    (8, b"LINDEX", &[Key, Position]),
+    (8, b"LTRIM", &[Key, Position, Position]),
     (1, b"INFO", &[]),
     (1, b"INFO", &[Text]),
     (1, b"QUIT", &[]),
@@ -162,6 +173,35 @@ const CHANGES: [&[u8]; 14] = [
     b"text",
     b"",
 ];
+const POSITIONS: [&[u8]; 27] = [
+    b"0",
+    b"0",
+    b"0",
+    b"0",
+    b"0",
+    b"0",
+    b"1",
+    b"1",
+    b"2",
+    b"3",
+    b"5",
+    b"-1",
+    b"-1",
+    b"-1",
+    b"-1",
+    b"-1",
+    b"-1",
+    b"-2",
+    b"-2",
+    b"-3",
+    b"-5",
+    b"9223372036854775807",
+    b"9223372036854775808",
+    b"-9223372036854775808",
+    b"-9223372036854775809",
+    b"text",
+    b"",
+];
 const TIMES: [&[u8]; 25] = [
     b"100000",
     b"100000",
@@ -227,10 +267,12 @@ enum Argument {
     Keys,
     Options,
     Pairs,
+    Position,
     Protocol,
     SetName,
     Subcommand,
     Text,
+    Texts,
     Time,
 }
 
@@ -449,6 +491,7 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                     words.pop();
                 }
             }
+            Position => words.push(random.pick(&POSITIONS).to_vec()),
             Protocol => words.push(random.pick(&PROTOCOLS).to_vec()),
             SetName => {
                 words.push(any_case(random, b"SETNAME"));
@@ -456,6 +499,11 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
             }
             Subcommand => words.push(random.pick(&SUBCOMMANDS).to_vec()),
             Text => words.push(random.pick(&TEXTS).to_vec()),
+            Texts => {
+                for _ in 0..1 + random.below(4) {
+                    words.push(random.pick(&TEXTS).to_vec());
+                }
+            }
             Time => words.push(random.pick(&TIMES).to_vec()),
         }
     }
@@ -513,11 +561,17 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
         }));
     }
     for key in KEYS {
-        for name in ["GET", "TTL", "HGETALL"] {
+        let reads: [&[&[u8]]; 4] = [
+            &[b"GET", key],
+            &[b"TTL", key],
+            &[b"HGETALL", key],
+            &[b"LRANGE", key, b"0", b"-1"],
+        ];
+        for words in reads {
             steps.push(Step {
                 connection: CONNECTIONS,
                 with_last: false,
-                words: vec![name.into(), key.to_vec()],
+                words: words.iter().map(|word| word.to_vec()).collect(),
             });
         }
     }
