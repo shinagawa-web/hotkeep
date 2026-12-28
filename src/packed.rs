@@ -1,10 +1,11 @@
 use std::ops::Range;
 
-use crate::allocated;
+use crate::{NEVER, allocated};
 
 const COUNT_LIMIT: usize = 128;
 const ENTRY_LIMIT: usize = 128;
 const SIZE_LIMIT: usize = 1536;
+const TIME: usize = size_of::<i64>();
 
 #[derive(Clone, Default)]
 pub struct Packed(Vec<u8>);
@@ -19,11 +20,15 @@ impl Packed {
     }
 
     pub fn has_room(&self, added: &[impl AsRef<[u8]>]) -> bool {
-        self.len() + added.len() <= COUNT_LIMIT
+        self.has_room_beside(0, added)
+    }
+
+    pub fn has_room_beside(&self, times: usize, added: &[impl AsRef<[u8]>]) -> bool {
+        self.len() + added.len() <= COUNT_LIMIT + times
             && added
                 .iter()
                 .all(|entry| entry.as_ref().len() <= ENTRY_LIMIT)
-            && self.0.len() + added.len() + size(added) < SIZE_LIMIT
+            && self.0.len() + added.len() + size(added) < SIZE_LIMIT + times * (TIME + 1)
     }
 
     pub fn reserve(&mut self, added: &[impl AsRef<[u8]>]) {
@@ -95,6 +100,25 @@ impl Packed {
         if allocated(after) < self.0.capacity() / 2 {
             self.0.shrink_to(allocated(after));
         }
+    }
+
+    pub fn times(&self) -> impl Iterator<Item = i64> {
+        let times = self.0[self.times_start()..].as_chunks::<TIME>().0;
+        let times = times.iter().take(self.len() / 3);
+        times.map(|time| i64::from_le_bytes(*time))
+    }
+
+    pub fn set_time(&mut self, position: usize, time: i64) {
+        let start = self.times_start() + position * TIME;
+        self.0[start..][..TIME].copy_from_slice(&time.to_le_bytes());
+    }
+
+    pub fn add_times(&mut self, count: usize) {
+        self.insert(self.len(), &vec![NEVER.to_le_bytes(); count]);
+    }
+
+    fn times_start(&self) -> usize {
+        self.table() - self.len() / 3 * TIME
     }
 
     fn table(&self) -> usize {

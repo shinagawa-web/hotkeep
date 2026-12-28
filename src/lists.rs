@@ -32,11 +32,11 @@ struct Search {
 impl Hash {
     fn pair(&self, position: usize) -> Option<(&[u8], &[u8])> {
         match self {
-            Hash::Small(packed) if position * 2 < packed.len() => {
+            Hash::Small(packed) | Hash::Timed(packed) if position < self.len() => {
                 let place = position * 2;
                 Some((packed.entry(place), packed.entry(place + 1)))
             }
-            Hash::Small(_) => None,
+            Hash::Small(_) | Hash::Timed(_) => None,
             Hash::Large(large) => {
                 let field = large.fields.items.get(position)?;
                 Some((&field.name, &field.value))
