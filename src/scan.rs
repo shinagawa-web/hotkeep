@@ -49,7 +49,7 @@ impl Found {
 }
 
 impl<T: Row> Rows<T> {
-    fn walk(
+    pub fn walk(
         &self,
         from: u32,
         count: usize,
@@ -84,7 +84,7 @@ impl<T: Row> Rows<T> {
 }
 
 pub fn keys(cursor: &[u8], options: &[Key], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
-    let read = read_cursor(cursor).and_then(|cursor| Ok((cursor, read_options(options, false)?)));
+    let read = read_cursor(cursor).and_then(|cursor| Ok((cursor, read_options(options, b"SCAN")?)));
     let (mut cursor, options) = match read {
         Ok(read) => read,
         Err(error) => {
@@ -114,6 +114,7 @@ pub fn keys(cursor: &[u8], options: &[Key], held: &mut Locks, replies: &mut Vec<
 }
 
 pub fn fields(
+    name: &[u8],
     key: &[u8],
     cursor: &[u8],
     options: &[Key],
@@ -129,15 +130,16 @@ pub fn fields(
     };
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
-    let fields = match shard.get(hash, key).map(|item| item.value.group()) {
-        Some(Ok(Group::Hash(fields))) => fields,
+    let kind = if name == b"HSCAN" { "hash" } else { "zset" };
+    let group = match shard.get(hash, key).map(|item| item.value.group()) {
+        Some(Ok(group)) if group.kind() == kind => group,
         Some(_) => {
             replies.extend(WRONG_TYPE.as_bytes());
             return Some(());
         }
         None => return Found::default().write(0, replies),
     };
-    let options = match read_options(options, true) {
+    let options = match read_options(options, name) {
         Ok(options) => options,
         Err(error) => {
             replies.extend(error);
@@ -155,14 +157,16 @@ pub fn fields(
         Some(())
     };
     let mut next = 0;
-    if let Hash::Large(large) = fields {
-        let from = cursor.min(u32::MAX.into()) as u32;
-        let count = options.count.min(MOST_IN_LOCK);
+    let from = cursor.min(u32::MAX.into()) as u32;
+    let count = options.count.min(MOST_IN_LOCK);
+    if let Group::SortedSet(set) = group {
+        next = set.walk(from, count, show)?;
+    } else if let Group::Hash(Hash::Large(large)) = group {
         let walked = large
             .fields
             .walk(from, count, |field| show(&field.name, &field.value))?;
         next = walked.0 % (1 << 32);
-    } else {
+    } else if let Group::Hash(fields) = group {
         fields.visit(show)?;
     }
     found.write(next, replies)
@@ -174,7 +178,7 @@ fn read_cursor(cursor: &[u8]) -> Result<u64, Vec<u8>> {
     cursor.ok_or_else(|| BAD_CURSOR.into())
 }
 
-fn read_options(words: &[Key], of_hash: bool) -> Result<Options<'_>, Vec<u8>> {
+fn read_options<'a>(words: &'a [Key], name: &[u8]) -> Result<Options<'a>, Vec<u8>> {
     let mut options = Options {
         pattern: None,
         count: DEFAULT_COUNT,
@@ -184,7 +188,7 @@ fn read_options(words: &[Key], of_hash: bool) -> Result<Options<'_>, Vec<u8>> {
     let mut rest = words.iter();
     while let Some(word) = rest.next() {
         if word.eq_ignore_ascii_case(b"NOVALUES") {
-            if !of_hash {
+            if name != b"HSCAN" {
                 return Err(NO_VALUES.into());
             }
             options.no_values = true;
@@ -200,7 +204,7 @@ fn read_options(words: &[Key], of_hash: bool) -> Result<Options<'_>, Vec<u8>> {
                 }
                 options.count = (count as usize).min(MOST_IN_STEP);
             }
-            b"TYPE" if !of_hash => {
+            b"TYPE" if name == b"SCAN" => {
                 let mut kinds = KINDS.into_iter();
                 options.kind = kinds.find(|kind| value.eq_ignore_ascii_case(kind.as_bytes()));
                 if options.kind.is_none() {

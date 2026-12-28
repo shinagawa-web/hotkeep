@@ -4,8 +4,9 @@ use std::iter::from_fn;
 use std::ops::Range;
 
 use crate::{
-    Group, Key, Locks, NOT_A_NUMBER, Outcome, Packed, Row, Rows, SYNTAX_ERROR, WRONG_TYPE,
-    allocated, bulk, change_group, find_range, hash_key, lock_shard, missing, read_positions,
+    Group, Key, Locks, NOT_A_COUNT, NOT_A_NUMBER, Outcome, Packed, Row, Rows, SYNTAX_ERROR,
+    WRONG_TYPE, allocated, bulk, change_group, find_range, hash_key, lock_shard, missing,
+    parse_number, read_positions,
 };
 
 const SORTED_SET_MEMORY: usize = 80;
@@ -59,6 +60,7 @@ struct Limit {
 }
 
 enum Wanted {
+    First(usize),
     Positions((i64, i64)),
     Scores(Limit, Limit, (i64, i64)),
 }
@@ -67,6 +69,7 @@ struct Selection {
     wanted: Wanted,
     reversed: bool,
     with_scores: bool,
+    in_pairs: bool,
 }
 
 impl Row for Scored {
@@ -189,20 +192,21 @@ impl SortedSet {
         }
     }
 
-    fn remove_between(&mut self, least: &Limit, most: &Limit) -> Vec<Key> {
-        let range = self.between(least, most);
+    fn remove_range(&mut self, range: Range<usize>) -> Vec<Key> {
         match self {
             SortedSet::Small(packed) => {
                 packed.remove(range.start * 2, range.len() * 2);
                 range.map(|_| Key::default()).collect()
             }
             SortedSet::Large(large) => {
-                let is_before = before(least.score, least.is_open);
-                let remove_first = |_| {
-                    let place = large.find_place(least.score, |member| is_before(member.score));
+                let mut place = large.place_at(range.start);
+                let remove_next = |_| {
+                    if place.1 == large.blocks[place.0].len() {
+                        place = (place.0 + 1, 0);
+                    }
                     large.remove_at(place)
                 };
-                range.map(remove_first).collect()
+                range.map(remove_next).collect()
             }
         }
     }
@@ -212,37 +216,66 @@ impl SortedSet {
         self.rank_of_score(least.score, least.is_open).min(end)..end
     }
 
-    fn select(&self, wanted: &Wanted) -> Range<usize> {
-        match wanted {
-            Wanted::Positions(positions) => find_range(*positions, self.len()),
+    fn select(&self, selection: &Selection) -> Range<usize> {
+        let length = self.len();
+        let turn = |range: Range<usize>| {
+            if selection.reversed {
+                length - range.end..length - range.start
+            } else {
+                range
+            }
+        };
+        turn(match &selection.wanted {
+            Wanted::First(count) => 0..length.min(*count),
+            Wanted::Positions(positions) => find_range(*positions, length),
             Wanted::Scores(least, most, (skipped, count)) => {
-                let Range { start, end } = self.between(least, most);
+                let Range { start, end } = turn(self.between(least, most));
                 let skipped = usize::try_from(*skipped).unwrap_or(usize::MAX);
                 let start = start.saturating_add(skipped).min(end);
                 let count = usize::try_from(*count).unwrap_or(usize::MAX);
                 start..start.saturating_add(count).min(end)
             }
+        })
+    }
+
+    pub fn walk(
+        &self,
+        from: u32,
+        count: usize,
+        mut show: impl FnMut(&[u8], &[u8]) -> Option<()>,
+    ) -> Option<u64> {
+        let mut show = |name: &[u8], score| with_text(score, |text| show(name, text.as_bytes()));
+        match self {
+            SortedSet::Small(packed) => {
+                pairs(packed).try_for_each(|(name, score)| show(name, score))?;
+                Some(0)
+            }
+            SortedSet::Large(large) => {
+                let show = |member: &Scored| show(&member.name, member.score);
+                let (next, _) = large.members.walk(from, count, show)?;
+                Some(next % (1 << 32))
+            }
         }
     }
 
-    fn write(&self, selection: &Selection, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
-        let range = self.select(&selection.wanted);
-        let is_flat = selection.with_scores && protocol == 2;
+    fn write(
+        &self,
+        range: Range<usize>,
+        selection: &Selection,
+        protocol: i64,
+        replies: &mut Vec<u8>,
+    ) -> Option<()> {
+        let is_flat = selection.with_scores && !selection.in_pairs;
         let length = range.len() * (1 + usize::from(is_flat));
         write!(replies, "*{length}\r\n").ok()?;
-        let start = if selection.reversed {
-            self.len() - range.end
-        } else {
-            range.start
-        };
         match self {
             SortedSet::Small(packed) => {
-                let members = pairs(packed).skip(start).take(range.len());
+                let members = pairs(packed).skip(range.start).take(range.len());
                 write_members(members, selection, protocol, replies)
             }
             SortedSet::Large(large) => {
                 let order = large.blocks.iter().flatten();
-                let members = order.skip(start).take(range.len()).map(|place| {
+                let members = order.skip(range.start).take(range.len()).map(|place| {
                     let member = &large.members.items[place.position as usize];
                     (&*member.name, member.score)
                 });
@@ -293,6 +326,15 @@ impl LargeSortedSet {
 
     fn rank(&self, (block, place): (usize, usize)) -> usize {
         self.blocks[..block].iter().map(Vec::len).sum::<usize>() + place
+    }
+
+    fn place_at(&self, mut rank: usize) -> (usize, usize) {
+        let mut block = 0;
+        while block + 1 < self.blocks.len() && rank >= self.blocks[block].len() {
+            rank -= self.blocks[block].len();
+            block += 1;
+        }
+        (block, rank)
     }
 
     fn change_block(&mut self, block: usize, change: impl FnOnce(&mut Vec<Place>)) {
@@ -439,7 +481,7 @@ fn write_members<'a>(
     replies: &mut Vec<u8>,
 ) -> Option<()> {
     let write_member = |(name, score)| {
-        if selection.with_scores && protocol == 3 {
+        if selection.in_pairs {
             replies.extend(b"*2\r\n");
         }
         bulk(name, replies)?;
@@ -528,10 +570,70 @@ pub fn remove_between(
     replies: &mut Vec<u8>,
 ) -> Option<()> {
     match read_limits(least, most) {
-        Ok((least, most)) => take(key, held, replies, |set| set.remove_between(&least, &most))?,
+        Ok((least, most)) => take(key, held, replies, |set| {
+            set.remove_range(set.between(&least, &most))
+        })?,
         Err(error) => replies.extend(error.as_bytes()),
     }
     Some(())
+}
+
+pub fn remove_positions(
+    key: &[u8],
+    first: &[u8],
+    last: &[u8],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    match read_positions(first, last) {
+        Some(positions) => take(key, held, replies, |set| {
+            set.remove_range(find_range(positions, set.len()))
+        })?,
+        None => replies.extend(NOT_A_NUMBER.as_bytes()),
+    }
+    Some(())
+}
+
+pub fn pop(
+    name: &[u8],
+    key: &[u8],
+    count: Option<&Key>,
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let Some(wanted) = count.map_or(Some(1), |count| parse_number(count, 0..=i64::MAX)) else {
+        replies.extend(NOT_A_COUNT.as_bytes());
+        return Some(());
+    };
+    let selection = Selection {
+        wanted: Wanted::First(wanted as usize),
+        reversed: name == b"ZPOPMAX",
+        with_scores: true,
+        in_pairs: protocol == 3 && count.is_some(),
+    };
+    let popped = change(key, held, |set| {
+        let range = set.select(&selection);
+        set.write(range.clone(), &selection, protocol, replies)?;
+        Some(set.remove_range(range))
+    })?;
+    match popped {
+        Ok(Some(removed)) => drop(removed?),
+        Ok(None) => replies.extend(b"*0\r\n"),
+        Err(error) => replies.extend(error.as_bytes()),
+    }
+    Some(())
+}
+
+fn change<T>(
+    key: &[u8],
+    held: &mut Locks,
+    change: impl FnOnce(&mut SortedSet) -> T,
+) -> Option<Outcome<Option<T>>> {
+    change_group(key, None, held, |group| match group {
+        Group::SortedSet(set) => Ok((change(set), false)),
+        _ => Err(WRONG_TYPE),
+    })
 }
 
 fn take(
@@ -540,11 +642,7 @@ fn take(
     replies: &mut Vec<u8>,
     take: impl FnOnce(&mut SortedSet) -> Vec<Key>,
 ) -> Option<()> {
-    let removed = change_group(key, None, held, |group| match group {
-        Group::SortedSet(set) => Ok((take(set), false)),
-        _ => Err(WRONG_TYPE),
-    })?;
-    match removed.map(Option::unwrap_or_default) {
+    match change(key, held, take)?.map(Option::unwrap_or_default) {
         Ok(removed) => replies.extend(format!(":{}\r\n", removed.len()).into_bytes()),
         Err(error) => replies.extend(error.as_bytes()),
     }
@@ -586,15 +684,31 @@ pub fn score(
     })
 }
 
+pub fn scores(
+    key: &[u8],
+    names: &[Key],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    read(key, held, replies, |set, replies| {
+        write!(replies, "*{}\r\n", names.len()).ok()?;
+        let mut scores = names.iter().map(|name| set.score(name));
+        scores.try_for_each(|score| reply_score(score, protocol, replies))
+    })
+}
+
 pub fn rank(
     key: &[u8],
     name: &[u8],
+    reversed: bool,
     protocol: i64,
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
     read(key, held, replies, |set, replies| {
         match set.rank(name) {
+            Some(rank) if reversed => write!(replies, ":{}\r\n", set.len() - 1 - rank).ok()?,
             Some(rank) => replies.extend(format!(":{rank}\r\n").into_bytes()),
             None => missing(protocol, replies),
         }
@@ -609,9 +723,9 @@ pub fn range(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    match read_selection(name, &request[2..]) {
+    match read_selection(name, &request[2..], protocol) {
         Ok(selection) => read(&request[1], held, replies, |set, replies| {
-            set.write(&selection, protocol, replies)
+            set.write(set.select(&selection), &selection, protocol, replies)
         })?,
         Err(error) => replies.extend(error.as_bytes()),
     }
@@ -689,9 +803,9 @@ fn read_add_options(words: &[Key], options: &mut AddOptions) -> Outcome<usize> {
     Ok(start)
 }
 
-fn read_selection(name: &[u8], words: &[Key]) -> Outcome<Selection> {
-    let by_score = name == b"ZRANGEBYSCORE";
-    let mut reversed = name == b"ZREVRANGE";
+fn read_selection(name: &[u8], words: &[Key], protocol: i64) -> Outcome<Selection> {
+    let by_score = name.ends_with(b"BYSCORE");
+    let mut reversed = name.starts_with(b"ZREVRANGE");
     let mut with_scores = false;
     let mut limit = (0, -1);
     let mut rest = &words[2..];
@@ -708,7 +822,8 @@ fn read_selection(name: &[u8], words: &[Key]) -> Outcome<Selection> {
         }
     }
     let wanted = if by_score {
-        let (least, most) = read_limits(&words[0], &words[1])?;
+        let (least, most) = (usize::from(reversed), usize::from(!reversed));
+        let (least, most) = read_limits(&words[least], &words[most])?;
         Wanted::Scores(least, most, limit)
     } else {
         Wanted::Positions(read_positions(&words[0], &words[1]).ok_or(NOT_A_NUMBER)?)
@@ -717,6 +832,7 @@ fn read_selection(name: &[u8], words: &[Key]) -> Outcome<Selection> {
         wanted,
         reversed,
         with_scores,
+        in_pairs: with_scores && protocol == 3,
     })
 }
 
@@ -764,12 +880,16 @@ fn reply_score(score: Option<f64>, protocol: i64, replies: &mut Vec<u8>) -> Opti
         missing(protocol, replies);
         return Some(());
     };
+    with_text(score, |text| write_score(text, protocol, replies))
+}
+
+fn with_text<T>(score: f64, show: impl FnOnce(&str) -> T) -> T {
     let whole = score as i64;
     let is_whole = (whole as f64).to_bits() == score.to_bits();
     if is_whole && whole.unsigned_abs() <= LARGEST_WHOLE {
-        write_score(whole.format_into(&mut NumBuffer::new()), protocol, replies)
+        show(whole.format_into(&mut NumBuffer::new()))
     } else {
-        write_score(&show_score(score), protocol, replies)
+        show(&show_score(score))
     }
 }
 
