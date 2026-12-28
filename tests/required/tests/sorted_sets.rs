@@ -508,6 +508,17 @@ fn the_key_goes_with_its_last_member() {
 }
 
 #[test]
+fn a_member_moves_past_an_empty_one_with_score_0() {
+    check(&[
+        ("ZADD past_empty 0  5 a", b":2\r\n"),
+        ("ZADD past_empty -1 a", b":0\r\n"),
+        ("ZRANGE past_empty 0 -1", &array(&["a", ""])),
+        ("ZADD past_empty 1 a", b":0\r\n"),
+        ("ZRANGE past_empty 0 -1", &array(&["", "a"])),
+    ]);
+}
+
+#[test]
 fn empty_and_binary_members() {
     let every: Vec<u8> = (0..=255).collect();
     let members: [&[u8]; 5] = [b"", b"\0", &every, b"$-1\r\n", b"\xfe\x80\r\n"];
