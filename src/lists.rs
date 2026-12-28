@@ -41,6 +41,7 @@ impl Hash {
                 let field = large.fields.items.get(position)?;
                 Some((&field.name, &field.value))
             }
+            Hash::Expiring(expiring) => expiring.fields.pair(position),
         }
     }
 }
@@ -150,15 +151,15 @@ fn reply_text(text: &str, replies: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-fn read_fields(
+pub fn read_fields(
     key: &[u8],
     held: &mut Locks,
     replies: &mut Vec<u8>,
     read: impl FnOnce(&Hash, &mut Vec<u8>) -> Option<()>,
 ) -> Option<()> {
     let hash = hash_key(key);
-    let shard = lock_shard(hash, held)?;
-    match shard.get(hash, key).map(|item| item.value.group()) {
+    let mut shard = lock_shard(hash, held)?;
+    match shard.get_current(hash, key).map(|item| item.value.group()) {
         Some(Ok(Group::Hash(hash))) => read(hash, replies),
         Some(_) => reply_text(WRONG_TYPE, replies),
         None => read(&Hash::default(), replies),

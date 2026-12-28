@@ -5,9 +5,9 @@ use std::time::SystemTime;
 use crate::commands::{self, Command, KeyPlaces::*, NAMES};
 use crate::sorted_set::SortedSet;
 use crate::{
-    CLOCK, ERROR_LIMIT, Group, Hash, Item, Key, List, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome,
-    REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk, bulks, hash_key, lock_shard, missing,
-    parse_number, scan, set_kind, shorten, wrong_number,
+    CLOCK, DATABASES, ERROR_LIMIT, Group, Hash, Item, Key, List, Locks, MEMORY_LIMIT, NOT_A_NUMBER,
+    Outcome, REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk, bulks, hash_key, lock_shard,
+    missing, parse_number, scan, set_kind, shorten, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
@@ -35,7 +35,7 @@ impl Value {
             Value::Group(group) => &**group,
         };
         let (is_small, large) = match group {
-            Group::Hash(hash) => (matches!(hash, Hash::Small(_)), "hashtable"),
+            Group::Hash(hash) => (matches!(hash.plain(), Hash::Small(_)), "hashtable"),
             Group::List(list) => (matches!(list, List::Small(_)), "quicklist"),
             Group::Set(set) => (matches!(set, Set::Small(_)), "hashtable"),
             Group::SortedSet(set) => (matches!(set, SortedSet::Small(_)), "skiplist"),
@@ -136,9 +136,10 @@ fn memory(
 
 fn settings(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let limit = MEMORY_LIMIT.get().copied().unwrap_or_default().to_string();
+    let databases = DATABASES.to_string();
     let mut settings = vec![
         ["appendonly", "no"],
-        ["databases", "1"],
+        ["databases", &databases],
         ["maxmemory", &limit],
         ["maxmemory-policy", "allkeys-lru"],
         ["save", ""],

@@ -4,9 +4,9 @@ use std::io::Write;
 use std::mem;
 
 use crate::{
-    DATA, Key, Locks, MEMORY_LIMIT, NEVER, NOT_A_NUMBER, Outcome, Row, Rows, SHARDS, SYNTAX_ERROR,
-    Table, bulk, change_stored, find_shard, hash_key, lock_shard, missing, now, parse_number,
-    random, scan, select,
+    DATABASES, Item, Key, Locks, MEMORY_LIMIT, NEVER, NO_DATABASE, NOT_A_NUMBER, Outcome, Row,
+    Rows, SHARDS, SYNTAX_ERROR, Table, bulk, change_stored, find_shard, find_table, hash_key,
+    lock_shard, lock_table, missing, now, parse_number, random, scan, select, shorten,
 };
 
 pub const NO_KEY: &str = "-ERR no such key\r\n";
@@ -16,6 +16,26 @@ const NOT_WITH_NX: &str =
     "-ERR NX and XX, GT or LT options at the same time are not compatible\r\n";
 const GT_AND_LT: &str = "-ERR GT and LT options at the same time are not compatible\r\n";
 const EXPIRY_OPTIONS: [&[u8]; 4] = [b"NX", b"XX", b"GT", b"LT"];
+
+type Contents = (Rows<Item>, BTreeSet<(i64, Key)>, BTreeSet<(i64, Key)>);
+
+impl Table {
+    fn exchange(&mut self, contents: &mut Contents) {
+        self.mark_all_changed();
+        mem::swap(&mut self.rows, &mut contents.0);
+        mem::swap(&mut self.expiries, &mut contents.1);
+        mem::swap(&mut self.field_expiries, &mut contents.2);
+        self.mark_all_changed();
+    }
+
+    fn mark_all_changed(&mut self) {
+        let watched = self.watched.keys();
+        let changed = watched.filter(|key| self.find(hash_key(key), key).is_some());
+        for key in changed.cloned().collect::<Vec<_>>() {
+            self.mark_changed(&key);
+        }
+    }
+}
 
 impl<T: Row + Clone> Clone for Rows<T> {
     fn clone(&self) -> Self {
@@ -29,12 +49,31 @@ impl<T: Row + Clone> Clone for Rows<T> {
 }
 
 pub fn lock(shards: impl Iterator<Item = usize>, held: &mut Locks) -> Option<()> {
-    for shard in shards.collect::<BTreeSet<_>>() {
-        if let Entry::Vacant(place) = held.entry(shard) {
-            place.insert(DATA[shard].0.lock().ok()?);
+    let first = held.database * SHARDS;
+    lock_tables(shards.map(|shard| first + shard).collect(), held)
+}
+
+pub fn lock_tables(numbers: BTreeSet<usize>, held: &mut Locks) -> Option<()> {
+    for number in numbers {
+        if let Entry::Vacant(place) = held.entry(number)
+            && let Some(table) = find_table(number)
+        {
+            place.insert(table.lock().ok()?);
         }
     }
     Some(())
+}
+
+pub fn find_databases(name: &[u8], request: &[Key], database: usize) -> Vec<usize> {
+    let other = match name {
+        b"FLUSHALL" => return (0..DATABASES).collect(),
+        b"SWAPDB" => return read_swap(&request[1], &request[2]).map_or(Vec::new(), Vec::from),
+        b"SELECT" => select(&request[1]).ok(),
+        b"MOVE" => select(&request[2]).ok(),
+        b"COPY" => read_copy(&request[3..], database).ok().map(|read| read.1),
+        _ => None,
+    };
+    [database].into_iter().chain(other).collect()
 }
 
 pub fn find_unknown(options: &[Key]) -> Option<&Key> {
@@ -45,6 +84,15 @@ pub fn find_unknown(options: &[Key]) -> Option<&Key> {
     options.iter().find(|option| !is_known(option))
 }
 
+pub fn refuse_option(option: &[u8], replies: &mut Vec<u8>) -> Option<()> {
+    let text = option.split(|byte| *byte == 0).next()?;
+    let last = text.iter().rposition(|byte| !b"\r\n".contains(byte));
+    replies.extend(b"-ERR Unsupported option ");
+    replies.extend(shorten(text, last.map_or(0, |last| last + 1)));
+    replies.extend(b"\r\n");
+    Some(())
+}
+
 pub fn find_conflict(options: &[Key]) -> Option<&'static str> {
     match read_conditions(options) {
         [true, xx, gt, lt] if xx || gt || lt => Some(NOT_WITH_NX),
@@ -53,11 +101,19 @@ pub fn find_conflict(options: &[Key]) -> Option<&'static str> {
     }
 }
 
-fn read_conditions(options: &[Key]) -> [bool; 4] {
+pub fn read_conditions(options: &[Key]) -> [bool; 4] {
     EXPIRY_OPTIONS.map(|name| {
         let mut options = options.iter();
         options.any(|option| option.eq_ignore_ascii_case(name))
     })
+}
+
+pub fn allows([nx, xx, gt, lt]: [bool; 4], before: i64, expiry: i64) -> bool {
+    if before == NEVER {
+        !xx && !gt
+    } else {
+        !nx && !(gt && expiry <= before) && !(lt && expiry >= before)
+    }
 }
 
 pub fn expire(
@@ -67,18 +123,13 @@ pub fn expire(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let [nx, xx, gt, lt] = read_conditions(options);
-    let allows = |before: i64| {
-        if before == NEVER {
-            !xx && !gt
-        } else {
-            !nx && !(gt && expiry <= before) && !(lt && expiry >= before)
-        }
-    };
+    let conditions = read_conditions(options);
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
-    let allowed =
-        options.is_empty() || shard.get(hash, key).is_some_and(|item| allows(item.expiry));
+    let allowed = options.is_empty()
+        || shard
+            .get(hash, key)
+            .is_some_and(|item| allows(conditions, item.expiry, expiry));
     let changed = allowed && shard.expire(hash, key, expiry);
     drop(shard);
     write!(replies, ":{}\r\n", i32::from(changed)).ok()
@@ -120,7 +171,7 @@ pub fn rename(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    match put(from, to, true, !only_new, held)? {
+    match put(from, to, held.database, true, !only_new, held)? {
         Ok(is_put) if only_new => write!(replies, ":{}\r\n", i32::from(is_put)).ok()?,
         Ok(_) => replies.extend(b"+OK\r\n"),
         Err(error) => replies.extend(error.as_bytes()),
@@ -135,13 +186,13 @@ pub fn copy(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let replaces = match read_copy(options) {
-        Ok(_) if *from == **to => Err(SAME_KEY),
+    let read = match read_copy(options, held.database) {
+        Ok((_, database)) if *from == **to && database == held.database => Err(SAME_KEY),
         read => read,
     };
-    match replaces {
-        Ok(replaces) => {
-            let is_put = put(from, to, false, replaces, held)?;
+    match read {
+        Ok((replaces, database)) => {
+            let is_put = put(from, to, database, false, replaces, held)?;
             write!(replies, ":{}\r\n", i32::from(is_put == Ok(true))).ok()?;
         }
         Err(error) => replies.extend(error.as_bytes()),
@@ -149,40 +200,101 @@ pub fn copy(
     Some(())
 }
 
-fn read_copy(options: &[Key]) -> Outcome<bool> {
+pub fn change_database(
+    key: &mut Key,
+    number: &[u8],
+    options: &[Key],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let is_known = |option: &Key| option.eq_ignore_ascii_case(b"REPLACE");
+    let read = if options.len() > 1 || !options.iter().all(is_known) {
+        Err(SYNTAX_ERROR)
+    } else {
+        select(number)
+    };
+    match read {
+        Ok(database) if database == held.database => replies.extend(SAME_KEY.as_bytes()),
+        Ok(database) => {
+            let from = key.clone();
+            let is_put = put(&from, key, database, true, !options.is_empty(), held)?;
+            write!(replies, ":{}\r\n", i32::from(is_put == Ok(true))).ok()?;
+        }
+        Err(error) => replies.extend(error.as_bytes()),
+    }
+    Some(())
+}
+
+fn read_swap(first: &[u8], second: &[u8]) -> Outcome<[usize; 2]> {
+    let read = |number: &[u8], error| match select(number) {
+        Err(NO_DATABASE) => Ok(None),
+        read => read.map(Some).map_err(|_| error),
+    };
+    let first = read(first, "-ERR invalid first DB index\r\n")?;
+    let second = read(second, "-ERR invalid second DB index\r\n")?;
+    let both = first.zip(second).ok_or(NO_DATABASE)?;
+    Ok(both.into())
+}
+
+pub fn swap(first: &[u8], second: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+    let [first, second] = match read_swap(first, second) {
+        Ok(databases) => databases,
+        Err(error) => {
+            replies.extend(error.as_bytes());
+            return Some(());
+        }
+    };
+    let is_alone = held.is_empty();
+    let shards = 0..if first == second { 0 } else { SHARDS };
+    let numbers = shards.map(|shard| [first * SHARDS + shard, second * SHARDS + shard]);
+    lock_tables(numbers.clone().flatten().collect(), held)?;
+    for [first, second] in numbers {
+        let mut contents = Contents::default();
+        for number in [first, second, first] {
+            lock_table(number, held)?.exchange(&mut contents);
+        }
+    }
+    if is_alone {
+        held.clear();
+    }
+    replies.extend(b"+OK\r\n");
+    Some(())
+}
+
+fn read_copy(options: &[Key], mut database: usize) -> Outcome<(bool, usize)> {
     let mut replaces = false;
     let mut rest = options.iter();
     while let Some(option) = rest.next() {
         if option.eq_ignore_ascii_case(b"REPLACE") {
             replaces = true;
         } else if option.eq_ignore_ascii_case(b"DB") {
-            let reply = select(rest.next().ok_or(SYNTAX_ERROR)?);
-            if reply != "+OK\r\n" {
-                return Err(reply);
-            }
+            database = select(rest.next().ok_or(SYNTAX_ERROR)?)?;
         } else {
             return Err(SYNTAX_ERROR);
         }
     }
-    Ok(replaces)
+    Ok((replaces, database))
 }
 
 fn put(
     from: &[u8],
     to: &mut Key,
+    database: usize,
     moves: bool,
     replaces: bool,
     held: &mut Locks,
 ) -> Option<Outcome<bool>> {
     let is_alone = held.is_empty();
     let (old, new) = (hash_key(from), hash_key(to));
-    lock([old, new].into_iter().map(find_shard), held)?;
-    let is_taken = lock_shard(new, held)?.get(new, to).is_some();
-    let mut shard = lock_shard(old, held)?;
+    let source = held.database * SHARDS + find_shard(old);
+    let target = database * SHARDS + find_shard(new);
+    lock_tables([source, target].into(), held)?;
+    let is_taken = lock_table(target, held)?.get(new, to).is_some();
+    let mut shard = lock_table(source, held)?;
     let Some(item) = shard.get(old, from) else {
         return Some(Err(NO_KEY));
     };
-    if *from == **to || is_taken && !replaces {
+    if source == target && *from == **to || is_taken && !replaces {
         return Some(Ok(false));
     }
     let expiry = item.expiry;
@@ -191,7 +303,7 @@ fn put(
     } else {
         item.value.clone()
     };
-    let replaced = lock_shard(new, held)?.insert(new, mem::take(to), value, expiry);
+    let replaced = lock_table(target, held)?.insert(new, mem::take(to), value, expiry);
     if is_alone {
         held.clear();
     }
@@ -247,6 +359,7 @@ fn read_present<T>(shard: usize, held: &mut Locks, read: impl FnOnce(&Table) -> 
     let now = now();
     let mut removed = Vec::new();
     let mut table = lock_shard((shard as u64) << 32, held)?;
+    removed.extend(table.remove_ended_hashes(now));
     loop {
         let expired = table.remove_expired(now);
         if expired.is_empty() {
@@ -256,7 +369,12 @@ fn read_present<T>(shard: usize, held: &mut Locks, read: impl FnOnce(&Table) -> 
     }
 }
 
-pub fn remove_all(options: &[Key], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+pub fn remove_all(
+    name: &[u8],
+    options: &[Key],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
     let is_mode = |option: &Key| {
         option.eq_ignore_ascii_case(b"ASYNC") || option.eq_ignore_ascii_case(b"SYNC")
     };
@@ -265,19 +383,22 @@ pub fn remove_all(options: &[Key], held: &mut Locks, replies: &mut Vec<u8>) -> O
         return Some(());
     }
     let is_alone = held.is_empty();
-    lock(0..SHARDS, held)?;
+    let first = held.database * SHARDS;
+    let numbers = if name == b"FLUSHALL" {
+        0..DATABASES * SHARDS
+    } else {
+        first..first + SHARDS
+    };
+    lock_tables(numbers.clone().collect(), held)?;
     let mut removed = Vec::new();
-    for table in held.values_mut() {
-        let watched = table.watched.keys();
-        let changed = watched.filter(|key| table.find(hash_key(key), key).is_some());
-        for key in changed.cloned().collect::<Vec<_>>() {
-            table.mark_changed(&key);
-        }
+    for (_, table) in held.range_mut(numbers) {
         if MEMORY_LIMIT.get().is_some() {
             let items = table.rows.items.iter();
             change_stored(items.map(|item| item.memory()).sum(), 0);
         }
-        removed.push((mem::take(&mut table.rows), mem::take(&mut table.expiries)));
+        let mut contents = Contents::default();
+        table.exchange(&mut contents);
+        removed.push(contents);
     }
     if is_alone {
         held.clear();
