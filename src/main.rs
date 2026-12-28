@@ -647,19 +647,30 @@ impl<T: Row> Rows<T> {
         (slot + 1) % self.index.len()
     }
 
+    fn position_bits(&self) -> u32 {
+        u32::MAX >> (self.items.capacity() as u32).leading_zeros()
+    }
+
+    fn slot_content(&self, hash: u32, position: usize) -> u32 {
+        hash.swap_bytes() & !self.position_bits() | position as u32
+    }
+
     fn find(&self, hash: u32, key: &[u8]) -> Option<usize> {
         let is_wanted = |item: &T| item.hash() == hash && item.key() == key;
         if self.index.is_empty() {
             return self.items.iter().position(is_wanted);
         }
+        let bits = self.position_bits();
+        let wanted = self.slot_content(hash, 0);
         let mut slot = self.first_slot(hash);
-        loop {
-            let position = self.index[slot] as usize;
-            if is_wanted(self.items.get(position)?) {
+        while self.index[slot] != FREE {
+            let position = (self.index[slot] & bits) as usize;
+            if self.index[slot] & !bits == wanted && is_wanted(&self.items[position]) {
                 return Some(position);
             }
             slot = self.next_slot(slot);
         }
+        None
     }
 
     fn find_slot(&self, hash: u32, content: u32) -> usize {
@@ -673,8 +684,9 @@ impl<T: Row> Rows<T> {
     fn free_slot(&mut self, mut free: usize) {
         let length = self.index.len();
         let mut slot = self.next_slot(free);
-        while let Some(item) = self.items.get(self.index[slot] as usize) {
-            let first = self.first_slot(item.hash());
+        while self.index[slot] != FREE {
+            let position = self.index[slot] & self.position_bits();
+            let first = self.first_slot(self.items[position as usize].hash());
             if (slot + length - first) % length >= (slot + length - free) % length {
                 self.index[free] = self.index[slot];
                 free = slot;
@@ -689,8 +701,9 @@ impl<T: Row> Rows<T> {
         if self.items.capacity() > NO_INDEX_LIMIT {
             self.index = vec![FREE; self.items.capacity() * 2];
             for position in 0..self.items.len() {
-                let slot = self.find_slot(self.items[position].hash(), FREE);
-                self.index[slot] = position as u32;
+                let hash = self.items[position].hash();
+                let slot = self.find_slot(hash, FREE);
+                self.index[slot] = self.slot_content(hash, position);
             }
         }
     }
@@ -702,7 +715,7 @@ impl<T: Row> Rows<T> {
         }
         if !self.index.is_empty() {
             let slot = self.find_slot(item.hash(), FREE);
-            self.index[slot] = self.items.len() as u32;
+            self.index[slot] = self.slot_content(item.hash(), self.items.len());
         }
         self.items.push(item);
     }
@@ -712,9 +725,11 @@ impl<T: Row> Rows<T> {
             return self.items.swap_remove(position);
         }
         let last = self.items.len() - 1;
-        let free = self.find_slot(self.items[position].hash(), position as u32);
-        let moved = self.find_slot(self.items[last].hash(), last as u32);
-        self.index[moved] = position as u32;
+        let hash = self.items[position].hash();
+        let free = self.find_slot(hash, self.slot_content(hash, position));
+        let hash = self.items[last].hash();
+        let moved = self.find_slot(hash, self.slot_content(hash, last));
+        self.index[moved] = self.slot_content(hash, position);
         let item = self.items.swap_remove(position);
         self.free_slot(free);
         item
