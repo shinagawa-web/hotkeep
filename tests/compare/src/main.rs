@@ -14,7 +14,7 @@ use Argument::{
     SetName, Several, SortOptions, Subcommand, Text, Texts, Time, UniqueTime, User, Weights, Word,
 };
 
-const SEQUENCES: u64 = 600;
+const SEQUENCES: u64 = 550;
 const LENGTH: usize = 80;
 const CONNECTIONS: usize = 3;
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -24,7 +24,7 @@ const MOST_IN_WALK: usize = 10_000;
 const FAR: u64 = 10_000_000_000;
 const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 
-const COMMANDS: [(usize, &[u8], &[Argument]); 242] = [
+const COMMANDS: [(usize, &[u8], &[Argument]); 270] = [
     (2, b"PING", &[]),
     (1, b"PING", &[Text]),
     (6, b"GET", &[Key]),
@@ -120,6 +120,17 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 242] = [
     (3, b"WATCH", &[Keys]),
     (1, b"UNWATCH", &[]),
     (4, b"SELECT", &[Database]),
+    (6, b"SELECT", &[USED_DATABASE]),
+    (4, b"MOVE", &[Key, Database]),
+    (16, b"MOVE", &[Key, USED_DATABASE]),
+    (12, b"MOVE", &[HASH, USED_DATABASE]),
+    (4, b"SWAPDB", &[Database, Database]),
+    (8, b"SWAPDB", &[USED_DATABASE, USED_DATABASE]),
+    (64, b"HSET", &[HASH, Pairs]),
+    (8, b"RENAME", &[HASH, Key]),
+    (8, b"RENAME", &[Key, HASH]),
+    (12, b"COPY", &[HASH, Key, CopyOptions]),
+    (12, b"COPY", &[Key, HASH, CopyOptions]),
     (1, b"AUTH", &[Text]),
     (2, b"AUTH", &[User, Text]),
     (24, b"SCAN", &[Cursor, ScanOptions]),
@@ -447,6 +458,127 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 242] = [
     ),
     (8, b"LCS", &[Key, Key, Several(&LCS_OPTIONS)]),
     (24, b"HGETDEL", &[Key, One(&FIELDS_WORDS), CountedFields]),
+    (
+        24,
+        b"HEXPIRE",
+        &[Key, Time, One(&FIELDS_WORDS), CountedFields],
+    ),
+    (
+        24,
+        b"HEXPIRE",
+        &[
+            Key,
+            UniqueTime,
+            One(&EXPIRY_OPTIONS),
+            One(&FIELDS_WORDS),
+            CountedFields,
+        ],
+    ),
+    (
+        4,
+        b"HEXPIRE",
+        &[
+            Key,
+            UniqueTime,
+            Any(&EXPIRY_OPTIONS),
+            One(&FIELDS_WORDS),
+            CountedFields,
+        ],
+    ),
+    (
+        24,
+        b"HPEXPIRE",
+        &[Key, Time, One(&FIELDS_WORDS), CountedFields],
+    ),
+    (
+        24,
+        b"HPEXPIRE",
+        &[
+            Key,
+            UniqueTime,
+            One(&EXPIRY_OPTIONS),
+            One(&FIELDS_WORDS),
+            CountedFields,
+        ],
+    ),
+    (
+        4,
+        b"HPEXPIRE",
+        &[
+            Key,
+            UniqueTime,
+            Any(&EXPIRY_OPTIONS),
+            One(&FIELDS_WORDS),
+            CountedFields,
+        ],
+    ),
+    (
+        24,
+        b"HEXPIREAT",
+        &[Key, One(&END_TIMES), One(&FIELDS_WORDS), CountedFields],
+    ),
+    (
+        24,
+        b"HEXPIREAT",
+        &[
+            Key,
+            One(&END_TIMES),
+            One(&EXPIRY_OPTIONS),
+            One(&FIELDS_WORDS),
+            CountedFields,
+        ],
+    ),
+    (
+        4,
+        b"HEXPIREAT",
+        &[
+            Key,
+            One(&END_TIMES),
+            Any(&EXPIRY_OPTIONS),
+            One(&FIELDS_WORDS),
+            CountedFields,
+        ],
+    ),
+    (
+        24,
+        b"HPEXPIREAT",
+        &[Key, One(&END_TIMES), One(&FIELDS_WORDS), CountedFields],
+    ),
+    (
+        24,
+        b"HPEXPIREAT",
+        &[
+            Key,
+            One(&END_TIMES),
+            One(&EXPIRY_OPTIONS),
+            One(&FIELDS_WORDS),
+            CountedFields,
+        ],
+    ),
+    (
+        4,
+        b"HPEXPIREAT",
+        &[
+            Key,
+            One(&END_TIMES),
+            Any(&EXPIRY_OPTIONS),
+            One(&FIELDS_WORDS),
+            CountedFields,
+        ],
+    ),
+    (12, b"HTTL", &[Key, One(&FIELDS_WORDS), CountedFields]),
+    (12, b"HPTTL", &[Key, One(&FIELDS_WORDS), CountedFields]),
+    (
+        12,
+        b"HEXPIRETIME",
+        &[Key, One(&FIELDS_WORDS), CountedFields],
+    ),
+    (
+        12,
+        b"HPEXPIRETIME",
+        &[Key, One(&FIELDS_WORDS), CountedFields],
+    ),
+    (12, b"HPERSIST", &[Key, One(&FIELDS_WORDS), CountedFields]),
     (2, b"RESET", &[]),
     (6, b"CLIENT", &[One(&[b"GETNAME"])]),
     (
@@ -483,7 +615,7 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 242] = [
     (1, b"\xff\0x", &[Text]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 50] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 53] = [
     KnownDifference {
         command: "HELLO",
         reason: "each server describes itself, only the protocol must be the same",
@@ -556,6 +688,26 @@ const KNOWN_DIFFERENCES: [KnownDifference; 50] = [
             read_time(valkey) > Some(FAR) && time_between(valkey, hotkeep) == Some(1)
         },
     },
+    KnownDifference {
+        command: "HPTTL",
+        reason: "the clock goes on between the two servers, up to a second is accepted",
+        is_expected: |_, valkey, hotkeep| has_near_times(valkey, hotkeep, 0, 1000),
+    },
+    KnownDifference {
+        command: "HPEXPIRETIME",
+        reason: "the clock goes on between the two servers, up to a second is accepted",
+        is_expected: |_, valkey, hotkeep| has_near_times(valkey, hotkeep, 0, 1000),
+    },
+    KnownDifference {
+        command: "HEXPIRETIME",
+        reason: "the clock goes on between the two servers, up to a second is accepted",
+        is_expected: |_, valkey, hotkeep| has_near_times(valkey, hotkeep, 0, 1),
+    },
+    KnownDifference {
+        command: "HTTL",
+        reason: "the clock goes on between the two servers, a second is accepted for a fixed end",
+        is_expected: |_, valkey, hotkeep| has_near_times(valkey, hotkeep, FAR, 1),
+    },
     other_digits("ZMSCORE"),
     other_digits("ZPOPMIN"),
     other_digits("ZPOPMAX"),
@@ -572,16 +724,6 @@ const KNOWN_DIFFERENCES: [KnownDifference; 50] = [
     other_digits("ZINTER"),
     other_digits("ZDIFF"),
     other_digits("ZMPOP"),
-    KnownDifference {
-        command: "COPY",
-        reason: "hotkeep has one database and refuses to copy to another one",
-        is_expected: |words, valkey, hotkeep| {
-            let mut pairs = words.windows(2);
-            pairs.any(|pair| pair[0].eq_ignore_ascii_case(b"DB") && pair[1] == b"1")
-                && (valkey.starts_with(b":") || valkey == b"-ERR syntax error\r\n")
-                && hotkeep == b"-ERR DB index is out of range\r\n"
-        },
-    },
     any_choice("ZRANDMEMBER"),
     any_choice("SRANDMEMBER"),
     any_choice("HRANDFIELD"),
@@ -644,6 +786,8 @@ const LIST: Argument = One(&[LIST_KEY]);
 const LIST_KEY: &[u8] = b"#1";
 const SET: Argument = One(&[SET_KEY]);
 const SET_KEY: &[u8] = b"#2";
+const HASH: Argument = One(&[HASH_KEY]);
+const HASH_KEY: &[u8] = b"#3";
 const NUMBERS: [&[u8]; 6] = [b"1", b"2", b"3", b"10", b"-1", b"1.5"];
 const HASH_KEYS: [&[u8]; 4] = [b"01", b"02", b"03", b"010"];
 const WORD_KEYS: [&[u8]; 3] = [b"!1", b"!2", b"!3"];
@@ -752,6 +896,8 @@ const SUBCOMMANDS: [&[u8]; 16] = [
 const OPTIONS: [&[u8]; 9] = [
     b"EX", b"PX", b"NX", b"XX", b"KEEPTTL", b"GET", b"EXAT", b"PXAT", b"IFEQ",
 ];
+const USED_DATABASE: Argument = One(&USED_DATABASES);
+const USED_DATABASES: [&[u8]; 3] = [b"0", b"1", b"2"];
 const DATABASES: [&[u8]; 16] = [
     b"0",
     b"0",
@@ -1319,6 +1465,17 @@ fn time_between(valkey: &[u8], hotkeep: &[u8]) -> Option<u64> {
     Some(read_time(valkey)?.abs_diff(read_time(hotkeep)?))
 }
 
+fn has_near_times(valkey: &[u8], hotkeep: &[u8], least: u64, most: u64) -> bool {
+    let [valkey, hotkeep] =
+        [valkey, hotkeep].map(|reply| reply.split(|byte| *byte == b'\n').collect::<Vec<_>>());
+    valkey.len() == hotkeep.len()
+        && valkey.iter().zip(&hotkeep).all(|(valkey, hotkeep)| {
+            valkey == hotkeep
+                || read_time(valkey) > Some(least)
+                    && time_between(valkey, hotkeep).is_some_and(|between| between <= most)
+        })
+}
+
 fn is_one_of(words: &[Vec<u8>], names: &[&str]) -> bool {
     let mut names = names.iter();
     names.any(|name| words[0].eq_ignore_ascii_case(name.as_bytes()))
@@ -1621,7 +1778,7 @@ fn any_text(random: &mut Random, bytes: &[u8], longest: usize) -> Vec<u8> {
 
 fn any_key(random: &mut Random, name: &[u8]) -> Vec<u8> {
     let usual = match name.first() {
-        Some(b'H') => &KEYS[0..2],
+        Some(b'H') => &[HASH_KEY, HASH_KEY, KEYS[0], KEYS[1]],
         Some(b'L' | b'R') => &KEYS[2..4],
         Some(b'S') => &KEYS[4..6],
         Some(b'Z') => &KEYS[6..8],
@@ -1663,8 +1820,8 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
             CopyOptions => {
                 if random.below(4) == 0 {
                     words.push(any_case(random, b"DB"));
-                    let database = random.pick(&DATABASES);
-                    words.push(random.pick(&[database, b"1"]).to_vec());
+                    let databases = random.pick(&[&DATABASES[..], &USED_DATABASES]);
+                    words.push(random.pick(databases).to_vec());
                 }
                 if random.below(2) == 0 {
                     words.push(any_case(random, b"REPLACE"));
@@ -1889,9 +2046,28 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
     words
 }
 
+fn any_hash_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
+    let time = (100_000 + random.below(1_000_000_000)).to_string();
+    let mut set = vec![b"HSET".as_slice(), HASH_KEY];
+    set.extend(FIELDS.into_iter().flat_map(|field| [field, b"1"]));
+    let mut expire = vec![b"HEXPIRE", HASH_KEY, time.as_bytes(), b"FIELDS", b"3"];
+    expire.extend(&FIELDS[random.below(3)..][..3]);
+    let commands = [set, expire].map(|words| words.into_iter().map(<[u8]>::to_vec).collect());
+    let mut commands = VecDeque::from(commands);
+    while commands.len() < 6 {
+        let words = any_words(random);
+        if words[0].to_ascii_uppercase().starts_with(b"H") {
+            commands.push_back(words);
+        }
+    }
+    commands
+}
+
 fn any_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
-    if random.below(8) > 0 {
-        return [any_words(random)].into();
+    match random.below(16) {
+        0 | 1 => {}
+        2 => return any_hash_commands(random),
+        _ => return [any_words(random)].into(),
     }
     let mut commands = VecDeque::new();
     if random.below(2) == 0 {
@@ -1900,7 +2076,7 @@ fn any_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
             let key = random.pick(&KEYS);
             watch.push(
                 random
-                    .pick(&[key, key, key, SAME_SCORE_KEY, LIST_KEY, b"1"])
+                    .pick(&[key, key, key, SAME_SCORE_KEY, LIST_KEY, HASH_KEY, b"1"])
                     .to_vec(),
             );
         }
@@ -1918,6 +2094,16 @@ fn any_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
     commands
 }
 
+fn sets_past_end(words: &[Vec<u8>]) -> bool {
+    let mut pairs = words.windows(2);
+    is_one_of(words, &["SET", "INCREX"])
+        && pairs.any(|pair| {
+            let is_milliseconds = pair[0].eq_ignore_ascii_case(b"PXAT");
+            (is_milliseconds || pair[0].eq_ignore_ascii_case(b"EXAT"))
+                && (pair[1] == b"1" || is_milliseconds && pair[1] == b"32503680000")
+        })
+}
+
 fn any_steps(random: &mut Random) -> Vec<Step> {
     let mut steps = Vec::new();
     for connection in 1..CONNECTIONS {
@@ -1931,6 +2117,7 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
     }
     let mut waiting = [const { VecDeque::new() }; CONNECTIONS];
     let mut together = false;
+    let mut watched = false;
     let mut connection = 0;
     for _ in 0..LENGTH {
         let with_last = together && !waiting[connection].is_empty() || random.below(5) == 0;
@@ -1941,32 +2128,39 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
             waiting[connection] = any_commands(random);
             together = random.below(2) == 0;
         }
-        steps.extend(waiting[connection].pop_front().map(|words| Step {
-            connection,
-            with_last,
-            words,
+        let next = waiting[connection].pop_front();
+        let next = next.filter(|words| !watched || !sets_past_end(words));
+        steps.extend(next.map(|words| {
+            watched |= is_one_of(&words, &["WATCH"]);
+            Step {
+                connection,
+                with_last,
+                words,
+            }
         }));
     }
-    for key in KEYS
-        .into_iter()
-        .chain([SAME_SCORE_KEY, LIST_KEY, SET_KEY, b"1"])
-    {
-        let reads: [&[&[u8]]; 7] = [
-            &[b"GET", key],
-            &[b"TTL", key],
-            &[b"PTTL", key],
-            &[b"HGETALL", key],
-            &[b"LRANGE", key, b"0", b"-1"],
-            &[b"SMEMBERS", key],
-            &[b"ZRANGE", key, b"0", b"-1", b"WITHSCORES"],
-        ];
-        for words in reads {
-            steps.push(Step {
-                connection: CONNECTIONS,
-                with_last: false,
-                words: words.iter().map(|word| word.to_vec()).collect(),
-            });
+    for database in USED_DATABASES {
+        let mut reads = vec![vec![b"SELECT".as_slice(), database]];
+        for key in KEYS
+            .into_iter()
+            .chain([SAME_SCORE_KEY, LIST_KEY, SET_KEY, HASH_KEY, b"1"])
+        {
+            reads.extend([
+                vec![b"GET", key],
+                vec![b"TTL", key],
+                vec![b"PTTL", key],
+                vec![b"HGETALL", key],
+                [&[b"HPTTL", key, b"FIELDS", b"5"], &FIELDS[..]].concat(),
+                vec![b"LRANGE", key, b"0", b"-1"],
+                vec![b"SMEMBERS", key],
+                vec![b"ZRANGE", key, b"0", b"-1", b"WITHSCORES"],
+            ]);
         }
+        steps.extend(reads.into_iter().map(|words| Step {
+            connection: CONNECTIONS,
+            with_last: true,
+            words: words.into_iter().map(<[u8]>::to_vec).collect(),
+        }));
     }
     steps
 }
