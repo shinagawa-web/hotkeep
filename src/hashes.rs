@@ -3,8 +3,8 @@ use std::mem;
 
 use crate::{
     Group, Key, Locks, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, WRONG_TYPE, add_step, bulk,
-    change_group, change_hash, field_expiry, lists, missing, parse_number, read_hash, scan,
-    wrong_number,
+    change_group, change_hash, field_expiry, fields_with_options, lists, missing, parse_number,
+    read_hash, scan, wrong_number,
 };
 
 pub const WRONG_COUNT: &str =
@@ -102,6 +102,12 @@ pub fn run(
         }
         (b"HGETDEL", [_, key, options @ ..]) if options.len() > 2 => {
             get_and_remove(key, options, protocol, held, replies)?
+        }
+        (b"HGETEX", [_, key, words @ ..]) if words.len() > 2 => {
+            fields_with_options::get(key, words, protocol, held, replies)?
+        }
+        (b"HSETEX", [_, key, words @ ..]) if words.len() > 3 => {
+            fields_with_options::set(key, words, held, replies)?
         }
         (b"HEXPIRE" | b"HPEXPIRE" | b"HEXPIREAT" | b"HPEXPIREAT", [_, key, time, words @ ..])
             if words.len() > 2 =>

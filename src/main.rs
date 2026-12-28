@@ -36,6 +36,7 @@ mod clients;
 mod commands;
 mod decimal;
 mod field_expiry;
+mod fields_with_options;
 mod hashes;
 mod keys;
 mod lcs;

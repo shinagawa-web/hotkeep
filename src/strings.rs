@@ -225,16 +225,16 @@ fn read_new_expiry(options: &[Key]) -> Result<Option<i64>, String> {
         }
     }
     match chosen {
-        Some((option, Some(time))) => read_end(&option, time, "getex").map(Some),
+        Some((option, Some(time))) => read_end(&option, time, 1, "getex").map(Some),
         Some((_, None)) => Ok(Some(NEVER)),
         None => Ok(None),
     }
 }
 
-pub fn read_end(option: &[u8], time: &[u8], command: &str) -> Result<i64, String> {
+pub fn read_end(option: &[u8], time: &[u8], least: i64, command: &str) -> Result<i64, String> {
     let unit = if option.starts_with(b"EX") { 1000 } else { 1 };
     let start = if option.ends_with(b"AT") { 0 } else { now() };
-    read_expiry(time, unit, start, 1, command)
+    read_expiry(time, unit, start, least, command)
 }
 
 pub fn run(

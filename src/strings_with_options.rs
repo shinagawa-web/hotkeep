@@ -14,12 +14,12 @@ const INFINITE_VALUE: &str = "-ERR value cannot be Infinity\r\n";
 const BAD_BOUNDS: &str = "-ERR LBOUND can't be greater than UBOUND\r\n";
 const NO_TIME: &str = "-ERR ENX flag requires an expiration\r\n";
 
-const CONDITIONS: &[&[u8]] = &[b"NX", b"XX"];
+pub const CONDITIONS: &[&[u8]] = &[b"NX", b"XX"];
 const WITH_WORD: [&[u8]; 8] = [
     b"EX", b"PX", b"EXAT", b"PXAT", b"BYINT", b"BYFLOAT", b"LBOUND", b"UBOUND",
 ];
 
-type Choice<'a> = Option<(Vec<u8>, &'a [u8])>;
+pub type Choice<'a> = Option<(Vec<u8>, &'a [u8])>;
 
 struct AddOptions<'a> {
     numbers: Numbers<'a>,
@@ -40,7 +40,7 @@ struct Sum {
     is_set: bool,
 }
 
-fn choose<'a, const N: usize>(
+pub fn choose<'a, const N: usize>(
     options: &'a [Key],
     groups: [&[&[u8]]; N],
     repeats: bool,
@@ -102,7 +102,7 @@ fn read_add_options(options: &[Key]) -> Result<AddOptions<'_>, String> {
     }
     let expiry = match time {
         Some(_) if removes_expiry => Some(NEVER),
-        Some((name, word)) => Some(read_end(&name, word, "increx")?),
+        Some((name, word)) => Some(read_end(&name, word, 1, "increx")?),
         None => None,
     };
     Ok(AddOptions {
@@ -255,7 +255,7 @@ fn read_pairs<'a>(
     };
     match time {
         Some((name, _)) if name == b"KEEPTTL" => options.keeps_expiry = true,
-        Some((name, word)) => options.expiry = Some(read_end(&name, word, "msetex")?),
+        Some((name, word)) => options.expiry = Some(read_end(&name, word, 1, "msetex")?),
         None => {}
     }
     Ok((pairs.as_chunks_mut().0, options))
