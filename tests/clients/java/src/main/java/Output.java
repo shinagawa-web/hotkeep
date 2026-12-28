@@ -7,6 +7,8 @@ import java.util.Map;
 import java.util.concurrent.Callable;
 
 class Output {
+    static final String SCRIPT = "return redis.call('GET', KEYS[1])";
+
     interface Send {
         Object send(String name, String[] arguments) throws Exception;
     }

@@ -32,6 +32,30 @@ out('connect db 1', function () use ($r) { $o=connect(6379, null, 1);return[$o->
 out('connect password', fn() => connect(6380, PASSWORD, 0)->set('a', 'b'));
 out('connect password db', fn() => connect(6380, PASSWORD, 2)->set('a', 'b'));
 out('connect no password', fn() => connect(6380, null, 0)->get('a'));
+
+callSharedMethods($r);
+out('SET GET', fn() => [$r->set('t1', 'v'), $r->set('t1', 'w', 'GET'), $r->get('t1')]);
+out('SET KEEPTTL TTL', fn() => [$r->set('t2', 'v', 'EX', 100), $r->set('t2', 'w', 'KEEPTTL'), $r->ttl('t2') > 0]);
+out('GETEX', fn() => [$r->set('t3', 'v'), $r->getex('t3', 'ex', 100), $r->ttl('t3') > 0]);
+out('HRANDFIELD', fn() => [$r->hset('h5', 'a', 1), $r->hrandfield('h5', 1, true)]);
+out('SSCAN', fn() => sorted(iterator_to_array(new Predis\Collection\Iterator\SetKey($r, 's3'), false)));
+out('ZADD GT CH', fn() => $r->zadd('z1', 'GT', 'CH', 9, 'a'));
+out('ZUNION', fn() => $r->zunion(['z1', 'z2'], [], 'sum', true));
+out('EVAL', fn() => [$r->set('e1', 'v'), $r->eval(SCRIPT, 1, 'e1')]);
+out('EVALSHA', fn() => $r->evalsha($r->script('LOAD', SCRIPT), 1, 'e1'));
+out('XADD XRANGE', fn() => [$r->xadd('x1', ['a' => 1], '1-1'), $r->xrange('x1', '-', '+')]);
+out('XREADGROUP', fn() => [$r->xgroup->create('x1', 'g', '0'), $r->xreadgroup('g', 'c', 1, null, false, 'x1', '>')]);
+out('SUBSCRIBE PUBLISH', function () use ($r) {
+    $loop = connect(6379, null, 0)->pubSubLoop();
+    $loop->subscribe('ch');
+    foreach ($loop as $event) {
+        if ($event->kind === 'subscribe') {
+            $r->publish('ch', 'hi');
+        } elseif ($event->kind === 'message') {
+            return [$event->channel, $event->payload];
+        }
+    }
+});
 out('flushdb', fn() => $r->flushdb());
 
 sendAll(function ($words) use ($r) {
