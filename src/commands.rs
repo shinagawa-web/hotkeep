@@ -73,6 +73,7 @@ pub fn find(name: &[u8]) -> Option<(Kind, RangeInclusive<usize>, KeyPlaces)> {
         b"APPEND" => (Strings, 3..=3, First),
         b"DECR" => (Strings, 2..=2, First),
         b"DECRBY" => (Strings, 3..=3, First),
+        b"DELEX" => (Strings, 4..=4, First),
         b"GET" => (Strings, 2..=2, First),
         b"GETDEL" => (Strings, 2..=2, First),
         b"GETEX" => (Strings, 2..=MANY, First),

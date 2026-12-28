@@ -213,10 +213,11 @@ struct Item {
 }
 
 #[derive(Default)]
-struct SetOptions {
+struct SetOptions<'a> {
     expiry: Option<i64>,
     keeps_expiry: bool,
     condition: Option<bool>,
+    equal: Option<&'a Key>,
     reply: SetReply,
 }
 
@@ -1886,20 +1887,24 @@ fn set(
             let hash = hash_key(key);
             let mut shard = lock_shard(hash, held)?;
             let shows_before = options.reply == SetReply::Before;
-            let reads = options.keeps_expiry || options.condition.is_some() || shows_before;
+            let needs_text = shows_before || options.equal.is_some();
+            let reads = options.keeps_expiry || options.condition.is_some() || needs_text;
             let before = if reads { shard.get(hash, key) } else { None };
-            if shows_before {
+            if needs_text {
                 match before.map(|item| &item.value) {
-                    Some(Value::Text(text)) => bulk(text, replies)?,
+                    Some(Value::Text(text)) if shows_before => bulk(text, replies)?,
                     Some(Value::Group(_)) => {
                         replies.extend(WRONG_TYPE.as_bytes());
                         return Some(());
                     }
-                    None => missing(protocol, replies),
+                    None if shows_before => missing(protocol, replies),
+                    _ => {}
                 }
             }
             let is_present = before.is_some();
-            let is_set = options.condition.is_none_or(|wanted| wanted == is_present);
+            let is_equal = |wanted: &Key| matches!(before.map(|item| &item.value), Some(Value::Text(text)) if text == wanted);
+            let is_set = options.condition.is_none_or(|wanted| wanted == is_present)
+                && options.equal.is_none_or(is_equal);
             if is_set {
                 let kept = before.filter(|_| options.keeps_expiry);
                 let expiry = options.expiry.or(kept.map(|item| item.expiry));
@@ -1962,9 +1967,10 @@ fn get_and_remove(
     Some(())
 }
 
-fn read_options(options: &[Key]) -> std::result::Result<SetOptions, String> {
+fn read_options(options: &[Key]) -> std::result::Result<SetOptions<'_>, String> {
     let mut time = None;
     let mut condition = None;
+    let mut equal = None;
     let mut keeps_expiry = false;
     let mut reply = SetReply::Status;
     let mut rest = options.iter();
@@ -1977,10 +1983,15 @@ fn read_options(options: &[Key]) -> std::result::Result<SetOptions, String> {
                     .replace(present)
                     .is_none_or(|before| before == present)
             }
-            b"EX" | b"PX" => {
-                let unit = if option == b"EX" { 1000 } else { 1 };
-                let before = time.replace((rest.next(), unit));
-                before.is_none_or(|(_, before)| before == unit)
+            b"IFEQ" if equal.is_none() => {
+                equal = rest.next();
+                equal.is_some()
+            }
+            b"EX" | b"PX" | b"EXAT" | b"PXAT" => {
+                let unit = if option.starts_with(b"EX") { 1000 } else { 1 };
+                let kind = (unit, option.ends_with(b"AT"));
+                let before = time.replace((rest.next(), kind));
+                before.is_none_or(|(_, before)| before == kind)
             }
             b"KEEPTTL" => {
                 keeps_expiry = true;
@@ -1992,18 +2003,26 @@ fn read_options(options: &[Key]) -> std::result::Result<SetOptions, String> {
             }
             _ => false,
         };
-        if !agrees || matches!(time, Some((None, _))) || keeps_expiry && time.is_some() {
+        if !agrees
+            || matches!(time, Some((None, _)))
+            || keeps_expiry && time.is_some()
+            || equal.is_some() && condition.is_some()
+        {
             return Err(SYNTAX_ERROR.into());
         }
     }
     let expiry = match time {
-        Some((Some(time), unit)) => Some(read_expiry(time, unit, now(), 1, "set")?),
+        Some((Some(time), (unit, is_end))) => {
+            let start = if is_end { 0 } else { now() };
+            Some(read_expiry(time, unit, start, 1, "set")?)
+        }
         _ => None,
     };
     Ok(SetOptions {
         expiry,
         keeps_expiry,
         condition,
+        equal,
         reply,
     })
 }
