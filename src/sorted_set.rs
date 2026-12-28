@@ -502,7 +502,8 @@ pub fn add(
             last = added.map(|(score, _)| score);
         }
         let new = set.len() - before;
-        Ok((last, if options.ch { changes } else { new }))
+        let count = if options.ch { changes } else { new };
+        Ok(((last, count), changes > 0))
     })?;
     match added.map(Option::unwrap_or_default) {
         Ok((score, _)) if options.incr => reply_score(score, protocol, replies)?,
@@ -540,7 +541,7 @@ fn take(
     take: impl FnOnce(&mut SortedSet) -> Vec<Key>,
 ) -> Option<()> {
     let removed = change_group(key, None, held, |group| match group {
-        Group::SortedSet(set) => Ok(take(set)),
+        Group::SortedSet(set) => Ok((take(set), false)),
         _ => Err(WRONG_TYPE),
     })?;
     match removed.map(Option::unwrap_or_default) {
