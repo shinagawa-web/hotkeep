@@ -7,10 +7,10 @@ use crate::keys::NO_KEY;
 use crate::sets::{COUNT_OUT_OF_RANGE, check_length, choose_positions};
 use crate::sorted_set::{NOT_A_FLOAT, read_float};
 use crate::{
-    Group, Hash, Key, LargeList, List, Locks, NOT_A_COUNT, NOT_A_NUMBER, Outcome, SYNTAX_ERROR,
-    WRONG_TYPE, allocated, bulk, bulks, change_group, change_list, decimal, find_range, from_start,
-    hash_key, lock_all, lock_shard, missing, parse_number, push, random, read_list, read_positions,
-    take, trim, wrong_number,
+    Group, Hash, Key, LargeList, List, Locks, NOT_A_COUNT, NOT_A_NUMBER, Outcome, REMOVED_TOGETHER,
+    SYNTAX_ERROR, WRONG_TYPE, allocated, bulk, bulks, change_group, change_list, decimal,
+    find_range, from_start, hash_key, lock_all, lock_shard, missing, parse_number, push, random,
+    read_list, read_positions, take, trim, wrong_number,
 };
 
 const STEP_NOT_FINITE: &str = "-ERR value is NaN or Infinity\r\n";
@@ -153,13 +153,17 @@ fn reply_text(text: &str, replies: &mut Vec<u8>) -> Option<()> {
 
 pub fn read_fields(
     key: &[u8],
+    most: usize,
     held: &mut Locks,
     replies: &mut Vec<u8>,
     read: impl FnOnce(&Hash, &mut Vec<u8>) -> Option<()>,
 ) -> Option<()> {
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
-    match shard.get_current(hash, key).map(|item| item.value.group()) {
+    match shard
+        .get_current(hash, key, most)
+        .map(|item| item.value.group())
+    {
         Some(Ok(Group::Hash(hash))) => read(hash, replies),
         Some(_) => reply_text(WRONG_TYPE, replies),
         None => read(&Hash::default(), replies),
@@ -183,7 +187,7 @@ pub fn value_length(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    read_fields(key, held, replies, |hash, replies| {
+    read_fields(key, REMOVED_TOGETHER, held, replies, |hash, replies| {
         reply_number(Ok(hash.get(field).map(<[u8]>::len)), replies)
     })
 }
@@ -207,6 +211,7 @@ pub fn add_float(
         let Group::Hash(hash) = group else {
             return Err(WRONG_TYPE);
         };
+        hash.remove_if_expired(field);
         let before = hash.get(field).unwrap_or(b"0");
         let near = read_float(before).ok_or(VALUE_NOT_A_FLOAT)? + near_step;
         let sum = decimal::add(before, step, near)?;
@@ -230,7 +235,7 @@ pub fn pick(
         Ok(options) => options,
         Err(error) => return reply_text(error, replies),
     };
-    read_fields(key, held, replies, |hash, replies| {
+    read_fields(key, usize::MAX, held, replies, |hash, replies| {
         let Some(count) = count else {
             match hash.pair(random() % hash.len().max(1)) {
                 Some((field, _)) => bulk(field, replies)?,

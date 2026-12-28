@@ -135,7 +135,10 @@ pub fn fields(
         b"SSCAN" => "set",
         _ => "zset",
     };
-    let group = match shard.get_current(hash, key).map(|item| item.value.group()) {
+    let group = match shard
+        .get_current(hash, key, usize::MAX)
+        .map(|item| item.value.group())
+    {
         Some(Ok(group)) if group.kind() == kind => group,
         Some(_) => {
             replies.extend(WRONG_TYPE.as_bytes());

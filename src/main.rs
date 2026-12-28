@@ -139,6 +139,7 @@ struct Table {
     expiries: BTreeSet<(i64, Key)>,
     field_expiries: BTreeSet<(i64, Key)>,
     watched: BTreeMap<Key, Vec<Mark>>,
+    replaced: Vec<Item>,
 }
 
 enum Access<'a> {
@@ -391,7 +392,7 @@ impl Hash {
                 let position = large.find(hash_key(field) as u32, field)?;
                 Some(&large.fields.items[position].value)
             }
-            Hash::Expiring(expiring) => expiring.fields.get(field),
+            Hash::Expiring(expiring) => expiring.get(field),
         }
     }
 
@@ -1083,9 +1084,12 @@ fn remove_expired() {
         let opened = DATA.iter().filter_map(OnceLock::get);
         for shard in opened.flat_map(|shards| shards.iter()) {
             let table = shard.0.lock().ok();
-            let removed = table
-                .map(|mut table| (table.remove_expired(now), table.remove_expired_fields(now)));
-            more |= removed.is_some_and(|(items, fields)| {
+            let removed = table.map(|mut table| {
+                let replaced = mem::take(&mut table.replaced);
+                let items = table.remove_expired(now);
+                (items, table.remove_expired_fields(now), replaced)
+            });
+            more |= removed.is_some_and(|(items, fields, _)| {
                 items.len() == REMOVED_TOGETHER || fields.len() == REMOVED_TOGETHER
             });
         }
@@ -1772,7 +1776,12 @@ fn read_hash(
 ) -> Option<()> {
     let hash = hash_key(&request[1]);
     let mut shard = lock_shard(hash, held)?;
-    let item = shard.get_current(hash, &request[1]);
+    let most = if matches!(name, b"HGETALL" | b"HKEYS" | b"HVALS") {
+        usize::MAX
+    } else {
+        REMOVED_TOGETHER
+    };
+    let item = shard.get_current(hash, &request[1], most);
     let fields = match item.map(|item| item.value.group()) {
         Some(Ok(Group::Hash(hash))) => Some(hash),
         Some(_) => {
@@ -1784,7 +1793,10 @@ fn read_hash(
     let count = fields.map_or(0, Hash::len);
     let find = |field: &Key| fields.and_then(|fields| fields.get(field));
     match name {
-        b"HLEN" => write!(replies, ":{count}\r\n").ok()?,
+        b"HLEN" => {
+            let count = fields.map_or(0, Hash::count_unexpired);
+            write!(replies, ":{count}\r\n").ok()?;
+        }
         b"HEXISTS" => {
             let found = i32::from(find(&request[2]).is_some());
             write!(replies, ":{found}\r\n").ok()?;
@@ -1870,11 +1882,12 @@ fn change_group<T>(
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
     let mut removed = None;
-    if shard.get_current(hash, key).is_none() {
+    if shard.get_current(hash, key, REMOVED_TOGETHER).is_none() {
         let Some(new) = new else {
             return Some(Ok(None));
         };
-        removed = shard.insert(hash, key.into(), Value::Group(Box::new(new())), NEVER);
+        let expired = shard.insert(hash, key.into(), Value::Group(Box::new(new())), NEVER);
+        shard.replaced.extend(expired);
     }
     let position = shard.find(hash, key)?;
     let item = &mut shard.rows.items[position];

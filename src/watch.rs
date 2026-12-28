@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::{
-    Key, Locks, REQUEST_LIMIT, SHARDS, Table, find_shard, find_table, hash_key, lock_table,
+    Key, Locks, REMOVED_TOGETHER, REQUEST_LIMIT, SHARDS, Table, find_shard, find_table, hash_key,
+    lock_table,
 };
 
 const WATCH_MEMORY: u64 = 256;
@@ -31,7 +32,7 @@ impl Watching {
             self.memory += key.len() as u64 * 2 + WATCH_MEMORY;
             (self.memory <= REQUEST_LIMIT).then_some(())?;
             let mut table = find_table(number)?.lock().ok()?;
-            table.get_current(hash, key);
+            table.get_current(hash, key, usize::MAX);
             let expired = table.find_expired(hash, key);
             let removed = expired.map(|position| table.remove_at(position));
             let marks = table.watched.entry(key.clone()).or_default();
@@ -52,7 +53,7 @@ impl Watching {
         for (number, key) in mem::take(&mut self.keys) {
             let hash = hash_key(&key);
             let mut table = lock_table(number, held)?;
-            table.get_current(hash, &key);
+            table.get_current(hash, &key, REMOVED_TOGETHER);
             expired |= table.find_expired(hash, &key).is_some();
             if let Some(marks) = table.watched.get_mut(&key) {
                 marks.retain(|mark| !Arc::ptr_eq(mark, &self.changed));

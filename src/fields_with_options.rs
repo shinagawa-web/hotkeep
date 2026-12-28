@@ -35,6 +35,7 @@ impl NewFields<'_> {
         let mut replaced = Vec::new();
         hash.reserve(self.pairs.as_flattened());
         for pair in self.pairs.iter_mut() {
+            hash.remove_if_expired(&pair[0]);
             if let Some(expiry) = expiry {
                 set_expiry(hash, &pair[0], expiry);
             }
