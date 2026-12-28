@@ -32,6 +32,7 @@ use watch::{Mark, Watching};
 mod keys;
 mod packed;
 mod scan;
+mod sets;
 mod sorted_set;
 mod strings;
 mod watch;
@@ -1483,6 +1484,10 @@ fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
         (b"MGET" | b"EXISTS" | b"DEL" | b"UNLINK", 2..) | (b"MSET" | b"MSETNX", 3..) => {
             Some(&request[1..])
         }
+        (b"SMISMEMBER" | b"SSCAN", 3..) | (b"SRANDMEMBER", 2..) => Some(&request[1..2]),
+        (b"SMOVE", 4) => Some(&request[1..3]),
+        (b"SINTER" | b"SUNION" | b"SDIFF", 2..)
+        | (b"SINTERSTORE" | b"SUNIONSTORE" | b"SDIFFSTORE", 3..) => Some(&request[1..]),
         _ => None,
     }
 }
@@ -1687,6 +1692,21 @@ fn run(
         (b"ZREVRANK", [_, _, _, _]) | (b"ZPOPMIN" | b"ZPOPMAX", [_, _, _, _, ..]) => {
             replies.extend(SYNTAX_ERROR.as_bytes())
         }
+        (b"SMISMEMBER", [_, key, names @ ..]) if !names.is_empty() => {
+            sets::contains_each(key, names, held, replies)?
+        }
+        (b"SRANDMEMBER", [_, key, options @ ..]) => {
+            sets::random_members(key, options, *protocol, held, replies)?
+        }
+        (b"SMOVE", [_, from, to, member]) => sets::move_member(from, to, member, held, replies)?,
+        (b"SINTER" | b"SUNION" | b"SDIFF", [_, sources @ ..]) if !sources.is_empty() => {
+            sets::combine(name, None, sources, *protocol, held, replies)?
+        }
+        (b"SINTERSTORE" | b"SUNIONSTORE" | b"SDIFFSTORE", [_, target, sources @ ..])
+            if !sources.is_empty() =>
+        {
+            sets::combine(name, Some(target), sources, *protocol, held, replies)?
+        }
         (b"ZADD", [_, key, words @ ..]) if words.len() > 1 => {
             sorted_set::add(name, key, words, *protocol, held, replies)?
         }
@@ -1720,7 +1740,7 @@ fn run(
             sorted_set::remove_between(key, least, most, held, replies)?
         }
         (b"SCAN", [_, cursor, options @ ..]) => scan::keys(cursor, options, held, replies)?,
-        (b"HSCAN" | b"ZSCAN", [_, key, cursor, options @ ..]) => {
+        (b"HSCAN" | b"SSCAN" | b"ZSCAN", [_, key, cursor, options @ ..]) => {
             scan::fields(name, key, cursor, options, held, replies)?
         }
         (b"DEL" | b"UNLINK", [_, _, ..]) => {
@@ -1855,7 +1875,9 @@ fn run(
             | b"ZREVRANGEBYSCORE" | b"ZREMRANGEBYRANK" | b"ZSCAN" | b"EXPIREAT" | b"PEXPIREAT"
             | b"EXPIRETIME" | b"PEXPIRETIME" | b"RENAME" | b"RENAMENX" | b"COPY" | b"TOUCH"
             | b"RANDOMKEY" | b"DBSIZE" | b"KEYS" | b"APPEND" | b"STRLEN" | b"GETEX" | b"GETSET"
-            | b"MSETNX" | b"PSETEX" | b"INCRBYFLOAT" | b"GETRANGE" | b"SETRANGE",
+            | b"MSETNX" | b"PSETEX" | b"INCRBYFLOAT" | b"GETRANGE" | b"SETRANGE" | b"SMISMEMBER"
+            | b"SRANDMEMBER" | b"SMOVE" | b"SINTER" | b"SUNION" | b"SDIFF" | b"SINTERSTORE"
+            | b"SUNIONSTORE" | b"SDIFFSTORE" | b"SSCAN",
             _,
         ) => {
             replies.extend(b"-ERR wrong number of arguments for '");

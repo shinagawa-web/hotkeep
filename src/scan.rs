@@ -1,7 +1,7 @@
 use std::io::Write;
 
 use crate::{
-    ERROR_LIMIT, FREE, Group, Hash, Key, Locks, NOT_A_NUMBER, Row, Rows, SHARDS, SYNTAX_ERROR,
+    ERROR_LIMIT, FREE, Group, Hash, Key, Locks, NOT_A_NUMBER, Row, Rows, SHARDS, SYNTAX_ERROR, Set,
     WRONG_TYPE, bulk, hash_key, lock_shard, parse_number, shorten,
 };
 
@@ -130,7 +130,11 @@ pub fn fields(
     };
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
-    let kind = if name == b"HSCAN" { "hash" } else { "zset" };
+    let kind = match name {
+        b"HSCAN" => "hash",
+        b"SSCAN" => "set",
+        _ => "zset",
+    };
     let group = match shard.get(hash, key).map(|item| item.value.group()) {
         Some(Ok(group)) if group.kind() == kind => group,
         Some(_) => {
@@ -146,11 +150,12 @@ pub fn fields(
             return Some(());
         }
     };
+    let with_values = name != b"SSCAN" && !options.no_values;
     let mut found = Found::default();
     let mut show = |name: &[u8], value: &[u8]| {
         if options.matches(name) {
             found.add(name)?;
-            if !options.no_values {
+            if with_values {
                 found.add(value)?;
             }
         }
@@ -161,6 +166,13 @@ pub fn fields(
     let count = options.count.min(MOST_IN_LOCK);
     if let Group::SortedSet(set) = group {
         next = set.walk(from, count, show)?;
+    } else if let Group::Set(Set::Large(large)) = group {
+        let walked = large
+            .members
+            .walk(from, count, |member| show(&member.name, b""))?;
+        next = walked.0 % (1 << 32);
+    } else if let Group::Set(Set::Small(packed)) = group {
+        packed.entries(0).try_for_each(|name| show(name, b""))?;
     } else if let Group::Hash(Hash::Large(large)) = group {
         let walked = large
             .fields
