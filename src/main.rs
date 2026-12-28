@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
-use std::{array, env, mem, thread};
+use std::{array, env, mem, slice, thread};
 
 use tikv_jemallocator::Jemalloc;
 use tokio::io::{
@@ -144,8 +144,13 @@ struct Member {
     hash: u32,
 }
 
+enum Set {
+    Small(Packed),
+    Large(Box<LargeSet>),
+}
+
 #[derive(Default)]
-struct Set {
+struct LargeSet {
     members: Rows<Member>,
     memory: usize,
 }
@@ -153,8 +158,8 @@ struct Set {
 enum Group {
     Hash(Hash),
     List(List),
-    Set(Box<Set>),
-    SortedSet(Box<SortedSet>),
+    Set(Set),
+    SortedSet(SortedSet),
 }
 
 enum Value {
@@ -264,10 +269,7 @@ impl Hash {
     }
 
     fn reserve(&mut self, added: &[Key]) {
-        if let Hash::Small(packed) = self
-            && packed.len() == 0
-            && packed.has_room(added)
-        {
+        if let Hash::Small(packed) = self {
             packed.reserve(added);
         }
     }
@@ -288,8 +290,7 @@ impl Hash {
         match self {
             Hash::Small(packed) => {
                 let Some(place) = packed.find(&pair[0], 2) else {
-                    let end = packed.end();
-                    packed.replace(end..end, 0, pair);
+                    packed.insert(packed.end(), pair);
                     return None;
                 };
                 let value = packed.skip(place, 1);
@@ -307,7 +308,7 @@ impl Hash {
         match self {
             Hash::Small(packed) => {
                 let place = packed.find(field, 2)?;
-                packed.replace(place..packed.skip(place, 2), 2, &[]);
+                packed.remove(place, 2);
                 Some(Key::default())
             }
             Hash::Large(large) => large.remove(field),
@@ -388,7 +389,7 @@ impl List {
                 } else {
                     place = packed.end();
                 }
-                packed.replace(place..place, 0, values);
+                packed.insert(place, values);
                 return;
             }
             let mut large = LargeList::default();
@@ -407,7 +408,7 @@ impl List {
                 let count = range.len();
                 let start = packed.place(range.start);
                 let taken = packed.entries(start).take(count).map(Key::from).collect();
-                packed.replace(start..packed.skip(start, count), count, &[]);
+                packed.remove(start, count);
                 taken
             }
             List::Large(large) => large.take(range),
@@ -437,7 +438,110 @@ impl LargeList {
     }
 }
 
+impl Default for Set {
+    fn default() -> Self {
+        Set::Small(Packed::default())
+    }
+}
+
 impl Set {
+    fn len(&self) -> usize {
+        match self {
+            Set::Small(packed) => packed.len(),
+            Set::Large(large) => large.members.items.len(),
+        }
+    }
+
+    fn memory(&self) -> usize {
+        match self {
+            Set::Small(packed) => packed.memory(),
+            Set::Large(large) => SET_MEMORY + large.members.room() + large.memory,
+        }
+    }
+
+    fn contains(&self, name: &[u8]) -> bool {
+        match self {
+            Set::Small(packed) => packed.find(name, 1).is_some(),
+            Set::Large(large) => large.find(name).is_some(),
+        }
+    }
+
+    fn write(&self, kind: char, replies: &mut Vec<u8>) -> Option<()> {
+        match self {
+            Set::Small(packed) => {
+                bulks(kind, packed.len(), packed.entries(packed.place(0)), replies)
+            }
+            Set::Large(large) => {
+                let names = large.members.items.iter().map(|member| &member.name);
+                bulks(kind, names.len(), names, replies)
+            }
+        }
+    }
+
+    fn reserve(&mut self, added: &[Key]) {
+        if let Set::Small(packed) = self {
+            packed.reserve(added);
+        }
+    }
+
+    fn add(&mut self, name: &mut Key) -> bool {
+        match self {
+            Set::Small(packed) => {
+                let is_new = packed.find(name, 1).is_none();
+                let added = slice::from_ref(name);
+                if is_new && packed.has_room(added) {
+                    packed.insert(packed.end(), added);
+                } else if is_new {
+                    let mut large = LargeSet::default();
+                    for name in packed.entries(packed.place(0)) {
+                        large.add(&mut name.into());
+                    }
+                    large.add(name);
+                    *self = Set::Large(Box::new(large));
+                }
+                is_new
+            }
+            Set::Large(large) => large.add(name),
+        }
+    }
+
+    fn remove(&mut self, name: &[u8]) -> Option<Key> {
+        match self {
+            Set::Small(packed) => {
+                packed.remove(packed.find(name, 1)?, 1);
+                Some(Key::default())
+            }
+            Set::Large(large) => Some(large.remove_at(large.find(name)?)),
+        }
+    }
+
+    fn remove_at(&mut self, position: usize) -> Key {
+        match self {
+            Set::Small(packed) => {
+                let place = packed.place(position);
+                let name = packed.entry(place).into();
+                packed.remove(place, 1);
+                name
+            }
+            Set::Large(large) => large.remove_at(position),
+        }
+    }
+
+    fn pop(&mut self, count: usize) -> Vec<Key> {
+        let length = self.len();
+        let left = length - count.min(length);
+        let lengths = (left + 1..=length).rev();
+        lengths
+            .map(|length| self.remove_at(random() % length))
+            .collect()
+    }
+}
+
+impl LargeSet {
+    fn find(&self, name: &[u8]) -> Option<usize> {
+        self.members.find(hash_key(name) as u32, name)
+    }
+
     fn add(&mut self, name: &mut Key) -> bool {
         let hash = hash_key(name) as u32;
         let is_new = self.members.find(hash, name).is_none();
@@ -449,25 +553,11 @@ impl Set {
         is_new
     }
 
-    fn remove(&mut self, name: &[u8]) -> Option<Key> {
-        let position = self.members.find(hash_key(name) as u32, name)?;
-        Some(self.remove_at(position))
-    }
-
     fn remove_at(&mut self, position: usize) -> Key {
         let member = self.members.remove_at(position);
         self.members.shrink();
         self.memory -= allocated(member.name.len());
         member.name
-    }
-
-    fn pop(&mut self, count: usize) -> Vec<Key> {
-        let length = self.members.items.len();
-        let left = length - count.min(length);
-        let lengths = (left + 1..=length).rev();
-        lengths
-            .map(|length| self.remove_at(random() % length))
-            .collect()
     }
 }
 
@@ -477,7 +567,7 @@ impl Group {
             + match self {
                 Group::Hash(hash) => hash.memory(),
                 Group::List(list) => list.memory(),
-                Group::Set(set) => SET_MEMORY + set.members.room() + set.memory,
+                Group::Set(set) => set.memory(),
                 Group::SortedSet(set) => set.memory(),
             }
     }
@@ -486,8 +576,8 @@ impl Group {
         match self {
             Group::Hash(hash) => hash.len() == 0,
             Group::List(list) => list.len() == 0,
-            Group::Set(set) => set.members.items.is_empty(),
-            Group::SortedSet(set) => set.is_empty(),
+            Group::Set(set) => set.len() == 0,
+            Group::SortedSet(set) => set.len() == 0,
         }
     }
 }
@@ -1367,6 +1457,7 @@ fn run(
             let mut removed = Vec::new();
             let changed = change_set(key, name == b"SADD", held, |set| {
                 if name == b"SADD" {
+                    set.reserve(names);
                     return names
                         .iter_mut()
                         .map(|name| usize::from(set.add(name)))
@@ -1380,16 +1471,14 @@ fn run(
                 Err(error) => replies.extend(error.as_bytes()),
             }
         }
-        (b"SMEMBERS", [_, key]) => read_set(key, held, replies, |members, replies| {
-            let names = members.items.iter().map(|member| &member.name);
-            bulks(set_kind(*protocol), members.items.len(), names, replies)
+        (b"SMEMBERS", [_, key]) => read_set(key, held, replies, |set, replies| {
+            set.write(set_kind(*protocol), replies)
         })?,
-        (b"SISMEMBER", [_, key, member]) => read_set(key, held, replies, |members, replies| {
-            let found = members.find(hash_key(member) as u32, member).is_some();
-            write!(replies, ":{}\r\n", i32::from(found)).ok()
+        (b"SISMEMBER", [_, key, member]) => read_set(key, held, replies, |set, replies| {
+            write!(replies, ":{}\r\n", i32::from(set.contains(member))).ok()
         })?,
-        (b"SCARD", [_, key]) => read_set(key, held, replies, |members, replies| {
-            write!(replies, ":{}\r\n", members.items.len()).ok()
+        (b"SCARD", [_, key]) => read_set(key, held, replies, |set, replies| {
+            write!(replies, ":{}\r\n", set.len()).ok()
         })?,
         (b"SPOP", [_, key]) => match change_set(key, false, held, |set| set.pop(1))? {
             Ok(Some(names)) => bulk(&names[0], replies)?,
@@ -1609,17 +1698,17 @@ fn read_set(
     key: &[u8],
     held: &mut Locks,
     replies: &mut Vec<u8>,
-    read: impl FnOnce(&Rows<Member>, &mut Vec<u8>) -> Option<()>,
+    read: impl FnOnce(&Set, &mut Vec<u8>) -> Option<()>,
 ) -> Option<()> {
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
     match shard.get(hash, key).map(|item| item.value.group()) {
-        Some(Ok(Group::Set(set))) => read(&set.members, replies),
+        Some(Ok(Group::Set(set))) => read(set, replies),
         Some(_) => {
             replies.extend(WRONG_TYPE.as_bytes());
             Some(())
         }
-        None => read(&Rows::default(), replies),
+        None => read(&Set::default(), replies),
     }
 }
 
@@ -1694,7 +1783,7 @@ fn change_set<T>(
     held: &mut Locks,
     change: impl FnOnce(&mut Set) -> T,
 ) -> Option<Outcome<Option<T>>> {
-    let new = create.then_some((|| Group::Set(Box::default())) as fn() -> Group);
+    let new = create.then_some((|| Group::Set(Set::default())) as fn() -> Group);
     change_group(key, new, held, |group| match group {
         Group::Set(set) => Ok(change(set)),
         _ => Err(WRONG_TYPE),

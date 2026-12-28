@@ -1,7 +1,7 @@
 use std::iter::from_fn;
 use std::ops::Range;
 
-use crate::{Key, allocated};
+use crate::allocated;
 
 const START: usize = 1;
 const COUNT_LIMIT: usize = 128;
@@ -20,14 +20,18 @@ impl Packed {
         allocated(self.0.capacity())
     }
 
-    pub fn has_room(&self, added: &[Key]) -> bool {
+    pub fn has_room(&self, added: &[impl AsRef<[u8]>]) -> bool {
         self.len() + added.len() <= COUNT_LIMIT
-            && added.iter().all(|entry| entry.len() <= ENTRY_LIMIT)
+            && added
+                .iter()
+                .all(|entry| entry.as_ref().len() <= ENTRY_LIMIT)
             && self.0.len() + size(added) < SIZE_LIMIT
     }
 
-    pub fn reserve(&mut self, added: &[Key]) {
-        self.grow(self.end() + size(added));
+    pub fn reserve(&mut self, added: &[impl AsRef<[u8]>]) {
+        if self.len() == 0 && self.has_room(added) {
+            self.grow(self.end() + size(added));
+        }
     }
 
     pub fn entry(&self, place: usize) -> &[u8] {
@@ -66,7 +70,23 @@ impl Packed {
         })
     }
 
-    pub fn replace(&mut self, range: Range<usize>, removed: usize, added: &[Key]) {
+    pub fn insert(&mut self, place: usize, added: &[impl AsRef<[u8]>]) {
+        self.replace(place..place, 0, added);
+    }
+
+    pub fn remove(&mut self, place: usize, count: usize) {
+        self.replace(place..self.skip(place, count), count, &[[]; 0]);
+    }
+
+    pub fn shift(&mut self, range: Range<usize>, place: usize) {
+        if place < range.start {
+            self.0[place..range.end].rotate_right(range.len());
+        } else {
+            self.0[range.start..place].rotate_left(range.len());
+        }
+    }
+
+    pub fn replace(&mut self, range: Range<usize>, removed: usize, added: &[impl AsRef<[u8]>]) {
         let before = self.end();
         let size = size(added);
         let after = before - range.len() + size;
@@ -75,7 +95,7 @@ impl Packed {
         self.0.copy_within(range.end..before, range.start + size);
         self.0.truncate(after);
         let mut place = range.start;
-        for entry in added {
+        for entry in added.iter().map(AsRef::as_ref) {
             self.0[place] = entry.len() as u8;
             self.0[place + 1..][..entry.len()].copy_from_slice(entry);
             place += 1 + entry.len();
@@ -93,6 +113,6 @@ impl Packed {
     }
 }
 
-fn size(entries: &[Key]) -> usize {
-    entries.iter().map(|entry| 1 + entry.len()).sum()
+fn size(entries: &[impl AsRef<[u8]>]) -> usize {
+    entries.iter().map(|entry| 1 + entry.as_ref().len()).sum()
 }

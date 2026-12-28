@@ -1,14 +1,16 @@
 use std::fmt::NumBuffer;
 use std::io::Write;
+use std::iter::from_fn;
 use std::ops::Range;
 
 use crate::{
-    Group, Key, Locks, NOT_A_NUMBER, Outcome, Row, Rows, SYNTAX_ERROR, WRONG_TYPE, allocated, bulk,
-    change_group, find_range, hash_key, lock_shard, missing, read_positions,
+    Group, Key, Locks, NOT_A_NUMBER, Outcome, Packed, Row, Rows, SYNTAX_ERROR, WRONG_TYPE,
+    allocated, bulk, change_group, find_range, hash_key, lock_shard, missing, read_positions,
 };
 
 const SORTED_SET_MEMORY: usize = 80;
 const BLOCK_LIMIT: usize = 512;
+const SCORE_ROOM: &[u8] = &[0; 8];
 const LARGEST_WHOLE: u64 = 1 << 62;
 
 const NOT_A_FLOAT: &str = "-ERR value is not a valid float\r\n";
@@ -30,7 +32,12 @@ struct Place {
     position: u32,
 }
 
-pub struct SortedSet {
+pub enum SortedSet {
+    Small(Packed),
+    Large(Box<LargeSortedSet>),
+}
+
+pub struct LargeSortedSet {
     members: Rows<Scored>,
     blocks: Vec<Vec<Place>>,
     memory: usize,
@@ -72,9 +79,160 @@ impl Row for Scored {
     }
 }
 
+impl AddOptions {
+    fn apply(&self, before: Option<f64>, score: f64) -> Outcome<Option<(f64, bool)>> {
+        if (self.nx && before.is_some()) || (self.xx && before.is_none()) {
+            return Ok(None);
+        }
+        let after = match before {
+            Some(before) if self.incr => before + score,
+            _ => score,
+        };
+        if after.is_nan() {
+            return Err(NOT_A_SCORE);
+        }
+        if before.is_some_and(|before| (self.gt && after <= before) || (self.lt && after >= before))
+        {
+            return Ok(None);
+        }
+        Ok(Some((after, before != Some(after))))
+    }
+}
+
 impl Default for SortedSet {
     fn default() -> Self {
-        SortedSet {
+        SortedSet::Small(Packed::default())
+    }
+}
+
+impl SortedSet {
+    pub fn len(&self) -> usize {
+        match self {
+            SortedSet::Small(packed) => packed.len() / 2,
+            SortedSet::Large(large) => large.members.items.len(),
+        }
+    }
+
+    pub fn memory(&self) -> usize {
+        match self {
+            SortedSet::Small(packed) => packed.memory(),
+            SortedSet::Large(large) => large.memory(),
+        }
+    }
+
+    fn score(&self, name: &[u8]) -> Option<f64> {
+        match self {
+            SortedSet::Small(packed) => Some(score_at(packed, packed.find(name, 2)?)),
+            SortedSet::Large(large) => Some(large.members.items[large.find(name)?].score),
+        }
+    }
+
+    fn rank(&self, name: &[u8]) -> Option<usize> {
+        match self {
+            SortedSet::Small(packed) => pairs(packed).position(|(other, _)| other == name),
+            SortedSet::Large(large) => Some(large.rank(large.place_of(large.find(name)?))),
+        }
+    }
+
+    fn rank_of_score(&self, score: f64, after_equal: bool) -> usize {
+        let is_before = |other: f64| other < score || (after_equal && other == score);
+        match self {
+            SortedSet::Small(packed) => {
+                let before = pairs(packed).take_while(|(_, other)| is_before(*other));
+                before.count()
+            }
+            SortedSet::Large(large) => {
+                large.rank(large.find_place(score, |member| is_before(member.score)))
+            }
+        }
+    }
+
+    fn reserve(&mut self, added: &[Key]) {
+        if let SortedSet::Small(packed) = self
+            && packed.len() == 0
+        {
+            let names = added.iter().skip(1).step_by(2);
+            let entries = names.flat_map(|name| [name, SCORE_ROOM]);
+            packed.reserve(&entries.collect::<Vec<_>>());
+        }
+    }
+
+    fn add(
+        &mut self,
+        name: &mut Key,
+        score: f64,
+        options: &AddOptions,
+    ) -> Outcome<Option<(f64, bool)>> {
+        if let SortedSet::Small(packed) = self
+            && !packed.has_room(&[name, SCORE_ROOM])
+            && packed.find(name, 2).is_none()
+        {
+            let mut large = LargeSortedSet::default();
+            for (name, score) in pairs(packed) {
+                large.insert(name.into(), score, hash_key(name) as u32);
+            }
+            *self = SortedSet::Large(Box::new(large));
+        }
+        match self {
+            SortedSet::Small(packed) => add_to_packed(packed, name, score, options),
+            SortedSet::Large(large) => large.add(name, score, options),
+        }
+    }
+
+    fn remove(&mut self, name: &[u8]) -> Option<Key> {
+        match self {
+            SortedSet::Small(packed) => {
+                packed.remove(packed.find(name, 2)?, 2);
+                Some(Key::default())
+            }
+            SortedSet::Large(large) => large.remove(name),
+        }
+    }
+
+    fn select(&self, wanted: &Wanted) -> Range<usize> {
+        match wanted {
+            Wanted::Positions(positions) => find_range(*positions, self.len()),
+            Wanted::Scores(least, most, (skipped, count)) => {
+                let end = self.rank_of_score(most.score, !most.is_open);
+                let start = self.rank_of_score(least.score, least.is_open);
+                let skipped = usize::try_from(*skipped).unwrap_or(usize::MAX);
+                let start = start.saturating_add(skipped).min(end);
+                let count = usize::try_from(*count).unwrap_or(usize::MAX);
+                start..start.saturating_add(count).min(end)
+            }
+        }
+    }
+
+    fn write(&self, selection: &Selection, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+        let range = self.select(&selection.wanted);
+        let is_flat = selection.with_scores && protocol == 2;
+        let length = range.len() * (1 + usize::from(is_flat));
+        write!(replies, "*{length}\r\n").ok()?;
+        let start = if selection.reversed {
+            self.len() - range.end
+        } else {
+            range.start
+        };
+        match self {
+            SortedSet::Small(packed) => {
+                let members = pairs(packed).skip(start).take(range.len());
+                write_members(members, selection, protocol, replies)
+            }
+            SortedSet::Large(large) => {
+                let order = large.blocks.iter().flatten();
+                let members = order.skip(start).take(range.len()).map(|place| {
+                    let member = &large.members.items[place.position as usize];
+                    (&*member.name, member.score)
+                });
+                write_members(members, selection, protocol, replies)
+            }
+        }
+    }
+}
+
+impl Default for LargeSortedSet {
+    fn default() -> Self {
+        LargeSortedSet {
             members: Rows::default(),
             blocks: vec![Vec::new()],
             memory: 0,
@@ -82,13 +240,9 @@ impl Default for SortedSet {
     }
 }
 
-impl SortedSet {
-    pub fn memory(&self) -> usize {
+impl LargeSortedSet {
+    fn memory(&self) -> usize {
         SORTED_SET_MEMORY + self.members.room() + room(&self.blocks) + self.memory
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.members.items.is_empty()
     }
 
     fn find(&self, name: &[u8]) -> Option<usize> {
@@ -117,12 +271,6 @@ impl SortedSet {
 
     fn rank(&self, (block, place): (usize, usize)) -> usize {
         self.blocks[..block].iter().map(Vec::len).sum::<usize>() + place
-    }
-
-    fn rank_of_score(&self, score: f64, after_equal: bool) -> usize {
-        self.rank(self.find_place(score, |member| {
-            member.score < score || (after_equal && member.score == score)
-        }))
     }
 
     fn change_block(&mut self, block: usize, change: impl FnOnce(&mut Vec<Place>)) {
@@ -175,36 +323,24 @@ impl SortedSet {
         let hash = hash_key(name) as u32;
         let found = self.members.find(hash, name);
         let before = found.map(|position| self.members.items[position].score);
-        if (options.nx && found.is_some()) || (options.xx && found.is_none()) {
-            return Ok(None);
-        }
-        let after = match before {
-            Some(before) if options.incr => before + score,
-            _ => score,
-        };
-        if after.is_nan() {
-            return Err(NOT_A_SCORE);
-        }
-        if before.is_some_and(|before| {
-            (options.gt && after <= before) || (options.lt && after >= before)
-        }) {
-            return Ok(None);
-        }
-        let is_changed = before != Some(after);
-        if is_changed {
+        let added = options.apply(before, score)?;
+        if let Some((after, true)) = added {
             let score = after + 0.0;
-            let position = found.unwrap_or(self.members.items.len());
-            if found.is_some() {
+            if let Some(position) = found {
                 self.take_from_order(self.place_of(position));
                 self.members.items[position].score = score;
+                self.put_in_order(position);
             } else {
-                self.memory += allocated(name.len());
-                let name = std::mem::take(name);
-                self.members.push(Scored { name, score, hash });
+                self.insert(std::mem::take(name), score, hash);
             }
-            self.put_in_order(position);
         }
-        Ok(Some((after, is_changed)))
+        Ok(added)
+    }
+
+    fn insert(&mut self, name: Key, score: f64, hash: u32) {
+        self.memory += allocated(name.len());
+        self.members.push(Scored { name, score, hash });
+        self.put_in_order(self.members.items.len() - 1);
     }
 
     fn remove(&mut self, name: &[u8]) -> Option<Key> {
@@ -218,46 +354,69 @@ impl SortedSet {
         self.memory -= allocated(member.name.len());
         Some(member.name)
     }
+}
 
-    fn select(&self, wanted: &Wanted) -> Range<usize> {
-        match wanted {
-            Wanted::Positions(positions) => find_range(*positions, self.members.items.len()),
-            Wanted::Scores(least, most, (skipped, count)) => {
-                let end = self.rank_of_score(most.score, !most.is_open);
-                let start = self.rank_of_score(least.score, least.is_open);
-                let skipped = usize::try_from(*skipped).unwrap_or(usize::MAX);
-                let start = start.saturating_add(skipped).min(end);
-                let count = usize::try_from(*count).unwrap_or(usize::MAX);
-                start..start.saturating_add(count).min(end)
-            }
+fn pairs(packed: &Packed) -> impl Iterator<Item = (&[u8], f64)> {
+    let mut entries = packed.entries(packed.place(0));
+    from_fn(move || Some((entries.next()?, from_bytes(entries.next()?))))
+}
+
+fn from_bytes(bytes: &[u8]) -> f64 {
+    bytes.try_into().map_or(0.0, f64::from_le_bytes)
+}
+
+fn score_at(packed: &Packed, place: usize) -> f64 {
+    from_bytes(packed.entry(packed.skip(place, 1)))
+}
+
+fn add_to_packed(
+    packed: &mut Packed,
+    name: &[u8],
+    score: f64,
+    options: &AddOptions,
+) -> Outcome<Option<(f64, bool)>> {
+    let found = packed.find(name, 2);
+    let added = options.apply(found.map(|place| score_at(packed, place)), score)?;
+    if let Some((after, true)) = added {
+        let score = after + 0.0;
+        let bytes = score.to_le_bytes();
+        if let Some(place) = found {
+            let start = packed.skip(place, 1);
+            packed.replace(start..packed.skip(start, 1), 1, &[bytes]);
+        }
+        let before = pairs(packed)
+            .take_while(|(other, other_score)| (*other_score, *other) <= (score, name));
+        let position = before.count();
+        let place = packed.place(position * 2);
+        match found {
+            Some(start) => packed.shift(start..packed.skip(start, 2), place),
+            None => packed.insert(place, &[name, &bytes]),
         }
     }
+    Ok(added)
+}
 
-    fn write(&self, selection: &Selection, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
-        let range = self.select(&selection.wanted);
-        let in_pairs = selection.with_scores && protocol == 3;
-        let is_flat = selection.with_scores && protocol == 2;
-        let length = range.len() * (1 + usize::from(is_flat));
-        write!(replies, "*{length}\r\n").ok()?;
-        let order = self.blocks.iter().flatten();
-        let mut write_member = |place: &Place| {
-            let member = &self.members.items[place.position as usize];
-            if in_pairs {
-                replies.extend(b"*2\r\n");
-            }
-            bulk(&member.name, replies)?;
-            if selection.with_scores {
-                reply_score(Some(member.score), protocol, replies)?;
-            }
-            Some(())
-        };
-        if selection.reversed {
-            let mut order = order.rev().skip(range.start).take(range.len());
-            order.try_for_each(&mut write_member)
-        } else {
-            let mut order = order.skip(range.start).take(range.len());
-            order.try_for_each(&mut write_member)
+fn write_members<'a>(
+    mut members: impl Iterator<Item = (&'a [u8], f64)>,
+    selection: &Selection,
+    protocol: i64,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let write_member = |(name, score)| {
+        if selection.with_scores && protocol == 3 {
+            replies.extend(b"*2\r\n");
         }
+        bulk(name, replies)?;
+        if selection.with_scores {
+            reply_score(Some(score), protocol, replies)?;
+        }
+        Some(())
+    };
+    if selection.reversed {
+        let members = members.collect::<Vec<_>>();
+        members.into_iter().rev().try_for_each(write_member)
+    } else {
+        members.try_for_each(write_member)
     }
 }
 
@@ -292,12 +451,13 @@ pub fn add(
             return Some(());
         }
     };
-    let new = (!options.xx).then_some((|| Group::SortedSet(Box::default())) as fn() -> Group);
+    let new = (!options.xx).then_some((|| Group::SortedSet(SortedSet::default())) as fn() -> Group);
     let added = change_group(key, new, held, |group| {
         let Group::SortedSet(set) = group else {
             return Err(WRONG_TYPE);
         };
-        let before = set.members.items.len();
+        set.reserve(pairs);
+        let before = set.len();
         let mut changes = 0;
         let mut last = None;
         for ([_, name], score) in pairs.as_chunks_mut().0.iter_mut().zip(scores) {
@@ -305,7 +465,7 @@ pub fn add(
             changes += usize::from(added.is_some_and(|(_, is_changed)| is_changed));
             last = added.map(|(score, _)| score);
         }
-        let new = set.members.items.len() - before;
+        let new = set.len() - before;
         Ok((last, if options.ch { changes } else { new }))
     })?;
     match added.map(Option::unwrap_or_default) {
@@ -334,7 +494,7 @@ pub fn remove(key: &[u8], names: &[Key], held: &mut Locks, replies: &mut Vec<u8>
 
 pub fn count(key: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     read(key, held, replies, |set, replies| {
-        replies.extend(format!(":{}\r\n", set.members.items.len()).into_bytes());
+        replies.extend(format!(":{}\r\n", set.len()).into_bytes());
         Some(())
     })
 }
@@ -347,8 +507,7 @@ pub fn score(
     replies: &mut Vec<u8>,
 ) -> Option<()> {
     read(key, held, replies, |set, replies| {
-        let score = set.find(name).map(|found| set.members.items[found].score);
-        reply_score(score, protocol, replies)
+        reply_score(set.score(name), protocol, replies)
     })
 }
 
@@ -360,7 +519,7 @@ pub fn rank(
     replies: &mut Vec<u8>,
 ) -> Option<()> {
     read(key, held, replies, |set, replies| {
-        match set.find(name).map(|found| set.rank(set.place_of(found))) {
+        match set.rank(name) {
             Some(rank) => replies.extend(format!(":{rank}\r\n").into_bytes()),
             None => missing(protocol, replies),
         }
