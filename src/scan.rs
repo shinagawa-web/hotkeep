@@ -185,8 +185,11 @@ pub fn fields(
 }
 
 fn read_cursor(cursor: &[u8]) -> Result<u64, Vec<u8>> {
-    let cursor = str::from_utf8(cursor).ok();
-    let cursor = cursor.and_then(|cursor| cursor.parse().ok());
+    let cursor = str::from_utf8(cursor).ok().and_then(|cursor| {
+        let number = cursor.split('\0').next()?;
+        let number = number.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+        u64::try_from(number.parse::<i128>().ok()?).ok()
+    });
     cursor.ok_or_else(|| BAD_CURSOR.into())
 }
 
@@ -231,6 +234,9 @@ fn read_options<'a>(words: &'a [Key], name: &[u8]) -> Result<Options<'a>, Vec<u8
 }
 
 pub fn matches(mut pattern: &[u8], mut text: &[u8]) -> bool {
+    if text.is_empty() && pattern.starts_with(b"**") {
+        return false;
+    }
     let mut retry = None;
     loop {
         if let Some(rest) = pattern.strip_prefix(b"*") {

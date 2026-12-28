@@ -195,8 +195,10 @@ pub fn add_float(
 ) -> Option<()> {
     let step = match read_float(step) {
         Some(step) if step.is_finite() => step,
-        Some(_) => return reply_text(STEP_NOT_FINITE, replies),
-        None => return reply_text(NOT_A_FLOAT, replies),
+        Some(_) if !step.iter().any(u8::is_ascii_digit) => {
+            return reply_text(STEP_NOT_FINITE, replies);
+        }
+        _ => return reply_text(NOT_A_FLOAT, replies),
     };
     let new = || Group::Hash(Hash::default());
     let changed = change_group(key, Some(new), held, |group| {
