@@ -1,19 +1,17 @@
-use std::iter::from_fn;
 use std::ops::Range;
 
 use crate::allocated;
 
-const START: usize = 1;
 const COUNT_LIMIT: usize = 128;
-const ENTRY_LIMIT: usize = 64;
-const SIZE_LIMIT: usize = 512;
+const ENTRY_LIMIT: usize = 128;
+const SIZE_LIMIT: usize = 1536;
 
 #[derive(Default)]
 pub struct Packed(Vec<u8>);
 
 impl Packed {
     pub fn len(&self) -> usize {
-        self.0.first().copied().unwrap_or(0).into()
+        self.0.last().copied().unwrap_or(0).into()
     }
 
     pub fn memory(&self) -> usize {
@@ -25,84 +23,101 @@ impl Packed {
             && added
                 .iter()
                 .all(|entry| entry.as_ref().len() <= ENTRY_LIMIT)
-            && self.0.len() + size(added) < SIZE_LIMIT
+            && self.0.len() + added.len() + size(added) < SIZE_LIMIT
     }
 
     pub fn reserve(&mut self, added: &[impl AsRef<[u8]>]) {
         if self.len() == 0 && self.has_room(added) {
-            self.grow(self.end() + size(added));
+            self.grow(1 + added.len() + size(added));
         }
     }
 
-    pub fn entry(&self, place: usize) -> &[u8] {
-        let length = usize::from(self.0[place]);
-        &self.0[place + 1..][..length]
+    pub fn entry(&self, position: usize) -> &[u8] {
+        &self.0[self.bytes(position..position + 1)]
     }
 
-    pub fn skip(&self, place: usize, count: usize) -> usize {
-        (0..count).fold(place, |place, _| place + 1 + usize::from(self.0[place]))
-    }
-
-    pub fn place(&self, position: usize) -> usize {
-        self.skip(START, position)
-    }
-
-    pub fn end(&self) -> usize {
-        self.0.len().max(START)
-    }
-
-    pub fn find(&self, wanted: &[u8], step: usize) -> Option<usize> {
-        let mut place = START;
-        while place < self.0.len() {
-            if self.entry(place) == wanted {
-                return Some(place);
+    pub fn find<const STEP: usize>(&self, wanted: &[u8]) -> Option<usize> {
+        let mut start = 0;
+        for (position, lengths) in self.lengths().as_chunks::<STEP>().0.iter().enumerate() {
+            let entry = &self.0[start..][..usize::from(lengths[0])];
+            if entry.last() == wanted.last() && entry == wanted {
+                return Some(position * STEP);
             }
-            place = self.skip(place, step);
+            start += sum(lengths);
         }
         None
     }
 
-    pub fn entries(&self, mut place: usize) -> impl Iterator<Item = &[u8]> {
-        from_fn(move || {
-            let (length, rest) = self.0.get(place..)?.split_first()?;
-            place += 1 + usize::from(*length);
-            rest.get(..usize::from(*length))
+    pub fn entries(&self, first: usize) -> impl Iterator<Item = &[u8]> {
+        let mut rest = &self.0[self.bytes(0..first).end..];
+        self.lengths()[first..].iter().map(move |length| {
+            let (entry, after) = rest.split_at(usize::from(*length));
+            rest = after;
+            entry
         })
     }
 
-    pub fn insert(&mut self, place: usize, added: &[impl AsRef<[u8]>]) {
-        self.replace(place..place, 0, added);
+    pub fn insert(&mut self, position: usize, added: &[impl AsRef<[u8]>]) {
+        self.replace(position..position, added);
     }
 
-    pub fn remove(&mut self, place: usize, count: usize) {
-        self.replace(place..self.skip(place, count), count, &[[]; 0]);
+    pub fn remove(&mut self, position: usize, count: usize) {
+        self.replace(position..position + count, &[[]; 0]);
     }
 
-    pub fn shift(&mut self, range: Range<usize>, place: usize) {
-        if place < range.start {
-            self.0[place..range.end].rotate_right(range.len());
-        } else {
-            self.0[range.start..place].rotate_left(range.len());
-        }
+    pub fn shift(&mut self, range: Range<usize>, position: usize) {
+        let table = self.table();
+        let bytes = self.bytes(range.clone());
+        let place = self.bytes(0..position).end;
+        rotate(&mut self.0, bytes, place);
+        rotate(&mut self.0[table..], range, position);
     }
 
-    pub fn replace(&mut self, range: Range<usize>, removed: usize, added: &[impl AsRef<[u8]>]) {
-        let before = self.end();
-        let size = size(added);
-        let after = before - range.len() + size;
+    pub fn replace(&mut self, range: Range<usize>, added: &[impl AsRef<[u8]>]) {
+        let count = self.len() + added.len() - range.len();
+        let table = self.table();
+        let bytes = self.bytes(range.clone());
+        let after = table - bytes.len() + size(added) + count + 1;
         self.grow(after);
-        self.0.resize(before.max(after), 0);
-        self.0.copy_within(range.end..before, range.start + size);
-        self.0.truncate(after);
-        let mut place = range.start;
-        for entry in added.iter().map(AsRef::as_ref) {
-            self.0[place] = entry.len() as u8;
-            self.0[place + 1..][..entry.len()].copy_from_slice(entry);
-            place += 1 + entry.len();
+        if self.0.is_empty() {
+            self.0.push(0);
         }
-        self.0[0] = (usize::from(self.0[0]) + added.len() - removed) as u8;
+        self.resize(table + range.start..table + range.end, added.len());
+        self.resize(bytes.clone(), size(added));
+        let table = after - count - 1;
+        let mut start = bytes.start;
+        for (position, entry) in added.iter().map(AsRef::as_ref).enumerate() {
+            self.0[start..][..entry.len()].copy_from_slice(entry);
+            self.0[table + range.start + position] = entry.len() as u8;
+            start += entry.len();
+        }
+        self.0[after - 1] = count as u8;
         if allocated(after) < self.0.capacity() / 2 {
             self.0.shrink_to(allocated(after));
+        }
+    }
+
+    fn table(&self) -> usize {
+        self.0.len().saturating_sub(self.len() + 1)
+    }
+
+    fn lengths(&self) -> &[u8] {
+        &self.0[self.table()..][..self.len()]
+    }
+
+    fn bytes(&self, range: Range<usize>) -> Range<usize> {
+        let lengths = self.lengths();
+        let start = sum(&lengths[..range.start]);
+        start..start + sum(&lengths[range])
+    }
+
+    fn resize(&mut self, range: Range<usize>, size: usize) {
+        if range.len() != size {
+            let before = self.0.len();
+            let after = before - range.len() + size;
+            self.0.resize(before.max(after), 0);
+            self.0.copy_within(range.end..before, range.start + size);
+            self.0.truncate(after);
         }
     }
 
@@ -113,6 +128,18 @@ impl Packed {
     }
 }
 
+fn rotate(bytes: &mut [u8], range: Range<usize>, place: usize) {
+    if place < range.start {
+        bytes[place..range.end].rotate_right(range.len());
+    } else {
+        bytes[range.start..place].rotate_left(range.len());
+    }
+}
+
+fn sum(lengths: &[u8]) -> usize {
+    lengths.iter().map(|length| usize::from(*length)).sum()
+}
+
 fn size(entries: &[impl AsRef<[u8]>]) -> usize {
-    entries.iter().map(|entry| 1 + entry.as_ref().len()).sum()
+    entries.iter().map(|entry| entry.as_ref().len()).sum()
 }
