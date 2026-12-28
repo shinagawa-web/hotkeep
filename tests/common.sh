@@ -18,7 +18,7 @@ build_image() {
 }
 
 run_offline() {
-  docker run --rm --init --network none --memory 1g --memory-swap 1g \
+  docker run --rm --init --network none --memory 4g --memory-swap 4g \
     --read-only --tmpfs /tmp:exec --volume "$root:/hotkeep:ro" --workdir /hotkeep \
     --volume "$work/cargo:/cargo:ro" --env CARGO_HOME=/cargo --env CARGO_NET_OFFLINE=true \
     --env CARGO_TARGET_DIR=/tmp/target "$@"
@@ -66,7 +66,7 @@ compare_with_planned() {
 run_required_tests() {
   run_tests --volume "$work/server:/server:ro" --env SERVER_BIN=/server/debug/hotkeep "$@" \
     hotkeep-tests timeout -k 5 300 \
-    sh -c 'exec cargo test --locked --package required --tests --no-fail-fast 2>&1' | tee "$work/required"
+    tests/run-side-by-side.sh --package required | tee "$work/required"
   compare_with_planned "$work/required" required
 }
 

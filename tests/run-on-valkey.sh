@@ -16,6 +16,5 @@ EOF
 
 run_tests --env SERVER_BIN=/usr/local/bin/valkey-for-tests \
   hotkeep-tests timeout -k 5 120 \
-  sh -c 'exec cargo test --locked --package pending --package required --tests --no-fail-fast 2>&1' |
-  tee "$work/output"
+  tests/run-side-by-side.sh --package pending --package required | tee "$work/output"
 compare_with_planned "$work/output" pending required
