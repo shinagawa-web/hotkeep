@@ -55,13 +55,16 @@ const EXPIRY_MEMORY: usize = 58;
 const HASH_MEMORY: usize = 160;
 const FIELD_MEMORY: usize = 64;
 const LIST_MEMORY: usize = 64;
+const SET_MEMORY: usize = 64;
 
 const WRONG_TYPE: &str = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 const NOT_A_NUMBER: &str = "-ERR value is not an integer or out of range\r\n";
 const NOT_A_COUNT: &str = "-ERR value is out of range, must be positive\r\n";
+const SYNTAX_ERROR: &str = "-ERR syntax error\r\n";
 
 const SHARDS: usize = 64;
 const FREE: u32 = u32::MAX;
+const NO_INDEX_LIMIT: usize = 16;
 
 #[global_allocator]
 static ALLOCATOR: Jemalloc = Jemalloc;
@@ -79,10 +82,19 @@ struct Stored(AtomicUsize);
 #[repr(align(128))]
 struct Shard(Mutex<Table>);
 
+trait Row {
+    fn key(&self) -> &[u8];
+    fn hash(&self) -> u32;
+}
+
+struct Rows<T> {
+    items: Vec<T>,
+    index: Vec<u32>,
+}
+
 #[derive(Default)]
 struct Table {
-    items: Vec<Item>,
-    index: Vec<u32>,
+    rows: Rows<Item>,
     expiries: BTreeSet<(i64, Key)>,
 }
 
@@ -110,9 +122,21 @@ struct List {
     memory: usize,
 }
 
+struct Member {
+    name: Key,
+    hash: u32,
+}
+
+#[derive(Default)]
+struct Set {
+    members: Rows<Member>,
+    memory: usize,
+}
+
 enum Group {
     Hash(Hash),
     List(List),
+    Set(Set),
 }
 
 enum Value {
@@ -214,6 +238,40 @@ impl List {
     }
 }
 
+impl Set {
+    fn add(&mut self, name: &mut Key) -> bool {
+        let hash = hash_key(name) as u32;
+        let is_new = self.members.find(hash, name).is_none();
+        if is_new {
+            self.memory += allocated(name.len());
+            let name = mem::take(name);
+            self.members.push(Member { name, hash });
+        }
+        is_new
+    }
+
+    fn remove(&mut self, name: &[u8]) -> Option<Key> {
+        let position = self.members.find(hash_key(name) as u32, name)?;
+        Some(self.remove_at(position))
+    }
+
+    fn remove_at(&mut self, position: usize) -> Key {
+        let member = self.members.remove_at(position);
+        self.members.shrink();
+        self.memory -= allocated(member.name.len());
+        member.name
+    }
+
+    fn pop(&mut self, count: usize) -> Vec<Key> {
+        let length = self.members.items.len();
+        let left = length - count.min(length);
+        let lengths = (left + 1..=length).rev();
+        lengths
+            .map(|length| self.remove_at(random() % length))
+            .collect()
+    }
+}
+
 impl Group {
     fn memory(&self) -> usize {
         match self {
@@ -222,6 +280,7 @@ impl Group {
                 let room = allocated(list.values.capacity() * size_of::<Key>());
                 LIST_MEMORY + room + list.memory
             }
+            Group::Set(set) => SET_MEMORY + set.members.room() + set.memory,
         }
     }
 
@@ -229,6 +288,7 @@ impl Group {
         match self {
             Group::Hash(hash) => hash.fields.is_empty(),
             Group::List(list) => list.values.is_empty(),
+            Group::Set(set) => set.members.items.is_empty(),
         }
     }
 }
@@ -262,7 +322,41 @@ impl Item {
     }
 }
 
-impl Table {
+impl Row for Item {
+    fn key(&self) -> &[u8] {
+        &self.key
+    }
+
+    fn hash(&self) -> u32 {
+        self.hash
+    }
+}
+
+impl Row for Member {
+    fn key(&self) -> &[u8] {
+        &self.name
+    }
+
+    fn hash(&self) -> u32 {
+        self.hash
+    }
+}
+
+impl<T> Default for Rows<T> {
+    fn default() -> Self {
+        Rows {
+            items: Vec::new(),
+            index: Vec::new(),
+        }
+    }
+}
+
+impl<T: Row> Rows<T> {
+    fn room(&self) -> usize {
+        allocated(self.items.capacity() * size_of::<T>())
+            + allocated(self.index.capacity() * size_of::<u32>())
+    }
+
     fn first_slot(&self, hash: u32) -> usize {
         ((u64::from(hash) * self.index.len() as u64) >> 32) as usize
     }
@@ -271,13 +365,15 @@ impl Table {
         (slot + 1) % self.index.len()
     }
 
-    fn find(&self, hash: u64, key: &[u8]) -> Option<usize> {
-        let hash = hash as u32;
+    fn find(&self, hash: u32, key: &[u8]) -> Option<usize> {
+        let is_wanted = |item: &T| item.hash() == hash && item.key() == key;
+        if self.index.is_empty() {
+            return self.items.iter().position(is_wanted);
+        }
         let mut slot = self.first_slot(hash);
         loop {
-            let position = *self.index.get(slot)? as usize;
-            let item = self.items.get(position)?;
-            if item.hash == hash && *item.key == *key {
+            let position = self.index[slot] as usize;
+            if is_wanted(self.items.get(position)?) {
                 return Some(position);
             }
             slot = self.next_slot(slot);
@@ -296,7 +392,7 @@ impl Table {
         let length = self.index.len();
         let mut slot = self.next_slot(free);
         while let Some(item) = self.items.get(self.index[slot] as usize) {
-            let first = self.first_slot(item.hash);
+            let first = self.first_slot(item.hash());
             if (slot + length - first) % length >= (slot + length - free) % length {
                 self.index[free] = self.index[slot];
                 free = slot;
@@ -308,15 +404,55 @@ impl Table {
 
     fn build_index(&mut self) {
         self.index = Vec::new();
-        self.index = vec![FREE; self.items.capacity() * 2];
-        for position in 0..self.items.len() {
-            let slot = self.find_slot(self.items[position].hash, FREE);
-            self.index[slot] = position as u32;
+        if self.items.capacity() > NO_INDEX_LIMIT {
+            self.index = vec![FREE; self.items.capacity() * 2];
+            for position in 0..self.items.len() {
+                let slot = self.find_slot(self.items[position].hash(), FREE);
+                self.index[slot] = position as u32;
+            }
         }
     }
 
+    fn push(&mut self, item: T) {
+        if self.items.len() == self.items.capacity() {
+            self.items.reserve_exact(self.items.len() / 4 + 1);
+            self.build_index();
+        }
+        if !self.index.is_empty() {
+            let slot = self.find_slot(item.hash(), FREE);
+            self.index[slot] = self.items.len() as u32;
+        }
+        self.items.push(item);
+    }
+
+    fn remove_at(&mut self, position: usize) -> T {
+        if self.index.is_empty() {
+            return self.items.swap_remove(position);
+        }
+        let last = self.items.len() - 1;
+        let free = self.find_slot(self.items[position].hash(), position as u32);
+        let moved = self.find_slot(self.items[last].hash(), last as u32);
+        self.index[moved] = position as u32;
+        let item = self.items.swap_remove(position);
+        self.free_slot(free);
+        item
+    }
+
+    fn shrink(&mut self) {
+        if self.items.len() < self.items.capacity() / 4 {
+            self.items.shrink_to(self.items.len() * 2);
+            self.build_index();
+        }
+    }
+}
+
+impl Table {
+    fn find(&self, hash: u64, key: &[u8]) -> Option<usize> {
+        self.rows.find(hash as u32, key)
+    }
+
     fn get(&self, hash: u64, key: &[u8]) -> Option<&Item> {
-        let item = Some(&self.items[self.find(hash, key)?]);
+        let item = Some(&self.rows.items[self.find(hash, key)?]);
         let item = item.filter(|item| item.is_present())?;
         item.used.store(CLOCK.load(Relaxed), Relaxed);
         Some(item)
@@ -331,22 +467,16 @@ impl Table {
             used: AtomicU32::new(CLOCK.load(Relaxed)),
             hash: hash as u32,
         };
-        let before = found.map_or(NEVER, |position| self.items[position].expiry);
+        let before = found.map_or(NEVER, |position| self.rows.items[position].expiry);
         change_expiry(&mut self.expiries, &item.key, before, expiry);
         let memory = item.memory();
         if let Some(position) = found {
-            let replaced = mem::replace(&mut self.items[position], item);
+            let replaced = mem::replace(&mut self.rows.items[position], item);
             change_stored(replaced.memory(), memory);
             return Some(replaced);
         }
         change_stored(0, memory);
-        if self.items.len() == self.items.capacity() {
-            self.items.reserve_exact(self.items.len() / 4 + 4);
-            self.build_index();
-        }
-        let slot = self.find_slot(item.hash, FREE);
-        self.index[slot] = self.items.len() as u32;
-        self.items.push(item);
+        self.rows.push(item);
         None
     }
 
@@ -356,38 +486,30 @@ impl Table {
     }
 
     fn remove_at(&mut self, position: usize) -> Item {
-        let last = self.items.len() - 1;
-        let free = self.find_slot(self.items[position].hash, position as u32);
-        let moved = self.find_slot(self.items[last].hash, last as u32);
-        self.index[moved] = position as u32;
-        let item = self.items.swap_remove(position);
-        self.free_slot(free);
+        let item = self.rows.remove_at(position);
         change_expiry(&mut self.expiries, &item.key, item.expiry, NEVER);
         change_stored(item.memory(), 0);
         item
     }
 
     fn sample(&self) -> Option<(u32, usize)> {
-        let position = random() % self.items.len().max(1);
-        let item = self.items.get(position)?;
+        let position = random() % self.rows.items.len().max(1);
+        let item = self.rows.items.get(position)?;
         Some((item.used.load(Relaxed), position))
     }
 
     fn remove_sample(&mut self, used: u32, position: usize) -> Option<Item> {
-        let item = self.items.get(position);
+        let item = self.rows.items.get(position);
         item.filter(|item| item.used.load(Relaxed) == used)?;
         let removed = self.remove_at(position);
-        if self.items.len() < self.items.capacity() / 4 {
-            self.items.shrink_to(self.items.len() * 2);
-            self.build_index();
-        }
+        self.rows.shrink();
         Some(removed)
     }
 
     fn expire(&mut self, hash: u64, key: &[u8], expiry: i64) -> bool {
         let found = self
             .find(hash, key)
-            .map(|position| &mut self.items[position]);
+            .map(|position| &mut self.rows.items[position]);
         let Some(item) = found.filter(|item| item.is_present()) else {
             return false;
         };
@@ -884,11 +1006,11 @@ fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
         (b"PING" | b"INFO" | b"HELLO", _) | (b"ECHO", 2) => Some(&[]),
         (b"CLIENT", 3) if request[1].eq_ignore_ascii_case(b"SETNAME") => Some(&[]),
         (b"GET" | b"INCR" | b"DECR" | b"TTL" | b"HGETALL" | b"HLEN" | b"HKEYS" | b"HVALS", 2)
-        | (b"LLEN", 2)
+        | (b"LLEN" | b"SMEMBERS" | b"SCARD", 2)
         | (b"LINDEX", 3)
         | (b"LRANGE" | b"LTRIM", 4)
-        | (b"LPOP" | b"RPOP", 2..)
-        | (b"LPUSH" | b"RPUSH", 3..)
+        | (b"LPOP" | b"RPOP" | b"SPOP", 2..)
+        | (b"LPUSH" | b"RPUSH" | b"SADD" | b"SREM" | b"SISMEMBER", 3..)
         | (b"INCRBY" | b"DECRBY" | b"HGET" | b"HEXISTS", 3)
         | (b"HINCRBY" | b"HSETNX" | b"SETEX", 4)
         | (b"HMGET" | b"HDEL", 3..)
@@ -1011,7 +1133,7 @@ fn run(
                 None => Err(NOT_A_COUNT),
             };
             match taken {
-                Ok(Some(values)) => bulks(values.iter(), replies)?,
+                Ok(Some(values)) => bulks('*', values.iter(), replies)?,
                 Ok(None) if *protocol == 2 => replies.extend(b"*-1\r\n"),
                 Ok(None) => missing(*protocol, replies),
                 Err(error) => replies.extend(error.as_bytes()),
@@ -1035,12 +1157,63 @@ fn run(
         (b"LRANGE" | b"LTRIM", [_, key, first, last]) => match read_positions(first, last) {
             Some(positions) if name == b"LRANGE" => {
                 read_list(key, held, replies, |values, replies| {
-                    bulks(values.range(find_range(positions, values.len())), replies)
+                    bulks(
+                        '*',
+                        values.range(find_range(positions, values.len())),
+                        replies,
+                    )
                 })?
             }
             Some(positions) => trim(key, positions, held, replies)?,
             None => replies.extend(NOT_A_NUMBER.as_bytes()),
         },
+        (b"SADD" | b"SREM", [_, key, names @ ..]) if !names.is_empty() => {
+            let mut removed = Vec::new();
+            let changed = change_set(key, name == b"SADD", held, |set| {
+                if name == b"SADD" {
+                    return names
+                        .iter_mut()
+                        .map(|name| usize::from(set.add(name)))
+                        .sum();
+                }
+                removed.extend(names.iter().filter_map(|name| set.remove(name)));
+                removed.len()
+            })?;
+            match changed {
+                Ok(count) => write!(replies, ":{}\r\n", count.unwrap_or(0)).ok()?,
+                Err(error) => replies.extend(error.as_bytes()),
+            }
+        }
+        (b"SMEMBERS", [_, key]) => read_set(key, held, replies, |members, replies| {
+            let names = members.items.iter().map(|member| &member.name);
+            bulks(set_kind(*protocol), names, replies)
+        })?,
+        (b"SISMEMBER", [_, key, member]) => read_set(key, held, replies, |members, replies| {
+            let found = members.find(hash_key(member) as u32, member).is_some();
+            write!(replies, ":{}\r\n", i32::from(found)).ok()
+        })?,
+        (b"SCARD", [_, key]) => read_set(key, held, replies, |members, replies| {
+            write!(replies, ":{}\r\n", members.items.len()).ok()
+        })?,
+        (b"SPOP", [_, key]) => match change_set(key, false, held, |set| set.pop(1))? {
+            Ok(Some(names)) => bulk(&names[0], replies)?,
+            Ok(None) => missing(*protocol, replies),
+            Err(error) => replies.extend(error.as_bytes()),
+        },
+        (b"SPOP", [_, key, count]) => {
+            let popped = match parse_number(count, 0..=i64::MAX) {
+                Some(count) => change_set(key, false, held, |set| set.pop(count as usize))?,
+                None => Err(NOT_A_COUNT),
+            };
+            match popped {
+                Ok(names) => {
+                    let names = names.unwrap_or_default();
+                    bulks(set_kind(*protocol), names.iter(), replies)?;
+                }
+                Err(error) => replies.extend(error.as_bytes()),
+            }
+        }
+        (b"SISMEMBER" | b"SPOP", [_, _, _, _, ..]) => replies.extend(SYNTAX_ERROR.as_bytes()),
         (b"DEL", [_, _, ..]) => {
             let mut deleted = 0;
             for key in &request[1..] {
@@ -1090,7 +1263,8 @@ fn run(
             | b"INCRBY" | b"DECRBY" | b"EXPIRE" | b"TTL" | b"MULTI" | b"HSET" | b"HGET" | b"HMGET"
             | b"HGETALL" | b"HDEL" | b"HEXISTS" | b"HLEN" | b"HINCRBY" | b"HMSET" | b"HSETNX"
             | b"HKEYS" | b"HVALS" | b"SETEX" | b"CLIENT" | b"LPUSH" | b"RPUSH" | b"LPOP" | b"RPOP"
-            | b"LLEN" | b"LRANGE" | b"LINDEX" | b"LTRIM",
+            | b"LLEN" | b"LRANGE" | b"LINDEX" | b"LTRIM" | b"SADD" | b"SREM" | b"SMEMBERS"
+            | b"SISMEMBER" | b"SCARD" | b"SPOP",
             _,
         ) => {
             replies.extend(b"-ERR wrong number of arguments for '");
@@ -1213,6 +1387,24 @@ fn read_list(
     }
 }
 
+fn read_set(
+    key: &[u8],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+    read: impl FnOnce(&Rows<Member>, &mut Vec<u8>) -> Option<()>,
+) -> Option<()> {
+    let hash = hash_key(key);
+    let shard = lock_shard(hash, held)?;
+    match shard.get(hash, key).map(|item| item.value.group()) {
+        Some(Ok(Group::Set(set))) => read(&set.members, replies),
+        Some(_) => {
+            replies.extend(WRONG_TYPE.as_bytes());
+            Some(())
+        }
+        None => read(&Rows::default(), replies),
+    }
+}
+
 fn change_group<T>(
     key: &[u8],
     new: Option<fn() -> Group>,
@@ -1229,7 +1421,7 @@ fn change_group<T>(
         removed = shard.insert(hash, key.into(), Value::Group(Box::new(new())), NEVER);
     }
     let position = shard.find(hash, key)?;
-    let item = &mut shard.items[position];
+    let item = &mut shard.rows.items[position];
     let memory = item.memory();
     let Value::Group(group) = &mut item.value else {
         return Some(Err(WRONG_TYPE));
@@ -1255,7 +1447,7 @@ fn change_hash(
     let new = create.then_some((|| Group::Hash(Hash::default())) as fn() -> Group);
     let changed = change_group(key, new, held, |group| match group {
         Group::Hash(hash) => change(hash),
-        Group::List(_) => Err(WRONG_TYPE),
+        _ => Err(WRONG_TYPE),
     })?;
     match changed.map(|number| number.unwrap_or(Some(0))) {
         Ok(Some(number)) => write!(replies, ":{number}\r\n").ok()?,
@@ -1274,7 +1466,20 @@ fn change_list<T>(
     let new = create.then_some((|| Group::List(List::default())) as fn() -> Group);
     change_group(key, new, held, |group| match group {
         Group::List(list) => Ok(change(list)),
-        Group::Hash(_) => Err(WRONG_TYPE),
+        _ => Err(WRONG_TYPE),
+    })
+}
+
+fn change_set<T>(
+    key: &[u8],
+    create: bool,
+    held: &mut Locks,
+    change: impl FnOnce(&mut Set) -> T,
+) -> Option<Outcome<Option<T>>> {
+    let new = create.then_some((|| Group::Set(Set::default())) as fn() -> Group);
+    change_group(key, new, held, |group| match group {
+        Group::Set(set) => Ok(change(set)),
+        _ => Err(WRONG_TYPE),
     })
 }
 
@@ -1346,6 +1551,10 @@ fn find_range((first, last): (i64, i64), length: usize) -> Range<usize> {
     start as usize..end.clamp(start, limit) as usize
 }
 
+fn set_kind(protocol: i64) -> char {
+    if protocol == 3 { '~' } else { '*' }
+}
+
 fn missing(protocol: i64, replies: &mut Vec<u8>) {
     let reply: &[u8] = if protocol == 3 { b"_\r\n" } else { b"$-1\r\n" };
     replies.extend(reply);
@@ -1399,7 +1608,7 @@ fn read_options(options: &[Key]) -> SetOptions {
             _ => false,
         };
         if !agrees || matches!(time, Some((None, _))) {
-            return Err("-ERR syntax error\r\n".into());
+            return Err(SYNTAX_ERROR.into());
         }
     }
     let expiry = match time {
@@ -1550,8 +1759,12 @@ fn bulk(bytes: &[u8], replies: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-fn bulks<'a>(values: impl ExactSizeIterator<Item = &'a Key>, replies: &mut Vec<u8>) -> Option<()> {
-    write!(replies, "*{}\r\n", values.len()).ok()?;
+fn bulks<'a>(
+    kind: char,
+    values: impl ExactSizeIterator<Item = &'a Key>,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    write!(replies, "{kind}{}\r\n", values.len()).ok()?;
     for value in values {
         bulk(value, replies)?;
     }
