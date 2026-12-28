@@ -1,5 +1,6 @@
 """Writes the commands of cases.txt for the clients, and reports where the replies of hotkeep differ from Valkey."""
 
+import json
 import sys
 from pathlib import Path
 
@@ -13,6 +14,21 @@ DESCRIBES_SERVER = (
 ANY_ORDER = {
     "HGETALL", "HKEYS", "HVALS", "SMEMBERS", "SINTER", "SUNION", "SDIFF", "KEYS", "SCAN", "SSCAN",
     "HSCAN", "SPOP",
+}
+
+
+# The first category that a command has decides where it is listed.
+GROUPS = {
+    "@scripting": "Scripts and functions", "@pubsub": "Pub/Sub", "@stream": "Streams", "@blocking": "Blocking",
+    "@bitmap": "Bitmaps", "@hyperloglog": "HyperLogLog", "@geo": "Geo", "@string": "Strings", "@hash": "Hashes",
+    "@list": "Lists", "@set": "Sets", "@sortedset": "Sorted sets", "@admin": "Administration",
+    "@connection": "Connections", "@keyspace": "Keys",
+}
+
+# Valkey gives these no such category, only their subcommands have one.
+CONTAINERS = {
+    "SCRIPT": "Scripts and functions", "FUNCTION": "Scripts and functions", "PUBSUB": "Pub/Sub",
+    "XGROUP": "Streams", "XINFO": "Streams",
 }
 
 
@@ -45,6 +61,28 @@ def comparable(command, reply):
 def cell(text):
     short = text if len(text) <= 120 else text[:117] + "..."
     return short.replace("|", "\\|").replace("<", "&lt;")
+
+
+def read_commands(path):
+    return {command[0].upper(): command for command in json.loads(path.read_text())}
+
+
+def report_missing_commands(results):
+    valkey = read_commands(results / "commands.valkey")
+    hotkeep = read_commands(results / "commands.hotkeep")
+    missing = sorted(valkey.keys() - hotkeep.keys())
+    groups = {}
+    for name in missing:
+        categories = valkey[name][6]
+        group = next((group for category, group in GROUPS.items() if category in categories), "Other")
+        group = CONTAINERS.get(name, group)
+        groups.setdefault(group, []).append(name)
+    print(f"hotkeep lacks {len(missing)} of the {len(valkey)} commands of Valkey, subcommands not counted.\n")
+    print("| Group | Missing | Commands |\n|---|---|---|")
+    for group in [*GROUPS.values(), "Other"]:
+        if group in groups:
+            print(f"| {group} | {len(groups[group])} | {', '.join(groups[group])} |")
+    print()
 
 
 def report(results, clients):
@@ -97,5 +135,7 @@ def report(results, clients):
 
 if sys.argv[1] == "commands":
     print("\n".join(f"{name}\t{command}" for name, command in commands()))
-elif not report(Path(sys.argv[2]), sys.argv[3:]):
-    sys.exit("a client did not finish, or failed on Valkey where others did not")
+else:
+    report_missing_commands(Path(sys.argv[2]))
+    if not report(Path(sys.argv[2]), sys.argv[3:]):
+        sys.exit("a client did not finish, or failed on Valkey where others did not")
