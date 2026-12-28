@@ -7,7 +7,7 @@ use crate::{
     change_group, find_range, hash_key, lock_shard, missing, read_positions,
 };
 
-const SORTED_SET_MEMORY: usize = 144;
+const SORTED_SET_MEMORY: usize = 80;
 const BLOCK_LIMIT: usize = 512;
 const LARGEST_WHOLE: u64 = 1 << 62;
 

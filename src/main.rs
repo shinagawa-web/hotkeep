@@ -24,8 +24,10 @@ use tokio::net::TcpStream;
 use tokio::runtime::Builder;
 use tokio::time::{sleep, timeout};
 
+use packed::Packed;
 use sorted_set::SortedSet;
 
+mod packed;
 mod sorted_set;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -56,9 +58,10 @@ const REMOVE_PAUSE: Duration = Duration::from_millis(100);
 const SAMPLES: usize = 8;
 const ENTRY_MEMORY: usize = 68;
 const EXPIRY_MEMORY: usize = 58;
+const GROUP_MEMORY: usize = 32;
 const HASH_MEMORY: usize = 160;
 const FIELD_MEMORY: usize = 64;
-const LIST_MEMORY: usize = 64;
+const LIST_MEMORY: usize = 48;
 const SET_MEMORY: usize = 64;
 
 const WRONG_TYPE: &str = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
@@ -114,14 +117,24 @@ struct Transaction {
     failed: bool,
 }
 
-#[derive(Default)]
-struct Hash {
-    fields: HashMap<Key, Box<[u8]>>,
-    memory: usize,
+enum Hash {
+    Small(Packed),
+    Large(Box<LargeHash>),
 }
 
 #[derive(Default)]
-struct List {
+struct LargeHash {
+    fields: HashMap<Key, Key>,
+    memory: usize,
+}
+
+enum List {
+    Small(Packed),
+    Large(Box<LargeList>),
+}
+
+#[derive(Default)]
+struct LargeList {
     values: VecDeque<Key>,
     memory: usize,
 }
@@ -140,7 +153,7 @@ struct Set {
 enum Group {
     Hash(Hash),
     List(List),
-    Set(Set),
+    Set(Box<Set>),
     SortedSet(Box<SortedSet>),
 }
 
@@ -202,8 +215,108 @@ impl Transaction {
     }
 }
 
+impl Default for Hash {
+    fn default() -> Self {
+        Hash::Small(Packed::default())
+    }
+}
+
 impl Hash {
-    fn insert(&mut self, field: Key, value: Box<[u8]>) -> Option<Box<[u8]>> {
+    fn len(&self) -> usize {
+        match self {
+            Hash::Small(packed) => packed.len() / 2,
+            Hash::Large(large) => large.fields.len(),
+        }
+    }
+
+    fn memory(&self) -> usize {
+        match self {
+            Hash::Small(packed) => packed.memory(),
+            Hash::Large(large) => HASH_MEMORY + large.memory,
+        }
+    }
+
+    fn get(&self, field: &[u8]) -> Option<&[u8]> {
+        match self {
+            Hash::Small(packed) => {
+                let place = packed.find(field, 2)?;
+                Some(packed.entry(packed.skip(place, 1)))
+            }
+            Hash::Large(large) => large.fields.get(field).map(Deref::deref),
+        }
+    }
+
+    fn visit(&self, mut show: impl FnMut(&[u8], &[u8]) -> Option<()>) -> Option<()> {
+        match self {
+            Hash::Small(packed) => {
+                let mut entries = packed.entries(packed.place(0));
+                while let Some(field) = entries.next() {
+                    show(field, entries.next()?)?;
+                }
+            }
+            Hash::Large(large) => {
+                for (field, value) in &large.fields {
+                    show(field, value)?;
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn reserve(&mut self, added: &[Key]) {
+        if let Hash::Small(packed) = self
+            && packed.len() == 0
+            && packed.has_room(added)
+        {
+            packed.reserve(added);
+        }
+    }
+
+    fn enlarge(&mut self) {
+        let mut large = LargeHash::default();
+        self.visit(|field, value| {
+            large.insert(field.into(), value.into());
+            Some(())
+        });
+        *self = Hash::Large(Box::new(large));
+    }
+
+    fn insert(&mut self, pair: &mut [Key; 2]) -> Option<Key> {
+        if matches!(self, Hash::Small(packed) if !packed.has_room(pair)) {
+            self.enlarge();
+        }
+        match self {
+            Hash::Small(packed) => {
+                let Some(place) = packed.find(&pair[0], 2) else {
+                    let end = packed.end();
+                    packed.replace(end..end, 0, pair);
+                    return None;
+                };
+                let value = packed.skip(place, 1);
+                packed.replace(value..packed.skip(value, 1), 1, &pair[1..]);
+                Some(Key::default())
+            }
+            Hash::Large(large) => {
+                let [field, value] = pair;
+                large.insert(mem::take(field), mem::take(value))
+            }
+        }
+    }
+
+    fn remove(&mut self, field: &[u8]) -> Option<Key> {
+        match self {
+            Hash::Small(packed) => {
+                let place = packed.find(field, 2)?;
+                packed.replace(place..packed.skip(place, 2), 2, &[]);
+                Some(Key::default())
+            }
+            Hash::Large(large) => large.remove(field),
+        }
+    }
+}
+
+impl LargeHash {
+    fn insert(&mut self, field: Key, value: Key) -> Option<Key> {
         let length = field.len();
         self.memory += field_memory(length, value.len());
         let replaced = self.fields.insert(field, value)?;
@@ -211,7 +324,7 @@ impl Hash {
         Some(replaced)
     }
 
-    fn remove(&mut self, field: &[u8]) -> Option<Box<[u8]>> {
+    fn remove(&mut self, field: &[u8]) -> Option<Key> {
         let value = self.fields.remove(field)?;
         self.memory -= field_memory(field.len(), value.len());
         if self.fields.len() < self.fields.capacity() / 4 {
@@ -221,7 +334,88 @@ impl Hash {
     }
 }
 
+impl Default for List {
+    fn default() -> Self {
+        List::Small(Packed::default())
+    }
+}
+
 impl List {
+    fn len(&self) -> usize {
+        match self {
+            List::Small(packed) => packed.len(),
+            List::Large(large) => large.values.len(),
+        }
+    }
+
+    fn memory(&self) -> usize {
+        match self {
+            List::Small(packed) => packed.memory(),
+            List::Large(large) => {
+                let room = allocated(large.values.capacity() * size_of::<Key>());
+                LIST_MEMORY + room + large.memory
+            }
+        }
+    }
+
+    fn get(&self, position: usize) -> Option<&[u8]> {
+        match self {
+            List::Small(packed) if position < packed.len() => {
+                Some(packed.entry(packed.place(position)))
+            }
+            List::Small(_) => None,
+            List::Large(large) => large.values.get(position).map(Deref::deref),
+        }
+    }
+
+    fn write(&self, range: Range<usize>, replies: &mut Vec<u8>) -> Option<()> {
+        let count = range.len();
+        match self {
+            List::Small(packed) => {
+                let entries = packed.entries(packed.place(range.start));
+                bulks('*', count, entries.take(count), replies)
+            }
+            List::Large(large) => bulks('*', count, large.values.range(range), replies),
+        }
+    }
+
+    fn push(&mut self, values: &mut [Key], in_front: bool) {
+        if let List::Small(packed) = self {
+            if packed.has_room(values) {
+                let mut place = packed.place(0);
+                if in_front {
+                    values.reverse();
+                } else {
+                    place = packed.end();
+                }
+                packed.replace(place..place, 0, values);
+                return;
+            }
+            let mut large = LargeList::default();
+            let before = packed.entries(packed.place(0)).map(Key::from);
+            large.push(&mut before.collect::<Vec<_>>(), false);
+            *self = List::Large(Box::new(large));
+        }
+        if let List::Large(large) = self {
+            large.push(values, in_front);
+        }
+    }
+
+    fn take(&mut self, range: Range<usize>) -> Vec<Key> {
+        match self {
+            List::Small(packed) => {
+                let count = range.len();
+                let start = packed.place(range.start);
+                let taken = packed.entries(start).take(count).map(Key::from).collect();
+                packed.replace(start..packed.skip(start, count), count, &[]);
+                taken
+            }
+            List::Large(large) => large.take(range),
+        }
+    }
+}
+
+impl LargeList {
     fn push(&mut self, values: &mut [Key], in_front: bool) {
         self.memory += values_memory(values);
         self.values.reserve(values.len());
@@ -279,21 +473,19 @@ impl Set {
 
 impl Group {
     fn memory(&self) -> usize {
-        match self {
-            Group::Hash(hash) => HASH_MEMORY + hash.memory,
-            Group::List(list) => {
-                let room = allocated(list.values.capacity() * size_of::<Key>());
-                LIST_MEMORY + room + list.memory
+        GROUP_MEMORY
+            + match self {
+                Group::Hash(hash) => hash.memory(),
+                Group::List(list) => list.memory(),
+                Group::Set(set) => SET_MEMORY + set.members.room() + set.memory,
+                Group::SortedSet(set) => set.memory(),
             }
-            Group::Set(set) => SET_MEMORY + set.members.room() + set.memory,
-            Group::SortedSet(set) => set.memory(),
-        }
     }
 
     fn is_empty(&self) -> bool {
         match self {
-            Group::Hash(hash) => hash.fields.is_empty(),
-            Group::List(list) => list.values.is_empty(),
+            Group::Hash(hash) => hash.len() == 0,
+            Group::List(list) => list.len() == 0,
             Group::Set(set) => set.members.items.is_empty(),
             Group::SortedSet(set) => set.is_empty(),
         }
@@ -1096,17 +1288,18 @@ fn run(
         {
             let mut replaced = Vec::new();
             change_hash(key, true, held, replies, |hash| {
-                for [field, value] in fields.as_chunks_mut().0 {
-                    replaced.extend(hash.insert(mem::take(field), mem::take(value)));
+                hash.reserve(fields);
+                for pair in fields.as_chunks_mut().0 {
+                    replaced.extend(hash.insert(pair));
                 }
                 let added = (fields.len() / 2 - replaced.len()) as i64;
                 Ok((name == b"HSET").then_some(added))
             })?;
         }
         (b"HSETNX", [_, key, field, value]) => change_hash(key, true, held, replies, |hash| {
-            let is_new = !hash.fields.contains_key(field);
+            let is_new = hash.get(field).is_none();
             if is_new {
-                hash.insert(mem::take(field), mem::take(value));
+                hash.insert(&mut [mem::take(field), mem::take(value)]);
             }
             Ok(Some(is_new.into()))
         })?,
@@ -1119,13 +1312,9 @@ fn run(
         }
         (b"HINCRBY", [_, key, field, step]) => match parse_number(step, i64::MIN..=i64::MAX) {
             Some(step) => change_hash(key, true, held, replies, |hash| {
-                let before = hash.fields.get(field);
-                let sum = add_step(
-                    before.map(Deref::deref),
-                    step,
-                    "-ERR hash value is not an integer\r\n",
-                )?;
-                hash.insert(mem::take(field), sum.to_string().into_bytes().into());
+                let before = hash.get(field);
+                let sum = add_step(before, step, "-ERR hash value is not an integer\r\n")?;
+                hash.insert(&mut [mem::take(field), sum.to_string().into_bytes().into()]);
                 Ok(Some(sum))
             })?,
             None => replies.extend(NOT_A_NUMBER.as_bytes()),
@@ -1144,20 +1333,20 @@ fn run(
                 None => Err(NOT_A_COUNT),
             };
             match taken {
-                Ok(Some(values)) => bulks('*', values.iter(), replies)?,
+                Ok(Some(values)) => bulks('*', values.len(), values.iter(), replies)?,
                 Ok(None) if *protocol == 2 => replies.extend(b"*-1\r\n"),
                 Ok(None) => missing(*protocol, replies),
                 Err(error) => replies.extend(error.as_bytes()),
             }
         }
-        (b"LLEN", [_, key]) => read_list(key, held, replies, |values, replies| {
-            write!(replies, ":{}\r\n", values.len()).ok()
+        (b"LLEN", [_, key]) => read_list(key, held, replies, |list, replies| {
+            write!(replies, ":{}\r\n", list.len()).ok()
         })?,
-        (b"LINDEX", [_, key, position]) => read_list(key, held, replies, |values, replies| {
+        (b"LINDEX", [_, key, position]) => read_list(key, held, replies, |list, replies| {
             match parse_number(position, i64::MIN..=i64::MAX) {
-                None if !values.is_empty() => replies.extend(NOT_A_NUMBER.as_bytes()),
+                None if list.len() > 0 => replies.extend(NOT_A_NUMBER.as_bytes()),
                 position => match position.and_then(|position| {
-                    values.get(from_start(position, values.len()).try_into().ok()?)
+                    list.get(from_start(position, list.len()).try_into().ok()?)
                 }) {
                     Some(value) => bulk(value, replies)?,
                     None => missing(*protocol, replies),
@@ -1167,12 +1356,8 @@ fn run(
         })?,
         (b"LRANGE" | b"LTRIM", [_, key, first, last]) => match read_positions(first, last) {
             Some(positions) if name == b"LRANGE" => {
-                read_list(key, held, replies, |values, replies| {
-                    bulks(
-                        '*',
-                        values.range(find_range(positions, values.len())),
-                        replies,
-                    )
+                read_list(key, held, replies, |list, replies| {
+                    list.write(find_range(positions, list.len()), replies)
                 })?
             }
             Some(positions) => trim(key, positions, held, replies)?,
@@ -1197,7 +1382,7 @@ fn run(
         }
         (b"SMEMBERS", [_, key]) => read_set(key, held, replies, |members, replies| {
             let names = members.items.iter().map(|member| &member.name);
-            bulks(set_kind(*protocol), names, replies)
+            bulks(set_kind(*protocol), members.items.len(), names, replies)
         })?,
         (b"SISMEMBER", [_, key, member]) => read_set(key, held, replies, |members, replies| {
             let found = members.find(hash_key(member) as u32, member).is_some();
@@ -1219,7 +1404,7 @@ fn run(
             match popped {
                 Ok(names) => {
                     let names = names.unwrap_or_default();
-                    bulks(set_kind(*protocol), names.iter(), replies)?;
+                    bulks(set_kind(*protocol), names.len(), names.iter(), replies)?;
                 }
                 Err(error) => replies.extend(error.as_bytes()),
             }
@@ -1351,14 +1536,14 @@ fn read_hash(
     let shard = lock_shard(hash, held)?;
     let item = shard.get(hash, &request[1]);
     let fields = match item.map(|item| item.value.group()) {
-        Some(Ok(Group::Hash(hash))) => Some(&hash.fields),
+        Some(Ok(Group::Hash(hash))) => Some(hash),
         Some(_) => {
             replies.extend(WRONG_TYPE.as_bytes());
             return Some(());
         }
         None => None,
     };
-    let count = fields.map_or(0, HashMap::len);
+    let count = fields.map_or(0, Hash::len);
     let find = |field: &Key| fields.and_then(|fields| fields.get(field));
     match name {
         b"HLEN" => write!(replies, ":{count}\r\n").ok()?,
@@ -1372,16 +1557,20 @@ fn read_hash(
             } else {
                 write!(replies, "*{}\r\n", count * 2).ok()?;
             }
-            for (field, value) in fields.into_iter().flatten() {
-                bulk(field, replies)?;
-                bulk(value, replies)?;
-            }
+            fields.map_or(Some(()), |fields| {
+                fields.visit(|field, value| {
+                    bulk(field, replies)?;
+                    bulk(value, replies)
+                })
+            })?;
         }
         b"HKEYS" | b"HVALS" => {
             write!(replies, "*{count}\r\n").ok()?;
-            for (field, value) in fields.into_iter().flatten() {
-                bulk(if name == b"HKEYS" { field } else { value }, replies)?;
-            }
+            fields.map_or(Some(()), |fields| {
+                fields.visit(|field, value| {
+                    bulk(if name == b"HKEYS" { field } else { value }, replies)
+                })
+            })?;
         }
         _ => {
             if name == b"HMGET" {
@@ -1402,17 +1591,17 @@ fn read_list(
     key: &[u8],
     held: &mut Locks,
     replies: &mut Vec<u8>,
-    read: impl FnOnce(&VecDeque<Key>, &mut Vec<u8>) -> Option<()>,
+    read: impl FnOnce(&List, &mut Vec<u8>) -> Option<()>,
 ) -> Option<()> {
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
     match shard.get(hash, key).map(|item| item.value.group()) {
-        Some(Ok(Group::List(list))) => read(&list.values, replies),
+        Some(Ok(Group::List(list))) => read(list, replies),
         Some(_) => {
             replies.extend(WRONG_TYPE.as_bytes());
             Some(())
         }
-        None => read(&VecDeque::new(), replies),
+        None => read(&List::default(), replies),
     }
 }
 
@@ -1505,7 +1694,7 @@ fn change_set<T>(
     held: &mut Locks,
     change: impl FnOnce(&mut Set) -> T,
 ) -> Option<Outcome<Option<T>>> {
-    let new = create.then_some((|| Group::Set(Set::default())) as fn() -> Group);
+    let new = create.then_some((|| Group::Set(Box::default())) as fn() -> Group);
     change_group(key, new, held, |group| match group {
         Group::Set(set) => Ok(change(set)),
         _ => Err(WRONG_TYPE),
@@ -1521,7 +1710,7 @@ fn push(
 ) -> Option<()> {
     let pushed = change_list(key, true, held, |list| {
         list.push(values, in_front);
-        list.values.len()
+        list.len()
     })?;
     match pushed {
         Ok(length) => write!(replies, ":{}\r\n", length?).ok()?,
@@ -1537,7 +1726,7 @@ fn take(
     held: &mut Locks,
 ) -> Option<Outcome<Option<Vec<Key>>>> {
     change_list(key, false, held, |list| {
-        let length = list.values.len();
+        let length = list.len();
         let count = count.min(length);
         if in_front {
             return list.take(0..count);
@@ -1550,7 +1739,7 @@ fn take(
 
 fn trim(key: &[u8], positions: (i64, i64), held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let trimmed = change_list(key, false, held, |list| {
-        let length = list.values.len();
+        let length = list.len();
         let kept = find_range(positions, length);
         (list.take(kept.end..length), list.take(0..kept.start))
     })?;
@@ -1788,14 +1977,15 @@ fn bulk(bytes: &[u8], replies: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-fn bulks<'a>(
+fn bulks(
     kind: char,
-    values: impl ExactSizeIterator<Item = &'a Key>,
+    count: usize,
+    values: impl Iterator<Item = impl AsRef<[u8]>>,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    write!(replies, "{kind}{}\r\n", values.len()).ok()?;
+    write!(replies, "{kind}{count}\r\n").ok()?;
     for value in values {
-        bulk(value, replies)?;
+        bulk(value.as_ref(), replies)?;
     }
     Some(())
 }
