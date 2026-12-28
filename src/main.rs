@@ -5,6 +5,7 @@ use std::error::Error;
 use std::fmt::NumBuffer;
 use std::future::poll_fn;
 use std::hash::BuildHasher;
+use std::hint::black_box;
 use std::io::{self, ErrorKind, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::num::{NonZeroU16, NonZeroUsize};
@@ -41,6 +42,8 @@ type Locks = BTreeMap<usize, MutexGuard<'static, Table>>;
 
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
 const ARGUMENT_MEMORY: u64 = 56;
+const COUNT_LIMIT_BEFORE_LOGIN: i64 = 10;
+const LENGTH_LIMIT_BEFORE_LOGIN: i64 = 16384;
 const PIECE: usize = 65536;
 const LIST_PIECE: usize = 4096;
 const NAME_LIMIT: usize = 16;
@@ -70,6 +73,15 @@ const WRONG_TYPE: &str = "-WRONGTYPE Operation against a key holding the wrong k
 const NOT_A_NUMBER: &str = "-ERR value is not an integer or out of range\r\n";
 const NOT_A_COUNT: &str = "-ERR value is out of range, must be positive\r\n";
 const SYNTAX_ERROR: &str = "-ERR syntax error\r\n";
+const NO_LOGIN: &str = "-NOAUTH Authentication required.\r\n";
+const HELLO_NO_LOGIN: &str = "-NOAUTH HELLO must be called with the client already authenticated, \
+    otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client \
+    and select the RESP protocol version at the same time\r\n";
+const EXEC_NO_LOGIN: &str =
+    "-EXECABORT Transaction discarded because of: NOAUTH Authentication required.\r\n";
+const WRONG_LOGIN: &str = "-WRONGPASS invalid username-password pair or user is disabled.\r\n";
+const NO_PASSWORD: &str = "-ERR AUTH <password> called without any password configured for the \
+    default user. Are you sure your configuration is correct?\r\n";
 
 const SHARDS: usize = 64;
 const FREE: u32 = u32::MAX;
@@ -81,6 +93,7 @@ static ALLOCATOR: Jemalloc = Jemalloc;
 static DATA: LazyLock<[Shard; SHARDS]> = LazyLock::new(|| array::from_fn(|_| Shard::default()));
 static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 static MEMORY_LIMIT: OnceLock<usize> = OnceLock::new();
+static PASSWORD: OnceLock<Vec<u8>> = OnceLock::new();
 static STORED: Stored = Stored(AtomicUsize::new(0));
 static CLOCK: AtomicU32 = AtomicU32::new(0);
 
@@ -913,6 +926,9 @@ fn main() -> Result<()> {
         let limit = limit.ok_or("MAX_MEMORY must be a size such as 100mb or 1gb")?;
         MEMORY_LIMIT.get_or_init(|| limit);
     }
+    if let Some(password) = env::var_os("PASSWORD").filter(|password| !password.is_empty()) {
+        PASSWORD.get_or_init(|| password.into_encoded_bytes());
+    }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port.get()))?;
     listener.set_nonblocking(true)?;
 
@@ -1064,6 +1080,7 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
     let (input, mut output) = stream.split();
     let mut input = BufReader::new(input);
     let mut protocol = 2;
+    let mut logged_in = PASSWORD.get().is_none();
     let mut transaction = None::<Transaction>;
     let mut watching = Watching::default();
     let mut replies = Vec::new();
@@ -1076,7 +1093,7 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
             }
             input.fill_buf().await?;
         }
-        let read = if let Some(length) = read_buffered(input.buffer(), &mut request) {
+        let read = if logged_in && let Some(length) = read_buffered(input.buffer(), &mut request) {
             input.consume(length);
             Ok(())
         } else {
@@ -1084,7 +1101,7 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
             let limit = transaction
                 .as_ref()
                 .map_or(REQUEST_LIMIT, |open| open.memory_left);
-            let mut next = pin!(read_request((&mut input).take(limit)));
+            let mut next = pin!(read_request((&mut input).take(limit), logged_in));
             let read = match poll_fn(|context| Poll::Ready(next.as_mut().poll(context))).await {
                 Poll::Ready(read) => read,
                 Poll::Pending => {
@@ -1102,6 +1119,7 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
             Ok(()) => {
                 answer(
                     &mut request,
+                    &mut logged_in,
                     &mut transaction,
                     &mut watching,
                     &mut protocol,
@@ -1174,7 +1192,10 @@ fn buffered_number(rest: &mut &[u8], kind: u8, allowed: RangeInclusive<i64>) -> 
     parse_number(digits, allowed)
 }
 
-async fn read_request(mut input: Take<impl AsyncBufRead + Unpin>) -> io::Result<Vec<Key>> {
+async fn read_request(
+    mut input: Take<impl AsyncBufRead + Unpin>,
+    logged_in: bool,
+) -> io::Result<Vec<Key>> {
     if input.fill_buf().await?.first() != Some(&b'*') {
         let line = read_until(&mut input, b'\n', "too big inline request").await?;
         if line.contains(&0) {
@@ -1185,6 +1206,9 @@ async fn read_request(mut input: Take<impl AsyncBufRead + Unpin>) -> io::Result<
     let line = read_line(&mut input, "too big mbulk count string").await?;
     let count = parse_number(&line[1..], i64::MIN..=COUNT_LIMIT)
         .ok_or_else(|| protocol_error("invalid multibulk length"))?;
+    if !logged_in && count > COUNT_LIMIT_BEFORE_LOGIN {
+        return Err(protocol_error("unauthenticated multibulk length"));
+    }
     let mut full = Vec::new();
     let mut last = Vec::new();
     for _ in 0..count {
@@ -1196,6 +1220,9 @@ async fn read_request(mut input: Take<impl AsyncBufRead + Unpin>) -> io::Result<
         })?;
         let length = parse_number(length, 0..=LENGTH_LIMIT)
             .ok_or_else(|| protocol_error("invalid bulk length"))?;
+        if !logged_in && length > LENGTH_LIMIT_BEFORE_LOGIN {
+            return Err(protocol_error("unauthenticated bulk length"));
+        }
         input.set_limit(input.limit().saturating_sub(ARGUMENT_MEMORY));
         let length = usize::try_from(length).map_err(io::Error::other)?;
         let mut part = Vec::with_capacity(length.min(PIECE * 4));
@@ -1319,6 +1346,7 @@ fn read_hexadecimal(text: &[u8]) -> Option<(u8, &[u8])> {
 
 async fn answer(
     request: &mut Vec<Key>,
+    logged_in: &mut bool,
     transaction: &mut Option<Transaction>,
     watching: &mut Watching,
     protocol: &mut i64,
@@ -1331,6 +1359,13 @@ async fn answer(
     name.copy_from_slice(&first[..name.len()]);
     name.make_ascii_uppercase();
     let name = &*name;
+    if !*logged_in {
+        if let Err(error) = check_before_login(name, request) {
+            replies.extend(error);
+            return Some(());
+        }
+        *logged_in = name != b"QUIT";
+    }
     if name == b"EXEC" {
         match transaction.take() {
             None => replies.extend(b"-ERR EXEC without MULTI\r\n"),
@@ -1399,7 +1434,7 @@ async fn answer(
 fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
     match (name, request.len()) {
         (b"PING" | b"INFO" | b"HELLO", _) | (b"ECHO", 2) | (b"UNWATCH", 1) => Some(&[]),
-        (b"SCAN", 2..) => Some(&[]),
+        (b"SCAN" | b"AUTH", 2..) | (b"SELECT", 2) => Some(&[]),
         (b"CLIENT", 3) if request[1].eq_ignore_ascii_case(b"SETNAME") => Some(&[]),
         (b"GET" | b"INCR" | b"DECR" | b"TTL" | b"HGETALL" | b"HLEN" | b"HKEYS" | b"HVALS", 2)
         | (b"LLEN" | b"SMEMBERS" | b"SCARD" | b"ZCARD", 2)
@@ -1444,12 +1479,17 @@ fn run(
         }
         (b"HELLO", [_]) => replies.extend(describe_server(*protocol)),
         (b"HELLO", [_, version, options @ ..]) => match read_hello(version, options) {
-            Ok(version) => {
+            Ok((version, _)) => {
                 *protocol = version;
                 replies.extend(describe_server(version));
             }
             Err(error) => replies.extend(error),
         },
+        (b"AUTH", [_, login @ ..]) => {
+            let error = check_login(login).err();
+            replies.extend(error.unwrap_or("+OK\r\n").as_bytes());
+        }
+        (b"SELECT", [_, number]) => replies.extend(select(number).as_bytes()),
         (b"CLIENT", [_, subcommand, arguments @ ..]) => match check_client(subcommand, arguments) {
             Ok(()) => replies.extend(b"+OK\r\n"),
             Err(error) => replies.extend(error),
@@ -1730,7 +1770,7 @@ fn run(
             | b"ZINCRBY" | b"ZRANK" | b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGE" | b"ZCOUNT"
             | b"ZREMRANGEBYSCORE" | b"MSET" | b"SETNX" | b"GETDEL" | b"PEXPIRE" | b"PTTL"
             | b"PERSIST" | b"TYPE" | b"UNLINK" | b"DISCARD" | b"WATCH" | b"UNWATCH" | b"SCAN"
-            | b"HSCAN",
+            | b"HSCAN" | b"SELECT",
             _,
         ) => {
             replies.extend(b"-ERR wrong number of arguments for '");
@@ -2221,14 +2261,66 @@ fn add_step(
     sum.ok_or("-ERR increment or decrement would overflow\r\n")
 }
 
-fn read_hello(version: &[u8], options: &[Key]) -> std::result::Result<i64, Vec<u8>> {
+fn check_before_login(name: &[u8], request: &[Key]) -> std::result::Result<(), Vec<u8>> {
+    match (name, request) {
+        (b"QUIT", _) => Ok(()),
+        (b"AUTH", [_, login @ ..]) => Ok(check_login(login)?),
+        (b"HELLO", [_, version, options @ ..]) => {
+            let (_, has_login) = read_hello(version, options)?;
+            has_login.then_some(()).ok_or(HELLO_NO_LOGIN.into())
+        }
+        (b"HELLO", _) => Err(HELLO_NO_LOGIN.into()),
+        (b"EXEC", _) => Err(EXEC_NO_LOGIN.into()),
+        _ => Err(NO_LOGIN.into()),
+    }
+}
+
+fn check_login(login: &[Key]) -> std::result::Result<(), &'static str> {
+    let password = PASSWORD.get();
+    let (user, given) = match login {
+        [] => return Err("-ERR wrong number of arguments for 'auth' command\r\n"),
+        [_] if password.is_none() => return Err(NO_PASSWORD),
+        [given] => (b"default".as_slice(), given),
+        [user, given] => (&**user, given),
+        _ => return Err(SYNTAX_ERROR),
+    };
+    let is_right = password.is_none_or(|password| is_same(password, given));
+    (is_right && user == b"default")
+        .then_some(())
+        .ok_or(WRONG_LOGIN)
+}
+
+fn is_same(password: &[u8], given: &[u8]) -> bool {
+    let mut difference = password.len() ^ given.len();
+    for (byte, expected) in given.iter().zip(password.iter().cycle()) {
+        difference = black_box(difference | usize::from(byte ^ expected));
+    }
+    difference == 0
+}
+
+fn select(number: &[u8]) -> &'static str {
+    match parse_number(number, i64::MIN..=i64::MAX) {
+        Some(0) => "+OK\r\n",
+        Some(-2147483648..=2147483647) => "-ERR DB index is out of range\r\n",
+        Some(_) => "-ERR value is out of range, value must between -2147483648 and 2147483647\r\n",
+        None => NOT_A_NUMBER,
+    }
+}
+
+fn read_hello(version: &[u8], options: &[Key]) -> std::result::Result<(i64, bool), Vec<u8>> {
     let version = parse_number(version, i64::MIN..=i64::MAX)
         .ok_or("-ERR Protocol version is not an integer or out of range\r\n")?;
     if !(2..=3).contains(&version) {
         return Err("-NOPROTO unsupported protocol version\r\n".into());
     }
+    let mut login = None;
     let mut rest = options.iter();
     while let Some(option) = rest.next() {
+        if rest.len() > 1 && option.eq_ignore_ascii_case(b"AUTH") {
+            login = rest.as_slice().get(..2);
+            rest.nth(1);
+            continue;
+        }
         let name = rest.next();
         match name.filter(|_| option.eq_ignore_ascii_case(b"SETNAME")) {
             Some(name) => check_client_name(name)?,
@@ -2238,7 +2330,8 @@ fn read_hello(version: &[u8], options: &[Key]) -> std::result::Result<i64, Vec<u
             }
         }
     }
-    Ok(version)
+    login.map_or(Ok(()), check_login)?;
+    Ok((version, login.is_some()))
 }
 
 fn check_client(subcommand: &[u8], arguments: &[Key]) -> std::result::Result<(), Vec<u8>> {
