@@ -1102,7 +1102,7 @@ fn with_text<T>(score: f64, show: impl FnOnce(&str) -> T) -> T {
     }
 }
 
-fn write_score(text: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+pub fn write_score(text: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     if protocol == 3 {
         return write!(replies, ",{text}\r\n").ok();
     }

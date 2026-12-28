@@ -1,13 +1,15 @@
 use std::ops::RangeInclusive;
 
-use crate::{Key, Outcome, SHARDS, find_shard, hash_key, parse_number};
+use crate::{COUNT_LIMIT, Key, Outcome, SHARDS, SYNTAX_ERROR, find_shard, hash_key, parse_number};
 use KeyPlaces::{
-    All, AllShards, Counted, EverySecond, First, FirstTwo, NotInMulti, Nothing, TargetAndCounted,
+    All, AllShards, Counted, CountedPairs, EverySecond, First, FirstTwo, NotInMulti, Nothing,
+    TargetAndCounted,
 };
 use Kind::{Connections, Hashes, Keys, Lists, Sets, SortedSets, Strings};
 
 const MANY: usize = usize::MAX;
 const NO_KEYS: &str = "-ERR numkeys should be greater than 0\r\n";
+const BAD_COUNT: &str = "-ERR invalid numkeys value or out of range\r\n";
 
 pub enum Kind {
     Connections,
@@ -26,6 +28,7 @@ pub enum KeyPlaces {
     All,
     EverySecond,
     Counted,
+    CountedPairs,
     TargetAndCounted,
     AllShards,
     NotInMulti,
@@ -81,8 +84,10 @@ pub fn find(name: &[u8]) -> Option<(Kind, RangeInclusive<usize>, KeyPlaces)> {
         b"INCR" => (Strings, 2..=2, First),
         b"INCRBY" => (Strings, 3..=3, First),
         b"INCRBYFLOAT" => (Strings, 3..=3, First),
+        b"INCREX" => (Strings, 2..=MANY, First),
         b"MGET" => (Strings, 2..=MANY, All),
         b"MSET" => (Strings, 3..=MANY, EverySecond),
+        b"MSETEX" => (Strings, 4..=MANY, CountedPairs),
         b"MSETNX" => (Strings, 3..=MANY, EverySecond),
         b"PSETEX" => (Strings, 4..=4, First),
         b"SET" => (Strings, 3..=MANY, First),
@@ -190,6 +195,14 @@ pub fn split_keys<'a>(
     arguments.split_at_checked(count as usize).ok_or(too_few)
 }
 
+pub fn count_pair_words(count: &[u8], words: &[Key]) -> Outcome<usize> {
+    let count = parse_number(count, 1..=COUNT_LIMIT).ok_or(BAD_COUNT)?;
+    let length = count as usize * 2;
+    (length <= words.len())
+        .then_some(length)
+        .ok_or(SYNTAX_ERROR)
+}
+
 pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
     let (_, lengths, places) = find(name)?;
     let is_refused = name == b"CLIENT" && !request.get(1)?.eq_ignore_ascii_case(b"SETNAME");
@@ -206,6 +219,10 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
             Ok((keys, _)) => (keys, 1),
             Err(_) => (&[][..], 1),
         },
+        CountedPairs => {
+            let length = count_pair_words(&request[1], &request[2..]).unwrap_or(0);
+            (&request[2..2 + length], 2)
+        }
         TargetAndCounted => {
             let keys = split_keys(&request[2], &request[3..], "")
                 .unwrap_or_default()

@@ -41,6 +41,7 @@ mod sets;
 mod sorted_set;
 mod sorted_set_algebra;
 mod strings;
+mod strings_with_options;
 mod watch;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
