@@ -35,6 +35,7 @@ use watch::{Mark, Watching};
 
 mod bits;
 mod blocking;
+mod channels;
 mod clients;
 mod commands;
 mod decimal;
@@ -1260,18 +1261,19 @@ fn find_shard(hash: u64) -> usize {
 async fn accept(listener: tokio::net::TcpListener) {
     loop {
         if let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(serve(stream));
+            let client = Client::new();
+            let task = client.task.clone();
+            task.get_or_init(|| tokio::spawn(serve(stream, client)).abort_handle());
         } else {
             sleep(ACCEPT_PAUSE).await;
         }
     }
 }
 
-async fn serve(mut stream: TcpStream) -> Result<()> {
+async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
     stream.set_nodelay(true)?;
     let (input, mut output) = stream.split();
     let mut input = BufReader::new(input);
-    let mut client = Client::new();
     let mut logged_in = PASSWORD.get().is_none();
     let mut transaction = None::<Transaction>;
     let mut watching = Watching::default();
@@ -1283,7 +1285,9 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
                 let_others_read().await;
                 send(&mut output, &mut replies).await?;
             }
-            input.fill_buf().await?;
+            if client.subscriptions.is_none() {
+                input.fill_buf().await?;
+            }
         }
         let read = if logged_in && let Some(length) = read_buffered(input.buffer(), &mut request) {
             input.consume(length);
@@ -1296,13 +1300,16 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
             let mut next = pin!(read_request((&mut input).take(limit), logged_in));
             let read = match poll_fn(|context| Poll::Ready(next.as_mut().poll(context))).await {
                 Poll::Ready(read) => read,
-                Poll::Pending => {
+                Poll::Pending => loop {
                     if !replies.is_empty() {
                         let_others_read().await;
                         send(&mut output, &mut replies).await?;
                     }
-                    next.await
-                }
+                    let waited = client.finish_or_take_messages(next.as_mut(), &mut replies);
+                    if let Some(read) = waited.await {
+                        break read;
+                    }
+                },
             };
             read.map(|read| request = read)
         };
@@ -1332,11 +1339,13 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
         request.shrink_to(KEPT_ARGUMENTS);
         make_room().await;
         if answered.is_none() {
+            client.subscriptions = None;
             output.write_all(&replies).await?;
             output.shutdown().await?;
             let _ = timeout(CLOSE_LIMIT, copy(&mut input, &mut sink())).await;
             return Ok(());
         }
+        client.take_messages(REPLIES_LIMIT, &mut replies);
         let waiting = client.waiting.take();
         if waiting.is_some() || replies.len() >= REPLIES_LIMIT {
             send(&mut output, &mut replies).await?;
@@ -1563,6 +1572,10 @@ async fn answer(
         }
         *logged_in = name != b"QUIT";
     }
+    if client.only_listens() && commands::is_refused_to_listeners(name, request) {
+        channels::refuse(name, request, replies);
+        return Some(());
+    }
     if name == b"EXEC" {
         match transaction.take() {
             None => replies.extend(b"-ERR EXEC without MULTI\r\n"),
@@ -1583,6 +1596,7 @@ async fn answer(
         *logged_in = PASSWORD.get().is_none();
         *transaction = None;
         watching.end(&mut Locks::default())?;
+        client.subscriptions = None;
         client.change(2, Some(Key::default()))?;
         client.select(0)?;
         replies.extend(b"+RESET\r\n");
@@ -1638,6 +1652,13 @@ async fn answer(
         return Some(());
     }
     let mut held = Locks::new(client.database);
+    if name.ends_with(b"UNSUBSCRIBE") {
+        let mut confirmed = Vec::new();
+        run(name, request, client, &mut held, &mut confirmed)?;
+        client.take_messages(usize::MAX, replies);
+        replies.extend(confirmed);
+        return Some(());
+    }
     run(name, request, client, &mut held, replies)
 }
 
@@ -1665,6 +1686,17 @@ fn run(
     }
     match (name, &mut *request) {
         (b"POST" | b"HOST:", _) => return None,
+        (b"PING", [_] | [_, _]) if client.only_listens() => {
+            let text = request.get(1).map_or(&b""[..], |text| text);
+            bulks('*', 2, [b"pong", text].iter(), replies)?
+        }
+        (b"SUBSCRIBE" | b"PSUBSCRIBE", [_, names @ ..]) if !names.is_empty() => {
+            channels::change(name, names, client, replies)?
+        }
+        (b"UNSUBSCRIBE" | b"PUNSUBSCRIBE", [_, names @ ..]) => {
+            channels::change(name, names, client, replies)?
+        }
+        (b"PUBLISH", [_, channel, text]) => channels::publish(channel, text, replies)?,
         (b"PING", [_]) => replies.extend(b"+PONG\r\n"),
         (b"PING" | b"ECHO", [_, message]) => bulk(message, replies)?,
         (b"INFO", [_, sections @ ..]) => info(sections, *protocol, replies)?,

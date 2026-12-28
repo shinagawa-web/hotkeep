@@ -69,9 +69,14 @@ commands! {
         b"INFO" => (Connections, 1..=MANY, Nothing),
         b"MULTI" => (Connections, 1..=1, NotInMulti),
         b"PING" => (Connections, 1..=MANY, Nothing),
+        b"PSUBSCRIBE" => (Connections, 2..=MANY, Nothing),
+        b"PUBLISH" => (Connections, 3..=3, Nothing),
+        b"PUNSUBSCRIBE" => (Connections, 1..=MANY, Nothing),
         b"QUIT" => (Connections, 1..=MANY, NotInMulti),
         b"RESET" => (Connections, 1..=1, NotInMulti),
         b"SELECT" => (Connections, 2..=2, Nothing),
+        b"SUBSCRIBE" => (Connections, 2..=MANY, Nothing),
+        b"UNSUBSCRIBE" => (Connections, 1..=MANY, Nothing),
         b"UNWATCH" => (Connections, 1..=1, Nothing),
         b"WATCH" => (Connections, 2..=MANY, AllNotInMulti),
 
@@ -238,6 +243,7 @@ commands! {
         b"LASTSAVE" => (Server, 1..=1, Nothing),
         b"MEMORY" => (Server, 2..=MANY, Second),
         b"OBJECT" => (Server, 2..=MANY, Second),
+        b"PUBSUB" => (Server, 2..=MANY, Nothing),
         b"TIME" => (Server, 1..=1, Nothing),
 
         b"BLMOVE" => (Blocking, 6..=6, FirstTwo),
@@ -272,13 +278,29 @@ pub fn count_pair_words(count: &[u8], words: &[Key]) -> Outcome<usize> {
         .ok_or(SYNTAX_ERROR)
 }
 
-pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
+fn find_valid(name: &[u8], request: &[Key]) -> Option<KeyPlaces> {
     let (kind, lengths, places) = find(name)?;
     let is_refused = name == b"CLIENT" && clients::check(request.get(1)?, request.len()).is_err()
         || matches!(kind, Server) && server::check(name, request).is_err();
-    if is_refused || !lengths.contains(&request.len()) {
-        return None;
-    }
+    (!is_refused && lengths.contains(&request.len())).then_some(places)
+}
+
+pub fn is_refused_to_listeners(name: &[u8], request: &[Key]) -> bool {
+    let is_allowed = matches!(
+        name,
+        b"SUBSCRIBE"
+            | b"PSUBSCRIBE"
+            | b"UNSUBSCRIBE"
+            | b"PUNSUBSCRIBE"
+            | b"PING"
+            | b"QUIT"
+            | b"RESET"
+    );
+    !is_allowed && find_valid(name, request).is_some()
+}
+
+pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
+    let places = find_valid(name, request)?;
     let (keys, step) = match places {
         Nothing => (&[][..], 1),
         First => (&request[1..2], 1),
