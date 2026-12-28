@@ -129,7 +129,7 @@ impl Packed {
 }
 
 fn rotate(bytes: &mut [u8], range: Range<usize>, place: usize) {
-    if place < range.start {
+    if place <= range.start {
         bytes[place..range.end].rotate_right(range.len());
     } else {
         bytes[range.start..place].rotate_left(range.len());
