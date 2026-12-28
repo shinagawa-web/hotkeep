@@ -39,6 +39,7 @@ mod packed;
 mod scan;
 mod sets;
 mod sorted_set;
+mod sorted_set_algebra;
 mod strings;
 mod watch;
 

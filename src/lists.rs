@@ -225,7 +225,7 @@ pub fn pick(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let (count, with_values) = match read_pick(options) {
+    let (count, with_values) = match read_pick(options, b"WITHVALUES") {
         Ok(options) => options,
         Err(error) => return reply_text(error, replies),
     };
@@ -257,14 +257,14 @@ pub fn pick(
     })
 }
 
-fn read_pick(options: &[Key]) -> Outcome<(Option<i64>, bool)> {
+pub fn read_pick(options: &[Key], with: &[u8]) -> Outcome<(Option<i64>, bool)> {
     let Some((count, options)) = options.split_first() else {
         return Ok((None, false));
     };
     let count = read_whole(count)?;
     let with_values = match options {
         [] => false,
-        [option] if option.eq_ignore_ascii_case(b"WITHVALUES") => true,
+        [option] if option.eq_ignore_ascii_case(with) => true,
         _ => return Err(SYNTAX_ERROR),
     };
     if with_values && count.unsigned_abs() > i64::MAX as u64 / 2 {
