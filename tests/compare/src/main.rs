@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use std::{env, fs, process};
 
 use Argument::{
-    Any, Change, CopyOptions, Count, Counted, CountedFields, CountedPairs, Cursor, Database, Field,
-    Fields, GetOptions, Key, Keys, Least, Limit, Most, NamePairs, Numbers, One, Options, Pairs,
-    Pattern, PlaceOptions, Position, Protocol, ScanOptions, Score, ScoredFields, ScoredTexts,
-    SetName, Several, SortOptions, Subcommand, Text, Texts, Time, UniqueTime, User, Weights, Word,
+    Any, Change, CopyOptions, Count, Counted, CountedFieldPairs, CountedFields, CountedPairs,
+    Cursor, Database, Field, FieldOptions, Fields, GetOptions, Key, Keys, Least, Limit, Most,
+    NamePairs, Numbers, One, Options, Pairs, Pattern, PlaceOptions, Position, Protocol,
+    ScanOptions, Score, ScoredFields, ScoredTexts, SetName, Several, SortOptions, Subcommand, Text,
+    Texts, Time, UniqueTime, User, Weights, Word,
 };
 
 const SEQUENCES: u64 = 550;
@@ -24,7 +25,7 @@ const MOST_IN_WALK: usize = 10_000;
 const FAR: u64 = 10_000_000_000;
 const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 
-const COMMANDS: [(usize, &[u8], &[Argument]); 270] = [
+const COMMANDS: [(usize, &[u8], &[Argument]); 274] = [
     (2, b"PING", &[]),
     (1, b"PING", &[Text]),
     (6, b"GET", &[Key]),
@@ -566,6 +567,36 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 270] = [
             CountedFields,
         ],
     ),
+    (
+        24,
+        b"HGETEX",
+        &[Key, GetOptions, One(&FIELDS_WORDS), CountedFields],
+    ),
+    (
+        4,
+        b"HGETEX",
+        &[
+            Key,
+            Several(&FIELD_OPTIONS),
+            One(&FIELDS_WORDS),
+            CountedFields,
+        ],
+    ),
+    (
+        48,
+        b"HSETEX",
+        &[Key, FieldOptions, One(&FIELDS_WORDS), CountedFieldPairs],
+    ),
+    (
+        4,
+        b"HSETEX",
+        &[
+            Key,
+            Several(&FIELD_OPTIONS),
+            One(&FIELDS_WORDS),
+            CountedFieldPairs,
+        ],
+    ),
     (12, b"HTTL", &[Key, One(&FIELDS_WORDS), CountedFields]),
     (12, b"HPTTL", &[Key, One(&FIELDS_WORDS), CountedFields]),
     (
@@ -815,6 +846,12 @@ const STEP_OPTIONS: [&[u8]; 14] = [
     b"ENX",
 ];
 const PAIR_OPTIONS: [&[u8]; 7] = [b"NX", b"XX", b"EX", b"PX", b"EXAT", b"PXAT", b"KEEPTTL"];
+const KEY_CONDITIONS: [&[u8]; 2] = [b"NX", b"XX"];
+const FIELD_CONDITIONS: [&[u8]; 2] = [b"FNX", b"FXX"];
+const FIELD_TIMES: [&[u8]; 5] = [b"EX", b"PX", b"EXAT", b"PXAT", b"KEEPTTL"];
+const FIELD_OPTIONS: [&[u8]; 10] = [
+    b"EX", b"PX", b"EXAT", b"PXAT", b"PERSIST", b"KEEPTTL", b"NX", b"XX", b"FNX", b"FXX",
+];
 const LCS_OPTIONS: [&[u8]; 5] = [b"LEN", b"IDX", b"IDX", b"MINMATCHLEN", b"WITHMATCHLEN"];
 const FIELDS_WORDS: [&[u8]; 5] = [b"FIELDS", b"FIELDS", b"FIELDS", b"FIELDS", b"text"];
 const INFO_NAMES: [&[u8]; 4] = [b"LIB-NAME", b"LIB-VER", b"text", b""];
@@ -1229,11 +1266,13 @@ enum Argument {
     CopyOptions,
     Count,
     Counted,
+    CountedFieldPairs,
     CountedFields,
     CountedPairs,
     Cursor,
     Database,
     Field,
+    FieldOptions,
     Fields,
     GetOptions,
     Key,
@@ -1838,7 +1877,7 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                     words.push(any_key(random, name));
                 }
             }
-            CountedFields | CountedPairs => {
+            CountedFields | CountedFieldPairs | CountedPairs => {
                 let count = 1 + random.below(3);
                 words.push(match random.below(16) {
                     0 => random.pick(&POSITIONS).to_vec(),
@@ -1850,12 +1889,23 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                         words.push(random.pick(&TEXTS).to_vec());
                     } else {
                         words.push(random.pick(&FIELDS).to_vec());
+                        if let CountedFieldPairs = argument {
+                            words.push(random.pick(&TEXTS).to_vec());
+                        }
                     }
                 }
             }
             Cursor => words.push(random.pick(&CURSORS).to_vec()),
             Database => words.push(random.pick(&DATABASES).to_vec()),
             Field => words.push(random.pick(&FIELDS).to_vec()),
+            FieldOptions => {
+                let groups = [&KEY_CONDITIONS[..], &FIELD_CONDITIONS, &FIELD_TIMES];
+                for options in groups {
+                    if random.below(3) == 0 {
+                        add_option(random, options, &mut words);
+                    }
+                }
+            }
             Fields => {
                 for _ in 0..1 + random.below(4) {
                     words.push(random.pick(&FIELDS).to_vec());
@@ -2094,16 +2144,6 @@ fn any_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
     commands
 }
 
-fn sets_past_end(words: &[Vec<u8>]) -> bool {
-    let mut pairs = words.windows(2);
-    is_one_of(words, &["SET", "INCREX"])
-        && pairs.any(|pair| {
-            let is_milliseconds = pair[0].eq_ignore_ascii_case(b"PXAT");
-            (is_milliseconds || pair[0].eq_ignore_ascii_case(b"EXAT"))
-                && (pair[1] == b"1" || is_milliseconds && pair[1] == b"32503680000")
-        })
-}
-
 fn any_steps(random: &mut Random) -> Vec<Step> {
     let mut steps = Vec::new();
     for connection in 1..CONNECTIONS {
@@ -2117,7 +2157,6 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
     }
     let mut waiting = [const { VecDeque::new() }; CONNECTIONS];
     let mut together = false;
-    let mut watched = false;
     let mut connection = 0;
     for _ in 0..LENGTH {
         let with_last = together && !waiting[connection].is_empty() || random.below(5) == 0;
@@ -2129,14 +2168,10 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
             together = random.below(2) == 0;
         }
         let next = waiting[connection].pop_front();
-        let next = next.filter(|words| !watched || !sets_past_end(words));
-        steps.extend(next.map(|words| {
-            watched |= is_one_of(&words, &["WATCH"]);
-            Step {
-                connection,
-                with_last,
-                words,
-            }
+        steps.extend(next.map(|words| Step {
+            connection,
+            with_last,
+            words,
         }));
     }
     for database in USED_DATABASES {
