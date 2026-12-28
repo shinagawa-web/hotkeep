@@ -7,7 +7,9 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use std::{env, fs, process};
 
-use Argument::{Change, Field, Fields, Key, Keys, Options, Pairs, Protocol, Text, Time};
+use Argument::{
+    Change, Field, Fields, Key, Keys, Options, Pairs, Protocol, SetName, Subcommand, Text, Time,
+};
 
 const SEQUENCES: u64 = 600;
 const LENGTH: usize = 80;
@@ -17,17 +19,22 @@ const SHORTEN_TIME: Duration = Duration::from_secs(20);
 const SHOWN: usize = 20;
 const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 
-const COMMANDS: [(usize, &[u8], &[Argument]); 35] = [
+const COMMANDS: [(usize, &[u8], &[Argument]); 44] = [
     (2, b"PING", &[]),
     (1, b"PING", &[Text]),
     (6, b"GET", &[Key]),
     (8, b"SET", &[Key, Text]),
     (8, b"SET", &[Key, Text, Options]),
+    (6, b"SETEX", &[Key, Time, Text]),
     (8, b"EXPIRE", &[Key, Time]),
     (6, b"TTL", &[Key]),
     (8, b"DEL", &[Keys]),
     (1, b"HELLO", &[]),
     (2, b"HELLO", &[Protocol]),
+    (3, b"HELLO", &[Protocol, SetName]),
+    (1, b"HELLO", &[Protocol, SetName, SetName]),
+    (4, b"CLIENT", &[SetName]),
+    (3, b"CLIENT", &[Subcommand]),
     (2, b"ECHO", &[Text]),
     (4, b"EXISTS", &[Keys]),
     (4, b"MGET", &[Keys]),
@@ -36,9 +43,13 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 35] = [
     (6, b"INCRBY", &[Key, Text]),
     (6, b"DECRBY", &[Key, Text]),
     (24, b"HSET", &[Key, Pairs]),
+    (8, b"HMSET", &[Key, Pairs]),
+    (8, b"HSETNX", &[Key, Field, Text]),
     (6, b"HGET", &[Key, Field]),
     (6, b"HMGET", &[Key, Fields]),
     (8, b"HGETALL", &[Key]),
+    (6, b"HKEYS", &[Key]),
+    (6, b"HVALS", &[Key]),
     (4, b"HDEL", &[Key, Fields]),
     (4, b"HEXISTS", &[Key, Field]),
     (4, b"HLEN", &[Key]),
@@ -55,7 +66,7 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 35] = [
     (1, b"\xff\0x", &[Text]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 3] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 5] = [
     KnownDifference {
         command: "HELLO",
         reason: "each server describes itself, only the protocol must be the same",
@@ -72,10 +83,17 @@ const KNOWN_DIFFERENCES: [KnownDifference; 3] = [
     KnownDifference {
         command: "HGETALL",
         reason: "the order of the fields is not fixed, everything else must be the same",
-        is_expected: |valkey, hotkeep| {
-            let sorted = sort_fields(valkey);
-            sorted.is_some() && sorted == sort_fields(hotkeep)
-        },
+        is_expected: |valkey, hotkeep| is_same_sorted(valkey, hotkeep, 2),
+    },
+    KnownDifference {
+        command: "HKEYS",
+        reason: "the order of the fields is not fixed, everything else must be the same",
+        is_expected: |valkey, hotkeep| is_same_sorted(valkey, hotkeep, 1),
+    },
+    KnownDifference {
+        command: "HVALS",
+        reason: "the order of the values is not fixed, everything else must be the same",
+        is_expected: |valkey, hotkeep| is_same_sorted(valkey, hotkeep, 1),
     },
 ];
 
@@ -91,6 +109,42 @@ const KEYS: [&[u8]; 8] = [
 ];
 const FIELDS: [&[u8]; 5] = [b"", b"a", b"A", b"\xff\0", b"\r\n"];
 const PROTOCOLS: [&[u8]; 9] = [b"2", b"3", b"3", b"3", b"1", b"4", b"03", b"", b"three"];
+const NAMES: [&[u8]; 16] = [
+    b"",
+    b"name",
+    b"name",
+    b"Name-1:x|'\"%s",
+    b"!~",
+    &[b'n'; 200],
+    &[b'n'; 5000],
+    b"two words",
+    b" ",
+    b"name\n",
+    b"a\r\nb",
+    b"two words\0",
+    b"\x1f",
+    b"\x7f",
+    b"\xff\xfe",
+    &[b' '; 5000],
+];
+const SUBCOMMANDS: [&[u8]; 16] = [
+    b"",
+    b"text",
+    b"SETNAMES",
+    b"SETNAM",
+    b"SETNAME ",
+    b"two words",
+    b"a\r\nb",
+    b"\0",
+    b"a\0b",
+    b"\xff\xfe'%s",
+    &[b'x'; 127],
+    &[b'x'; 128],
+    &[b'x'; 129],
+    &[b'x'; 5000],
+    &[b'\n'; 5000],
+    &[0; 5000],
+];
 const OPTIONS: [&[u8]; 4] = [b"EX", b"PX", b"NX", b"XX"];
 const CHANGES: [&[u8]; 14] = [
     b"1",
@@ -174,6 +228,8 @@ enum Argument {
     Options,
     Pairs,
     Protocol,
+    SetName,
+    Subcommand,
     Text,
     Time,
 }
@@ -310,18 +366,24 @@ fn protocol(reply: &[u8]) -> Option<&[u8]> {
         .next()
 }
 
-fn sort_fields(reply: &[u8]) -> Option<(&[u8], Vec<Vec<u8>>)> {
+fn sort_fields(reply: &[u8], parts: usize) -> Option<(&[u8], Vec<Vec<u8>>)> {
     let end = reply.iter().position(|byte| *byte == b'\n')? + 1;
     let (count, mut rest) = reply.split_at(end);
     let mut fields = Vec::new();
     while !rest.is_empty() {
         let mut field = Vec::new();
-        read_reply(&mut rest, &mut field).ok()?;
-        read_reply(&mut rest, &mut field).ok()?;
+        for _ in 0..parts {
+            read_reply(&mut rest, &mut field).ok()?;
+        }
         fields.push(field);
     }
     fields.sort();
     Some((count, fields))
+}
+
+fn is_same_sorted(valkey: &[u8], hotkeep: &[u8], parts: usize) -> bool {
+    let sorted = sort_fields(valkey, parts);
+    sorted.is_some() && sorted == sort_fields(hotkeep, parts)
 }
 
 fn request(words: &[Vec<u8>]) -> Vec<u8> {
@@ -388,6 +450,11 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                 }
             }
             Protocol => words.push(random.pick(&PROTOCOLS).to_vec()),
+            SetName => {
+                words.push(any_case(random, b"SETNAME"));
+                words.push(random.pick(&NAMES).to_vec());
+            }
+            Subcommand => words.push(random.pick(&SUBCOMMANDS).to_vec()),
             Text => words.push(random.pick(&TEXTS).to_vec()),
             Time => words.push(random.pick(&TIMES).to_vec()),
         }
