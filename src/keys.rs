@@ -12,6 +12,10 @@ use crate::{
 pub const NO_KEY: &str = "-ERR no such key\r\n";
 const SAME_KEY: &str = "-ERR source and destination objects are the same\r\n";
 const BAD_TIME: &str = "-ERR invalid expire time in 'expireat' command\r\n";
+const NOT_WITH_NX: &str =
+    "-ERR NX and XX, GT or LT options at the same time are not compatible\r\n";
+const GT_AND_LT: &str = "-ERR GT and LT options at the same time are not compatible\r\n";
+const EXPIRY_OPTIONS: [&[u8]; 4] = [b"NX", b"XX", b"GT", b"LT"];
 
 impl<T: Row + Clone> Clone for Rows<T> {
     fn clone(&self) -> Self {
@@ -33,21 +37,65 @@ pub fn lock(shards: impl Iterator<Item = usize>, held: &mut Locks) -> Option<()>
     Some(())
 }
 
+pub fn find_unknown(options: &[Key]) -> Option<&Key> {
+    let is_known = |option: &Key| {
+        let mut names = EXPIRY_OPTIONS.iter();
+        names.any(|name| option.eq_ignore_ascii_case(name))
+    };
+    options.iter().find(|option| !is_known(option))
+}
+
+pub fn find_conflict(options: &[Key]) -> Option<&'static str> {
+    match read_conditions(options) {
+        [true, xx, gt, lt] if xx || gt || lt => Some(NOT_WITH_NX),
+        [_, _, true, true] => Some(GT_AND_LT),
+        _ => None,
+    }
+}
+
+fn read_conditions(options: &[Key]) -> [bool; 4] {
+    EXPIRY_OPTIONS.map(|name| {
+        let mut options = options.iter();
+        options.any(|option| option.eq_ignore_ascii_case(name))
+    })
+}
+
+pub fn expire(
+    key: &[u8],
+    expiry: i64,
+    options: &[Key],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let [nx, xx, gt, lt] = read_conditions(options);
+    let allows = |before: i64| {
+        if before == NEVER {
+            !xx && !gt
+        } else {
+            !nx && !(gt && expiry <= before) && !(lt && expiry >= before)
+        }
+    };
+    let hash = hash_key(key);
+    let mut shard = lock_shard(hash, held)?;
+    let allowed =
+        options.is_empty() || shard.get(hash, key).is_some_and(|item| allows(item.expiry));
+    let changed = allowed && shard.expire(hash, key, expiry);
+    drop(shard);
+    write!(replies, ":{}\r\n", i32::from(changed)).ok()
+}
+
 pub fn expire_at(
     name: &[u8],
     key: &[u8],
     time: &[u8],
+    options: &[Key],
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
     let unit = if name == b"EXPIREAT" { 1000 } else { 1 };
     let time = parse_number(time, i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER);
     match time.and_then(|time| time.checked_mul(unit).ok_or(BAD_TIME)) {
-        Ok(expiry) => {
-            let hash = hash_key(key);
-            let found = lock_shard(hash, held)?.expire(hash, key, expiry.max(0));
-            write!(replies, ":{}\r\n", i32::from(found)).ok()?;
-        }
+        Ok(expiry) => expire(key, expiry.max(0), options, held, replies)?,
         Err(error) => replies.extend(error.as_bytes()),
     }
     Some(())
