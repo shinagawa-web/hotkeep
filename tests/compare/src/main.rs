@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use std::{env, fs, process};
 
 use Argument::{
-    AddOptions, Change, Count, Field, Fields, Key, Keys, Least, Most, Options, Pairs, Position,
-    Protocol, RangeOptions, Score, ScoreOptions, ScoredFields, ScoredTexts, SetName, Subcommand,
-    Text, Texts, Time,
+    AddOptions, Change, Count, Cursor, Database, Field, Fields, Key, Keys, Least, Most, NamePairs,
+    Options, Pairs, Position, Protocol, RangeOptions, ScanOptions, Score, ScoreOptions,
+    ScoredFields, ScoredTexts, SetName, Subcommand, Text, Texts, Time, User,
 };
 
 const SEQUENCES: u64 = 600;
@@ -19,9 +19,10 @@ const CONNECTIONS: usize = 3;
 const TIMEOUT: Duration = Duration::from_secs(3);
 const SHORTEN_TIME: Duration = Duration::from_secs(20);
 const SHOWN: usize = 20;
+const MOST_IN_WALK: usize = 10_000;
 const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 
-const COMMANDS: [(usize, &[u8], &[Argument]); 76] = [
+const COMMANDS: [(usize, &[u8], &[Argument]); 97] = [
     (2, b"PING", &[]),
     (1, b"PING", &[Text]),
     (6, b"GET", &[Key]),
@@ -88,6 +89,27 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 76] = [
     (2, b"ZRANK", &[Key, Text]),
     (32, b"ZRANGE", &[Key, Position, Position, RangeOptions]),
     (48, b"ZRANGEBYSCORE", &[Key, Least, Most, ScoreOptions]),
+    (8, b"MSET", &[Pairs]),
+    (6, b"SETNX", &[Key, Text]),
+    (6, b"GETDEL", &[Key]),
+    (8, b"PEXPIRE", &[Key, Time]),
+    (8, b"PTTL", &[Key]),
+    (16, b"PERSIST", &[Key]),
+    (6, b"TYPE", &[Key]),
+    (4, b"UNLINK", &[Keys]),
+    (12, b"ZREVRANGE", &[Key, Position, Position]),
+    (12, b"ZREVRANGE", &[Key, Position, Position, RangeOptions]),
+    (16, b"ZCOUNT", &[Key, Least, Most]),
+    (12, b"ZREMRANGEBYSCORE", &[Key, Least, Most]),
+    (2, b"DISCARD", &[]),
+    (3, b"WATCH", &[Keys]),
+    (1, b"UNWATCH", &[]),
+    (4, b"SELECT", &[Database]),
+    (1, b"AUTH", &[Text]),
+    (2, b"AUTH", &[User, Text]),
+    (24, b"SCAN", &[Cursor, ScanOptions]),
+    (16, b"HSET", &[Key, NamePairs]),
+    (32, b"HSCAN", &[Key, Cursor, ScanOptions]),
     (1, b"INFO", &[]),
     (1, b"INFO", &[Text]),
     (1, b"QUIT", &[]),
@@ -100,11 +122,11 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 76] = [
     (1, b"\xff\0x", &[Text]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 12] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 21] = [
     KnownDifference {
         command: "HELLO",
         reason: "each server describes itself, only the protocol must be the same",
-        is_expected: |valkey, hotkeep| {
+        is_expected: |_, valkey, hotkeep| {
             let version = protocol(valkey);
             version.is_some() && version == protocol(hotkeep)
         },
@@ -112,38 +134,58 @@ const KNOWN_DIFFERENCES: [KnownDifference; 12] = [
     KnownDifference {
         command: "INFO",
         reason: "each server describes itself, only the kind of reply must be the same",
-        is_expected: |valkey, hotkeep| valkey[0] == hotkeep[0] && b"$=".contains(&valkey[0]),
+        is_expected: |_, valkey, hotkeep| valkey[0] == hotkeep[0] && b"$=".contains(&valkey[0]),
     },
     KnownDifference {
         command: "HGETALL",
         reason: "the order of the fields is not fixed, everything else must be the same",
-        is_expected: |valkey, hotkeep| is_same_sorted(valkey, hotkeep, 2),
+        is_expected: |_, valkey, hotkeep| is_same_sorted(valkey, hotkeep, 2),
     },
     KnownDifference {
         command: "HKEYS",
         reason: "the order of the fields is not fixed, everything else must be the same",
-        is_expected: |valkey, hotkeep| is_same_sorted(valkey, hotkeep, 1),
+        is_expected: |_, valkey, hotkeep| is_same_sorted(valkey, hotkeep, 1),
     },
     KnownDifference {
         command: "HVALS",
         reason: "the order of the values is not fixed, everything else must be the same",
-        is_expected: |valkey, hotkeep| is_same_sorted(valkey, hotkeep, 1),
+        is_expected: |_, valkey, hotkeep| is_same_sorted(valkey, hotkeep, 1),
     },
     KnownDifference {
         command: "SMEMBERS",
         reason: "the order of the members is not fixed, everything else must be the same",
-        is_expected: |valkey, hotkeep| is_same_sorted(valkey, hotkeep, 1),
+        is_expected: |_, valkey, hotkeep| is_same_sorted(valkey, hotkeep, 1),
     },
     KnownDifference {
         command: "SPOP",
         reason: "the order of the members is not fixed, everything else must be the same",
-        is_expected: |valkey, hotkeep| is_same_sorted(valkey, hotkeep, 1),
+        is_expected: |_, valkey, hotkeep| is_same_sorted(valkey, hotkeep, 1),
     },
     other_digits("ZADD"),
     other_digits("ZINCRBY"),
     other_digits("ZSCORE"),
     other_digits("ZRANGE"),
     other_digits("ZRANGEBYSCORE"),
+    other_digits("ZREVRANGE"),
+    KnownDifference {
+        command: "PTTL",
+        reason: "the clock goes on between the two servers, up to a second is accepted",
+        is_expected: |_, valkey, hotkeep| {
+            let times = read_time(valkey).zip(read_time(hotkeep));
+            times.is_some_and(|(valkey, hotkeep)| valkey.abs_diff(hotkeep) <= 1000)
+        },
+    },
+    other_order("SCAN"),
+    other_order("HSCAN"),
+    other_cursor("SCAN"),
+    other_cursor("HSCAN"),
+    only_stars("SCAN"),
+    only_stars("HSCAN"),
+    KnownDifference {
+        command: "SCAN",
+        reason: "hotkeep has no streams and refuses the name of this type",
+        is_expected: |_, _, hotkeep| hotkeep == b"-ERR unknown type name 'stream'\r\n",
+    },
 ];
 
 const KEYS: [&[u8]; 8] = [
@@ -194,7 +236,75 @@ const SUBCOMMANDS: [&[u8]; 16] = [
     &[b'\n'; 5000],
     &[0; 5000],
 ];
-const OPTIONS: [&[u8]; 4] = [b"EX", b"PX", b"NX", b"XX"];
+const OPTIONS: [&[u8]; 6] = [b"EX", b"PX", b"NX", b"XX", b"KEEPTTL", b"GET"];
+const DATABASES: [&[u8]; 16] = [
+    b"0",
+    b"0",
+    b"0",
+    b"-0",
+    b"00",
+    b"+0",
+    b" 0",
+    b"0.0",
+    b"16",
+    b"-1",
+    b"2147483648",
+    b"4294967296",
+    b"9223372036854775808",
+    b"text",
+    b"",
+    b"0\0",
+];
+const USERS: [&[u8]; 5] = [b"default", b"default", b"Default", b"name", b""];
+const CURSORS: [&[u8]; 26] = [
+    b"0",
+    b"0",
+    b"0",
+    b"0",
+    b"0",
+    b"0",
+    b"0",
+    b"0",
+    b"0",
+    b"0",
+    b"0",
+    b"0",
+    b"0",
+    b"0",
+    b"0",
+    b"0",
+    b"00",
+    b"+0",
+    b"-0",
+    b" 0",
+    b"0 ",
+    b"0.0",
+    b"18446744073709551616",
+    b"text",
+    b"",
+    b"0\0",
+];
+const SCAN_COUNTS: [&[u8]; 14] = [
+    b"1",
+    b"1",
+    b"2",
+    b"3",
+    b"10",
+    b"100",
+    b"100",
+    b"1000",
+    b"0",
+    b"-1",
+    b"+1",
+    b"9223372036854775808",
+    b"text",
+    b"",
+];
+const KINDS: [&[u8]; 8] = [
+    b"string", b"hash", b"list", b"set", b"zset", b"stream", b"text", b"",
+];
+const PATTERN_BYTES: &[u8] = b"aAbkey***???[[]]^-\\";
+const NAME_BYTES: &[u8] = b"aAb[]^-\\*?";
 const CHANGES: [&[u8]; 14] = [
     b"1",
     b"1",
@@ -406,17 +516,21 @@ enum Argument {
     AddOptions,
     Change,
     Count,
+    Cursor,
+    Database,
     Field,
     Fields,
     Key,
     Keys,
     Least,
     Most,
+    NamePairs,
     Options,
     Pairs,
     Position,
     Protocol,
     RangeOptions,
+    ScanOptions,
     Score,
     ScoreOptions,
     ScoredFields,
@@ -426,12 +540,15 @@ enum Argument {
     Text,
     Texts,
     Time,
+    User,
 }
+
+type IsExpected = fn(&[Vec<u8>], &[u8], &[u8]) -> bool;
 
 struct KnownDifference {
     command: &'static str,
     reason: &'static str,
-    is_expected: fn(&[u8], &[u8]) -> bool,
+    is_expected: IsExpected,
 }
 
 struct Random(u64);
@@ -584,7 +701,7 @@ const fn other_digits(command: &'static str) -> KnownDifference {
     KnownDifference {
         command,
         reason: "Valkey writes some scores with other digits, the numbers must be the same",
-        is_expected: has_other_digits,
+        is_expected: |_, valkey, hotkeep| has_other_digits(valkey, hotkeep),
     }
 }
 
@@ -613,6 +730,112 @@ fn read_score(line: &[u8]) -> Option<(f64, String)> {
         .trim_start_matches(',');
     let digits = text.split('e').next()?.replace(['-', '.'], "");
     Some((text.parse().ok()?, digits.trim_matches('0').into()))
+}
+
+fn read_time(reply: &[u8]) -> Option<u64> {
+    let text = str::from_utf8(reply).ok()?;
+    text.strip_prefix(':')?.trim_end().parse().ok()
+}
+
+fn is_scan(words: &[Vec<u8>]) -> bool {
+    words[0].eq_ignore_ascii_case(b"SCAN") || words[0].eq_ignore_ascii_case(b"HSCAN")
+}
+
+fn parts_of_item(words: &[Vec<u8>]) -> usize {
+    let mut options = words.iter();
+    let no_values = options.any(|word| word.eq_ignore_ascii_case(b"NOVALUES"));
+    if words[0].eq_ignore_ascii_case(b"SCAN") || no_values {
+        1
+    } else {
+        2
+    }
+}
+
+fn split_scan(words: &[Vec<u8>], reply: &[u8]) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
+    let parts = split_replies(reply, 2)?;
+    let cursor = parts[0].split(|byte| *byte == b'\n').nth(1)?;
+    let (_, mut items) = sort_fields(&parts[1], parts_of_item(words))?;
+    items.dedup();
+    Some((cursor.strip_suffix(b"\r")?.to_vec(), items))
+}
+
+const fn other_order(command: &'static str) -> KnownDifference {
+    KnownDifference {
+        command,
+        reason: "order and cursors are not fixed, inside MULTI only complete replies are compared",
+        is_expected: is_same_scan,
+    }
+}
+
+const fn other_cursor(command: &'static str) -> KnownDifference {
+    KnownDifference {
+        command,
+        reason: "Valkey takes \" 0\", \"-0\" and \"0\\0\" as the cursor 0, hotkeep refuses them",
+        is_expected: |words, _, hotkeep| {
+            let cursor = words.get(cursor_place(words));
+            cursor.is_some_and(|cursor| [b" 0".as_slice(), b"-0", b"0\0"].contains(&&**cursor))
+                && hotkeep == b"-ERR invalid cursor\r\n"
+        },
+    }
+}
+
+const fn only_stars(command: &'static str) -> KnownDifference {
+    KnownDifference {
+        command,
+        reason: "in Valkey a pattern of two or more stars does not match an empty name",
+        is_expected: is_same_without_empty,
+    }
+}
+
+fn cursor_place(words: &[Vec<u8>]) -> usize {
+    if words[0].len() == 4 { 1 } else { 2 }
+}
+
+fn is_same_without_empty(words: &[Vec<u8>], valkey: &[u8], hotkeep: &[u8]) -> bool {
+    let mut pairs = words.windows(2).rev();
+    let pattern = pairs.find(|pair| pair[0].eq_ignore_ascii_case(b"MATCH"));
+    let scans = split_scan(words, valkey).zip(split_scan(words, hotkeep));
+    pattern.is_some_and(|pair| pair[1].len() > 1 && pair[1].iter().all(|byte| *byte == b'*'))
+        && scans.is_some_and(|(valkey, mut hotkeep)| {
+            hotkeep.1.retain(|item| !item.starts_with(b"$0\r\n"));
+            valkey == hotkeep
+        })
+}
+
+fn is_same_scan(words: &[Vec<u8>], valkey: &[u8], hotkeep: &[u8]) -> bool {
+    let scans = split_scan(words, valkey).zip(split_scan(words, hotkeep));
+    scans.is_some_and(|(valkey, hotkeep)| {
+        valkey.0 != b"0" || hotkeep.0 != b"0" || valkey.1 == hotkeep.1
+    })
+}
+
+fn walk(
+    input: &mut BufReader<TcpStream>,
+    words: &[Vec<u8>],
+    reply: &mut Vec<u8>,
+) -> io::Result<()> {
+    let mut words = words.to_vec();
+    let mut found = Vec::new();
+    for _ in 0..MOST_IN_WALK {
+        let Some((cursor, items)) = split_scan(&words, reply) else {
+            return Ok(());
+        };
+        found.extend(items);
+        if cursor == b"0" {
+            found.sort();
+            found.dedup();
+            let count = found.len() * parts_of_item(&words);
+            *reply = format!("*2\r\n$1\r\n0\r\n*{count}\r\n").into_bytes();
+            reply.extend(found.concat());
+            return Ok(());
+        }
+        let place = cursor_place(&words);
+        words[place] = cursor;
+        input.get_mut().write_all(&request(&words))?;
+        reply.clear();
+        read_reply(input, reply)?;
+    }
+    Err(io::Error::other("the walk does not end"))
 }
 
 fn request(words: &[Vec<u8>]) -> Vec<u8> {
@@ -668,6 +891,11 @@ fn any_limit(random: &mut Random, widest: &[u8]) -> Vec<u8> {
     limit
 }
 
+fn any_text(random: &mut Random, bytes: &[u8], longest: usize) -> Vec<u8> {
+    let length = random.below(longest + 1);
+    (0..length).map(|_| random.pick(bytes)).collect()
+}
+
 fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
     let weighted = COMMANDS.iter().flat_map(|command| vec![command; command.0]);
     let (_, name, arguments) = random.pick(&weighted.collect::<Vec<_>>());
@@ -683,6 +911,8 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
             }
             Change => words.push(random.pick(&CHANGES).to_vec()),
             Count => words.push(random.pick(&COUNTS).to_vec()),
+            Cursor => words.push(random.pick(&CURSORS).to_vec()),
+            Database => words.push(random.pick(&DATABASES).to_vec()),
             Field => words.push(random.pick(&FIELDS).to_vec()),
             Fields => {
                 for _ in 0..1 + random.below(4) {
@@ -697,6 +927,12 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
             }
             Least => words.push(any_limit(random, b"-inf")),
             Most => words.push(any_limit(random, b"+inf")),
+            NamePairs => {
+                for _ in 0..1 + random.below(8) {
+                    words.push(any_text(random, NAME_BYTES, 3));
+                    words.push(random.pick(&TEXTS).to_vec());
+                }
+            }
             Options => {
                 for _ in 0..1 + random.below(3) {
                     let option = random.pick(&OPTIONS);
@@ -722,6 +958,24 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                     if random.below(2) == 0 {
                         words.push(any_case(random, option));
                     }
+                }
+            }
+            ScanOptions => {
+                for _ in 0..random.below(4) {
+                    let (option, value) = match random.below(6) {
+                        0 => (
+                            b"COUNT".as_slice(),
+                            Some(random.pick(&SCAN_COUNTS).to_vec()),
+                        ),
+                        1 => (b"TYPE".as_slice(), Some(random.pick(&KINDS).to_vec())),
+                        2 => (b"NOVALUES".as_slice(), None),
+                        _ => (
+                            b"MATCH".as_slice(),
+                            Some(any_text(random, PATTERN_BYTES, 6)),
+                        ),
+                    };
+                    words.push(any_case(random, option));
+                    words.extend(value);
                 }
             }
             Score => words.push(any_score(random)),
@@ -756,6 +1010,7 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                 }
             }
             Time => words.push(random.pick(&TIMES).to_vec()),
+            User => words.push(random.pick(&USERS).to_vec()),
         }
     }
     match random.below(16) {
@@ -777,11 +1032,23 @@ fn any_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
     if random.below(8) > 0 {
         return [any_words(random)].into();
     }
-    let mut commands = VecDeque::from([vec![any_case(random, b"MULTI")]]);
+    let mut commands = VecDeque::new();
+    if random.below(2) == 0 {
+        let mut watch = vec![any_case(random, b"WATCH")];
+        for _ in 0..1 + random.below(3) {
+            watch.push(random.pick(&KEYS).to_vec());
+        }
+        commands.push_back(watch);
+        if random.below(4) == 0 {
+            commands.push_back(any_words(random));
+        }
+    }
+    commands.push_back(vec![any_case(random, b"MULTI")]);
     for _ in 0..random.below(7) {
         commands.push_back(any_words(random));
     }
-    commands.push_back(vec![any_case(random, b"EXEC")]);
+    let last = random.pick(&[b"EXEC".as_slice(), b"EXEC", b"EXEC", b"EXEC", b"DISCARD"]);
+    commands.push_back(vec![any_case(random, last)]);
     commands
 }
 
@@ -815,9 +1082,10 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
         }));
     }
     for key in KEYS {
-        let reads: [&[&[u8]]; 6] = [
+        let reads: [&[&[u8]]; 7] = [
             &[b"GET", key],
             &[b"TTL", key],
+            &[b"PTTL", key],
             &[b"HGETALL", key],
             &[b"LRANGE", key, b"0", b"-1"],
             &[b"SMEMBERS", key],
@@ -842,6 +1110,10 @@ fn is_exec(step: &Step) -> bool {
     step.words[0].eq_ignore_ascii_case(b"EXEC")
 }
 
+fn is_discard(step: &Step) -> bool {
+    step.words[0].eq_ignore_ascii_case(b"DISCARD")
+}
+
 fn split_replies(reply: &[u8], count: usize) -> Option<Vec<Vec<u8>>> {
     let mut rest = reply.strip_prefix(format!("*{count}\r\n").as_bytes())?;
     let replies = (0..count).map(|_| {
@@ -863,7 +1135,7 @@ fn is_same(words: &[Vec<u8>], valkey: &[u8], hotkeep: &[u8]) -> bool {
     valkey == hotkeep
         || KNOWN_DIFFERENCES.iter().any(|known| {
             words[0].eq_ignore_ascii_case(known.command.as_bytes())
-                && (known.is_expected)(valkey, hotkeep)
+                && (known.is_expected)(words, valkey, hotkeep)
         })
 }
 
@@ -888,7 +1160,9 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Option<Differenc
     }
     let mut queued = [const { Vec::new() }; CONNECTIONS + 1];
     let mut position = 0;
-    let groups = steps.chunk_by(|a, b| b.with_last && a.connection == b.connection && !is_quit(a));
+    let groups = steps.chunk_by(|a, b| {
+        b.with_last && a.connection == b.connection && !is_quit(a) && !is_scan(&a.words)
+    });
     for group in groups {
         let requests: Vec<u8> = group.iter().flat_map(|step| request(&step.words)).collect();
         for server in &mut connections {
@@ -901,6 +1175,9 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Option<Differenc
                 let mut result = read_reply(input, &mut reply);
                 if result.is_ok() && is_quit(step) {
                     result = input.read_to_end(&mut reply).map(drop);
+                }
+                if result.is_ok() && is_scan(&step.words) {
+                    result = walk(input, &step.words, &mut reply);
                 }
                 (result, reply)
             });
@@ -917,7 +1194,7 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Option<Differenc
             }
             if valkey.1 == b"+QUEUED\r\n" {
                 queue.push(step);
-            } else if is_exec(step) || is_quit(step) {
+            } else if is_exec(step) || is_quit(step) || is_discard(step) && valkey.1 == b"+OK\r\n" {
                 queue.clear();
             }
             if is_quit(step) {
