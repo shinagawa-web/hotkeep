@@ -3,7 +3,9 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 chmod 755 "$work"
-mkdir "$work/cargo" "$work/server"
+mkdir "$work/cargo" "$work/build"
+mkdir -p "${SERVER_DIR:-$work/build}"
+ln -s "${SERVER_DIR:-$work/build}" "$work/server"
 shopt -s nullglob
 
 build_image() {

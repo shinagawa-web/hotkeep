@@ -6,7 +6,7 @@ cargo test --locked "$@" --tests --no-run >/tmp/built 2>&1 || {
   exit 1
 }
 sed -n 's/^ *Executable tests\/\(.*\)\.rs (\(.*\))$/\1 \2/p' /tmp/built |
-  xargs -P 4 -n 2 sh -c 'timeout -k 5 60 "$1" >"/tmp/$0.output" 2>&1 || echo "$0" >>/tmp/failed'
+  xargs -P 8 -n 2 sh -c 'timeout -k 5 60 "$1" >"/tmp/$0.output" 2>&1 || echo "$0" >>/tmp/failed'
 for output in /tmp/*.output; do
   echo "     Running tests/$(basename "$output" .output).rs"
   cat "$output"
