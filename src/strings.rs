@@ -186,6 +186,29 @@ pub fn get_and_expire(
     Some(())
 }
 
+fn remove_if(
+    key: &[u8],
+    value: &[u8],
+    is_equal: bool,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let hash = hash_key(key);
+    let mut shard = lock_shard(hash, held)?;
+    let removes = match shard.get(hash, key).map(|item| &item.value) {
+        Some(Value::Text(text)) => (**text == *value) == is_equal,
+        Some(Value::Group(_)) => {
+            replies.extend(WRONG_TYPE.as_bytes());
+            return Some(());
+        }
+        None => false,
+    };
+    let removed = removes.then(|| shard.remove(hash, key));
+    drop(shard);
+    drop(removed);
+    write!(replies, ":{}\r\n", i32::from(removes)).ok()
+}
+
 fn read_new_expiry(options: &[Key]) -> Result<Option<i64>, String> {
     let mut chosen = None;
     let mut rest = options.iter();
@@ -290,6 +313,11 @@ pub fn run(
         (b"GETRANGE", [_, key, first, last]) => part(key, first, last, held, replies)?,
         (b"SETRANGE", [_, key, position, added]) => write_at(key, position, added, held, replies)?,
         (b"GETDEL", [_, key]) => get_and_remove(key, protocol, held, replies)?,
+        (b"DELEX", [_, key, condition, value]) => match condition.to_ascii_uppercase().as_slice() {
+            b"IFEQ" => remove_if(key, value, true, held, replies)?,
+            b"IFNE" => remove_if(key, value, false, held, replies)?,
+            _ => replies.extend(SYNTAX_ERROR.as_bytes()),
+        },
         _ => wrong_number(name, replies),
     }
     Some(())
