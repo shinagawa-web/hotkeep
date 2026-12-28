@@ -24,6 +24,32 @@ fn add_exactly(before: &[u8], step: &[u8]) -> Option<String> {
 
 fn read(text: &[u8]) -> Option<i128> {
     let text = str::from_utf8(text).ok()?;
+    let number = read_decimal(text).or_else(|| read_hexadecimal(text))?;
+    Some(if text.starts_with('-') {
+        -number
+    } else {
+        number
+    })
+}
+
+fn read_hexadecimal(text: &str) -> Option<i128> {
+    let digits = text.trim_start_matches(['+', '-']);
+    let digits = digits.strip_prefix("0x").or(digits.strip_prefix("0X"))?;
+    let (digits, exponent) = digits.split_once(['p', 'P']).unwrap_or((digits, "0"));
+    let (whole, part) = digits.split_once('.').unwrap_or((digits, ""));
+    let number = i128::from_str_radix(&[whole, part].concat(), 16).ok()?;
+    let number = number.checked_mul(10i128.pow(PLACES as u32))?;
+    let exponent = exponent.parse::<i64>().ok()?;
+    let exponent = exponent.checked_sub(part.len() as i64 * 4)?;
+    let unit = 2i128.checked_pow(u32::try_from(exponent.unsigned_abs()).ok()?)?;
+    if exponent < 0 {
+        Some(number / unit)
+    } else {
+        number.checked_mul(unit)
+    }
+}
+
+fn read_decimal(text: &str) -> Option<i128> {
     let (digits, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
     let exponent = exponent.parse::<i64>().ok()?;
     let exponent = (exponent <= LARGEST_EXPONENT).then_some(exponent)?;
@@ -36,9 +62,5 @@ fn read(text: &[u8]) -> Option<i128> {
             .checked_mul(10)?
             .checked_add(digit.to_digit(10)?.into())
     })?;
-    Some(if text.starts_with('-') {
-        -number
-    } else {
-        number
-    })
+    Some(number)
 }

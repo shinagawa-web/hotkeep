@@ -268,16 +268,36 @@ impl Transaction {
 
     fn run(
         mut self,
+        conditions: &[Key],
         watching: &mut Watching,
         client: &mut Client,
         replies: &mut Vec<u8>,
     ) -> Option<()> {
         let mut held = Locks::new();
+        let (conditions, rest) = conditions.as_chunks::<3>();
+        let mut names = conditions.iter().map(|[name, ..]| name);
+        let is_valid = rest.is_empty() && names.all(|name| name.eq_ignore_ascii_case(b"IFEQ"));
+        let keys = conditions.iter().map(|[_, key, _]| key);
+        self.shards
+            .extend(keys.map(|key| find_shard(hash_key(key))));
         self.shards.extend(watching.shards());
         for shard in self.shards {
             held.insert(shard, DATA[shard].0.lock().ok()?);
         }
-        if watching.end(&mut held)? {
+        let mut is_stopped = watching.end(&mut held)?;
+        if !is_stopped && !is_valid {
+            replies.extend(
+                b"-EXECABORT Transaction discarded because of: invalid check condition syntax\r\n",
+            );
+            return Some(());
+        }
+        for [_, key, value] in conditions {
+            let (mut found, mut wanted) = (Vec::new(), Vec::new());
+            get(b"GET", key, client.protocol, &mut held, &mut found)?;
+            bulk(value, &mut wanted)?;
+            is_stopped |= found != wanted;
+        }
+        if is_stopped {
             let reply = if client.protocol == 3 {
                 "_\r\n"
             } else {
@@ -1400,13 +1420,7 @@ async fn answer(
                 watching.end(&mut Locks::new())?;
                 replies.extend(b"-EXECABORT Transaction discarded because of previous errors.\r\n")
             }
-            Some(_) if request.len() > 1 => {
-                watching.end(&mut Locks::new())?;
-                replies.extend(
-                    b"-EXECABORT Transaction discarded because of: invalid check condition syntax\r\n",
-                )
-            }
-            Some(open) => open.run(watching, client, replies)?,
+            Some(open) => open.run(&request[1..], watching, client, replies)?,
         }
         return Some(());
     }

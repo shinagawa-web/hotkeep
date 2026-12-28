@@ -10,6 +10,7 @@ use crate::{
 };
 
 const INFINITE_STEP: &str = "-ERR BYFLOAT increment cannot be Infinity\r\n";
+const INFINITE_VALUE: &str = "-ERR value cannot be Infinity\r\n";
 const BAD_BOUNDS: &str = "-ERR LBOUND can't be greater than UBOUND\r\n";
 const NO_TIME: &str = "-ERR ENX flag requires an expiration\r\n";
 
@@ -30,7 +31,7 @@ struct AddOptions<'a> {
 
 enum Numbers<'a> {
     Whole([i64; 3]),
-    Float(&'a [u8], [f64; 3]),
+    Float([Option<&'a [u8]>; 3], [f64; 3]),
 }
 
 struct Sum {
@@ -83,11 +84,14 @@ fn read_add_options(options: &[Key]) -> Result<AddOptions<'_>, String> {
     let words = [step, lower, upper].map(|choice| choice.map(|(_, word)| word));
     let numbers = if is_float {
         let defaults = [1.0, f64::NEG_INFINITY, f64::INFINITY];
-        let numbers = read_numbers(words, defaults, "a valid float", read_score)?;
+        let kind = "a valid float";
+        let [step, lower, upper] = words;
+        let numbers = read_numbers([step, None, None], defaults, kind, read_score)?;
         if numbers[0].is_infinite() {
             return Err(INFINITE_STEP.into());
         }
-        Numbers::Float(words[0].unwrap_or_default(), numbers)
+        let numbers = read_numbers([None, lower, upper], numbers, kind, read_score)?;
+        Numbers::Float(words, numbers)
     } else {
         let kind = "an integer or out of range";
         let read = |word: &[u8]| parse_number(word, i64::MIN..=i64::MAX);
@@ -147,13 +151,14 @@ fn add_whole(
 
 fn add_float(
     before: &[u8],
-    word: &[u8],
+    words: [Option<&[u8]>; 3],
     [step, lower, upper]: [f64; 3],
     allowed: bool,
     saturates: bool,
 ) -> Outcome<Sum> {
     let number = read_score(before).ok_or(NOT_A_FLOAT)?;
-    let unchanged = decimal::add(before, b"0", number)?;
+    let unchanged = decimal::add(before, b"0", number).or(Err(INFINITE_VALUE))?;
+    let [word, low, high] = words.map(Option::unwrap_or_default);
     let mut value = decimal::add(before, word, number + step)?;
     let sum = read_score(value.as_bytes()).ok_or(NOT_A_FLOAT)?;
     let nearest = sum.clamp(lower, upper);
@@ -166,7 +171,8 @@ fn add_float(
         });
     }
     if sum != nearest {
-        value = decimal::add(nearest.to_string().as_bytes(), b"0", nearest)?;
+        let bound = if sum < lower { low } else { high };
+        value = decimal::add(bound, b"0", nearest)?;
     }
     let opposite = format!("-{unchanged}").replace("--", "");
     let change = decimal::add(value.as_bytes(), opposite.as_bytes(), nearest - number)?;
@@ -206,8 +212,8 @@ pub fn add(
     };
     let sum = match options.numbers {
         Numbers::Whole(numbers) => add_whole(before, numbers, allowed, options.saturates),
-        Numbers::Float(word, numbers) => {
-            add_float(before, word, numbers, allowed, options.saturates)
+        Numbers::Float(words, numbers) => {
+            add_float(before, words, numbers, allowed, options.saturates)
         }
     };
     let sum = match sum {
