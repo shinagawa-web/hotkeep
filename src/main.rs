@@ -1,6 +1,7 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
+use std::fmt::NumBuffer;
 use std::future::poll_fn;
 use std::hash::BuildHasher;
 use std::io::{self, ErrorKind, Write};
@@ -32,6 +33,8 @@ const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
 const ARGUMENT_MEMORY: u64 = 56;
 const PIECE: usize = 65536;
 const LIST_PIECE: usize = 4096;
+const NAME_LIMIT: usize = 16;
+const KEPT_ARGUMENTS: usize = 16;
 const LINE_LIMIT: u64 = 65536;
 const COUNT_LIMIT: i64 = 2147483647;
 const LENGTH_LIMIT: i64 = 536870912;
@@ -150,7 +153,7 @@ impl Transaction {
         replies.extend(format!("*{}\r\n", self.requests.len()).into_bytes());
         for mut request in self.requests {
             let name = mem::take(&mut request[0]);
-            run(&name, request, protocol, &mut held, replies)?;
+            run(&name, &mut request, protocol, &mut held, replies)?;
         }
         Some(())
     }
@@ -507,17 +510,19 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
     let mut protocol = 2;
     let mut transaction = None::<Transaction>;
     let mut replies = Vec::new();
+    let mut request = Vec::new();
     loop {
-        let request = if let Some((request, length)) = read_buffered(input.buffer()) {
+        let read = if let Some(length) = read_buffered(input.buffer(), &mut request) {
             input.consume(length);
-            Ok(request)
+            Ok(())
         } else {
+            request.clear();
             let limit = transaction
                 .as_ref()
                 .map_or(REQUEST_LIMIT, |open| open.memory_left);
             let mut next = pin!(read_request((&mut input).take(limit)));
-            match poll_fn(|context| Poll::Ready(next.as_mut().poll(context))).await {
-                Poll::Ready(request) => request,
+            let read = match poll_fn(|context| Poll::Ready(next.as_mut().poll(context))).await {
+                Poll::Ready(read) => read,
                 Poll::Pending => {
                     if !replies.is_empty() {
                         let_others_read().await;
@@ -525,13 +530,14 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
                     }
                     next.await
                 }
-            }
+            };
+            read.map(|read| request = read)
         };
-        let answered = match request {
-            Ok(request) if request.is_empty() => continue,
-            Ok(request) => {
+        let answered = match read {
+            Ok(()) if request.is_empty() => continue,
+            Ok(()) => {
                 answer(
-                    request,
+                    &mut request,
                     &mut transaction,
                     &mut protocol,
                     &mut output,
@@ -546,6 +552,8 @@ async fn serve(mut stream: TcpStream) -> Result<()> {
                 None
             }
         };
+        request.clear();
+        request.shrink_to(KEPT_ARGUMENTS);
         make_room().await;
         if answered.is_none() {
             output.write_all(&replies).await?;
@@ -581,17 +589,16 @@ async fn let_others_read() {
     .await
 }
 
-fn read_buffered(buffer: &[u8]) -> Option<(Vec<Key>, usize)> {
+fn read_buffered(buffer: &[u8], request: &mut Vec<Key>) -> Option<usize> {
     let mut rest = buffer;
     let count = buffered_number(&mut rest, b'*', i64::MIN..=COUNT_LIMIT)?;
-    let mut request = Vec::new();
     for _ in 0..count {
         let length = buffered_number(&mut rest, b'$', 0..=LENGTH_LIMIT)?;
         let (part, after) = rest.split_at_checked(usize::try_from(length).ok()?)?;
         rest = after.strip_prefix(b"\r\n")?;
         request.push(part.into());
     }
-    Some((request, buffer.len() - rest.len()))
+    Some(buffer.len() - rest.len())
 }
 
 fn buffered_number(rest: &mut &[u8], kind: u8, allowed: RangeInclusive<i64>) -> Option<i64> {
@@ -691,7 +698,8 @@ fn protocol_error(text: &str) -> io::Error {
 
 fn parse_number(digits: &[u8], allowed: RangeInclusive<i64>) -> Option<i64> {
     let number = str::from_utf8(digits).ok()?.parse().ok()?;
-    (allowed.contains(&number) && number.to_string().as_bytes() == digits).then_some(number)
+    let padded = matches!(digits, [b'+', ..] | [b'0', _, ..] | [b'-', b'0', ..]);
+    (allowed.contains(&number) && !padded).then_some(number)
 }
 
 fn split_words(line: &[u8]) -> Option<Vec<Key>> {
@@ -745,13 +753,18 @@ fn read_hexadecimal(text: &[u8]) -> Option<(u8, &[u8])> {
 }
 
 async fn answer(
-    mut request: Vec<Key>,
+    request: &mut Vec<Key>,
     transaction: &mut Option<Transaction>,
     protocol: &mut i64,
     output: &mut (impl AsyncWrite + Unpin),
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let name = request.first()?.to_ascii_uppercase();
+    let first = request.first()?;
+    let mut name = [0; NAME_LIMIT];
+    let name = &mut name[..first.len().min(NAME_LIMIT)];
+    name.copy_from_slice(&first[..name.len()]);
+    name.make_ascii_uppercase();
+    let name = &*name;
     if name == b"EXEC" {
         match transaction.take() {
             None => replies.extend(b"-ERR EXEC without MULTI\r\n"),
@@ -766,12 +779,12 @@ async fn answer(
         return Some(());
     }
     if let Some(open) = transaction {
-        if let Some(keys) = find_keys(&name, &request) {
+        if let Some(keys) = find_keys(name, request) {
             open.shards
                 .extend(keys.iter().map(|key| find_shard(hash_key(key))));
             request[0] = name.into();
             request.shrink_to_fit();
-            open.queue(request)?;
+            open.queue(mem::take(request))?;
             replies.extend(b"+QUEUED\r\n");
             return Some(());
         }
@@ -788,14 +801,14 @@ async fn answer(
     } else if name == b"MGET" && request.len() > 1 {
         replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
         for key in &request[1..] {
-            get(&name, key, *protocol, &mut Locks::new(), replies)?;
+            get(name, key, *protocol, &mut Locks::new(), replies)?;
             if replies.len() >= REPLIES_LIMIT {
                 send(output, replies).await.ok()?;
             }
         }
         return Some(());
     }
-    run(&name, request, protocol, &mut Locks::new(), replies)
+    run(name, request, protocol, &mut Locks::new(), replies)
 }
 
 fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
@@ -815,12 +828,12 @@ fn find_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
 
 fn run(
     name: &[u8],
-    mut request: Vec<Key>,
+    request: &mut [Key],
     protocol: &mut i64,
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    match (name, request.as_mut_slice()) {
+    match (name, &mut *request) {
         (b"POST" | b"HOST:", _) => return None,
         (b"PING", [_]) => replies.extend(b"+PONG\r\n"),
         (b"PING" | b"ECHO", [_, message]) => bulk(message, replies)?,
@@ -870,7 +883,7 @@ fn run(
         (b"HGET" | b"HEXISTS", [_, _, _])
         | (b"HMGET", [_, _, _, ..])
         | (b"HGETALL" | b"HLEN" | b"HKEYS" | b"HVALS", [_, _]) => {
-            read_hash(name, &request, *protocol, held, replies)?
+            read_hash(name, request, *protocol, held, replies)?
         }
         (b"HSET" | b"HMSET", [_, key, fields @ ..])
             if !fields.is_empty() && fields.len() % 2 == 0 =>
@@ -1294,7 +1307,9 @@ fn shorten(bytes: &[u8], limit: usize) -> Vec<u8> {
 
 fn bulk(bytes: &[u8], replies: &mut Vec<u8>) -> Option<()> {
     replies.reserve(bytes.len() + BULK_EXTRA);
-    write!(replies, "${}\r\n", bytes.len()).ok()?;
+    replies.push(b'$');
+    replies.extend(bytes.len().format_into(&mut NumBuffer::new()).as_bytes());
+    replies.extend(b"\r\n");
     replies.extend(bytes);
     replies.extend(b"\r\n");
     Some(())
