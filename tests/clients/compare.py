@@ -25,6 +25,12 @@ GROUPS = {
     "@connection": "Connections", "@keyspace": "Keys",
 }
 
+# Valkey gives these no such category, only their subcommands have one.
+CONTAINERS = {
+    "SCRIPT": "Scripts and functions", "FUNCTION": "Scripts and functions", "PUBSUB": "Pub/Sub",
+    "XGROUP": "Streams", "XINFO": "Streams",
+}
+
 
 def read_cases():
     lines = (HERE / "cases.txt").read_text().splitlines()
@@ -69,6 +75,7 @@ def report_missing_commands(results):
     for name in missing:
         categories = valkey[name][6]
         group = next((group for category, group in GROUPS.items() if category in categories), "Other")
+        group = CONTAINERS.get(name, group)
         groups.setdefault(group, []).append(name)
     print(f"hotkeep lacks {len(missing)} of the {len(valkey)} commands of Valkey, subcommands not counted.\n")
     print("| Group | Missing | Commands |\n|---|---|---|")
