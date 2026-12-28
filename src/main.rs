@@ -32,6 +32,7 @@ use packed::Packed;
 use sorted_set::SortedSet;
 use watch::{Mark, Watching};
 
+mod bits;
 mod clients;
 mod commands;
 mod decimal;

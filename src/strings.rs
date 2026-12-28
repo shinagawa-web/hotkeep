@@ -4,7 +4,7 @@ use std::mem;
 use crate::sorted_set::{NOT_A_FLOAT, read_score};
 use crate::{
     Key, LENGTH_LIMIT, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, SetOptions, SetReply,
-    Value, WRONG_TYPE, add, bulk, change_stored, decimal, find_range, from_start, get,
+    Value, WRONG_TYPE, add, bits, bulk, change_stored, decimal, find_range, from_start, get,
     get_and_remove, hash_key, lock_shard, missing, now, parse_number, read_expiry, read_options,
     read_positions, set, set_all, strings_with_options, wrong_number,
 };
@@ -312,6 +312,10 @@ pub fn run(
         (b"INCRBYFLOAT", [_, key, step]) => add_float(key, step, held, replies)?,
         (b"GETRANGE", [_, key, first, last]) => part(key, first, last, held, replies)?,
         (b"SETRANGE", [_, key, position, added]) => write_at(key, position, added, held, replies)?,
+        (b"SETBIT", [_, _, _, _])
+        | (b"GETBIT", [_, _, _])
+        | (b"BITCOUNT", [_, _, ..])
+        | (b"BITPOS", [_, _, _, ..]) => bits::run(name, &request[1], &request[2..], held, replies)?,
         (b"LCS", [_, _, _, ..]) => {
             crate::lcs::run(&request[1..3], &request[3..], protocol, held, replies)?
         }
