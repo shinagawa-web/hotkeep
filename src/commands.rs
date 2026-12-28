@@ -104,6 +104,7 @@ commands! {
         b"DECR" => (Strings, 2..=2, First),
         b"DECRBY" => (Strings, 3..=3, First),
         b"DELEX" => (Strings, 4..=4, First),
+        b"DELIFEQ" => (Strings, 3..=3, First),
         b"GET" => (Strings, 2..=2, First),
         b"GETDEL" => (Strings, 2..=2, First),
         b"GETEX" => (Strings, 2..=MANY, First),
@@ -124,6 +125,7 @@ commands! {
         b"SETNX" => (Strings, 3..=3, First),
         b"SETRANGE" => (Strings, 4..=4, First),
         b"STRLEN" => (Strings, 2..=2, First),
+        b"SUBSTR" => (Strings, 4..=4, First),
 
         b"HDEL" => (Hashes, 3..=MANY, First),
         b"HEXISTS" => (Hashes, 3..=3, First),

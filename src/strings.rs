@@ -310,7 +310,7 @@ pub fn run(
         (b"STRLEN", [_, key]) => length(key, held, replies)?,
         (b"APPEND", [_, key, added]) => append(key, added, held, replies)?,
         (b"INCRBYFLOAT", [_, key, step]) => add_float(key, step, held, replies)?,
-        (b"GETRANGE", [_, key, first, last]) => part(key, first, last, held, replies)?,
+        (b"GETRANGE" | b"SUBSTR", [_, key, first, last]) => part(key, first, last, held, replies)?,
         (b"SETRANGE", [_, key, position, added]) => write_at(key, position, added, held, replies)?,
         (b"LCS", [_, _, _, ..]) => {
             crate::lcs::run(&request[1..3], &request[3..], protocol, held, replies)?
@@ -321,6 +321,7 @@ pub fn run(
             b"IFNE" => remove_if(key, value, false, held, replies)?,
             _ => replies.extend(SYNTAX_ERROR.as_bytes()),
         },
+        (b"DELIFEQ", [_, key, value]) => remove_if(key, value, true, held, replies)?,
         _ => wrong_number(name, replies),
     }
     Some(())
