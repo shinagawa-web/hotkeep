@@ -25,7 +25,7 @@ run_offline() {
 }
 
 run_tests() {
-  run_offline --user 65534:65534 "$@"
+  run_offline --user 65534:65534 --env CARGO_INCREMENTAL=0 --env CARGO_PROFILE_DEV_DEBUG=0 "$@"
 }
 
 nothing_to_run() {
