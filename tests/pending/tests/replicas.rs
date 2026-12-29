@@ -3,7 +3,7 @@ use std::thread::{scope, sleep};
 use std::time::{Duration, Instant};
 use support::{
     Connection, MISSING, OK, OwnServer, array, bulk, count_present, expect_list, request, run, set,
-    set_many, start_server_with,
+    set_many, start_server, start_server_with,
 };
 
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -11,14 +11,6 @@ const PAUSE: Duration = Duration::from_millis(5);
 const READ_ONLY: &[u8] = b"-READONLY You can't write against a read only replica.\r\n";
 const QUEUED: &[u8] = b"+QUEUED\r\n";
 const ABORTED: &[u8] = b"-EXECABORT Transaction discarded because of previous errors.\r\n";
-const QUICK: &[&str] = &[
-    "--repl-diskless-sync-delay",
-    "0",
-    "--repl-diskless-load",
-    "swapdb",
-    "--dual-channel-replication-enabled",
-    "yes",
-];
 
 struct Pair {
     primary: OwnServer,
@@ -28,11 +20,11 @@ struct Pair {
 }
 
 fn start() -> OwnServer {
-    start_server_with(QUICK, &[])
+    start_server()
 }
 
 fn start_with_password(password: &str) -> OwnServer {
-    start_server_with(QUICK, &[("PASSWORD", password)])
+    start_server_with(&[], &[("PASSWORD", password)])
 }
 
 fn give_primary_password(replica: &mut Connection, password: &str) {
