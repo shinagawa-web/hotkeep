@@ -5,7 +5,7 @@ use support::{Connection, OwnServer, free_port, request, start_server_with};
 
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
 const PAUSE: Duration = Duration::from_millis(20);
-const NODE_TIMEOUT: Duration = Duration::from_millis(700);
+const NODE_TIMEOUT: Duration = Duration::from_millis(1500);
 const UNKNOWN: &str = "0123456789012345678901234567890123456789";
 const DOWN: &str = "-CLUSTERDOWN The cluster is down";
 const DOWN_WITHOUT_SLOT: &str = "-CLUSTERDOWN Hash slot not served";
