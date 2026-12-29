@@ -109,6 +109,7 @@ commands! {
         b"DISCARD" => (Connections, 1..=1, NotInMulti),
         b"ECHO" => (Connections, 2..=2, Nothing),
         b"EXEC" => (Connections, 1..=1, NotInMulti),
+        b"FAILOVER" => (Connections, 1..=MANY, Nothing),
         b"HELLO" => (Connections, 1..=MANY, Nothing),
         b"INFO" => (Connections, 1..=MANY, Nothing),
         b"MULTI" => (Connections, 1..=1, NotInMulti),
