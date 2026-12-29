@@ -21,7 +21,7 @@ const LOAD_TIME: Duration = Duration::from_secs(4);
 const DISTURBED_TIME: Duration = Duration::from_millis(2500);
 const PATIENCE: Duration = Duration::from_secs(20);
 const KEPT_COMMANDS: usize = 20_000;
-const SHOWN_KEYS: usize = 5;
+const SHOWN_KEYS: usize = 3;
 const SHOWN_COMMANDS: usize = 12;
 const SHOWN_LENGTH: usize = 600;
 const LIMIT: &str = "8mb";
@@ -151,7 +151,10 @@ fn any_load(random: &mut Random) -> Words {
         0..4 => [words(&format!("SET {key}")), vec![vec![b'x'; length]]].concat(),
         4 => words(&format!("SET {key} {item} PX {time}")),
         5 => words(&format!("PEXPIRE {key} {time}")),
-        6 => words(&format!("HSET hash:{} f{item} {length} g {item}", random.below(20))),
+        6 => words(&format!(
+            "HSET hash:{} f{item} {length} g {item}",
+            random.below(20)
+        )),
         7 => {
             let hash = random.below(20);
             words(&format!("HPEXPIRE hash:{hash} {time} FIELDS 2 f{item} g"))
@@ -173,7 +176,12 @@ fn any_writes(random: &mut Random) -> Vec<Words> {
         return vec![any_load(random)];
     }
     let changes_connection = |words: &Words| {
-        is_one_of(words, &["HELLO", "CLIENT", "RESET", "QUIT", "AUTH", "ACL", "INFO", "MEMORY"])
+        is_one_of(
+            words,
+            &[
+                "HELLO", "CLIENT", "RESET", "QUIT", "AUTH", "ACL", "INFO", "MEMORY",
+            ],
+        )
     };
     let mut commands = Vec::from(any_commands(random));
     commands.retain(|words| {
@@ -233,7 +241,12 @@ fn disturb(
             _ => {
                 let mut connection = replica.connect()?;
                 ask_line(&mut connection, "REPLICAOF NO ONE")?;
-                for line in ["SET stray 1", "DEL counter", "RPUSH events stray", "SADD #2 stray"] {
+                for line in [
+                    "SET stray 1",
+                    "DEL counter",
+                    "RPUSH events stray",
+                    "SADD #2 stray",
+                ] {
                     ask_line(&mut connection, line)?;
                 }
                 sleep(pause);
@@ -241,7 +254,10 @@ fn disturb(
                 "followed nobody and was written to"
             }
         };
-        events.push(format!("{:.3} s: replica {number} {event}", start.elapsed().as_secs_f64()));
+        events.push(format!(
+            "{:.3} s: replica {number} {event}",
+            start.elapsed().as_secs_f64()
+        ));
     }
     Ok(events)
 }
@@ -254,8 +270,14 @@ fn sorted(reply: Vec<u8>, parts: usize) -> Vec<u8> {
 }
 
 fn read_text(reply: &[u8]) -> Vec<u8> {
-    let start = reply.iter().position(|byte| *byte == b'\n').map_or(0, |end| end + 1);
-    reply[start..].strip_suffix(b"\r\n").unwrap_or_default().into()
+    let start = reply
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map_or(0, |end| end + 1);
+    reply[start..]
+        .strip_suffix(b"\r\n")
+        .unwrap_or_default()
+        .into()
 }
 
 /// The times since the last delivery differ from server to server.
@@ -274,16 +296,32 @@ fn read_stream(connection: &mut Connection, key: &[u8]) -> io::Result<Vec<u8>> {
     for (line, place) in [("XRANGE key - +", 1), ("XINFO GROUPS key", 2)] {
         let mut words = words(line);
         words[place] = key.into();
-        value.extend(ask(connection, &words)?);
+        let reply = ask(connection, &words)?;
+        let mut lines = split_lines(&reply);
+        // Valkey does not tell its replicas about consumers that XCLAIM and XAUTOCLAIM create.
+        while let Some(place) = lines.iter().position(|line| line == b"consumers\r") {
+            lines.drain(place..place + 2);
+        }
+        value.extend(lines.join(&b'\n'));
     }
     let mut about = words("XINFO STREAM key");
     about[2] = key.into();
     let about = ask(connection, &about)?;
     let lines = split_lines(&about);
-    for (name, count) in [("last-generated-id", 2), ("max-deleted-entry-id", 2), ("entries-added", 1)] {
-        let place = lines.iter().position(|line| line.trim_ascii_end() == name.as_bytes());
+    for (name, count) in [
+        ("last-generated-id", 2),
+        ("max-deleted-entry-id", 2),
+        ("entries-added", 1),
+    ] {
+        let place = lines
+            .iter()
+            .position(|line| line.trim_ascii_end() == name.as_bytes());
         let place = place.map_or(lines.len(), |place| place);
-        lines.iter().skip(place).take(count + 1).for_each(|line| value.extend(*line));
+        lines
+            .iter()
+            .skip(place)
+            .take(count + 1)
+            .for_each(|line| value.extend(*line));
     }
     for group in ["1", "2", "3"] {
         let mut words = words(&format!("XPENDING key {group} - + 10000"));
@@ -339,7 +377,9 @@ fn read_all(server: &Server) -> io::Result<Data> {
         ask_line(&mut connection, &format!("SELECT {database}"))?;
         let reply = ask_line(&mut connection, "KEYS *")?;
         let count = split_lines(&reply)[0].trim_ascii_end();
-        let count = str::from_utf8(&count[1..]).ok().and_then(|text| text.parse().ok());
+        let count = str::from_utf8(&count[1..])
+            .ok()
+            .and_then(|text| text.parse().ok());
         let keys = count.and_then(|count| split_replies(&reply, count));
         for key in keys.ok_or_else(|| io::Error::other("no list of keys"))? {
             let key = read_text(&key);
@@ -360,22 +400,39 @@ fn shown(value: Option<&Vec<u8>>) -> String {
 }
 
 fn report(number: usize, primary: &Data, replica: &Data, written: &[Written]) {
-    let keys = primary.keys().chain(replica.keys().filter(|key| !primary.contains_key(*key)));
-    let other: Vec<_> = keys.filter(|key| primary.get(*key) != replica.get(*key)).collect();
-    println!("replica {number}: {} of {} keys differ", other.len(), primary.len());
+    let keys = primary
+        .keys()
+        .chain(replica.keys().filter(|key| !primary.contains_key(*key)));
+    let other: Vec<_> = keys
+        .filter(|key| primary.get(*key) != replica.get(*key))
+        .collect();
+    println!(
+        "replica {number}: {} of {} keys differ",
+        other.len(),
+        primary.len()
+    );
     for key in other.iter().take(SHOWN_KEYS) {
         println!("  database {}, key \"{}\"", key.0, key.1.escape_ascii());
         println!("    primary: {}", shown(primary.get(*key)));
         println!("    replica: {}", shown(replica.get(*key)));
         let uses = written.iter().enumerate().flat_map(|(writer, written)| {
-            let written = written.iter().filter(|(_, words)| words[1..].contains(&key.1));
+            let written = written
+                .iter()
+                .filter(|(_, words)| words[1..].contains(&key.1));
             written.map(move |(time, words)| (*time, writer, words))
         });
         let mut uses: Vec<_> = uses.collect();
         uses.sort();
         for (time, writer, words) in &uses[uses.len().saturating_sub(SHOWN_COMMANDS)..] {
-            let words: Vec<_> = words.iter().map(|word| word.escape_ascii().to_string()).collect();
-            println!("    {:.3} s, writer {writer}: {}", time.as_secs_f64(), words.join(" "));
+            let words: Vec<_> = words
+                .iter()
+                .map(|word| word.escape_ascii().to_string())
+                .collect();
+            println!(
+                "    {:.3} s, writer {writer}: {}",
+                time.as_secs_f64(),
+                words.join(" ")
+            );
         }
     }
 }
@@ -392,7 +449,14 @@ fn play(binary: &PathBuf, seed: u64) -> io::Result<bool> {
         Server::start(binary, "first", limit)?,
         Server::start(binary, "second", limit)?,
     ];
-    let followed = [primary.port, if round.is_chain { replicas[0].port } else { primary.port }];
+    let followed = [
+        primary.port,
+        if round.is_chain {
+            replicas[0].port
+        } else {
+            primary.port
+        },
+    ];
     for (replica, port) in replicas.iter().zip(followed) {
         replica.follow(port)?;
     }
@@ -409,8 +473,10 @@ fn play(binary: &PathBuf, seed: u64) -> io::Result<bool> {
         };
         sleep(LOAD_TIME.saturating_sub(start.elapsed()));
         stop.store(true, Relaxed);
-        let written: io::Result<Vec<_>> =
-            writers.into_iter().map(|writer| writer.join().unwrap()).collect();
+        let written: io::Result<Vec<_>> = writers
+            .into_iter()
+            .map(|writer| writer.join().unwrap())
+            .collect();
         (written, events)
     });
     let (written, events) = (written?, events?);

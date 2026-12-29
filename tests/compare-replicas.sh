@@ -8,7 +8,7 @@ build_image <<EOF
 COPY --from=$valkey /usr/local/bin/valkey-server /usr/local/bin/
 COPY --chmod=755 <<'WRAPPER' /usr/local/bin/valkey-with-limit
 #!/bin/sh
-exec valkey-server --save "" --repl-diskless-sync-delay 0 \\
+exec valkey-server --save "" --repl-diskless-sync-delay 0 --repl-backlog-size 1mb \\
   \${MAX_MEMORY:+--maxmemory "\$MAX_MEMORY" --maxmemory-policy allkeys-lru} "\$@"
 WRAPPER
 EOF
