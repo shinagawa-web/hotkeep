@@ -12,13 +12,13 @@ class Note
   def perform(key, value) = Sidekiq.redis { |redis| redis.call('RPUSH', key, value) }
 end
 
-class FailTwice
+class FailOnce
   include Sidekiq::Job
   sidekiq_retry_in { 1 }
 
   def perform(key)
     count = Sidekiq.redis { |redis| redis.call('INCR', key) }
-    raise 'not yet' if count < 3
+    raise 'not yet' if count < 2
   end
 end
 

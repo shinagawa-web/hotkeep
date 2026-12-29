@@ -52,8 +52,9 @@ check('jobs for later') do
   raise "after #{Time.now - start} seconds" if Time.now - start < 1.9
 end
 check('jobs that fail are tried again') do
-  FailTwice.perform_async('twice')
-  wait_until(20) { expect(call('GET', 'twice').to_i, 3) }
+  # Sidekiq adds a random time to the pause before it tries again.
+  FailOnce.perform_async('once')
+  wait_until(30) { expect(call('GET', 'once').to_i, 2) }
   wait_until { expect(Sidekiq::RetrySet.new.size, 0) }
 end
 check('dead jobs') do
