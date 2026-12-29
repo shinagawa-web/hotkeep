@@ -2044,6 +2044,19 @@ fn run(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
+    let addition = replicas::read_addition(name, request, held);
+    let done = run_command(name, request, client, held, replies);
+    addition.map(|words| replicas::note_addition(words, held));
+    done
+}
+
+fn run_command(
+    name: &[u8],
+    request: &mut [Key],
+    client: &mut Client,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
     let protocol = &client.protocol;
     if let (b"GET", [_, key]) = (name, &*request) {
         return get(name, key, *protocol, held, replies);
