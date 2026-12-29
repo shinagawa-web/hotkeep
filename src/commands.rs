@@ -10,7 +10,7 @@ use KeyPlaces::{
     Second, Sorted, TargetAndCounted, TimeoutAndCounted,
 };
 use Kind::{
-    Blocking, Connections, Hashes, Keys, Lists, Nearby, Operating, Places, Server, Sets,
+    Blocking, Connections, Hashes, Keys, Lists, Nearby, Operating, Places, Scripts, Server, Sets,
     SortedSets, Streams, Strings,
 };
 
@@ -37,6 +37,7 @@ pub enum Kind {
     Server,
     Operating,
     Blocking,
+    Scripts,
 }
 
 pub enum KeyPlaces {
@@ -349,6 +350,7 @@ commands! {
         b"PUBSUB" => (Server, 2..=MANY, Nothing),
         b"READONLY" => (Server, 1..=1, Nothing),
         b"READWRITE" => (Server, 1..=1, Nothing),
+        b"SCRIPT" => (Server, 2..=MANY, Nothing),
         b"TIME" => (Server, 1..=1, Nothing),
 
         b"BGREWRITEAOF" => (Operating, 1..=1, Nothing),
@@ -375,6 +377,11 @@ commands! {
         b"BZPOPMIN" => (Blocking, 3..=MANY, AllButLast),
         b"XREAD" => (Blocking, 4..=MANY, AfterStreams),
         b"XREADGROUP" => (Blocking, 7..=MANY, AfterStreams),
+
+        b"EVAL" => (Scripts, 3..=MANY, TimeoutAndCounted),
+        b"EVALSHA" => (Scripts, 3..=MANY, TimeoutAndCounted),
+        b"EVALSHA_RO" => (Scripts, 3..=MANY, TimeoutAndCounted),
+        b"EVAL_RO" => (Scripts, 3..=MANY, TimeoutAndCounted),
 }
 
 pub fn find_with_subcommand(name: &[u8]) -> Option<Command> {
@@ -640,6 +647,7 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Shards> {
     Some(match places {
         NotInMulti | AllNotInMulti => return None,
         AllShards => Shards::All,
+        TimeoutAndCounted if name.starts_with(b"EVAL") => Shards::All,
         Sorted if sort::reads_other_keys(name, &request[2..]) => Shards::All,
         _ => find_keys(name, request, &places).map_or(Shards::Nowhere, Shards::of),
     })

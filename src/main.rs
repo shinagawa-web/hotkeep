@@ -4,14 +4,14 @@ use std::error::Error;
 use std::fmt::NumBuffer;
 use std::future::{pending, poll_fn};
 use std::hash::BuildHasher;
-use std::hint::black_box;
+use std::hint::{black_box, spin_loop};
 use std::io::{self, ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
-use std::num::{NonZeroU16, NonZeroUsize};
+use std::num::NonZeroU16;
 use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
 use std::{env, mem, slice, thread};
@@ -29,7 +29,8 @@ use tokio::time::{sleep, timeout};
 use blocking::Waiter;
 use clients::Client;
 use commands::Kind::{
-    Blocking, Hashes, Lists, Nearby, Operating, Places, Server, Sets, SortedSets, Streams, Strings,
+    Blocking, Hashes, Lists, Nearby, Operating, Places, Scripts, Server, Sets, SortedSets, Streams,
+    Strings,
 };
 use commands::Shards;
 use field_expiry::ExpiringHash;
@@ -62,6 +63,7 @@ mod hyperloglog;
 mod keys;
 mod lcs;
 mod lists;
+mod lua_patterns;
 mod measures;
 mod migrate;
 mod operating;
@@ -71,6 +73,8 @@ mod places;
 mod replicas;
 mod saving;
 mod scan;
+mod script_libraries;
+mod scripts;
 mod server;
 mod sets;
 mod slots;
@@ -93,7 +97,8 @@ type Outcome<T> = std::result::Result<T, &'static str>;
 const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--cluster-enabled yes|no] [--cluster-port <port>] [--cluster-config-file <name>] \
     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
-    [--cluster-allow-replica-migration yes|no] [--enable-debug-command yes|no]";
+    [--cluster-allow-replica-migration yes|no] [--enable-debug-command yes|no] \
+    [--replicaof <host> <port>]";
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
 const ARGUMENT_MEMORY: u64 = 56;
 const COUNT_LIMIT_BEFORE_LOGIN: i64 = 10;
@@ -109,6 +114,9 @@ const ERROR_LIMIT: usize = 128;
 const REPLIES_LIMIT: usize = 65536;
 const BULK_EXTRA: usize = 32;
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+const SPINS: usize = 200;
+const LOCK_PAUSE: Duration = Duration::from_micros(20);
+const STACK: usize = 8 * 1024 * 1024;
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
 const NEVER: i64 = i64::MIN;
@@ -155,7 +163,7 @@ static DATA: [OnceLock<Box<[Shard]>>; DATABASES] = [const { OnceLock::new() }; D
 static FILLED: [Filled; DATABASES] =
     [const { [const { AtomicU64::new(0) }; SHARDS / 64] }; DATABASES];
 static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-static MEMORY_LIMIT: OnceLock<usize> = OnceLock::new();
+static MEMORY_LIMIT: AtomicUsize = AtomicUsize::new(0);
 static PASSWORD: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static STORED: Stored = Stored(AtomicUsize::new(0));
 static CHANGES: [AtomicU64; SHARDS] = [const { AtomicU64::new(0) }; SHARDS];
@@ -200,6 +208,8 @@ enum Access<'a> {
 struct Locks {
     database: usize,
     in_multi: bool,
+    in_script: bool,
+    missed: bool,
     tables: BTreeMap<usize, Locked>,
     changes: Changes,
 }
@@ -308,6 +318,10 @@ enum SetReply {
 impl Shard {
     fn lock(&'static self) -> Option<Locked> {
         self.0.lock().ok().map(Locked)
+    }
+
+    fn try_lock(&'static self) -> Option<Locked> {
+        self.0.try_lock().ok().map(Locked)
     }
 }
 
@@ -1208,7 +1222,7 @@ impl Table {
     }
 
     fn note_filled(&self) {
-        if MEMORY_LIMIT.get().is_some() {
+        if MEMORY_LIMIT.load(Relaxed) > 0 {
             let shard = self.number % SHARDS;
             let word = &FILLED[self.number / SHARDS][shard / 64];
             if self.rows.items.is_empty() {
@@ -1294,11 +1308,12 @@ impl Table {
 
 fn main() -> Result<()> {
     let arguments = env::args().skip(1).collect::<Vec<_>>();
-    let (port, addresses, settings) = read_arguments(&arguments).ok_or(USAGE)?;
+    let (port, addresses, settings, primary) = read_arguments(&arguments).ok_or(USAGE)?;
     if let Some(limit) = env::var_os("MAX_MEMORY") {
         let limit = limit.to_str().and_then(read_memory_limit);
+        let limit = limit.filter(|limit| *limit > 0);
         let limit = limit.ok_or("MAX_MEMORY must be a size such as 100mb or 1gb")?;
-        MEMORY_LIMIT.get_or_init(|| limit);
+        MEMORY_LIMIT.store(limit, Relaxed);
     }
     if let Some(password) = env::var_os("PASSWORD").filter(|password| !password.is_empty()) {
         *hold(&PASSWORD) = password.into_encoded_bytes();
@@ -1320,7 +1335,9 @@ fn main() -> Result<()> {
 
     let mut workers = Vec::new();
     for _ in 0..thread::available_parallelism()?.get() {
-        let runtime = Builder::new_current_thread()
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_stack_size(STACK)
             .enable_all()
             .event_interval(128)
             .build()?;
@@ -1332,6 +1349,11 @@ fn main() -> Result<()> {
         }
         workers.push(runtime);
     }
+    if let Some([host, port]) = primary {
+        let entered = workers[0].enter();
+        replicas::follow_from_start(&host, &port)?;
+        drop(entered);
+    }
     thread::scope(|scope| {
         for runtime in workers.into_iter().chain(links) {
             scope.spawn(move || runtime.block_on(pending::<()>()));
@@ -1341,10 +1363,16 @@ fn main() -> Result<()> {
     })
 }
 
-type Arguments = (NonZeroU16, Vec<IpAddr>, Option<cluster::Settings>);
+type Arguments = (
+    NonZeroU16,
+    Vec<IpAddr>,
+    Option<cluster::Settings>,
+    Option<[String; 2]>,
+);
 
 fn read_arguments(arguments: &[String]) -> Option<Arguments> {
     let mut port = None;
+    let mut primary = None;
     let mut is_cluster = false;
     let mut settings = cluster::Settings {
         bus_port: None,
@@ -1358,6 +1386,10 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
         if name == "--bind" {
             let values = values.iter().map(|value| value.parse().ok());
             addresses = values.collect::<Option<_>>()?;
+            continue;
+        }
+        if name == "--replicaof" {
+            primary = Some(values.to_vec().try_into().ok()?);
             continue;
         }
         let value = values.first().filter(|_| values.len() == 1)?;
@@ -1385,7 +1417,7 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
         }
     }
     port.filter(|_| !addresses.is_empty())
-        .map(|port| (port, addresses, is_cluster.then_some(settings)))
+        .map(|port| (port, addresses, is_cluster.then_some(settings), primary))
 }
 
 fn read_memory_limit(text: &str) -> Option<usize> {
@@ -1401,7 +1433,7 @@ fn read_memory_limit(text: &str) -> Option<usize> {
         "gb" => 1 << 30,
         _ => return None,
     };
-    number.parse::<NonZeroUsize>().ok()?.get().checked_mul(unit)
+    number.parse::<usize>().ok()?.checked_mul(unit)
 }
 
 fn remove_expired() {
@@ -1429,12 +1461,12 @@ fn remove_expired() {
 }
 
 async fn make_room() {
-    let limit = MEMORY_LIMIT.get();
-    let Some(limit) = limit.filter(|_| !replicas::is_following()) else {
+    let limit = MEMORY_LIMIT.load(Relaxed);
+    if limit == 0 || replicas::is_following() {
         return;
-    };
+    }
     let mut tried = 0;
-    while STORED.0.load(Relaxed) > *limit {
+    while STORED.0.load(Relaxed) > limit {
         remove_unused();
         tried += 1;
         if tried % REMOVED_TOGETHER == 0 {
@@ -1449,12 +1481,12 @@ fn remove_unused() {
     let samples = opened.flat_map(|database| [database; SAMPLES]);
     let samples = samples.filter_map(|(shards, filled)| {
         let shard = &shards[choose_filled(filled)?];
-        let (used, position) = shard.lock()?.sample()?;
+        let (used, position) = shard.try_lock()?.sample()?;
         Some((used, position, shard))
     });
     if let Some((used, position, shard)) = samples.min_by_key(|(used, ..)| *used) {
         let removed = shard
-            .lock()
+            .try_lock()
             .map(|mut table| table.remove_sample(used, position));
         drop(removed);
     }
@@ -1495,12 +1527,15 @@ fn values_memory(values: &[Key]) -> usize {
 }
 
 fn change_stored(before: usize, after: usize) {
-    if before != after && MEMORY_LIMIT.get().is_some() {
+    if before != after && MEMORY_LIMIT.load(Relaxed) > 0 {
         STORED.0.fetch_add(after.wrapping_sub(before), Relaxed);
     }
 }
 
 fn now() -> i64 {
+    if let Some(time) = scripts::frozen_time() {
+        return time.as_millis() as i64;
+    }
     let time = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default();
     time.as_millis() as i64
 }
@@ -1522,9 +1557,33 @@ fn lock_shard(hash: u64, held: &mut Locks) -> Option<Access<'_>> {
 }
 
 fn lock_table(number: usize, held: &mut Locks) -> Option<Access<'_>> {
+    if held.in_script {
+        keys::lock_tables([number].into(), held)?;
+    }
     match held.tables.get_mut(&number) {
         Some(table) => Some(Access::Held(table)),
-        None => find_table(number)?.lock().map(Access::Taken),
+        None => wait_for(find_table(number)?).map(Access::Taken),
+    }
+}
+
+fn wait_for(shard: &'static Shard) -> Option<Locked> {
+    let mut tries = 0;
+    loop {
+        match shard.0.try_lock() {
+            Err(TryLockError::WouldBlock) if scripts::is_busy() => {
+                scripts::REFUSED.set(true);
+                return None;
+            }
+            Err(TryLockError::WouldBlock) => {
+                tries += 1;
+                if tries < SPINS {
+                    spin_loop();
+                } else {
+                    thread::sleep(LOCK_PAUSE);
+                }
+            }
+            result => return result.ok().map(Locked),
+        }
     }
 }
 
@@ -1535,19 +1594,25 @@ fn find_table(number: usize) -> Option<&'static Shard> {
 
 fn open(database: usize) {
     if DATA[database].get().is_none() {
-        let first = find_table(0).map(Shard::lock);
-        DATA[database].get_or_init(|| {
-            let tables = (0..shard_count()).map(|shard| {
-                let number = database * SHARDS + shard;
-                Shard(Mutex::new(Table {
-                    number,
-                    ..Table::default()
-                }))
-            });
-            tables.collect()
-        });
+        let is_free = scripts::frozen_time().is_none();
+        let first = find_table(0).filter(|_| is_free).map(wait_for);
+        scripts::REFUSED.set(false);
+        create(database);
         drop(first);
     }
+}
+
+fn create(database: usize) {
+    DATA[database].get_or_init(|| {
+        let tables = (0..shard_count()).map(|shard| {
+            let number = database * SHARDS + shard;
+            Shard(Mutex::new(Table {
+                number,
+                ..Table::default()
+            }))
+        });
+        tables.collect()
+    });
 }
 
 fn hash_key(key: &[u8]) -> u64 {
@@ -1656,6 +1721,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                 let before = replies.len();
                 let is_refused = !meter.is_quick(&request)
                     && meter.watch(&request, transaction.is_some(), &client, &mut replies);
+                scripts::REFUSED.set(false);
                 let answered = if is_refused {
                     Some(())
                 } else {
@@ -1670,6 +1736,11 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                     )
                     .await
                 };
+                let is_refused = scripts::REFUSED.take();
+                replies.truncate([replies.len(), before][usize::from(is_refused)]);
+                let length = scripts::BUSY.len() * usize::from(is_refused);
+                replies.extend(&scripts::BUSY.as_bytes()[..length]);
+                let answered = answered.or(is_refused.then_some(()));
                 let added = replies.len().saturating_sub(before);
                 if meter.is_noted(added) {
                     let is_hidden = !logged_in || meter.was_open() && transaction.is_some();
@@ -1948,6 +2019,20 @@ async fn answer(
         channels::refuse(name, request, replies);
         return Some(());
     }
+    if name == b"EXEC" && scripts::is_busy() && transaction.take().is_some() {
+        watching.end(&mut Locks::default());
+        scripts::REFUSED.set(false);
+        replies.extend(b"-EXECABORT Transaction discarded because of: ");
+        replies.extend(&scripts::BUSY.as_bytes()[1..]);
+        return Some(());
+    }
+    if scripts::is_refused(name, request) {
+        if let Some(open) = transaction {
+            open.failed = true;
+        }
+        replies.extend(scripts::BUSY.as_bytes());
+        return Some(());
+    }
     if name == b"EXEC" {
         match transaction.take() {
             None => replies.extend(b"-ERR EXEC without MULTI\r\n"),
@@ -2027,13 +2112,17 @@ async fn answer(
     } else if name == b"UNWATCH" && request.len() == 1 {
         watching.end(&mut Locks::default())?;
     } else if name == b"MGET" && request.len() > 1 {
+        let mut is_sent = false;
         replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
         let mut keys = &request[1..];
         while !keys.is_empty() {
             let together = &keys[..keys.len().min(READ_TOGETHER)];
-            let count = get_together(together, client, replies)?;
+            let count = get_together(together, client, replies);
+            scripts::REFUSED.set(scripts::REFUSED.get() & !is_sent);
+            let count = count?;
             keys = &keys[count..];
             if replies.len() >= REPLIES_LIMIT {
+                is_sent = true;
                 send(output, replies).await.ok()?;
             }
         }
@@ -2086,6 +2175,7 @@ fn run_command(
         Some(Nearby) => return geo_search::run(name, request, *protocol, held, replies),
         Some(Operating) => return operating::run(name, request, client, held, replies),
         Some(Server) => return server::run(name, request, *protocol, held, replies),
+        Some(Scripts) => return scripts::run(name, request, client, held, replies),
         Some(Blocking) => return blocking::run(name, request, client, held, replies),
         _ => {}
     }
@@ -2323,7 +2413,7 @@ fn get(
 
 fn get_together(keys: &[Key], client: &Client, replies: &mut Vec<u8>) -> Option<usize> {
     let mut held = Locks::new(client.database);
-    if keys.len() > 1 && replicas::is_following() {
+    if keys.len() > 1 && (replicas::is_following() || scripts::WERE_RUN.load(Relaxed)) {
         lock_all(keys.iter(), &mut held)?;
     }
     let mut count = 0;

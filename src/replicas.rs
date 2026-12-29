@@ -493,6 +493,11 @@ pub fn change_primary(address: Option<Address>, hands_over: bool) -> Option<()> 
     Some(())
 }
 
+pub fn follow_from_start(host: &str, port: &str) -> Outcome<()> {
+    let primary = read_primary(host.as_bytes(), port.as_bytes())?;
+    change_primary(primary).ok_or(BAD_PORT)
+}
+
 pub fn follow(host: &[u8], port: &[u8], replies: &mut Vec<u8>) {
     let changed = read_primary(host, port).map(|address| change_primary(address, false));
     replies.extend(changed.map_or_else(|error| error, |_| "+OK\r\n").as_bytes());
