@@ -9,7 +9,7 @@ use std::io::{self, ErrorKind, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::task::Poll;
@@ -1315,7 +1315,19 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                 send(&mut output, &mut replies).await?;
             }
             if client.subscriptions.is_none() {
-                input.fill_buf().await?;
+                loop {
+                    let socket = input.into_inner();
+                    socket.readable().await?;
+                    input = BufReader::new(socket);
+                    let filled = poll_fn(|context| {
+                        let filled = Pin::new(&mut input).poll_fill_buf(context);
+                        Poll::Ready(filled.map_ok(|_| ()))
+                    });
+                    if let Poll::Ready(filled) = filled.await {
+                        filled?;
+                        break;
+                    }
+                }
             }
         }
         let read = if logged_in && let Some(length) = read_buffered(input.buffer(), &mut request) {
@@ -1380,7 +1392,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             send(&mut output, &mut replies).await?;
         }
         if let Some(waiting) = waiting {
-            waiting.wait(input.get_ref(), &mut replies).await?;
+            Box::pin(waiting.wait(input.get_ref(), &mut replies)).await?;
         }
     }
 }
