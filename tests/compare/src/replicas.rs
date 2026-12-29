@@ -280,14 +280,11 @@ fn read_text(reply: &[u8]) -> Vec<u8> {
         .into()
 }
 
-/// The times since the last delivery differ from server to server.
-fn without_idle_times(reply: &[u8]) -> Vec<u8> {
-    let mut numbers = 0;
+/// The times since the last delivery differ from server to server, and Valkey does not tell
+/// its replicas about a delivery that only repeats what a consumer has already.
+fn without_deliveries(reply: &[u8]) -> Vec<u8> {
     let mut lines = split_lines(reply);
-    lines.retain(|line| {
-        numbers += usize::from(line.starts_with(b":"));
-        !line.starts_with(b":") || numbers % 2 == 0
-    });
+    lines.retain(|line| !line.starts_with(b":"));
     lines.join(&b'\n')
 }
 
@@ -326,7 +323,7 @@ fn read_stream(connection: &mut Connection, key: &[u8]) -> io::Result<Vec<u8>> {
     for group in ["1", "2", "3"] {
         let mut words = words(&format!("XPENDING key {group} - + 10000"));
         words[1] = key.into();
-        value.extend(without_idle_times(&ask(connection, &words)?));
+        value.extend(without_deliveries(&ask(connection, &words)?));
     }
     Ok(value)
 }
@@ -395,7 +392,12 @@ fn shown(value: Option<&Vec<u8>>, start: usize) -> String {
         return "nothing".into();
     };
     let start = start.saturating_sub(SHOWN_LENGTH / 2);
-    let part: Vec<_> = value.iter().skip(start).take(SHOWN_LENGTH).copied().collect();
+    let part: Vec<_> = value
+        .iter()
+        .skip(start)
+        .take(SHOWN_LENGTH)
+        .copied()
+        .collect();
     let kind = split_lines(value)[0].trim_ascii_end().escape_ascii();
     format!("{kind} from byte {start}: \"{}\"", part.escape_ascii())
 }
