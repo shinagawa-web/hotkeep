@@ -984,7 +984,8 @@ const WAKING_STREAM_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
     (1, b"FLUSHALL", &[]),
 ];
 
-// "dump" stands for the last value that the other server dumped, "broken" for one with a wrong end.
+// "dump" stands for the last value that the same server dumped, "broken" for one with a wrong end.
+// The other server cannot read it before #336.
 const DUMP_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
     (12, b"DUMP", &[Key]),
     (24, b"DUMP", &[One(&DUMPED_KEYS)]),
@@ -1394,7 +1395,7 @@ const KNOWN_DIFFERENCES: [KnownDifference; 80] = [
     },
     KnownDifference {
         command: "DUMP",
-        reason: "each server has its own form, the other server must read it",
+        reason: "each server has its own form, it must restore the same value",
         is_expected: |_, valkey, hotkeep| {
             read_dump(valkey).is_some() && read_dump(hotkeep).is_some()
         },
@@ -2512,7 +2513,7 @@ fn read_dump(reply: &[u8]) -> Option<&[u8]> {
     reply[end..].strip_suffix(b"\r\n").filter(|_| is_dump)
 }
 
-/// The words with the value that the other server dumped in place of its name.
+/// The words with the value that the server dumped in place of its name.
 fn with_dump(words: &[Vec<u8>], dump: &[u8]) -> Vec<Vec<u8>> {
     let mut words = words.to_vec();
     if is_one_of(&words, &["RESTORE"])
@@ -3913,7 +3914,7 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
             if is_one_of(&step.words, &["DUMP"])
                 && let (Some(valkey), Some(hotkeep)) = (read_dump(&valkey.1), read_dump(&hotkeep.1))
             {
-                dumps = [hotkeep.to_vec(), valkey.to_vec()];
+                dumps = [valkey.to_vec(), hotkeep.to_vec()];
             }
             let has_float_step = is_float_step(&step.words)
                 || is_exec(step) && queue.iter().any(|step| is_float_step(&step.words));
