@@ -22,7 +22,7 @@ fn a_hash_with_paths_is_restored() {
         run(connection, line, OK);
         let copy = copy(connection, "paths");
         run(connection, &format!("TYPE {copy}"), b"+pathhash\r\n");
-        run(connection, &format!("PHPATHCOUNT {copy} a"), b":3\r\n");
+        run(connection, &format!("PHPATHCOUNT {copy}"), b":3\r\n");
         let get = format!("PHGETALL {copy} a/b");
         run(connection, &get, &array(&["f", "2", "g", "3"]));
         run(connection, &format!("PHSET {copy} a/b FIELDS 1 f 5"), OK);
