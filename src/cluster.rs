@@ -89,6 +89,9 @@ struct State {
     file: String,
     saved: Vec<u8>,
     states: Vec<u8>,
+    health: Option<(bool, bool)>,
+    version: u64,
+    applied: u64,
     links: BTreeMap<(IpAddr, u16), Sender<Arc<Vec<u8>>>>,
     runtime: Handle,
 }
@@ -96,26 +99,31 @@ struct State {
 impl State {
     fn save(&mut self) -> Option<()> {
         let bytes = self.cluster.save();
-        if bytes != self.saved {
+        let (is_ok, is_holding) = (self.cluster.is_ok(now() as u64), self.cluster.is_holding());
+        let health = Some((is_ok, is_holding));
+        let is_changed = bytes != self.saved;
+        if is_changed {
             write_file(&self.file, &bytes).ok()?;
             self.saved = bytes;
         }
-        self.states = self.find_states();
+        if is_changed || health != self.health {
+            self.health = health;
+            self.states = self.find_states(!is_ok, is_holding);
+            self.version += 1;
+        }
         Some(())
     }
 
-    fn find_states(&self) -> Vec<u8> {
-        let is_stopped = usize::from(!self.cluster.is_ok(now() as u64));
+    fn find_states(&self, is_stopped: bool, is_holding: bool) -> Vec<u8> {
         let owners = self.cluster.owners.iter().enumerate();
         let primary = self.cluster.my_primary().map(|primary| primary.id);
-        let is_holding = self.cluster.is_holding();
         let states = owners.map(|(slot, owner)| {
             let is_here = usize::from(*owner == Some(self.cluster.me));
             let is_open = usize::from(self.cluster.open.contains_key(&(slot as u16)));
             let state = [[ELSEWHERE, TAKING], [HERE, GIVING]][is_here][is_open];
             let state = [state, HELD][usize::from(is_holding) & is_here];
             let state = [state, FOLLOWED][usize::from(primary.is_some() && *owner == primary)];
-            [state, STOPPED][is_stopped] * u8::from(owner.is_some())
+            [state, STOPPED][usize::from(is_stopped)] * u8::from(owner.is_some())
         });
         states.collect()
     }
@@ -215,6 +223,9 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
         file,
         saved,
         states: Vec::new(),
+        health: None,
+        version: 0,
+        applied: 0,
         links: BTreeMap::new(),
         runtime: runtime.handle().clone(),
     };
@@ -245,7 +256,9 @@ fn change(held: &mut Locks, work: impl FnOnce(&mut Cluster) -> Option<Vec<Letter
     let mut state = STATE.get()?.lock().ok()?;
     let letters = work(&mut state.cluster)?;
     state.save()?;
-    let states = OWNERS.iter().zip(&state.states).enumerate();
+    let version = state.version;
+    let count = SLOTS * usize::from(state.applied < version);
+    let states = OWNERS.iter().zip(&state.states).take(count).enumerate();
     let changed = states.filter(|(_, (before, after))| before.load(Relaxed) != **after);
     let changed = changed.map(|(slot, _)| slot);
     let (first, rest): (Vec<_>, Vec<_>) = changed.partition(|slot| held.tables.contains_key(slot));
@@ -261,6 +274,7 @@ fn change(held: &mut Locks, work: impl FnOnce(&mut Cluster) -> Option<Vec<Letter
     }
     follow(true)?;
     let mut state = STATE.get()?.lock().ok()?;
+    state.applied = state.applied.max(version);
     IS_HOLDING.store(state.cluster.is_holding(), Relaxed);
     CONTACT_UNTIL.store(state.cluster.contact_until(), Relaxed);
     state.deliver(letters)
@@ -486,7 +500,7 @@ fn replicate(cluster: &mut Cluster, name: &[u8], count: usize) -> Result<(), Str
     (id != cluster.me).then_some(()).ok_or(FOLLOW_MYSELF)?;
     let is_primary = cluster.nodes[&id].primary.is_none();
     is_primary.then_some(()).ok_or(FOLLOW_REPLICA)?;
-    let has_slots = cluster.owners.contains(&Some(cluster.me));
+    let has_slots = cluster.has_slots(cluster.me);
     let is_free = cluster.my_primary().is_some() || count == 0 && !has_slots;
     is_free.then_some(()).ok_or(FOLLOW_WITH_DATA)?;
     cluster.follow(id);
