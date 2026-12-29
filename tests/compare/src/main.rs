@@ -2128,6 +2128,10 @@ fn is_same_sorted(valkey: &[u8], hotkeep: &[u8], parts: usize) -> bool {
     sorted.is_some() && sorted == sort_fields(hotkeep, parts)
 }
 
+fn split_lines(reply: &[u8]) -> Vec<&[u8]> {
+    reply.split(|byte| *byte == b'\n').collect()
+}
+
 const fn other_digits(command: &'static str) -> KnownDifference {
     KnownDifference {
         command,
