@@ -518,11 +518,12 @@ impl Transaction {
             }
         };
         let is_changed = watching.end(&mut held)?;
-        let error = match (errors, read) {
-            ([Some(error), _], _) => Some(error),
+        let [compared, used] = errors;
+        let refused = if is_changed { compared } else { used };
+        let error = match (refused, read) {
+            (Some(error), _) => Some(error),
             _ if is_changed => None,
             (_, Err(error)) => Some(error.into()),
-            ([_, Some(error)], _) => Some(error),
             (_, Ok(conditions)) => match conditions::are_met(&conditions, &mut held)? {
                 Ok(true) => return self.start(held, client, replies),
                 Ok(false) => None,
