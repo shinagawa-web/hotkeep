@@ -297,6 +297,11 @@ impl SortedSet {
         }
     }
 
+    pub fn put(&mut self, name: &mut Key, score: f64) -> Option<()> {
+        let added = self.add(name, score, &AddOptions::default());
+        added.ok().map(drop)
+    }
+
     fn remove(&mut self, name: &[u8]) -> Option<Key> {
         match self {
             SortedSet::Small(packed) => {
@@ -337,8 +342,7 @@ impl SortedSet {
             }
             SortedSet::Large(large) => {
                 for (name, score) in large.in_order(range) {
-                    copy.add(&mut name.into(), score, &AddOptions::default())
-                        .ok()?;
+                    copy.put(&mut name.into(), score)?;
                 }
             }
         }

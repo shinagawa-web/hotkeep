@@ -7,7 +7,11 @@ use tokio::task::AbortHandle;
 
 use crate::blocking::Waiting;
 use crate::channels::Subscriptions;
-use crate::{ERROR_LIMIT, Key, SYNTAX_ERROR, bulk, check_client_name, missing, shorten, show_text};
+use crate::migrate::Migration;
+use crate::{
+    ERROR_LIMIT, Key, SYNTAX_ERROR, Transaction, bulk, check_client_name, missing, shorten,
+    show_text,
+};
 
 const SUBCOMMANDS: [(&str, usize); 10] = [
     ("getname", 2),
@@ -37,6 +41,8 @@ pub struct Client {
     pub protocol: i64,
     pub database: usize,
     pub waiting: Option<Waiting>,
+    pub migration: Option<Migration>,
+    pub stopped: Option<Transaction>,
     pub task: Arc<OnceLock<AbortHandle>>,
     pub subscriptions: Option<Subscriptions>,
 }
@@ -49,6 +55,8 @@ impl Client {
             protocol: 2,
             database: 0,
             waiting: None,
+            migration: None,
+            stopped: None,
             task: Arc::default(),
             subscriptions: None,
         };

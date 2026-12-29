@@ -1,0 +1,160 @@
+use crate::sorted_set::SortedSet;
+use crate::{Group, Hash, Key, List, NEVER, Set, Value};
+
+type Reader = fn(&mut &[u8]) -> Option<Value>;
+
+const VERSION: u8 = 1;
+const TEXT: u8 = 0;
+const LIST: u8 = 1;
+const SET: u8 = 2;
+const HASH: u8 = 3;
+const SORTED_SET: u8 = 4;
+const READERS: [Reader; 5] = [read_text, read_list, read_set, read_hash, read_sorted_set];
+const SUM_START: u64 = 0xcbf29ce484222325;
+const SUM_FACTOR: u64 = 0x9e3779b97f4a7c15;
+
+pub fn to_bytes(value: &Value) -> Vec<u8> {
+    let mut bytes = vec![VERSION];
+    match value {
+        Value::Text(text) => {
+            bytes.push(TEXT);
+            write_bytes(text, &mut bytes);
+        }
+        Value::Group(group) => write_group(group, &mut bytes),
+    }
+    let sum = add_up(&bytes);
+    bytes.extend(sum.to_le_bytes());
+    bytes
+}
+
+pub fn from_bytes(bytes: &[u8]) -> Option<Value> {
+    let (content, sum) = bytes.split_last_chunk()?;
+    let is_whole = add_up(content) == u64::from_le_bytes(*sum);
+    let content = is_whole.then_some(content)?;
+    let (kind, mut rest) = content.strip_prefix(&[VERSION])?.split_first()?;
+    let value = READERS.get(usize::from(*kind))?(&mut rest)?;
+    rest.is_empty().then_some(value)
+}
+
+fn add_up(bytes: &[u8]) -> u64 {
+    let (words, rest) = bytes.as_chunks();
+    let words = words.iter().map(|word| u64::from_le_bytes(*word));
+    let numbers = words.chain(rest.iter().map(|byte| u64::from(*byte)));
+    numbers.fold(SUM_START, |sum, number| {
+        (sum.rotate_left(29) ^ number).wrapping_mul(SUM_FACTOR)
+    })
+}
+
+fn write_group(group: &Group, bytes: &mut Vec<u8>) {
+    let kind = match group {
+        Group::List(_) => LIST,
+        Group::Set(_) => SET,
+        Group::Hash(_) => HASH,
+        Group::SortedSet(_) => SORTED_SET,
+    };
+    bytes.push(kind);
+    write_number(group.len() as u64, bytes);
+    match group {
+        Group::List(list) => {
+            let values = (0..list.len()).filter_map(|place| list.get(place));
+            values.for_each(|value| write_bytes(value, bytes));
+        }
+        Group::Set(Set::Small(packed)) => {
+            packed.entries(0).for_each(|name| write_bytes(name, bytes));
+        }
+        Group::Set(Set::Large(large)) => {
+            let members = large.members.items.iter();
+            members.for_each(|member| write_bytes(&member.name, bytes));
+        }
+        Group::Hash(hash) => {
+            let mut places = 0..;
+            hash.visit(NEVER, |field, value| {
+                write_bytes(field, bytes);
+                write_bytes(value, bytes);
+                write_number(hash.expiry(places.next()?).max(0) as u64, bytes);
+                Some(())
+            });
+        }
+        Group::SortedSet(set) => {
+            for (name, score) in set.in_order() {
+                write_bytes(name, bytes);
+                bytes.extend(score.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn write_number(mut number: u64, bytes: &mut Vec<u8>) {
+    while number > 0x7f {
+        bytes.push(number as u8 | 0x80);
+        number >>= 7;
+    }
+    bytes.push(number as u8);
+}
+
+fn write_bytes(text: &[u8], bytes: &mut Vec<u8>) {
+    write_number(text.len() as u64, bytes);
+    bytes.extend(text);
+}
+
+fn read_number(rest: &mut &[u8]) -> Option<u64> {
+    let last = rest.iter().position(|byte| *byte <= 0x7f)?;
+    let (digits, after) = rest.split_at(last + 1);
+    *rest = after;
+    let digits = digits.iter().rev().map(|byte| u64::from(byte & 0x7f));
+    Some(digits.fold(0, |number, digit| (number << 7) | digit))
+}
+
+fn read_bytes(rest: &mut &[u8]) -> Option<Key> {
+    let length = usize::try_from(read_number(rest)?).ok()?;
+    let (text, after) = rest.split_at_checked(length)?;
+    *rest = after;
+    Some(text.into())
+}
+
+fn read_count(rest: &mut &[u8]) -> Option<u64> {
+    read_number(rest).filter(|count| *count > 0)
+}
+
+fn read_text(rest: &mut &[u8]) -> Option<Value> {
+    read_bytes(rest).map(Value::Text)
+}
+
+fn read_list(rest: &mut &[u8]) -> Option<Value> {
+    let values = (0..read_count(rest)?).map(|_| read_bytes(rest));
+    let mut list = List::default();
+    list.push(&mut values.collect::<Option<Vec<_>>>()?, false);
+    Some(Value::Group(Box::new(Group::List(list))))
+}
+
+fn read_set(rest: &mut &[u8]) -> Option<Value> {
+    let mut set = Set::default();
+    for _ in 0..read_count(rest)? {
+        set.add(&mut read_bytes(rest)?);
+    }
+    Some(Value::Group(Box::new(Group::Set(set))))
+}
+
+fn read_hash(rest: &mut &[u8]) -> Option<Value> {
+    let mut hash = Hash::default();
+    for _ in 0..read_count(rest)? {
+        let mut pair = [read_bytes(rest)?, read_bytes(rest)?];
+        let expiry = match read_number(rest)? {
+            0 => NEVER,
+            expiry => i64::try_from(expiry).ok()?,
+        };
+        hash.set(&mut pair, Some(expiry));
+    }
+    Some(Value::Group(Box::new(Group::Hash(hash))))
+}
+
+fn read_sorted_set(rest: &mut &[u8]) -> Option<Value> {
+    let mut set = SortedSet::default();
+    for _ in 0..read_count(rest)? {
+        let mut name = read_bytes(rest)?;
+        let (score, after) = rest.split_first_chunk()?;
+        *rest = after;
+        set.put(&mut name, f64::from_le_bytes(*score))?;
+    }
+    Some(Value::Group(Box::new(Group::SortedSet(set))))
+}
