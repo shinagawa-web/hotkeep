@@ -9,11 +9,11 @@ use std::{env, fs, process};
 
 use Argument::{
     Any, BitFields, Center, Change, CopyOptions, Count, Counted, CountedFieldPairs, CountedFields,
-    CountedPairs, Cursor, Database, Field, FieldOptions, Fields, FoundOptions, GeoPlace,
-    GetOptions, Key, Keys, Least, Limit, Most, NamePairs, NamedPlaces, Numbers, One, Options,
-    Pairs, Pattern, PlaceOptions, Position, Protocol, Radius, ScanOptions, Score, ScoredFields,
-    ScoredTexts, SetName, Several, Shape, SortOptions, Subcommand, Text, Texts, Time, UniqueTime,
-    User, Weights, Word,
+    CountedIds, CountedPairs, Cursor, Database, Field, FieldOptions, Fields, FoundOptions,
+    GeoPlace, GetOptions, Key, Keys, Least, Limit, Most, NamePairs, NamedPlaces, Numbers, One,
+    Options, Pairs, Pattern, PlaceOptions, Position, Protocol, Radius, ReadCount, ScanOptions,
+    Score, ScoredFields, ScoredTexts, SetName, Several, Shape, SomeIds, SortOptions, Subcommand,
+    Text, Texts, Time, Trim, UniqueTime, User, Weights, Word,
 };
 
 const SEQUENCES: u64 = 500;
@@ -913,6 +913,169 @@ const WAKING_COMMANDS: [(usize, &[u8], &[Argument]); 20] = [
     (1, b"FLUSHALL", &[]),
 ];
 
+// No command here answers with a time or with a number that the server chooses.
+const STREAM_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
+    (24, b"XADD", &[STREAM, One(&NEW_IDS), Pairs]),
+    (4, b"XADD", &[STREAM, One(&[b"NOMKSTREAM"]), One(&NEW_IDS), Pairs]),
+    (6, b"XADD", &[STREAM, Trim, One(&NEW_IDS), Pairs]),
+    (2, b"XADD", &[Key, One(&NEW_IDS), Pairs]),
+    (3, b"XLEN", &[STREAM]),
+    (6, b"XRANGE", &[STREAM, One(&IDS), One(&IDS)]),
+    (4, b"XRANGE", &[STREAM, One(&[b"-"]), One(&[b"+"]), ReadCount]),
+    (4, b"XREVRANGE", &[STREAM, One(&IDS), One(&IDS), ReadCount]),
+    (8, b"XDEL", &[STREAM, SomeIds]),
+    (4, b"XDELEX", &[STREAM, One(&REFERENCES), CountedIds]),
+    (4, b"XDELEX", &[STREAM, CountedIds]),
+    (6, b"XTRIM", &[STREAM, Trim]),
+    (4, b"XSETID", &[STREAM, One(&IDS)]),
+    (6, b"XREAD", &[ReadCount, One(&[b"STREAMS"]), STREAM, One(&IDS)]),
+    (8, b"XGROUP", &[One(&[b"CREATE"]), STREAM, GROUP, One(&IDS)]),
+    (
+        4,
+        b"XGROUP",
+        &[
+            One(&[b"CREATE"]),
+            STREAM,
+            GROUP,
+            One(&IDS),
+            One(&[b"MKSTREAM"]),
+            One(&[b"ENTRIESREAD"]),
+            One(&NUMBERS),
+        ],
+    ),
+    (4, b"XGROUP", &[One(&[b"SETID"]), STREAM, GROUP, One(&IDS)]),
+    (2, b"XGROUP", &[One(&[b"DESTROY"]), STREAM, GROUP]),
+    (
+        6,
+        b"XGROUP",
+        &[
+            One(&[b"CREATECONSUMER", b"DELCONSUMER"]),
+            STREAM,
+            GROUP,
+            GROUP,
+        ],
+    ),
+    (
+        24,
+        b"XREADGROUP",
+        &[
+            One(&[b"GROUP"]),
+            GROUP,
+            GROUP,
+            ReadCount,
+            Any(&[b"NOACK"]),
+            One(&[b"STREAMS"]),
+            STREAM,
+            One(&[b">", b">", b">", b"0", b"1", b"2-1", b"text"]),
+        ],
+    ),
+    (12, b"XACK", &[STREAM, GROUP, SomeIds]),
+    (4, b"XACKDEL", &[STREAM, GROUP, One(&REFERENCES), CountedIds]),
+    (4, b"XACKDEL", &[STREAM, GROUP, CountedIds]),
+    (8, b"XPENDING", &[STREAM, GROUP]),
+    (8, b"XINFO", &[One(&[b"GROUPS"]), STREAM]),
+    (
+        8,
+        b"XCLAIM",
+        &[STREAM, GROUP, GROUP, One(&IDLE_TIMES), SomeIds],
+    ),
+    (
+        6,
+        b"XCLAIM",
+        &[
+            STREAM,
+            GROUP,
+            GROUP,
+            One(&IDLE_TIMES),
+            SomeIds,
+            Any(&[b"FORCE", b"JUSTID"]),
+        ],
+    ),
+    (
+        6,
+        b"XAUTOCLAIM",
+        &[
+            STREAM,
+            GROUP,
+            GROUP,
+            One(&IDLE_TIMES),
+            One(&IDS),
+            ReadCount,
+            Any(&[b"JUSTID"]),
+        ],
+    ),
+    (1, b"DEL", &[STREAM]),
+    (2, b"TYPE", &[STREAM]),
+    (2, b"COPY", &[STREAM, Key, CopyOptions]),
+    (2, b"RENAME", &[STREAM, STREAM]),
+];
+
+const PATH_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
+    (
+        24,
+        b"PHSET",
+        &[PATHS, One(&PATH_NAMES), One(&[b"FIELDS"]), CountedFieldPairs],
+    ),
+    (
+        6,
+        b"PHSET",
+        &[
+            PATHS,
+            One(&PATH_NAMES),
+            One(&FIELD_CONDITIONS),
+            One(&[b"FIELDS"]),
+            CountedFieldPairs,
+        ],
+    ),
+    (
+        6,
+        b"PHMSET",
+        &[
+            PATHS,
+            One(&PATH_NAMES),
+            One(&[b"FIELDS"]),
+            CountedFieldPairs,
+            One(&PATH_NAMES),
+            One(&[b"FIELDS"]),
+            CountedFieldPairs,
+        ],
+    ),
+    (8, b"PHGET", &[PATHS, One(&PATH_NAMES), Fields]),
+    (
+        6,
+        b"PHMGET",
+        &[PATHS, One(&PATH_NAMES), One(&[b"FIELDS"]), CountedFields],
+    ),
+    (8, b"PHGETALL", &[PATHS, One(&PATH_NAMES)]),
+    (8, b"PHDEL", &[PATHS, One(&PATH_NAMES), Fields]),
+    (4, b"PHPATHCOUNT", &[PATHS]),
+    (
+        4,
+        b"PHPATHCOUNT",
+        &[PATHS, One(&[b"PREFIX"]), One(&PATH_NAMES)],
+    ),
+    (4, b"PHPATHEXISTS", &[PATHS, One(&PATH_NAMES)]),
+    (
+        4,
+        b"PHPATHDEL",
+        &[PATHS, One(&PATH_NAMES), Any(&[b"WITHSUBPATHS"])],
+    ),
+    (
+        8,
+        b"PHPREFIXES",
+        &[
+            PATHS,
+            One(&PATH_NAMES),
+            Any(&[b"EXCLUDESELF", b"LENGTHS", b"WITHVALUES"]),
+        ],
+    ),
+    (2, b"HGETALL", &[PATHS]),
+    (2, b"TYPE", &[PATHS]),
+    (2, b"COPY", &[PATHS, Key, CopyOptions]),
+    (1, b"DEL", &[PATHS]),
+    (1, b"PHGETALL", &[Key, One(&PATH_NAMES)]),
+];
+
 const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 12] = [
     (8, b"SUBSCRIBE", &[Fields]),
     (8, b"PSUBSCRIBE", &[Pattern]),
@@ -1053,9 +1216,9 @@ const KNOWN_DIFFERENCES: [KnownDifference; 66] = [
     other_order("SCAN"),
     other_order("HSCAN"),
     KnownDifference {
-        command: "SCAN",
-        reason: "hotkeep has no streams and refuses the name of this type",
-        is_expected: |_, _, hotkeep| hotkeep == b"-ERR unknown type name 'stream'\r\n",
+        command: "PHGETALL",
+        reason: "the order of the fields is not fixed, everything else must be the same",
+        is_expected: |_, valkey, hotkeep| is_same_sorted(valkey, hotkeep, 2),
     },
     KnownDifference {
         command: "LASTSAVE",
@@ -1196,6 +1359,27 @@ const GEO: Argument = One(&[WORLD_KEY, INLAND_KEY]);
 const INLAND: Argument = One(&[INLAND_KEY]);
 const WORLD_KEY: &[u8] = b"#6";
 const INLAND_KEY: &[u8] = b"#7";
+const STREAM: Argument = One(&[STREAM_KEY]);
+const STREAM_KEY: &[u8] = b"#8";
+const PATHS: Argument = One(&[PATHS_KEY]);
+const PATHS_KEY: &[u8] = b"#9";
+const GROUP: Argument = One(&[b"1", b"1", b"1", b"2", b"2", b"3"]);
+const NEW_IDS: [&[u8]; 14] = [
+    b"1-*", b"1-*", b"1-*", b"2-*", b"2-*", b"2-*", b"3-*", b"3-*", b"1", b"2-7", b"3-7", b"9-*",
+    b"0-0", b"text",
+];
+const IDS: [&[u8]; 14] = [
+    b"-", b"+", b"$", b"0", b"1", b"1-1", b"1-2", b"2", b"2-1", b"3", b"(1-1", b"(2", b"9",
+    b"text",
+];
+const EXACT_IDS: [&[u8]; 9] = [
+    b"1-0", b"1-1", b"1-2", b"2-0", b"2-1", b"3-0", b"3-1", b"77", b"text",
+];
+const REFERENCES: [&[u8]; 4] = [b"KEEPREF", b"DELREF", b"ACKED", b"text"];
+const IDLE_TIMES: [&[u8]; 5] = [b"0", b"0", b"0", b"3600000", b"text"];
+const PATH_NAMES: [&[u8]; 9] = [
+    b"1", b"1/2", b"1/2/3", b"12", b"2", b"1/", b"/1", b"1//2", b"",
+];
 const OTHER_KIND: Argument = One(&[LIST_KEY, SET_KEY, b"#4"]);
 const GEO_ADD_OPTIONS: [&[u8]; 3] = [b"NX", b"XX", b"CH"];
 const UNITS: [&[u8]; 10] = [
@@ -1704,6 +1888,7 @@ enum Argument {
     Counted,
     CountedFieldPairs,
     CountedFields,
+    CountedIds,
     CountedPairs,
     Cursor,
     Database,
@@ -1729,6 +1914,7 @@ enum Argument {
     Position,
     Protocol,
     Radius,
+    ReadCount,
     ScanOptions,
     Score,
     ScoredFields,
@@ -1736,11 +1922,13 @@ enum Argument {
     SetName,
     Several(&'static [&'static [u8]]),
     Shape,
+    SomeIds,
     SortOptions,
     Subcommand,
     Text,
     Texts,
     Time,
+    Trim,
     UniqueTime,
     User,
     Weights,
@@ -2526,6 +2714,17 @@ fn any_words_of(
                     }
                 }
             }
+            CountedIds => {
+                words.push(any_case(random, b"IDS"));
+                let count = 1 + random.below(3);
+                words.push(match random.below(16) {
+                    0 => random.pick(&POSITIONS).to_vec(),
+                    _ => count.to_string().into_bytes(),
+                });
+                for _ in 0..count {
+                    words.push(random.pick(&EXACT_IDS).to_vec());
+                }
+            }
             Cursor => words.push(random.pick(&CURSORS).to_vec()),
             Database => words.push(random.pick(&DATABASES).to_vec()),
             Field => words.push(random.pick(&FIELDS).to_vec()),
@@ -2646,6 +2845,12 @@ fn any_words_of(
             Position => words.push(random.pick(&POSITIONS).to_vec()),
             Protocol => words.push(random.pick(&PROTOCOLS).to_vec()),
             Radius => add_radius(random, &mut words),
+            ReadCount => {
+                if random.below(2) == 0 {
+                    words.push(any_case(random, b"COUNT"));
+                    words.push(random.pick(&NUMBERS).to_vec());
+                }
+            }
             ScanOptions => {
                 for _ in 0..random.below(4) {
                     let (option, value) = match random.below(6) {
@@ -2684,6 +2889,11 @@ fn any_words_of(
                 }
             }
             Shape => add_shape(random, &mut words),
+            SomeIds => {
+                for _ in 0..1 + random.below(3) {
+                    words.push(random.pick(&EXACT_IDS).to_vec());
+                }
+            }
             SortOptions => {
                 for _ in 0..random.below(5) {
                     let option = random.pick(&SORT_OPTIONS);
@@ -2710,6 +2920,15 @@ fn any_words_of(
                 }
             }
             Time => words.push(random.pick(&TIMES).to_vec()),
+            Trim => {
+                let (option, limits) =
+                    random.pick(&[(b"MAXLEN", &NUMBERS[..]), (b"MINID ", &EXACT_IDS)]);
+                words.push(any_case(random, option.trim_ascii_end()));
+                if random.below(2) == 0 {
+                    words.push(b"=".to_vec());
+                }
+                words.push(random.pick(limits).to_vec());
+            }
             UniqueTime => words.push(match random.below(8) {
                 0 => random.pick(&WRONG_TIMES).to_vec(),
                 _ => (100_000 + random.below(1_000_000_000))
@@ -2816,10 +3035,41 @@ fn any_hash_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
     commands
 }
 
+fn any_stream_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
+    let start: [&[&[u8]]; 4] = [
+        &[b"XADD", STREAM_KEY, b"1-*", b"a", b"1"],
+        &[b"XADD", STREAM_KEY, b"2-*", b"a", b"2", b"b", b""],
+        &[b"XGROUP", b"CREATE", STREAM_KEY, b"1", b"0"],
+        &[b"XREADGROUP", b"GROUP", b"1", b"2", b"STREAMS", STREAM_KEY, b">"],
+    ];
+    let start = start.map(|words| words.iter().map(|word| word.to_vec()).collect());
+    let mut commands = VecDeque::from(start);
+    commands.extend((0..8).map(|_| any_words_of(random, STREAM_COMMANDS)));
+    maybe_in_multi(random, commands)
+}
+
+fn any_path_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
+    let commands = (0..8).map(|_| any_words_of(random, PATH_COMMANDS)).collect();
+    maybe_in_multi(random, commands)
+}
+
+fn maybe_in_multi(
+    random: &mut Random,
+    mut commands: VecDeque<Vec<Vec<u8>>>,
+) -> VecDeque<Vec<Vec<u8>>> {
+    if random.below(4) == 0 {
+        commands.push_front(vec![b"MULTI".to_vec()]);
+        commands.push_back(vec![b"EXEC".to_vec()]);
+    }
+    commands
+}
+
 fn any_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
     match random.below(16) {
         0 | 1 => {}
         2 => return any_hash_commands(random),
+        3 => return any_stream_commands(random),
+        4 => return any_path_commands(random),
         _ => return [any_words(random)].into(),
     }
     let mut commands = VecDeque::new();
@@ -2921,6 +3171,14 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
             ]);
         }
         reads.extend(UNIQUE_KEYS.map(|key| vec![b"PFCOUNT", key]));
+        reads.extend([
+            vec![b"XRANGE", STREAM_KEY, b"-", b"+"],
+            vec![b"XINFO", b"GROUPS", STREAM_KEY],
+            vec![b"XPENDING", STREAM_KEY, b"1"],
+            vec![b"XPENDING", STREAM_KEY, b"2"],
+            vec![b"PHPATHCOUNT", PATHS_KEY],
+        ]);
+        reads.extend(PATH_NAMES.map(|path| vec![b"PHGETALL", PATHS_KEY, path]));
         steps.extend(reads.into_iter().map(|words| Step {
             connection: READER,
             with_last: true,
