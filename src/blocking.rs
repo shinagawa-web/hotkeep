@@ -33,7 +33,9 @@ const ROLE_CHANGED: &str = "-UNBLOCKED force unblock from blocking operation, \
     instance state changed (master -> replica?)\r\n";
 const LOOK_PAUSE: Duration = Duration::from_millis(100);
 
-static COUNT: AtomicUsize = AtomicUsize::new(0);
+const KINDS: [&str; 4] = ["list", "zset", "group", "stream"];
+
+static COUNTS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static CHANGED: Notify = Notify::const_new();
 
 thread_local! {
@@ -58,9 +60,14 @@ pub struct Waiting {
 }
 
 impl Table {
-    pub fn note_ready(&self, key: &[u8]) {
+    pub fn note_ready(&self, key: &[u8], kind: &str) {
         if let Some(waiters) = self.waiting.get(key) {
-            let ready = waiters.iter().take(1);
+            let mut counts = KINDS.iter().zip(&COUNTS);
+            let is_awaited = counts.any(|(known, count)| {
+                let is_same = *known == kind || (*known, kind) == ("group", "stream");
+                is_same && count.load(Relaxed) > 0
+            });
+            let ready = waiters.iter().take(is_awaited.into());
             let ready = ready.map(|waiter| (waiter.database, key.into()));
             READY.with_borrow_mut(|list| list.extend(ready));
         }
@@ -134,13 +141,18 @@ impl Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        COUNT.fetch_sub(1, Relaxed);
+        count_of(self.waiter.kind).fetch_sub(1, Relaxed);
         self.leave();
     }
 }
 
+fn count_of(kind: &str) -> &'static AtomicUsize {
+    let place = KINDS.iter().position(|known| *known == kind);
+    &COUNTS[place.unwrap_or_default()]
+}
+
 pub fn count() -> usize {
-    COUNT.load(Relaxed)
+    COUNTS.iter().map(|count| count.load(Relaxed)).sum()
 }
 
 pub fn note_changed_role() {
@@ -328,7 +340,7 @@ pub fn run(
         let waiters = table.waiting.entry(key.clone()).or_default();
         waiters.push(waiter.clone());
     }
-    COUNT.fetch_add(1, Relaxed);
+    count_of(kind).fetch_add(1, Relaxed);
     client.waiting = Some(Waiting {
         waiter,
         receiver,

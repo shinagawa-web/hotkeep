@@ -1234,8 +1234,13 @@ impl Table {
 
     fn insert(&mut self, hash: u64, key: Key, value: Value, expiry: i64) -> Option<Item> {
         self.mark_changed(&key);
-        self.note_ready(&key);
         let found = self.find(hash, &key);
+        let before = found.map(|position| &self.rows.items[position]);
+        let before = before.filter(|item| item.is_present());
+        let before = before.map(|item| item.value.kind());
+        if before.is_none_or(|kind| kind == "stream") {
+            self.note_ready(&key, before.unwrap_or(value.kind()));
+        }
         let item = Item {
             key,
             value,
@@ -1291,7 +1296,9 @@ impl Table {
 
     fn remove(&mut self, hash: u64, key: &[u8]) -> Option<Item> {
         let position = self.find(hash, key)?;
-        self.note_ready(key);
+        if self.rows.items[position].value.kind() == "stream" {
+            self.note_ready(key, "stream");
+        }
         Some(self.remove_at(position))
     }
 
@@ -2627,7 +2634,7 @@ fn change_group<T>(
     let Value::Group(group) = &mut item.value else {
         return Some(Err(WRONG_TYPE));
     };
-    let before = group.len();
+    let (before, kind) = (group.len(), group.kind());
     let changed = change(group);
     let after = group.len();
     change_stored(memory, item.memory());
@@ -2637,7 +2644,9 @@ fn change_group<T>(
         removed = Some(shard.remove_at(position));
     } else if before != after || matches!(changed, Ok((_, true))) {
         shard.mark_changed(key);
-        shard.note_ready(key);
+        if kind == "stream" {
+            shard.note_ready(key, kind);
+        }
     }
     drop(shard);
     drop(removed);
