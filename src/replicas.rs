@@ -19,14 +19,14 @@ use crate::clients::Client;
 use crate::{
     Item, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, blocking, bulk, bulks, cluster, commands, database_count, hash_key, keys,
-    parse_number, random, read_buffered, read_line, read_request, send, shard_count, values,
+    operating, parse_number, random, read_buffered, read_line, read_request, send, shard_count,
+    values,
 };
 
 pub const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
 const NOT_IN_CLUSTER: &str = "-ERR REPLICAOF not allowed in cluster mode.\r\n";
 const NO_LINK: &str = "-NOMASTERLINK This replica has no whole copy yet.\r\n";
 const BAD_PORT: &str = "-ERR Invalid master port\r\n";
-const BAD_TIMEOUT: &str = "-ERR timeout is not an integer or out of range\r\n";
 const NO_WAIT: &str = "-ERR WAIT cannot be used with replica instances. \
     Writes to a replica are refused, so that there is nothing to wait for.\r\n";
 const QUEUE_LIMIT: usize = 256 * 1024 * 1024;
@@ -328,7 +328,7 @@ impl Wait {
     fn read(count: &[u8], time: &[u8]) -> Outcome<Wait> {
         (!is_following()).then_some(()).ok_or(NO_WAIT)?;
         let count = parse_number(count, 0..=i64::MAX).ok_or(NOT_A_NUMBER)?;
-        let time = parse_number(time, 0..=i64::MAX).ok_or(BAD_TIMEOUT)?;
+        let time = operating::read_wait_time(time)?;
         let limit = Some(time as u64).filter(|time| *time > 0);
         Ok(Wait {
             count: count as usize,
@@ -439,6 +439,7 @@ async fn keep_following(address: String, round: u64) {
 async fn follow_once(address: &str, round: u64) -> Result<()> {
     let mut stream = timeout(LINK_LIMIT, TcpStream::connect(address)).await??;
     stream.set_nodelay(true)?;
+    let address = stream.peer_addr()?;
     let password = PASSWORD.lock().map_or(None, |password| password.clone());
     let mut greeting = Vec::new();
     if let Some(password) = &password {
@@ -453,7 +454,7 @@ async fn follow_once(address: &str, round: u64) -> Result<()> {
         let line = timeout(LINK_LIMIT, read_line(&mut input, "")).await??;
         line.starts_with(b"+").then_some(()).ok_or("refused")?;
     }
-    let mut client = Client::new();
+    let mut client = Client::new(address);
     let mut transaction = None;
     loop {
         let mut request = Vec::new();
