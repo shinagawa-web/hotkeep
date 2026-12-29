@@ -6,8 +6,8 @@ use std::ops::Range;
 
 use crate::{
     Group, Key, Locks, NEVER, NOT_A_COUNT, NOT_A_NUMBER, Outcome, Packed, Row, Rows, SYNTAX_ERROR,
-    Value, WRONG_TYPE, allocated, bulk, change_group, find_range, hash_key, hash_member, lock_all,
-    lock_shard, missing, parse_number, read_positions, scan, sorted_set_algebra,
+    Value, WRONG_TYPE, allocated, blocking, bulk, change_group, find_range, hash_key, hash_member,
+    lock_all, lock_shard, missing, parse_number, read_positions, scan, sorted_set_algebra,
 };
 
 const SORTED_SET_MEMORY: usize = 80;
@@ -89,6 +89,7 @@ struct Selection<'a> {
     reversed: bool,
     with_scores: bool,
     in_pairs: bool,
+    needs_key: bool,
 }
 
 impl Row for Scored {
@@ -217,6 +218,7 @@ impl SortedSet {
             reversed,
             with_scores: true,
             in_pairs,
+            needs_key: false,
         };
         let range = self.select(&selection);
         self.write(range.clone(), &selection, protocol, replies)?;
@@ -888,6 +890,10 @@ pub fn range(
 ) -> Option<()> {
     match read_selection(name, &request[2..], protocol) {
         Ok(selection) => read(&request[1], held, replies, |set, replies| {
+            if selection.needs_key && set.len() == 0 {
+                replies.extend(blocking::nothing(protocol).as_bytes());
+                return Some(());
+            }
             set.write(set.select(&selection), &selection, protocol, replies)
         })?,
         Err(error) => replies.extend(error.as_bytes()),
@@ -1017,12 +1023,14 @@ fn read_selection<'a>(name: &[u8], words: &'a [Key], protocol: i64) -> Outcome<S
     };
     let mut reversed = name.starts_with(b"ZREVRANGE");
     let mut with_scores = false;
+    let mut needs_key = false;
     let mut limit = (0, -1);
     let mut rest = &words[2..];
     while let [word, after @ ..] = rest {
         rest = after;
         match (word.to_ascii_uppercase().as_slice(), after) {
             (b"WITHSCORES", _) if name != b"ZRANGESTORE" => with_scores = true,
+            (b"XX", _) if name != b"ZRANGESTORE" => needs_key = true,
             (b"REV", _) if takes_all && !reversed => reversed = true,
             (b"BYSCORE", _) if takes_all && by == By::Position => by = By::Score,
             (b"BYLEX", _) if takes_all && by == By::Position => by = By::Name,
@@ -1049,6 +1057,7 @@ fn read_selection<'a>(name: &[u8], words: &'a [Key], protocol: i64) -> Outcome<S
         reversed,
         with_scores,
         in_pairs: with_scores && protocol == 3,
+        needs_key,
     })
 }
 

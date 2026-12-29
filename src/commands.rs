@@ -1,8 +1,8 @@
 use std::ops::RangeInclusive;
 
 use crate::{
-    COUNT_LIMIT, Key, Outcome, SYNTAX_ERROR, clients, find_shard, functions, hash_key, migrate,
-    operating, parse_number, server, shard_count, sort, streams,
+    COUNT_LIMIT, Key, Outcome, SYNTAX_ERROR, clients, conditions, find_shard, functions, hash_key,
+    migrate, operating, parse_number, server, shard_count, sort, streams,
 };
 use KeyPlaces::{
     AfterStreams, All, AllAfterFirst, AllButLast, AllNotInMulti, AllShards, Counted, CountedPairs,
@@ -109,7 +109,7 @@ commands! {
         b"CLIENT" => (Connections, 2..=MANY, Nothing),
         b"DISCARD" => (Connections, 1..=1, NotInMulti),
         b"ECHO" => (Connections, 2..=2, Nothing),
-        b"EXEC" => (Connections, 1..=1, NotInMulti),
+        b"EXEC" => (Connections, 1..=MANY, NotInMulti),
         b"FAILOVER" => (Connections, 1..=MANY, Nothing),
         b"HELLO" => (Connections, 1..=MANY, Nothing),
         b"INFO" => (Connections, 1..=MANY, Nothing),
@@ -661,6 +661,10 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Shards> {
 
 pub fn list_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
     let name = request[0].to_ascii_uppercase();
+    if name == b"EXEC" {
+        let conditions = conditions::read(&request[1..]).unwrap_or_default();
+        return Ok(conditions.iter().map(|condition| condition.key).collect());
+    }
     let (kind, lengths, places) = find(&name).ok_or(UNKNOWN)?;
     let refused = check_subcommand(&kind, &name, request).err();
     if refused

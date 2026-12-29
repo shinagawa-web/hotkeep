@@ -293,6 +293,13 @@ pub fn run(
         (b"SISMEMBER", [_, key, member]) => read_set(key, held, replies, |set, replies| {
             write!(replies, ":{}\r\n", i32::from(set.contains(member))).ok()
         })?,
+        (b"SISMEMBER", [_, key, member, option]) if option.eq_ignore_ascii_case(b"XX") => {
+            read_set(key, held, replies, |set, replies| {
+                let is_missing = set.len() == 0;
+                let found = i32::from(set.contains(member)) - i32::from(is_missing);
+                write!(replies, ":{found}\r\n").ok()
+            })?
+        }
         (b"SCARD", [_, key]) => read_set(key, held, replies, |set, replies| {
             write!(replies, ":{}\r\n", set.len()).ok()
         })?,
