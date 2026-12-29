@@ -1,4 +1,4 @@
-use support::{Connection, on_connection, request};
+use support::{Connection, on_connection, request, start_server};
 
 const SHOW: &str = "
 local function show_one(value)
@@ -71,20 +71,22 @@ fn without_place(text: &str) -> String {
     }
 }
 
+fn check_on(connection: &mut Connection, cases: &[(&str, &str)]) {
+    for (case, expected) in cases {
+        let values = if case.starts_with("local ") {
+            format!("(function() {case} end)()")
+        } else {
+            case.to_string()
+        };
+        let script = format!("{SHOW}return answer(function() return show({values}) end)");
+        connection.send(&request(&[b"EVAL", script.as_bytes(), b"0"]));
+        let received = without_place(&receive_text(connection));
+        assert_eq!(received, *expected, "{case}");
+    }
+}
+
 fn check_values(cases: &[(&str, &str)]) {
-    on_connection(|connection| {
-        for (case, expected) in cases {
-            let values = if case.starts_with("local ") {
-                format!("(function() {case} end)()")
-            } else {
-                case.to_string()
-            };
-            let script = format!("{SHOW}return answer(function() return show({values}) end)");
-            connection.send(&request(&[b"EVAL", script.as_bytes(), b"0"]));
-            let received = without_place(&receive_text(connection));
-            assert_eq!(received, *expected, "{case}");
-        }
-    });
+    on_connection(|connection| check_on(connection, cases));
 }
 
 #[test]
@@ -589,7 +591,8 @@ fn msgpack_writes_values() {
 
 #[test]
 fn msgpack_carries_tables_of_every_size() {
-    check_values(&[
+    let server = start_server();
+    let cases = [
         (
             "local r = {} for _, n in ipairs({5, 15, 16, 100}) do local t = {} for i = 1, n do t[i] = i end local p = cmsgpack.pack(t) local u = cmsgpack.unpack(p) local s = 0 for _, v in ipairs(u) do s = s + v end r[#r + 1] = {n, #p, p:sub(1, 5), #u, s} end return r",
             r"{{5, 6, <\x95\x01\x02\x03\x04>, 5, 15}, {15, 16, <\x9f\x01\x02\x03\x04>, 15, 120}, {16, 19, <\xdc\x00\x10\x01\x02>, 16, 136}, {100, 103, <\xdc\x00d\x01\x02>, 100, 5050}}",
@@ -626,7 +629,8 @@ fn msgpack_carries_tables_of_every_size() {
             "local t = 1 for i = 1, 20 do t = {t} end return cmsgpack.pack(t)",
             r"<\x91\x91\x91\x91\x91\x91\x91\x91\x91\x91\x91\x91\x91\x91\x91\x91\xc0>",
         ),
-    ]);
+    ];
+    check_on(&mut server.connect(""), &cases);
 }
 
 #[test]
