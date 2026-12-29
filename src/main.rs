@@ -449,23 +449,67 @@ impl Transaction {
         Some(())
     }
 
-    fn run(
+    fn check(
+        &self,
+        conditions: &[Key],
+        client: &Client,
+        held: &mut Locks,
+    ) -> Option<Option<String>> {
+        if !cluster::is_on() {
+            return Some(None);
+        }
+        let requests = self.requests.iter();
+        let used = requests.filter_map(|words| commands::find_valid_keys(&words[0], words));
+        let (conditions, _) = conditions.as_chunks::<3>();
+        let conditions = conditions.iter().map(|[_, key, _]| key);
+        let used: Vec<_> = conditions.chain(used.flatten()).collect();
+        let checked = cluster::check_keys(
+            b"EXEC",
+            &used,
+            self.is_asking,
+            client.is_reading,
+            || self.changes_data(),
+            held,
+        );
+        Some(checked?.err())
+    }
+
+    async fn run(
         mut self,
         conditions: &[Key],
         watching: &mut Watching,
         client: &mut Client,
         replies: &mut Vec<u8>,
     ) -> Option<()> {
-        let mut held = Locks::new(client.database);
-        held.in_multi = true;
+        let keys = conditions.as_chunks::<3>().0.iter().map(|[_, key, _]| key);
+        self.shards
+            .extend(keys.map(|key| client.database * SHARDS + find_shard(hash_key(key))));
+        self.shards.extend(watching.shards());
+        let (error, held) = loop {
+            cluster::wait_to_write(|| self.changes_data()).await;
+            let mut held = Locks::new(client.database);
+            held.in_multi = true;
+            keys::lock_tables(self.shards.clone(), &mut held)?;
+            let error = self.check(conditions, client, &mut held)?;
+            if error.as_deref() != Some(cluster::HELD_BACK) {
+                break (error, held);
+            }
+        };
+        self.run_checked(error, conditions, watching, client, held, replies)
+    }
+
+    fn run_checked(
+        self,
+        error: Option<String>,
+        conditions: &[Key],
+        watching: &mut Watching,
+        client: &mut Client,
+        mut held: Locks,
+        replies: &mut Vec<u8>,
+    ) -> Option<()> {
         let (conditions, rest) = conditions.as_chunks::<3>();
         let mut names = conditions.iter().map(|[name, ..]| name);
         let is_valid = rest.is_empty() && names.all(|name| name.eq_ignore_ascii_case(b"IFEQ"));
-        let keys = conditions.iter().map(|[_, key, _]| key);
-        self.shards
-            .extend(keys.map(|key| held.database * SHARDS + find_shard(hash_key(key))));
-        self.shards.extend(watching.shards());
-        keys::lock_tables(mem::take(&mut self.shards), &mut held)?;
         let mut is_stopped = watching.end(&mut held)?;
         if !is_stopped && !is_valid {
             replies.extend(
@@ -488,18 +532,9 @@ impl Transaction {
             replies.extend(reply.as_bytes());
             return Some(());
         }
-        if cluster::is_on() {
-            let requests = self.requests.iter();
-            let used = requests.filter_map(|words| commands::find_valid_keys(&words[0], words));
-            let used = conditions
-                .iter()
-                .map(|[_, key, _]| key)
-                .chain(used.flatten());
-            let used: Vec<_> = used.collect();
-            if let Err(error) = cluster::check_keys(b"EXEC", &used, self.is_asking, &mut held)? {
-                replies.extend(error.as_bytes());
-                return Some(());
-            }
+        if let Some(error) = error {
+            replies.extend(error.as_bytes());
+            return Some(());
         }
         replies.extend(format!("*{}\r\n", self.requests.len()).into_bytes());
         self.go_on(held, client, replies)
@@ -1929,6 +1964,28 @@ fn read_hexadecimal(text: &[u8]) -> Option<(u8, &[u8])> {
     (!digits.starts_with('+')).then_some((byte, rest))
 }
 
+fn check_request(
+    name: &[u8],
+    request: &[Key],
+    is_asking: bool,
+    client: &Client,
+    held: &mut Locks,
+) -> Option<Option<String>> {
+    let keys = commands::find_valid_keys(name, request).filter(|_| cluster::is_on());
+    let Some(keys) = keys else {
+        return Some(None);
+    };
+    let checked = cluster::check_keys(
+        name,
+        &keys.collect::<Vec<_>>(),
+        is_asking,
+        client.is_reading,
+        || commands::is_valid_write(name, request),
+        held,
+    );
+    Some(checked?.err())
+}
+
 async fn answer(
     request: &mut Vec<Key>,
     logged_in: &mut bool,
@@ -1955,6 +2012,8 @@ async fn answer(
         channels::refuse(name, request, replies);
         return Some(());
     }
+    let changes_data = || commands::is_valid_write(name, request) | (name == b"EXEC");
+    cluster::wait_to_write(changes_data).await;
     if name == b"EXEC" {
         match transaction.take() {
             None => replies.extend(b"-ERR EXEC without MULTI\r\n"),
@@ -1962,7 +2021,7 @@ async fn answer(
                 watching.end(&mut Locks::default())?;
                 replies.extend(b"-EXECABORT Transaction discarded because of previous errors.\r\n")
             }
-            Some(open) => open.run(&request[1..], watching, client, replies)?,
+            Some(open) => open.run(&request[1..], watching, client, replies).await?,
         }
         return Some(());
     }
@@ -1977,6 +2036,7 @@ async fn answer(
         *transaction = None;
         watching.end(&mut Locks::default())?;
         client.subscriptions = None;
+        client.is_reading = false;
         client.change(2, Some(Key::default()))?;
         client.select(0)?;
         replies.extend(b"+RESET\r\n");
@@ -1986,13 +2046,6 @@ async fn answer(
         && let [_, port] = &**request
     {
         return replicas::accept(port, client, replies);
-    }
-    if replicas::is_following() && commands::is_valid_write(name, request) {
-        if let Some(open) = transaction {
-            open.failed = true;
-        }
-        replies.extend(replicas::READ_ONLY.as_bytes());
-        return Some(());
     }
     if name == b"MGET" && request.len() > 1 && transaction.is_none() && !cluster::is_on() {
         replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
@@ -2010,18 +2063,28 @@ async fn answer(
     let is_asking = transaction.as_ref().is_some_and(|open| open.is_asking);
     let is_asking = mem::replace(&mut client.is_asking, name == b"ASKING") || is_asking;
     let is_asking = is_asking || name == b"RESTORE-ASKING";
-    let mut held = Locks::new(client.database);
-    if cluster::is_on()
-        && let Some(keys) = commands::find_valid_keys(name, request)
-    {
-        let keys: Vec<_> = keys.collect();
-        if let Err(error) = cluster::check_keys(name, &keys, is_asking, &mut held)? {
-            if let Some(open) = transaction {
-                open.failed = true;
-            }
-            replies.extend(error.as_bytes());
-            return Some(());
+    client.is_reading = (client.is_reading || name == b"READONLY") && name != b"READWRITE";
+    let (error, mut held) = loop {
+        cluster::wait_to_write(changes_data).await;
+        let mut held = Locks::new(client.database);
+        let error = check_request(name, request, is_asking, client, &mut held)?;
+        if error.as_deref() != Some(cluster::HELD_BACK) {
+            break (error, held);
         }
+    };
+    if let Some(error) = error {
+        if let Some(open) = transaction {
+            open.failed = true;
+        }
+        replies.extend(error.as_bytes());
+        return Some(());
+    }
+    if replicas::is_following() && commands::is_valid_write(name, request) {
+        if let Some(open) = transaction {
+            open.failed = true;
+        }
+        replies.extend(replicas::READ_ONLY.as_bytes());
+        return Some(());
     }
     if let Some(open) = transaction {
         if let Some(shards) = commands::find_shards(name, request) {

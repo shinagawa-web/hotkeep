@@ -5,14 +5,23 @@ use std::net::{IpAddr, Ipv6Addr};
 
 use crate::slots::SLOTS;
 
-const START: [u8; 4] = *b"HKC2";
+const START: [u8; 4] = *b"HKC4";
 const PONG: u8 = 0;
 const PING: u8 = 1;
 const MEET: u8 = 2;
+const UPDATE: u8 = 3;
+const ASK_VOTE: u8 = 4;
+const ASK_VOTE_BY_HAND: u8 = 5;
+const VOTE: u8 = 6;
+pub const HOLD: u8 = 7;
+const READY: u8 = 8;
 const LEAST_GOSSIP: usize = 3;
 const MEETING_TIME: u64 = 1000;
 const FORGET_TIME: u64 = 60_000;
 const RELEASE_TIME: u64 = 1000;
+const BY_HAND_TIME: u64 = 5000;
+const ELECTION_PAUSE: u64 = 500;
+const RANK_PAUSE: u64 = 1000;
 const EPOCH_WITH_OTHERS: &str = "-ERR The user can assign a config epoch only when the node \
     does not know any other node.\r\n";
 const EPOCH_IS_SET: &str = "-ERR Node config epoch is already non-zero\r\n";
@@ -30,11 +39,16 @@ pub struct Place {
 pub struct Node {
     pub id: Id,
     pub place: Place,
+    pub primary: Option<Id>,
+    pub shard: Id,
+    pub offset: u64,
     epoch: u64,
+    voted: u64,
     pub suspected: bool,
     pub failed: bool,
     seen: u64,
     pinged: u64,
+    answered: u64,
     reports: BTreeMap<Id, u64>,
 }
 
@@ -51,9 +65,13 @@ struct Gossip {
 }
 
 pub struct Message {
-    kind: u8,
-    from: Id,
+    pub kind: u8,
+    pub from: Id,
     place: Place,
+    primary: Option<Id>,
+    shard: Id,
+    offset: u64,
+    last_vote: u64,
     epoch: u64,
     current_epoch: u64,
     slots: Vec<u8>,
@@ -66,8 +84,21 @@ pub struct Letter {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Default)]
+struct Election {
+    start: u64,
+    epoch: u64,
+    votes: BTreeSet<Id>,
+}
+
 pub struct Cluster {
     pub me: Id,
+    pub offset: u64,
+    last_vote: u64,
+    election: Election,
+    by_hand_until: u64,
+    goal: u64,
+    held_until: u64,
     pub nodes: BTreeMap<Id, Node>,
     pub owners: Vec<Option<Id>>,
     pub open: BTreeMap<u16, Open>,
@@ -78,6 +109,15 @@ pub struct Cluster {
     meeting: BTreeMap<Place, u64>,
     forgotten: BTreeMap<Id, u64>,
     turn: usize,
+}
+
+impl Node {
+    fn count_reports(&self, primaries: &BTreeSet<Id>, now: u64, timeout: u64) -> usize {
+        let oldest = now.saturating_sub(2 * timeout);
+        let reports = self.reports.iter();
+        let reports = reports.filter(|(id, time)| primaries.contains(id) && **time > oldest);
+        reports.count()
+    }
 }
 
 impl Display for Id {
@@ -118,11 +158,15 @@ fn take<const LENGTH: usize>(rest: &mut &[u8]) -> Option<[u8; LENGTH]> {
 }
 
 impl Message {
-    pub fn new(me: Id, place: Place) -> Message {
+    pub fn new(me: Id, shard: Id, place: Place) -> Message {
         Message {
             kind: PONG,
             from: me,
             place,
+            primary: None,
+            shard,
+            offset: 0,
+            last_vote: 0,
             epoch: 0,
             current_epoch: 0,
             slots: vec![0; SLOTS / 8],
@@ -136,6 +180,11 @@ impl Message {
         bytes.push(self.kind);
         bytes.extend(self.from.0);
         self.place.write(&mut bytes);
+        bytes.push(self.primary.is_some().into());
+        bytes.extend(self.primary.unwrap_or(self.from).0);
+        bytes.extend(self.shard.0);
+        bytes.extend(self.offset.to_be_bytes());
+        bytes.extend(self.last_vote.to_be_bytes());
         bytes.extend(self.epoch.to_be_bytes());
         bytes.extend(self.current_epoch.to_be_bytes());
         bytes.extend(&self.slots);
@@ -160,6 +209,12 @@ impl Message {
             kind: take::<1>(rest)?[0],
             from: Id(take(rest)?),
             place: Place::read(rest)?,
+            primary: Some(take::<1>(rest)? != [0])
+                .zip(Some(Id(take(rest)?)))
+                .and_then(|(is_replica, primary)| is_replica.then_some(primary)),
+            shard: Id(take(rest)?),
+            offset: u64::from_be_bytes(take(rest)?),
+            last_vote: u64::from_be_bytes(take(rest)?),
             epoch: u64::from_be_bytes(take(rest)?),
             current_epoch: u64::from_be_bytes(take(rest)?),
             slots: take::<{ SLOTS / 8 }>(rest)?.to_vec(),
@@ -196,6 +251,10 @@ pub fn ranges(slots: impl Iterator<Item = usize>) -> Vec<(usize, usize)> {
     found
 }
 
+fn has(slots: &[u8], slot: usize) -> bool {
+    slots[slot / 8] >> (slot % 8) & 1 == 1
+}
+
 impl Cluster {
     pub fn load(
         mut bytes: &[u8],
@@ -207,6 +266,12 @@ impl Cluster {
         let me = own.from;
         let mut cluster = Cluster {
             me,
+            offset: 0,
+            last_vote: own.last_vote,
+            election: Election::default(),
+            by_hand_until: 0,
+            goal: 0,
+            held_until: 0,
             nodes: BTreeMap::new(),
             owners: vec![None; SLOTS],
             open: own.open,
@@ -221,7 +286,67 @@ impl Cluster {
         while !bytes.is_empty() {
             cluster.learn(&Message::read(&mut bytes)?, now);
         }
+        for node in cluster.nodes.values_mut().filter(|node| node.id != me) {
+            node.seen = 0;
+            node.suspected = true;
+        }
         Some(cluster)
+    }
+
+    pub fn my_primary(&self) -> Option<&Node> {
+        self.nodes.get(&self.nodes.get(&self.me)?.primary?)
+    }
+
+    pub fn replicas_of(&self, id: Id) -> impl Iterator<Item = &Node> {
+        let nodes = self.nodes.values();
+        nodes.filter(move |node| node.primary == Some(id))
+    }
+
+    pub fn is_holding(&self) -> bool {
+        self.held_until > 0
+    }
+
+    pub fn follow(&mut self, id: Id) -> Option<()> {
+        let shard = self.nodes.get(&id)?.shard;
+        let me = self.nodes.get_mut(&self.me)?;
+        (me.primary, me.shard) = (Some(id), shard);
+        self.open.clear();
+        self.held_until = 0;
+        self.by_hand_until = 0;
+        self.election = Election::default();
+        Some(())
+    }
+
+    pub fn ask_by_hand(&mut self, goes_alone: bool, now: u64) {
+        self.by_hand_until = now + BY_HAND_TIME;
+        self.goal = [u64::MAX, 0][usize::from(goes_alone)];
+        self.election = Election::default();
+    }
+
+    pub fn take_over(&mut self, epoch: u64, now: u64) -> Option<()> {
+        let me = self.nodes.get_mut(&self.me)?;
+        let primary = me.primary.take();
+        me.epoch = epoch;
+        self.epoch = self.epoch.max(epoch);
+        let slots = self.owners.iter_mut().zip(&mut self.claimed);
+        for (owner, claimed) in slots.filter(|(owner, _)| **owner == primary) {
+            *owner = Some(self.me);
+            *claimed = now;
+        }
+        self.by_hand_until = 0;
+        self.election = Election::default();
+        Some(())
+    }
+
+    pub fn take_over_alone(&mut self, now: u64) -> Option<()> {
+        let top = self.nodes.values().map(|node| node.epoch).max()?;
+        self.take_over(top.max(self.epoch).saturating_add(1), now)
+    }
+
+    pub fn tell_ready(&mut self, id: Id) -> Option<Vec<Letter>> {
+        let place = self.nodes.get(&id)?.place;
+        let wanted = self.is_holding().then_some((place, READY));
+        Some(self.letters(wanted.into_iter().collect()))
     }
 
     pub fn save(&self) -> Vec<u8> {
@@ -237,26 +362,33 @@ impl Cluster {
     }
 
     fn primaries(&self) -> BTreeSet<Id> {
-        self.owners.iter().flatten().copied().collect()
+        let mut owners = self.owners.clone();
+        owners.dedup();
+        owners.into_iter().flatten().collect()
     }
 
     fn message(&self, node: &Node, kind: u8) -> Message {
+        let source = node.primary.and_then(|id| self.nodes.get(&id));
+        let source = source.unwrap_or(node);
         let mut slots = vec![0; SLOTS / 8];
-        for slot in self.slots_of(node.id) {
+        for slot in self.slots_of(source.id) {
             slots[slot / 8] |= 1 << (slot % 8);
         }
         Message {
             kind,
-            epoch: node.epoch,
+            primary: node.primary,
+            last_vote: self.last_vote,
+            epoch: source.epoch,
             current_epoch: self.epoch,
             slots,
             open: [BTreeMap::new(), self.open.clone()][usize::from(node.id == self.me)].clone(),
-            ..Message::new(node.id, node.place)
+            ..Message::new(node.id, node.shard, node.place)
         }
     }
 
     fn letter(&mut self, place: Place, kind: u8) -> Option<Letter> {
         let mut message = self.message(self.nodes.get(&self.me)?, kind);
+        message.offset = self.offset;
         let count = self.nodes.len();
         let shown = LEAST_GOSSIP.max(count / 10);
         let turn = self.turn % count;
@@ -282,8 +414,12 @@ impl Cluster {
     }
 
     pub fn tell_all(&mut self) -> Vec<Letter> {
+        self.send_all(PONG)
+    }
+
+    fn send_all(&mut self, kind: u8) -> Vec<Letter> {
         let others = self.others().into_iter();
-        self.letters(others.zip(iter::repeat(PONG)).collect())
+        self.letters(others.zip(iter::repeat(kind)).collect())
     }
 
     fn letters(&mut self, wanted: Vec<(Place, u8)>) -> Vec<Letter> {
@@ -312,7 +448,9 @@ impl Cluster {
     pub fn raise_epoch(&mut self) -> Option<(bool, u64)> {
         let top = self.nodes.values().map(|node| node.epoch).max()?;
         let top = top.max(self.epoch);
-        let count = self.nodes.values().filter(|node| node.epoch == top).count();
+        let nodes = self.nodes.values();
+        let nodes = nodes.filter(|node| (node.epoch, node.primary) == (top, None));
+        let count = nodes.count();
         let me = self.nodes.get_mut(&self.me)?;
         let is_raised = me.epoch != top || count > 1 || top == 0;
         self.epoch = top.saturating_add(is_raised.into());
@@ -351,52 +489,141 @@ impl Cluster {
         self.forgotten.insert(id, now + FORGET_TIME);
     }
 
-    pub fn reset(&mut self, new: Option<Id>) -> Option<()> {
+    pub fn reset(&mut self, new: Option<Id>, shard: Id) -> Option<()> {
         let mut me = self.nodes.remove(&self.me)?;
         let keeps = u64::from(new.is_none());
         me.id = new.unwrap_or(self.me);
+        me.primary = None;
+        me.shard = shard;
         me.epoch *= keeps;
         self.epoch *= keeps;
         self.me = me.id;
         self.nodes = BTreeMap::from([(me.id, me)]);
         self.owners = vec![None; SLOTS];
         self.open.clear();
+        self.by_hand_until = 0;
+        self.held_until = 0;
         self.meeting.clear();
         self.forgotten.clear();
         Some(())
     }
 
-    fn learn(&mut self, message: &Message, now: u64) {
+    fn learn(&mut self, message: &Message, now: u64) -> Option<()> {
         let from = message.from;
+        let is_direct = message.kind != UPDATE;
         let node = self.nodes.entry(from).or_insert_with(|| Node {
             id: from,
             place: message.place,
+            primary: None,
+            shard: message.shard,
+            offset: 0,
             epoch: 0,
+            voted: 0,
             suspected: false,
             failed: false,
             seen: 0,
             pinged: 0,
+            answered: 0,
             reports: BTreeMap::new(),
         });
-        node.place = message.place;
+        (is_direct | (message.epoch > node.epoch)).then_some(())?;
         node.epoch = message.epoch;
-        node.seen = now;
-        node.suspected = false;
-        node.failed = false;
+        node.primary = message.primary;
+        node.shard = message.shard;
+        if is_direct {
+            node.place = message.place;
+            node.offset = message.offset;
+            node.seen = now;
+            node.suspected = false;
+            node.failed = false;
+        }
+        if message.kind == PONG {
+            node.answered = node.pinged;
+        }
+        let me = self.nodes.get(&self.me)?;
+        let followed = me.primary.unwrap_or(self.me);
+        let next = message.primary.filter(|next| *next != self.me);
+        let next = next.filter(|_| followed == from);
+        let (mut claimed, mut lost) = (0, 0);
         self.epoch = self.epoch.max(message.current_epoch).max(message.epoch);
         for slot in 0..SLOTS {
-            let has = message.slots[slot / 8] >> (slot % 8) & 1 == 1;
+            let has = has(&message.slots, slot) & message.primary.is_none();
+            claimed += usize::from(has);
             let owner = self.owners[slot];
-            let before = owner.and_then(|owner| self.nodes.get(&owner));
-            let is_newer = before.is_none_or(|node| node.epoch < message.epoch);
+            let before = || self.nodes.get(&owner?);
+            let is_newer = || before().is_none_or(|node| node.epoch < message.epoch);
             let is_kept = owner == Some(from);
-            if has && (is_kept || is_newer) {
+            if has && (is_kept || is_newer()) {
+                lost += usize::from(owner == Some(followed));
                 self.owners[slot] = Some(from);
                 self.claimed[slot] = now;
             } else if is_kept && now > self.claimed[slot] + RELEASE_TIME {
                 self.owners[slot] = None;
             }
         }
+        let is_replaced = lost > 0 && lost == claimed && !self.owners.contains(&Some(followed));
+        let next = next.or(is_replaced.then_some(from));
+        next.map_or(Some(()), |next| self.follow(next))
+    }
+
+    fn find_newer(&self, message: &Message) -> Vec<Id> {
+        let nodes = self.nodes.values();
+        let newer = nodes.filter(|node| node.epoch > message.epoch);
+        let ids = newer.map(|node| node.id);
+        let has_slots = |id: &Id| self.slots_of(*id).any(|slot| has(&message.slots, slot));
+        ids.filter(has_slots).collect()
+    }
+
+    fn vote(&mut self, message: &Message, now: u64) -> Option<()> {
+        let epoch = message.current_epoch;
+        let has_vote = self.owners.contains(&Some(self.me));
+        let is_newest = self.find_newer(message).is_empty() & (epoch == self.epoch);
+        let primary = self.nodes.get_mut(&message.primary?)?;
+        let is_allowed = primary.failed | (message.kind == ASK_VOTE_BY_HAND);
+        let has_waited = now > primary.voted + 2 * self.timeout;
+        let votes = has_vote & is_newest & is_allowed & has_waited & (epoch > self.last_vote);
+        votes.then_some(())?;
+        primary.voted = now;
+        self.last_vote = epoch;
+        Some(())
+    }
+
+    fn count_vote(&mut self, message: &Message, now: u64) -> Option<()> {
+        let voters = self.primaries();
+        let epoch = self.election.epoch;
+        let is_counted = (epoch > 0) & (message.last_vote == epoch);
+        (is_counted & voters.contains(&message.from)).then_some(())?;
+        self.election.votes.insert(message.from);
+        let is_elected = self.election.votes.len() > voters.len() / 2;
+        is_elected.then_some(())?;
+        self.take_over(epoch, now)
+    }
+
+    fn ask_votes(&mut self, now: u64) -> Option<Vec<(Place, u8)>> {
+        let primary = self.my_primary()?;
+        let (id, place, failed) = (primary.id, primary.place, primary.failed);
+        let is_by_hand = now < self.by_hand_until;
+        if is_by_hand && self.goal == u64::MAX {
+            return Some(vec![(place, HOLD)]);
+        }
+        let is_ready = is_by_hand & (self.offset >= self.goal);
+        let is_wanted = (is_ready | failed) & (self.offset > 0) & self.owners.contains(&Some(id));
+        if !is_wanted || now > self.election.start + 2 * self.timeout {
+            self.election = Election::default();
+        }
+        is_wanted.then_some(())?;
+        if self.election.start == 0 {
+            let mine = (self.offset, self.me);
+            let better = self.replicas_of(id);
+            let rank = better.filter(|node| (node.offset, node.id) > mine).count() as u64;
+            let pause = ELECTION_PAUSE + u64::from(self.me.0[0]) + rank * RANK_PAUSE;
+            self.election.start = now + pause * u64::from(!is_ready);
+        }
+        (self.election.epoch == 0 && now >= self.election.start).then_some(())?;
+        self.epoch = self.epoch.saturating_add(1);
+        self.election.epoch = self.epoch;
+        let kind = [ASK_VOTE, ASK_VOTE_BY_HAND][usize::from(is_ready)];
+        Some(self.others().into_iter().zip(iter::repeat(kind)).collect())
     }
 
     pub fn receive(
@@ -416,6 +643,11 @@ impl Cluster {
             .retain(|met, _| (met.address, met.port) != (place.address, place.port));
         let is_met = self.meeting.len() < count || message.kind == MEET;
         (is_met || self.nodes.contains_key(&from)).then_some(())?;
+        let newer = self.find_newer(&message);
+        let newer = newer.iter().filter_map(|id| self.nodes.get(id));
+        let updates = newer.map(|node| self.message(node, UPDATE).write());
+        let updates = updates.map(|bytes| Letter { place, bytes });
+        let mut letters: Vec<_> = updates.collect();
         self.learn(&message, now);
         self.close_slots();
 
@@ -423,58 +655,88 @@ impl Cluster {
         if me.place.address.is_unspecified() {
             me.place.address = here;
         }
-        let is_shared = (me.epoch, true) == (message.epoch, self.me < from);
+        let is_replica = me.primary.or(message.primary).is_some();
+        let is_shared = (me.epoch, self.me < from, is_replica) == (message.epoch, true, false);
         self.epoch = self.epoch.saturating_add(is_shared.into());
         me.epoch = [me.epoch, self.epoch][usize::from(is_shared)];
 
-        for told in message.gossip {
+        for told in &message.gossip {
             if let Some(node) = self.nodes.get_mut(&told.id) {
                 node.reports.insert(from, now * u64::from(told.down));
             } else if !told.down && self.forgotten.get(&told.id) < Some(&now) {
                 self.meet(told.place, now);
             }
         }
-        let is_asked = message.kind != PONG;
-        let answer = is_asked.then(|| self.letter(place, PONG));
-        Some(answer.flatten().into_iter().collect())
+        let is_mine = message.primary == Some(self.me);
+        let is_followed = self.my_primary().is_some_and(|primary| primary.id == from);
+        match message.kind {
+            MEET | PING => letters.extend(self.letter(place, PONG)),
+            ASK_VOTE | ASK_VOTE_BY_HAND => {
+                let vote = self.vote(&message, now);
+                letters.extend(vote.and_then(|()| self.letter(place, VOTE)));
+            }
+            VOTE => {
+                let won = self.count_vote(&message, now);
+                letters.extend(won.map_or(Vec::new(), |()| self.tell_all()));
+            }
+            HOLD => {
+                let until = now + BY_HAND_TIME + 2 * self.timeout;
+                self.held_until = until * u64::from(is_mine);
+            }
+            READY => self.goal = [self.goal, message.offset][usize::from(is_followed)],
+            _ => {}
+        }
+        Some(letters)
     }
 
     pub fn tick(&mut self, now: u64) -> Vec<Letter> {
         self.meeting.retain(|_, until| *until >= now);
+        self.held_until *= u64::from(now < self.held_until);
         let meeting = self.meeting.keys().map(|place| (*place, MEET));
         let mut wanted = meeting.collect::<Vec<_>>();
         let primaries = self.primaries();
-        let oldest = now.saturating_sub(2 * self.timeout);
         for node in self.nodes.values_mut().filter(|node| node.id != self.me) {
             node.suspected = now > node.seen + self.timeout;
-            let reports = primaries.iter().filter(|id| {
-                let is_me = usize::from(**id == self.me);
-                [node.reports.get(id), Some(&now)][is_me] > Some(&oldest)
-            });
-            let is_known = reports.count() > primaries.len() / 2;
+            let own = usize::from(primaries.contains(&self.me));
+            let reports = node.count_reports(&primaries, now, self.timeout);
+            let is_known = own + reports > primaries.len() / 2;
             node.failed = node.suspected & is_known;
-            if now >= node.seen.max(node.pinged) + self.timeout / 4 {
+            let seen = [node.seen, 0][usize::from(primaries.contains(&node.id))];
+            if now >= seen.max(node.pinged) + self.timeout / 4 {
                 node.pinged = now;
                 wanted.push((node.place, PING));
             }
         }
+        wanted.extend(self.ask_votes(now).unwrap_or_default());
         self.letters(wanted)
     }
 
-    pub fn is_ok(&self) -> bool {
+    pub fn count_reports(&self, id: Id, now: u64) -> usize {
+        self.nodes[&id].count_reports(&self.primaries(), now, self.timeout)
+    }
+
+    pub fn contact_until(&self) -> u64 {
         let primaries = self.primaries();
         let nodes = primaries.iter().filter_map(|id| self.nodes.get(id));
-        let seen = nodes.clone().filter(|node| !node.suspected).count();
-        let is_covered =
-            self.owners.iter().all(Option::is_some) && nodes.clone().all(|n| !n.failed);
-        seen > primaries.len() / 2 && (!self.needs_all_slots || is_covered)
+        let times = nodes.map(|node| [node.answered, u64::MAX][usize::from(node.id == self.me)]);
+        let mut times: Vec<_> = times.collect();
+        times.sort_by(|a, b| b.cmp(a));
+        let last = times.get(primaries.len() / 2).unwrap_or(&0);
+        last.saturating_add(self.timeout)
+    }
+
+    pub fn is_ok(&self, now: u64) -> bool {
+        let primaries = self.primaries();
+        let mut nodes = primaries.iter().filter_map(|id| self.nodes.get(id));
+        let is_covered = self.owners.iter().all(Option::is_some) && nodes.all(|n| !n.failed);
+        now <= self.contact_until() && (!self.needs_all_slots || is_covered)
     }
 
     pub fn show_nodes(&self) -> String {
         self.nodes.values().map(|node| self.show(node)).collect()
     }
 
-    fn show(&self, node: &Node) -> String {
+    pub fn show(&self, node: &Node) -> String {
         let is_me = usize::from(node.id == self.me);
         let slots = ranges(self.slots_of(node.id)).into_iter();
         let slots = slots.map(|(first, last)| {
@@ -487,13 +749,15 @@ impl Cluster {
         });
         let down = usize::from(node.suspected) + usize::from(node.failed);
         format!(
-            "{} {}:{}@{} {}master{} - {} {} {} {}{}{}\n",
+            "{} {}:{}@{} {}{}{} {} {} {} {} {}{}{}\n",
             node.id,
             node.place.show_address(),
             node.place.port,
             node.place.bus_port,
             ["", "myself,"][is_me],
+            ["master", "slave"][usize::from(node.primary.is_some())],
             ["", ",fail?", ",fail"][down],
+            node.primary.map_or("-".into(), |id| id.to_string()),
             node.pinged * u64::from(node.pinged > node.seen),
             [node.seen, 0][is_me],
             node.epoch,
