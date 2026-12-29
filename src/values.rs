@@ -49,7 +49,7 @@ pub fn from_bytes(bytes: &[u8]) -> Option<Value> {
     rest.is_empty().then_some(value)
 }
 
-fn add_up(bytes: &[u8]) -> u64 {
+pub fn add_up(bytes: &[u8]) -> u64 {
     let (words, rest) = bytes.as_chunks();
     let words = words.iter().map(|word| u64::from_le_bytes(*word));
     let numbers = words.chain(rest.iter().map(|byte| u64::from(*byte)));

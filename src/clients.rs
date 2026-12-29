@@ -10,6 +10,7 @@ use crate::blocking::Waiting;
 use crate::channels::Subscriptions;
 use crate::migrate::Migration;
 use crate::replicas::Wait;
+use crate::saving::Saving;
 use crate::{
     ERROR_LIMIT, Key, SYNTAX_ERROR, Transaction, bulk, check_client_name, missing, shorten,
     show_text,
@@ -47,6 +48,7 @@ pub struct Client {
     pub stopped: Option<Transaction>,
     pub follower: Option<Key>,
     pub wait: Option<Wait>,
+    pub saving: Option<Saving>,
     pub task: Arc<OnceLock<AbortHandle>>,
     pub subscriptions: Option<Subscriptions>,
     pub address: SocketAddr,
@@ -65,6 +67,7 @@ impl Client {
             stopped: None,
             follower: None,
             wait: None,
+            saving: None,
             task: Arc::default(),
             subscriptions: None,
             address,
