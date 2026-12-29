@@ -1,6 +1,6 @@
 use crate::{Connection, OK, commands, connection, request};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -21,6 +21,8 @@ const CONTINUE: i32 = 18;
 const ONE_PROCESS: i32 = 1;
 const UNTIL_STOPPED: i32 = 2;
 const PORT_TAKEN: &str = "Address already in use";
+const FIRST_PORT: u16 = 12_000;
+const LAST_PORT: u16 = 32_000;
 const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 static OPEN_FILES: OnceLock<usize> = OnceLock::new();
@@ -162,7 +164,7 @@ pub fn launch_server(port: u16, arguments: &[&str], variables: &[(&str, &str)]) 
 pub fn start_cluster(count: usize) -> Vec<OwnServer> {
     const SLOTS: usize = 16_384;
     let deadline = Instant::now() + 3 * TIMEOUT;
-    let bus_ports: Vec<_> = (free_port().unwrap() / 2..).take(count).collect();
+    let bus_ports: Vec<_> = (0..count).map(|_| free_port().unwrap()).collect();
     let servers: Vec<_> = bus_ports
         .iter()
         .map(|port| {
@@ -274,8 +276,29 @@ fn create_directory() -> Result<PathBuf, String> {
 }
 
 pub fn free_port() -> io::Result<u16> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    Ok(listener.local_addr()?.port())
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(env::temp_dir().join("hotkeep-tests-last-port"))?;
+    file.lock()?;
+    let mut last = String::new();
+    file.read_to_string(&mut last)?;
+    let mut port = last.parse().unwrap_or(LAST_PORT);
+    loop {
+        port = if port < LAST_PORT {
+            port + 1
+        } else {
+            FIRST_PORT
+        };
+        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            break;
+        }
+    }
+    file.rewind()?;
+    write!(file, "{port}")?;
+    Ok(port)
 }
 
 fn launch(memory_limit: Option<&str>) -> Result<Server, String> {
