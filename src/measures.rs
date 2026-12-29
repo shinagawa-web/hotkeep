@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Display;
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -106,8 +107,13 @@ struct Watched {
     name: Name,
     size: usize,
     arguments: Vec<Key>,
-    line: String,
     was_open: bool,
+}
+
+pub struct Inner {
+    started: Instant,
+    size: usize,
+    arguments: Vec<Key>,
 }
 
 struct Counted {
@@ -256,14 +262,18 @@ fn trim(name: &[u8], request: &[Key]) -> Vec<Key> {
 
 fn write_line(request: &[Key]) -> String {
     let words = request.iter().map(|word| {
-        let parts = word.split(|byte| *byte == b'\'');
-        let parts: Vec<_> = parts.map(|part| part.escape_ascii().to_string()).collect();
-        format!("\"{}\"", parts.join("'"))
+        let parts = word.iter().map(|byte| match byte {
+            7 => "\\a".to_string(),
+            8 => "\\b".to_string(),
+            b'\'' => "'".to_string(),
+            byte => byte.escape_ascii().to_string(),
+        });
+        format!("\"{}\"", parts.collect::<String>())
     });
     words.collect::<Vec<_>>().join(" ")
 }
 
-pub fn prepare_line(name: &[u8], request: &[Key]) -> String {
+fn prepare_line(name: &[u8], request: &[Key]) -> String {
     let is_left_out = matches!(
         name,
         b"ACL"
@@ -283,11 +293,11 @@ pub fn prepare_line(name: &[u8], request: &[Key]) -> String {
     write_line(&hide_passwords(name, request.to_vec()))
 }
 
-pub fn show_line(line: &str, client: &Client) {
+pub fn show_line(client: &mut Client, database: usize, address: impl Display) {
+    let line = mem::take(&mut client.line);
     if !line.is_empty() {
-        let (time, database) = (time(), client.database);
+        let time = time();
         let (seconds, micros) = (time.as_secs(), time.subsec_micros());
-        let address = client.address;
         let line = format!("+{seconds}.{micros:06} [{database} {address}] {line}\r\n");
         channels::tell_monitors(line.into_bytes());
     }
@@ -320,6 +330,30 @@ fn is_quick(name: &[u8]) -> bool {
             | b"ZSCORE"
             | b"ZINCRBY"
     )
+}
+
+pub fn find_size(request: &[Key]) -> usize {
+    request.iter().map(|word| word.len() + LENGTH_LINE).sum()
+}
+
+pub fn watch_inner(
+    name: &[u8],
+    request: &[Key],
+    size: usize,
+    client: &mut Client,
+) -> Option<Inner> {
+    let is_small = LARGE.load(Relaxed) as u64 >= size.max(BUFFER as usize) as u64;
+    if FLAGS.load(Relaxed) == 0 && is_small && is_quick(name) {
+        return None;
+    }
+    if is_monitored() {
+        client.line = prepare_line(name, request);
+    }
+    Some(Inner {
+        arguments: trim(name, request),
+        size,
+        started: Instant::now(),
+    })
 }
 
 fn count_hot_keys(request: &[Key], database: usize) {
@@ -379,6 +413,18 @@ fn shorten_word(word: &[u8]) -> u64 {
         [a, b, c] => u64::from_le_bytes([a, b, c, 0, 3, 0, 0, 0]),
         [a, b, c, d] => u64::from_le_bytes([a, b, c, d, 4, 0, 0, 0]),
         _ => 0,
+    }
+}
+
+impl Inner {
+    pub fn note(self, name: &[u8], client: &Client, reply: usize) {
+        let spent = self.started.elapsed().as_micros() as u64;
+        log(
+            client,
+            name,
+            [spent, self.size as u64, reply as u64],
+            &self.arguments,
+        );
     }
 }
 
@@ -455,16 +501,15 @@ impl Meter {
         &mut self,
         request: &[Key],
         was_open: bool,
-        client: &Client,
+        client: &mut Client,
         replies: &mut Vec<u8>,
     ) -> bool {
         let found = find_name(&request[0]);
         let name = &found.0[..found.1];
-        let mut watched = Watched {
+        let watched = Watched {
             name: found,
-            size: request.iter().map(|word| word.len() + LENGTH_LINE).sum(),
+            size: find_size(request),
             arguments: trim(name, request),
-            line: String::new(),
             was_open,
         };
         self.limit = 0;
@@ -479,7 +524,7 @@ impl Meter {
                 return true;
             }
             if flags & MONITORED != 0 {
-                watched.line = prepare_line(name, request);
+                client.line = prepare_line(name, request);
             }
             if flags & HOT_KEYS != 0 {
                 count_hot_keys(request, client.database);
@@ -500,7 +545,7 @@ impl Meter {
             .is_some_and(|watched| watched.was_open)
     }
 
-    pub fn end(&mut self, request: &[Key], client: &Client) {
+    pub fn end(&mut self, request: &[Key], client: &mut Client) {
         if self.count > 0 {
             self.note(request, client, 0, false);
         }
@@ -508,12 +553,18 @@ impl Meter {
     }
 
     #[inline(never)]
-    pub fn note(&mut self, request: &[Key], client: &Client, reply: usize, is_hidden: bool) {
+    pub fn note(&mut self, request: &[Key], client: &mut Client, reply: usize, is_hidden: bool) {
         self.add_counted();
-        let watched = self.watched.take();
-        if let Some(watched) = watched.as_ref().filter(|_| !is_hidden) {
-            show_line(&watched.line, client);
+        if is_hidden {
+            client.line.clear();
         }
+        show_line(client, client.database, client.address);
+        if client.waiting.is_some() {
+            self.pause();
+            return;
+        }
+        let is_queued = is_hidden && self.was_open();
+        let watched = self.watched.take();
         let now = Instant::now();
         let spent = now - self.started.unwrap_or(now);
         self.begin(now);
@@ -522,7 +573,7 @@ impl Meter {
         let size = watched.as_ref().map_or(0, |watched| watched.size);
         let values = [spent.as_micros() as u64, size as u64, reply as u64];
         let mut limits = values.iter().zip(&SETTINGS);
-        if limits.any(|(value, setting)| *value >= setting.get() as u64) {
+        if !is_queued && limits.any(|(value, setting)| *value >= setting.get() as u64) {
             let (name, arguments) = watched.map_or_else(
                 || {
                     let name = self.quick[self.place].name;
