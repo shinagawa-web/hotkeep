@@ -14,11 +14,12 @@ use crate::{ERROR_LIMIT, Key, REPLIES_LIMIT, bulk, bulks, missing, scan, shorten
 
 const WAITING_LIMIT: usize = 32 * 1024 * 1024;
 const MESSAGE_MEMORY: usize = 64;
+const SHARDED: usize = 2;
 
 type Message = Arc<Vec<u8>>;
 type Names = BTreeMap<Key, BTreeMap<u64, Arc<Subscriber>>>;
 
-static CHANNELS: Mutex<[Names; 2]> = Mutex::new([BTreeMap::new(), BTreeMap::new()]);
+static CHANNELS: Mutex<[Names; 3]> = Mutex::new([const { BTreeMap::new() }; 3]);
 
 struct Subscriber {
     queue: UnboundedSender<Message>,
@@ -30,7 +31,7 @@ pub struct Subscriptions {
     id: u64,
     subscriber: Arc<Subscriber>,
     queue: UnboundedReceiver<Message>,
-    names: [BTreeSet<Key>; 2],
+    names: [BTreeSet<Key>; 3],
 }
 
 impl Subscriber {
@@ -60,8 +61,13 @@ impl Subscriptions {
         }
     }
 
-    fn count(&self) -> usize {
-        self.names.iter().map(BTreeSet::len).sum()
+    fn count(&self, group: usize) -> usize {
+        let [names, patterns, sharded] = self.names.each_ref().map(BTreeSet::len);
+        if group == SHARDED {
+            sharded
+        } else {
+            names + patterns
+        }
     }
 
     fn join(&mut self, group: usize, name: &Key) -> Option<()> {
@@ -95,7 +101,7 @@ impl Subscriptions {
 
 impl Drop for Subscriptions {
     fn drop(&mut self) {
-        for group in 0..2 {
+        for group in 0..self.names.len() {
             for name in self.names[group].clone() {
                 self.leave(group, &name);
             }
@@ -106,7 +112,8 @@ impl Drop for Subscriptions {
 impl Client {
     pub fn only_listens(&self) -> bool {
         let subscriptions = self.subscriptions.as_ref();
-        self.protocol == 2 && subscriptions.is_some_and(|all| all.count() > 0)
+        self.protocol == 2
+            && subscriptions.is_some_and(|all| all.names.iter().any(|names| !names.is_empty()))
     }
 
     pub fn take_messages(&mut self, limit: usize, replies: &mut Vec<u8>) {
@@ -151,7 +158,9 @@ pub fn change(
     let (group, joins) = match name {
         b"SUBSCRIBE" => (0, true),
         b"PSUBSCRIBE" => (1, true),
+        b"SSUBSCRIBE" => (SHARDED, true),
         b"UNSUBSCRIBE" => (0, false),
+        b"SUNSUBSCRIBE" => (SHARDED, false),
         _ => (1, false),
     };
     let mut subscriptions = client.subscriptions.take();
@@ -181,7 +190,7 @@ pub fn change(
             }
             None => missing(client.protocol, replies),
         }
-        write!(replies, ":{}\r\n", all.count()).ok()?;
+        write!(replies, ":{}\r\n", all.count(group)).ok()?;
     }
     client.subscriptions = subscriptions;
     Some(())
@@ -197,7 +206,7 @@ fn build(words: &[&[u8]]) -> Option<Message> {
 pub fn publish(channel: &[u8], text: &[u8], replies: &mut Vec<u8>) -> Option<()> {
     let mut receivers = 0;
     let channels = CHANNELS.lock().ok()?;
-    let [names, patterns] = &*channels;
+    let [names, patterns, _] = &*channels;
     if let Some(subscribers) = names.get(channel) {
         let message = build(&[b"message", channel, text])?;
         subscribers.values().for_each(|one| one.send(&message));
@@ -213,12 +222,28 @@ pub fn publish(channel: &[u8], text: &[u8], replies: &mut Vec<u8>) -> Option<()>
     write!(replies, ":{receivers}\r\n").ok()
 }
 
+pub fn publish_sharded(channel: &[u8], text: &[u8], replies: &mut Vec<u8>) -> Option<()> {
+    let channels = CHANNELS.lock().ok()?;
+    let subscribers = channels[SHARDED].get(channel);
+    if let Some(subscribers) = subscribers {
+        let message = build(&[b"smessage", channel, text])?;
+        subscribers.values().for_each(|one| one.send(&message));
+    }
+    let receivers = subscribers.map_or(0, BTreeMap::len);
+    write!(replies, ":{receivers}\r\n").ok()
+}
+
 pub fn describe(request: &[Key], replies: &mut Vec<u8>) -> Option<()> {
     let channels = CHANNELS.lock().ok()?;
-    let [names, patterns] = &*channels;
-    match (&*request[1].to_ascii_uppercase(), &request[2..]) {
+    let [names, patterns, sharded] = &*channels;
+    let subcommand = request[1].to_ascii_uppercase();
+    let names = match &*subcommand {
+        b"SHARDCHANNELS" | b"SHARDNUMSUB" => sharded,
+        _ => names,
+    };
+    match (&*subcommand, &request[2..]) {
         (b"NUMPAT", _) => write!(replies, ":{}\r\n", patterns.len()).ok(),
-        (b"NUMSUB", wanted) => {
+        (b"NUMSUB" | b"SHARDNUMSUB", wanted) => {
             write!(replies, "*{}\r\n", wanted.len() * 2).ok()?;
             for name in wanted {
                 bulk(name, replies)?;

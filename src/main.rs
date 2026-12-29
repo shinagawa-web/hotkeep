@@ -1850,13 +1850,17 @@ fn run(
             let text = request.get(1).map_or(&b""[..], |text| text);
             bulks('*', 2, [b"pong", text].iter(), replies)?
         }
-        (b"SUBSCRIBE" | b"PSUBSCRIBE", [_, names @ ..]) if !names.is_empty() => {
+        (b"SSUBSCRIBE", [_, _, ..]) if held.in_multi => {
+            replies.extend(b"-ERR SSUBSCRIBE isn't allowed for a DENY BLOCKING client\r\n")
+        }
+        (b"SUBSCRIBE" | b"PSUBSCRIBE" | b"SSUBSCRIBE", [_, names @ ..]) if !names.is_empty() => {
             channels::change(name, names, client, replies)?
         }
-        (b"UNSUBSCRIBE" | b"PUNSUBSCRIBE", [_, names @ ..]) => {
+        (b"UNSUBSCRIBE" | b"PUNSUBSCRIBE" | b"SUNSUBSCRIBE", [_, names @ ..]) => {
             channels::change(name, names, client, replies)?
         }
         (b"PUBLISH", [_, channel, text]) => channels::publish(channel, text, replies)?,
+        (b"SPUBLISH", [_, channel, text]) => channels::publish_sharded(channel, text, replies)?,
         (b"PING", [_]) => replies.extend(b"+PONG\r\n"),
         (b"PING" | b"ECHO", [_, message]) => bulk(message, replies)?,
         (b"INFO", [_, sections @ ..]) => info(sections, *protocol, replies)?,

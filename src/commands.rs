@@ -14,6 +14,7 @@ use Kind::{
 };
 
 const MANY: usize = usize::MAX;
+const TAKE_CHANNELS: [&[u8]; 3] = [b"SPUBLISH", b"SSUBSCRIBE", b"SUNSUBSCRIBE"];
 const NO_KEYS: &str = "-ERR numkeys should be greater than 0\r\n";
 const BAD_COUNT: &str = "-ERR invalid numkeys value or out of range\r\n";
 const UNKNOWN: &str = "-ERR Invalid command specified\r\n";
@@ -112,7 +113,10 @@ commands! {
         b"QUIT" => (Connections, 1..=MANY, NotInMulti),
         b"RESET" => (Connections, 1..=1, NotInMulti),
         b"SELECT" => (Connections, 2..=2, Nothing),
+        b"SPUBLISH" => (Connections, 3..=3, First),
+        b"SSUBSCRIBE" => (Connections, 2..=MANY, All),
         b"SUBSCRIBE" => (Connections, 2..=MANY, Nothing),
+        b"SUNSUBSCRIBE" => (Connections, 1..=MANY, All),
         b"UNSUBSCRIBE" => (Connections, 1..=MANY, Nothing),
         b"UNWATCH" => (Connections, 1..=1, Nothing),
         b"WATCH" => (Connections, 2..=MANY, AllNotInMulti),
@@ -363,8 +367,10 @@ pub fn is_refused_to_listeners(name: &[u8], request: &[Key]) -> bool {
         name,
         b"SUBSCRIBE"
             | b"PSUBSCRIBE"
+            | b"SSUBSCRIBE"
             | b"UNSUBSCRIBE"
             | b"PUNSUBSCRIBE"
+            | b"SUNSUBSCRIBE"
             | b"PING"
             | b"QUIT"
             | b"RESET"
@@ -451,7 +457,7 @@ pub fn list_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
             .is_some_and(|word| !word.eq_ignore_ascii_case(b"HELP")),
         _ => true,
     };
-    if !has_keys {
+    if !has_keys || TAKE_CHANNELS.contains(&&*name) {
         return Err(WITHOUT_KEYS);
     }
     if refused.is_some() || !lengths.contains(&request.len()) {
