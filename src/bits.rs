@@ -1,6 +1,6 @@
 use std::io::Write;
-use std::mem;
 use std::ops::Range;
+use std::{array, mem};
 
 use crate::{
     Key, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Value, WRONG_TYPE, change_stored,
@@ -11,6 +11,8 @@ const LAST_OFFSET: i64 = 4294967295;
 const BAD_OFFSET: &str = "-ERR bit offset is not an integer or out of range\r\n";
 const BAD_BIT: &str = "-ERR bit is not an integer or out of range\r\n";
 const NOT_ZERO_OR_ONE: &str = "-ERR The bit argument must be 1 or 0.\r\n";
+
+type Lane = [u64; 4];
 
 struct Part {
     first: i64,
@@ -62,6 +64,39 @@ fn read_offset(word: &[u8]) -> Outcome<usize> {
     Ok(offset as usize)
 }
 
+fn count_words(words: impl IntoIterator<Item = u64>) -> i64 {
+    let ones = words.into_iter().map(|word| i64::from(word.count_ones()));
+    ones.sum()
+}
+
+fn add(first: Lane, second: Lane, third: Lane) -> (Lane, Lane) {
+    let differs: Lane = array::from_fn(|i| first[i] ^ second[i]);
+    let sum = array::from_fn(|i| differs[i] ^ third[i]);
+    let carry = array::from_fn(|i| first[i] & second[i] | differs[i] & third[i]);
+    (sum, carry)
+}
+
+fn count_blocks(blocks: &[[u8; 256]]) -> i64 {
+    let (mut ones, mut twos, mut fours) = Default::default();
+    let mut eights = 0;
+    for block in blocks {
+        let words = block.as_chunks().0;
+        let lane = |first| array::from_fn(|i| u64::from_ne_bytes(words[first + i]));
+        let (sum, first) = add(ones, lane(0), lane(4));
+        let (sum, second) = add(sum, lane(8), lane(12));
+        let (sum, third) = add(sum, lane(16), lane(20));
+        let (sum, fourth) = add(sum, lane(24), lane(28));
+        ones = sum;
+        let (sum, first) = add(twos, first, second);
+        let (sum, second) = add(sum, third, fourth);
+        twos = sum;
+        let (sum, carry) = add(fours, first, second);
+        fours = sum;
+        eights += count_words(carry);
+    }
+    eights * 8 + count_words(fours) * 4 + count_words(twos) * 2 + count_words(ones)
+}
+
 fn count(text: &[u8], bits: Range<usize>) -> i64 {
     let bytes = &text[bits.start / 8..bits.end.div_ceil(8)];
     let (Some(first), Some(last)) = (bytes.first(), bytes.last()) else {
@@ -69,13 +104,11 @@ fn count(text: &[u8], bits: Range<usize>) -> i64 {
     };
     let before = first & !(u8::MAX >> (bits.start % 8));
     let after = last & !(u8::MAX << (bits.end.wrapping_neg() % 8));
-    let (words, rest) = bytes.as_chunks();
-    let words = words.iter().map(|word| u64::from_ne_bytes(*word));
-    let ones = words.map(|word| i64::from(word.count_ones())).sum::<i64>()
-        + rest
-            .iter()
-            .map(|byte| i64::from(byte.count_ones()))
-            .sum::<i64>();
+    let (blocks, rest) = bytes.as_chunks();
+    let (words, rest) = rest.as_chunks();
+    let ones = count_blocks(blocks)
+        + count_words(words.iter().map(|word| u64::from_ne_bytes(*word)))
+        + count_words(rest.iter().map(|byte| u64::from(*byte)));
     ones - i64::from(before.count_ones() + after.count_ones())
 }
 
