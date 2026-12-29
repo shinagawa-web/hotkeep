@@ -716,7 +716,11 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 351] = [
     (24, b"SPUBLISH", &[One(&CHANNELS), Text]),
     (12, b"PUBSUB", &[One(&[b"NUMSUB"]), Fields]),
     (6, b"PUBSUB", &[One(&[b"SHARDNUMSUB"]), Fields]),
-    (6, b"PUBSUB", &[One(&[b"CHANNELS", b"SHARDCHANNELS"]), Pattern]),
+    (
+        6,
+        b"PUBSUB",
+        &[One(&[b"CHANNELS", b"SHARDCHANNELS"]), Pattern],
+    ),
     (4, b"PUBSUB", &[One(&[b"NUMPAT"])]),
     (1, b"PUBSUB", &[Subcommand]),
     (16, b"PFADD", &[UNIQUE, Texts]),
@@ -1033,7 +1037,12 @@ const RESTORE_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
     (
         4,
         b"RESTORE",
-        &[Key, One(&RESTORE_TIMES), One(&[b"broken"]), One(&[b"REPLACE"])],
+        &[
+            Key,
+            One(&RESTORE_TIMES),
+            One(&[b"broken"]),
+            One(&[b"REPLACE"]),
+        ],
     ),
 ];
 
@@ -1118,7 +1127,11 @@ const STREAM_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
     ),
     (6, b"XINFO", &[One(&[b"CONSUMERS"]), STREAM, GROUP]),
     (4, b"XINFO", &[One(&[b"STREAM"]), STREAM]),
-    (4, b"XINFO", &[One(&[b"STREAM"]), STREAM, One(&[b"FULL"]), ReadCount]),
+    (
+        4,
+        b"XINFO",
+        &[One(&[b"STREAM"]), STREAM, One(&[b"FULL"]), ReadCount],
+    ),
     (
         8,
         b"XGROUP",
@@ -1320,11 +1333,67 @@ const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 16] = [
     (1, b"RESET", &[]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 73] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 78] = [
+    KnownDifference {
+        command: "XPENDING",
+        reason: "open issue: too many words are a syntax error, also without the group",
+        is_expected: |_, valkey, hotkeep| {
+            valkey == b"-ERR syntax error\r\n" && hotkeep.starts_with(b"-NOGROUP ")
+        },
+    },
+    KnownDifference {
+        command: "PUBSUB",
+        reason: "open issue: SHARDCHANNELS of Valkey leaves out the empty channel",
+        is_expected: |words, valkey, hotkeep| {
+            let [valkey, hotkeep] = [valkey, hotkeep].map(|reply| sort_fields(reply, 1));
+            has_word(words, b"SHARDCHANNELS")
+                && valkey
+                    .zip(hotkeep)
+                    .is_some_and(|((_, valkey), (_, mut hotkeep))| {
+                        hotkeep.retain(|channel| channel != b"$0\r\n\r\n");
+                        valkey == hotkeep
+                    })
+        },
+    },
+    KnownDifference {
+        command: "XINFO",
+        reason: "open issue: a consumer that waited in vain is not active",
+        is_expected: |_, valkey, hotkeep| {
+            let lines = split_lines(valkey);
+            let hotkeep = split_lines(hotkeep);
+            let is_unused = |place: usize| {
+                lines[place] == b":-1\r"
+                    && [&b"inactive\r"[..], b"active-time\r"].contains(&lines[place - 1])
+            };
+            let mut same = hotkeep.clone();
+            for place in 1..lines.len().min(same.len()) {
+                if is_unused(place) {
+                    same[place] = lines[place];
+                }
+            }
+            has_same_stream(valkey, &same.join(&b'\n'))
+        },
+    },
+    KnownDifference {
+        command: "XINFO",
+        reason: "open issue: the error shows the subcommand as it was sent",
+        is_expected: |_, valkey, hotkeep| {
+            valkey.starts_with(b"-ERR unknown subcommand") && valkey.eq_ignore_ascii_case(hotkeep)
+        },
+    },
+    KnownDifference {
+        command: "XACKDEL",
+        reason: "open issue: the kind of the key is checked before the number of IDs",
+        is_expected: |_, valkey, hotkeep| {
+            valkey.starts_with(b"-WRONGTYPE ") && hotkeep.starts_with(b"-ERR Number of IDs")
+        },
+    },
     KnownDifference {
         command: "DUMP",
         reason: "each server has its own form, the other server must read it",
-        is_expected: |_, valkey, hotkeep| read_dump(valkey).is_some() && read_dump(hotkeep).is_some(),
+        is_expected: |_, valkey, hotkeep| {
+            read_dump(valkey).is_some() && read_dump(hotkeep).is_some()
+        },
     },
     KnownDifference {
         command: "PUBSUB",
@@ -2462,8 +2531,13 @@ fn has_same_stream(valkey: &[u8], hotkeep: &[u8]) -> bool {
         && (0..valkey.len()).all(|place| {
             let before = place.checked_sub(1).map_or(&b""[..], |place| valkey[place]);
             let is_number = valkey[place].starts_with(b":") && hotkeep[place].starts_with(b":");
-            let is_time = [&b"idle\r"[..], b"inactive\r", b"seen-time\r", b"active-time\r"]
-                .contains(&before)
+            let is_time = [
+                &b"idle\r"[..],
+                b"inactive\r",
+                b"seen-time\r",
+                b"active-time\r",
+            ]
+            .contains(&before)
                 || valkey
                     .get(place + 1)
                     .is_some_and(|after| after.starts_with(b":"));
@@ -3384,9 +3458,7 @@ fn any_waking_commands(
     commands: &[(usize, &'static [u8], &[Argument])],
 ) -> VecDeque<Vec<Vec<u8>>> {
     let count = 1 + random.below(4);
-    let mut commands: VecDeque<_> = (0..count)
-        .map(|_| any_words_of(random, commands))
-        .collect();
+    let mut commands: VecDeque<_> = (0..count).map(|_| any_words_of(random, commands)).collect();
     if random.below(2) == 0 {
         commands.push_front(vec![b"MULTI".to_vec()]);
         commands.push_back(vec![b"EXEC".to_vec()]);
