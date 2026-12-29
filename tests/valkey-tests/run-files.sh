@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # Runs the files of counts.txt from the copy of Valkey on a new server: run-files.sh VALKEY SERVER OUTPUT
 set -euo pipefail
-export valkey=$1 server=$2 output=$3
+export valkey=$1 server=$2 output=$3 left_out=$(realpath "$(dirname "$0")/left-out.txt")
 
 # The suite wants to see a server here, but uses the one that already runs.
 ln -s "$server" "$valkey/src/valkey-server"
 
 run_file() {
   local file=$1 port=$2 pid
-  mkdir "$output/$file.data"
+  mkdir -p "$output/$file.data"
   cd "$output/$file.data"
+  # The names of this file under the reasons that start with "Not run: ".
+  awk -v file="$file: " '/^# / { skip = /^# Not run: / } skip && index($0, file) == 1 { print substr($0, length(file) + 1) }' \
+    "$left_out" >"$output/$file.skip"
   "$server" --port "$port" --enable-debug-command yes >"$output/$file.server" 2>&1 &
   pid=$!
   for _ in {1..100}; do
@@ -17,8 +20,8 @@ run_file() {
     sleep 0.1
   done
   cd "$valkey"
-  timeout -k 5 200 tclsh tests/test_helper.tcl --host 127.0.0.1 --port "$port" --single "unit/type/$file" \
-    --durable --ignore-encoding --dont-clean --dont-pre-clean --baseport "$((port + 2000))" --portcount 90 \
+  timeout -k 5 200 tclsh tests/test_helper.tcl --host 127.0.0.1 --port "$port" --single "unit/$file" \
+    --durable --ignore-encoding --dont-clean --dont-pre-clean --skipfile "$output/$file.skip" --baseport "$((port + 5))" --portcount 90 \
     >"$output/$file" 2>&1 || true
   kill -9 "$pid"
 }
