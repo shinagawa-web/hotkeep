@@ -2,6 +2,9 @@
 require 'sidekiq/api'
 require_relative 'jobs'
 
+# Only the results of the checks belong on the standard output.
+Sidekiq.configure_client { |config| config.logger = Logger.new($stderr) }
+
 def check(name)
   result = begin
     yield
