@@ -38,9 +38,13 @@ CONTAINERS = {
 }
 
 
-def read_cases():
-    lines = (HERE / "cases.txt").read_text().splitlines()
+def read_lines(name):
+    lines = (HERE / name).read_text().splitlines()
     return [line for line in lines if line and not line.startswith("#")]
+
+
+def read_cases():
+    return read_lines("cases.txt")
 
 
 def commands():
@@ -141,6 +145,13 @@ def report(results, clients):
     for case, found in differences.items():
         names = "all" if len(found) == len(clients) else ", ".join(client for client, _, _ in found)
         print(f"| {cell(case)} | {names} | {cell(found[0][1])} | {cell(found[0][2])} |")
+    known = set(read_lines("known-differences.txt"))
+    for case in sorted(differences.keys() - known):
+        print(f"\nThis difference is not in known-differences.txt: {case}")
+        complete = False
+    # Only a note, so that the change that removes a difference does not fail.
+    for case in sorted(known - differences.keys()) if complete else []:
+        print(f"\nNo difference any more, take it out of known-differences.txt: {case}")
     if unknown_to_valkey:
         print("\nValkey does not know these commands, so they compare nothing: " + ", ".join(sorted(unknown_to_valkey)))
     if without_method:
@@ -163,4 +174,4 @@ if sys.argv[1] == "commands":
 else:
     report_missing_commands(Path(sys.argv[2]))
     if not report(Path(sys.argv[2]), sys.argv[3:]):
-        sys.exit("a client did not finish, or failed on Valkey where others did not")
+        sys.exit("a reply differs, a client did not finish, or one failed on Valkey where others did not")
