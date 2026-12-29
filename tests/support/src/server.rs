@@ -1,4 +1,4 @@
-use crate::{Connection, OK, connection, request};
+use crate::{Connection, OK, commands, connection, request};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -28,6 +28,7 @@ static MAX_MEMORY: OnceLock<&str> = OnceLock::new();
 static PASSWORD: OnceLock<&str> = OnceLock::new();
 static STARTED: AtomicUsize = AtomicUsize::new(0);
 static SERVER: OnceLock<Result<Arc<Server>, String>> = OnceLock::new();
+static CLUSTER_SERVERS: Mutex<Vec<Arc<Server>>> = Mutex::new(Vec::new());
 
 unsafe extern "C" {
     fn atexit(callback: extern "C" fn()) -> i32;
@@ -155,6 +156,97 @@ pub fn start_server_with(arguments: &[&str], variables: &[(&str, &str)]) -> OwnS
     }
 }
 
+pub fn start_cluster(count: usize) -> Vec<OwnServer> {
+    const SLOTS: usize = 16_384;
+    let deadline = Instant::now() + 3 * TIMEOUT;
+    let bus_ports: Vec<_> = (free_port().unwrap() / 2..).take(count).collect();
+    let servers: Vec<_> = bus_ports
+        .iter()
+        .map(|port| {
+            let port = port.to_string();
+            let mut arguments = vec!["--cluster-enabled", "yes", "--cluster-port", &port];
+            arguments.extend(["--cluster-config-file", "nodes.conf"]);
+            arguments.extend(["--cluster-node-timeout", "2000"]);
+            start_server_with(&arguments, &[])
+        })
+        .collect();
+    let started = servers.iter().map(|own| own.server.clone());
+    CLUSTER_SERVERS.lock().unwrap().extend(started);
+    assert_eq!(unsafe { atexit(stop_cluster_servers) }, 0);
+
+    let mut connections: Vec<_> = servers
+        .iter()
+        .map(|server| server.connect(&format!("server on port {}: ", server.port())))
+        .collect();
+    for (number, connection) in connections.iter_mut().enumerate() {
+        let first = number * SLOTS / count;
+        let last = (number + 1) * SLOTS / count - 1;
+        let epoch = number + 1;
+        commands::run(
+            connection,
+            &format!("CLUSTER ADDSLOTSRANGE {first} {last}"),
+            OK,
+        );
+        commands::run(connection, &format!("CLUSTER SET-CONFIG-EPOCH {epoch}"), OK);
+    }
+    for (server, bus_port) in servers.iter().zip(&bus_ports).skip(1) {
+        let port = server.port();
+        let meet = format!("CLUSTER MEET 127.0.0.1 {port} {bus_port}");
+        commands::run(&mut connections[0], &meet, OK);
+    }
+    loop {
+        let mut ask_all = |question: &[u8]| -> Vec<Vec<u8>> {
+            let ask = |connection: &mut Connection| {
+                connection.send(&[&request(&[b"CLUSTER", question]), PING].concat());
+                let mut reply = Vec::new();
+                while !reply.ends_with(PONG) {
+                    reply.extend(connection.receive_exactly(1));
+                }
+                reply
+            };
+            connections.iter_mut().map(ask).collect()
+        };
+        let states = ask_all(b"INFO");
+        let maps = ask_all(b"SLOTS");
+        let ready = states
+            .iter()
+            .all(|state| String::from_utf8_lossy(state).contains("cluster_state:ok"));
+        if ready && maps.iter().all(|map| *map == maps[0]) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the cluster is not ready");
+        sleep(Duration::from_millis(20));
+    }
+
+    let mut subscribers: Vec<_> = servers
+        .iter()
+        .map(|server| {
+            let mut connection = server.connect("subscriber: ");
+            let reply = b"*3\r\n$9\r\nsubscribe\r\n$5\r\nready\r\n:1\r\n";
+            commands::run(&mut connection, "SUBSCRIBE ready", reply);
+            (connection, String::new())
+        })
+        .collect();
+    loop {
+        for (number, connection) in connections.iter_mut().enumerate() {
+            commands::run(connection, &format!("PUBLISH ready <{number}>"), b":1\r\n");
+        }
+        let mut complete = true;
+        for (connection, messages) in &mut subscribers {
+            let (received, _) = connection.receive_for(Duration::from_millis(10));
+            messages.push_str(&String::from_utf8_lossy(&received));
+            complete &= (0..count).all(|number| messages.contains(&format!("<{number}>")));
+        }
+        if complete {
+            return servers;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "messages do not reach all servers"
+        );
+    }
+}
+
 fn spawn_own(arguments: &[String], variables: &[(String, String)], port: u16, dir: &Path) -> Child {
     let mut command = Command::new(binary().unwrap());
     command
@@ -258,6 +350,12 @@ extern "C" fn stop_at_exit() {
     if let Some(failure) = failure {
         eprintln!("the server failed the check after the tests: {failure}");
         unsafe { _exit(1) }
+    }
+}
+
+extern "C" fn stop_cluster_servers() {
+    for server in CLUSTER_SERVERS.lock().unwrap().iter() {
+        server.stop();
     }
 }
 
