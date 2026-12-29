@@ -1,6 +1,6 @@
 use crate::{Connection, OK, commands, connection, request};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -418,14 +418,20 @@ impl Server {
     fn listens(&self) -> bool {
         let id = self.child.lock().unwrap().id();
         let address = format!(":{:04X}", self.port);
-        let mut tables = fs::read_to_string("/proc/net/tcp").unwrap();
-        tables.push_str(&fs::read_to_string("/proc/net/tcp6").unwrap_or_default());
-        let sockets: Vec<_> = tables
-            .lines()
-            .map(|line| line.split_whitespace().collect::<Vec<_>>())
-            .filter(|fields| fields[1].ends_with(&address) && fields[3] == "0A")
-            .map(|fields| PathBuf::from(format!("socket:[{}]", fields[9])))
-            .collect();
+        let first = File::open("/proc/net/tcp").unwrap();
+        let mut sockets = Vec::new();
+        for table in [first].into_iter().chain(File::open("/proc/net/tcp6")) {
+            for line in BufReader::new(table).lines().skip(1) {
+                let line = line.unwrap();
+                let fields: Vec<_> = line.split_whitespace().collect();
+                if fields[3] != "0A" {
+                    break;
+                }
+                if fields[1].ends_with(&address) {
+                    sockets.push(PathBuf::from(format!("socket:[{}]", fields[9])));
+                }
+            }
+        }
         let files = fs::read_dir(format!("/proc/{id}/fd"));
         files.is_ok_and(|files| {
             files
