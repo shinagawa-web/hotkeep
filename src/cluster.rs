@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::mem;
 use std::net::{IpAddr, Ipv6Addr};
+use std::ops::Range;
 use std::path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -13,12 +15,13 @@ use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::time::{sleep, timeout};
 
-use crate::cluster_state::{Cluster, Id, Letter, Message, Place, ranges};
+use crate::cluster_state::{Cluster, Id, Letter, Message, Open, Place, ranges};
+use crate::commands::TAKE_CHANNELS;
 use crate::measures::hold;
-use crate::slots::SLOTS;
+use crate::slots::{SLOTS, find_slot};
 use crate::{
-    Key, Locks, NOT_A_NUMBER, Outcome, PASSWORD, bulk, bulks, channels, keys, now, parse_number,
-    random, show_text,
+    Key, Locks, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, blocking, bulk, bulks, channels,
+    hash_key, keys, lock_shard, now, parse_number, random, show_text,
 };
 
 pub const MESSAGE: &[u8] = b"HOTKEEPMESSAGE";
@@ -31,7 +34,15 @@ const DOWN: &str = "-CLUSTERDOWN The cluster is down\r\n";
 const BAD_SLOT: &str = "-ERR Invalid slot\r\n";
 const BAD_SLOT_OR_COUNT: &str = "-ERR Invalid slot or number of keys\r\n";
 const NOT_A_SLOT: &str = "-ERR Invalid or out of range slot\r\n";
-const HALF_RANGE: &str = "-ERR wrong number of arguments for 'cluster|addslotsrange' command\r\n";
+const HALF_ADDED: &str = "-ERR wrong number of arguments for 'cluster|addslotsrange' command\r\n";
+const HALF_DELETED: &str = "-ERR wrong number of arguments for 'cluster|delslotsrange' command\r\n";
+const TRY_AGAIN: &str = "-TRYAGAIN Multiple keys request during rehashing of slot\r\n";
+const TO_MYSELF: &str = "-ERR Target node is myself\r\n";
+const FORGET_MYSELF: &str = "-ERR I tried hard but I can't forget myself...\r\n";
+const HAS_KEYS: &str = "-ERR CLUSTER RESET can't be called with master nodes containing keys\r\n";
+const NOT_EMPTY: &str = "-ERR DB must be empty to perform CLUSTER FLUSHSLOTS.\r\n";
+const BAD_ACTION: &str = "-ERR Invalid CLUSTER SETSLOT action or number of arguments. \
+    Try CLUSTER HELP\r\n";
 
 static IS_ON: AtomicBool = AtomicBool::new(false);
 static OWNERS: [AtomicU8; SLOTS] = [const { AtomicU8::new(NOBODY) }; SLOTS];
@@ -41,6 +52,8 @@ const NOBODY: u8 = 0;
 const STOPPED: u8 = 1;
 const HERE: u8 = 2;
 const ELSEWHERE: u8 = 3;
+const GIVING: u8 = 4;
+const TAKING: u8 = 5;
 const BUS_DISTANCE: u16 = 10_000;
 const LONGEST_BEAT: u64 = 100;
 const LINK_LIMIT: Duration = Duration::from_secs(1);
@@ -58,23 +71,42 @@ struct State {
     cluster: Cluster,
     file: String,
     saved: Vec<u8>,
+    states: Vec<u8>,
     links: BTreeMap<(IpAddr, u16), Sender<Arc<Vec<u8>>>>,
     runtime: Handle,
 }
 
 impl State {
-    fn settle(&mut self, letters: Vec<Letter>) -> Option<()> {
+    fn save(&mut self) -> Option<()> {
         let bytes = self.cluster.save();
         if bytes != self.saved {
             write_file(&self.file, &bytes).ok()?;
             self.saved = bytes;
         }
+        self.states = self.find_states();
+        Some(())
+    }
+
+    fn find_states(&self) -> Vec<u8> {
         let is_stopped = usize::from(!self.cluster.is_ok());
-        for (slot, owner) in OWNERS.iter().zip(&self.cluster.owners) {
+        let owners = self.cluster.owners.iter().enumerate();
+        let states = owners.map(|(slot, owner)| {
             let is_here = usize::from(*owner == Some(self.cluster.me));
-            let state = [[ELSEWHERE, HERE][is_here], STOPPED][is_stopped];
-            slot.store(state * u8::from(owner.is_some()), Relaxed);
-        }
+            let is_open = usize::from(self.cluster.open.contains_key(&(slot as u16)));
+            let state = [[ELSEWHERE, TAKING], [HERE, GIVING]][is_here][is_open];
+            [state, STOPPED][is_stopped] * u8::from(owner.is_some())
+        });
+        states.collect()
+    }
+
+    fn answers(&self) -> bool {
+        let mut states = OWNERS.iter().zip(&self.states);
+        let is_changing =
+            states.any(|(now, next)| now.load(Relaxed).min(HERE) != (*next).min(HERE));
+        self.cluster.is_ok() != is_changing
+    }
+
+    fn deliver(&mut self, letters: Vec<Letter>) -> Option<()> {
         for letter in letters {
             self.send(letter.place, Arc::new(build(&[MESSAGE, &letter.bytes])?));
         }
@@ -149,8 +181,7 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
     };
     let file = settings.file;
     if !fs::exists(&file)? {
-        let id = [(); 20].map(|()| random() as u8);
-        write_file(&file, &Message::new(Id(id), place).write())?;
+        write_file(&file, &Message::new(new_id(), place).write())?;
     }
     let saved = fs::read(&file)?;
     let time = now() as u64;
@@ -162,11 +193,15 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
         cluster,
         file,
         saved,
+        states: Vec::new(),
         links: BTreeMap::new(),
         runtime: runtime.handle().clone(),
     };
-    let written = state.settle(Vec::new());
+    let written = state.save();
     written.ok_or("cannot write the file of the cluster")?;
+    for (slot, state) in OWNERS.iter().zip(&state.states) {
+        slot.store(*state, Relaxed);
+    }
     STATE.get_or_init(|| Mutex::new(state));
     IS_ON.store(true, Relaxed);
     let pause = Duration::from_millis((settings.timeout / 10).clamp(1, LONGEST_BEAT));
@@ -176,15 +211,40 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
 
 async fn beat(pause: Duration) {
     loop {
-        change(|cluster| Some(cluster.tick(now() as u64)));
+        change(&mut Locks::new(0), |cluster| {
+            Some(cluster.tick(now() as u64))
+        });
         sleep(pause).await;
     }
 }
 
-fn change(work: impl FnOnce(&mut Cluster) -> Option<Vec<Letter>>) -> Option<()> {
+fn change(held: &mut Locks, work: impl FnOnce(&mut Cluster) -> Option<Vec<Letter>>) -> Option<()> {
     let mut state = STATE.get()?.lock().ok()?;
     let letters = work(&mut state.cluster)?;
-    state.settle(letters)
+    state.save()?;
+    let states = OWNERS.iter().zip(&state.states).enumerate();
+    let changed = states.filter(|(_, (before, after))| before.load(Relaxed) != **after);
+    let changed = changed.map(|(slot, _)| slot);
+    let (first, rest): (Vec<_>, Vec<_>) = changed.partition(|slot| held.tables.contains_key(slot));
+    drop(state);
+    for slot in first {
+        change_slot(slot, held)?;
+    }
+    held.let_go();
+    for slot in rest {
+        change_slot(slot, &mut Locks::new(0))?;
+    }
+    STATE.get()?.lock().ok()?.deliver(letters)
+}
+
+fn change_slot(slot: usize, held: &mut Locks) -> Option<()> {
+    keys::lock([slot].into_iter(), held)?;
+    let state = *STATE.get()?.lock().ok()?.states.get(slot)?;
+    OWNERS[slot].store(state, Relaxed);
+    if state == ELSEWHERE || state == NOBODY {
+        blocking::send_away(slot, &refuse(slot, state), held)?;
+    }
+    Some(())
 }
 
 pub fn receive(words: &[Key], stream: &TcpStream) -> Option<()> {
@@ -193,7 +253,9 @@ pub fn receive(words: &[Key], stream: &TcpStream) -> Option<()> {
             let message = Message::read(&mut &**bytes)?;
             let here = stream.local_addr().ok()?.ip().to_canonical();
             let there = stream.peer_addr().ok()?.ip().to_canonical();
-            change(|cluster| cluster.receive(message, [here, there], now() as u64));
+            change(&mut Locks::new(0), |cluster| {
+                cluster.receive(message, [here, there], now() as u64)
+            });
         }
         words => {
             let (channel, text) = (words.first()?, words.get(1)?);
@@ -216,34 +278,64 @@ pub fn is_on() -> bool {
     IS_ON.load(Relaxed)
 }
 
-fn moved(slot: usize, state: u8) -> Option<String> {
-    (state == ELSEWHERE).then_some(())?;
-    let state = STATE.get()?.lock().ok()?;
-    let place = state.cluster.nodes.get(&state.cluster.owners[slot]?)?.place;
+fn point_to(slot: usize, state: u8) -> Option<String> {
+    let held = STATE.get()?.lock().ok()?;
+    let cluster = &held.cluster;
+    let (word, id) = match state {
+        ELSEWHERE | TAKING => ("MOVED", cluster.owners[slot]?),
+        GIVING => ("ASK", cluster.open.get(&(slot as u16))?.other),
+        _ => return None,
+    };
+    let place = cluster.nodes.get(&id)?.place;
     let address = place.show_address();
-    Some(format!("-MOVED {slot} {address}:{}\r\n", place.port))
+    Some(format!("-{word} {slot} {address}:{}\r\n", place.port))
 }
 
-pub fn check_slots(mut slots: impl Iterator<Item = usize>) -> Result<Option<usize>, String> {
+fn refuse(slot: usize, state: u8) -> String {
+    let refused = [NOT_SERVED, DOWN][usize::from(state == STOPPED)];
+    point_to(slot, state).unwrap_or(refused.into())
+}
+
+pub fn check_keys(
+    name: &[u8],
+    keys: &[&Key],
+    is_asking: bool,
+    held: &mut Locks,
+) -> Option<Result<(), String>> {
+    let mut slots = keys.iter().map(|key| find_slot(key));
     let Some(slot) = slots.next() else {
-        return Ok(None);
+        return Some(Ok(()));
     };
     if slots.any(|other| other != slot) {
-        return Err(TWO_SLOTS.into());
+        return Some(Err(TWO_SLOTS.into()));
     }
-    match OWNERS[slot].load(Relaxed) {
-        HERE => Ok(Some(slot)),
-        state => {
-            let refused = [NOT_SERVED, DOWN][usize::from(state == STOPPED)];
-            Err(moved(slot, state).unwrap_or(refused.into()))
-        }
+    keys::lock([slot].into_iter(), held)?;
+    let state = OWNERS[slot].load(Relaxed);
+    if state == HERE {
+        return Some(Ok(()));
     }
+    let table = lock_shard((slot as u64) << 32, held)?;
+    let is_missing = |key: &&&Key| table.get(hash_key(key), key).is_none();
+    let missing = keys.iter().filter(is_missing);
+    let missing = missing.filter(|key| !table.leaving.contains(**key)).count();
+    let missing = missing * usize::from(name != b"MIGRATE" && !TAKE_CHANNELS.contains(&name));
+    let is_open = state == GIVING || state == TAKING && is_asking;
+    let is_answered = missing == 0 || state == TAKING && keys.len() == 1;
+    let is_mixed = state == TAKING || missing < keys.len();
+    Some(match (is_open, is_answered, is_mixed) {
+        (true, true, _) => Ok(()),
+        (true, _, true) => Err(TRY_AGAIN.into()),
+        _ => Err(refuse(slot, state)),
+    })
 }
 
-fn add_slots(cluster: &mut Cluster, words: &[Key], step: usize) -> Result<(), String> {
+fn change_owners(cluster: &mut Cluster, subcommand: &[u8], words: &[Key]) -> Result<(), String> {
+    let step = 1 + usize::from(subcommand.ends_with(b"RANGE"));
+    let half = [HALF_ADDED, HALF_DELETED][usize::from(subcommand.starts_with(b"DEL"))];
     let is_whole = words.len().is_multiple_of(step);
-    is_whole.then_some(()).ok_or(HALF_RANGE)?;
-    let mut added = BTreeSet::new();
+    is_whole.then_some(()).ok_or(half)?;
+    let is_added = subcommand.starts_with(b"ADD");
+    let mut changed = BTreeSet::new();
     for range in words.chunks(step) {
         let first = read_slot(&range[0], NOT_A_SLOT).or(Err(NOT_A_SLOT))?;
         let last = read_slot(&range[step - 1], NOT_A_SLOT).or(Err(NOT_A_SLOT))?;
@@ -251,17 +343,102 @@ fn add_slots(cluster: &mut Cluster, words: &[Key], step: usize) -> Result<(), St
             format!("-ERR start slot number {first} is greater than end slot number {last}\r\n");
         (first <= last).then_some(()).ok_or(error)?;
         for slot in first..=last {
-            let busy = format!("-ERR Slot {slot} is already busy\r\n");
+            let state = ["unassigned", "busy"][usize::from(is_added)];
+            let refused = format!("-ERR Slot {slot} is already {state}\r\n");
             let is_free = cluster.owners.get(slot) == Some(&None);
-            is_free.then_some(()).ok_or(busy)?;
+            (is_free == is_added).then_some(()).ok_or(refused)?;
             let twice = format!("-ERR Slot {slot} specified multiple times\r\n");
-            added.insert(slot).then_some(()).ok_or(twice)?;
+            changed.insert(slot).then_some(()).ok_or(twice)?;
         }
     }
-    for slot in added {
-        cluster.owners[slot] = Some(cluster.me);
+    if is_added {
+        for slot in changed {
+            cluster.give(slot, cluster.me, now() as u64);
+        }
+    } else {
+        cluster.delete_slots(changed.into_iter());
     }
     Ok(())
+}
+
+fn find_node(cluster: &Cluster, name: &[u8], start: &str) -> Result<Id, String> {
+    let mut ids = cluster.nodes.keys();
+    let id = ids.find(|id| id.to_string().as_bytes() == name);
+    let name = String::from_utf8_lossy(name);
+    id.copied().ok_or(format!("-ERR {start} {name}\r\n"))
+}
+
+fn set_slot(cluster: &mut Cluster, words: &[Key], count: usize) -> Result<(), String> {
+    let slot = read_slot(&words[0], NOT_A_SLOT).or(Err(NOT_A_SLOT))?;
+    let is_mine = cluster.owners[slot] == Some(cluster.me);
+    let action = words[1].to_ascii_uppercase();
+    match (&*action, &words[2..]) {
+        (b"STABLE", []) => {
+            cluster.open.remove(&(slot as u16));
+        }
+        (b"NODE", [name]) => {
+            let id = find_node(cluster, name, "Unknown node")?;
+            let error = format!(
+                "-ERR Can't assign hashslot {slot} to a different node \
+                while I still hold keys for this hash slot.\r\n"
+            );
+            let is_kept = is_mine && id != cluster.me && count > 0;
+            (!is_kept).then_some(()).ok_or(error)?;
+            cluster.give(slot, id, now() as u64);
+        }
+        (b"IMPORTING" | b"MIGRATING", [name]) => {
+            let is_taken = &*action == b"IMPORTING";
+            let state = ["not", "already"][usize::from(is_taken)];
+            let error = format!("-ERR I'm {state} the owner of hash slot {slot}\r\n");
+            (is_mine != is_taken).then_some(()).ok_or(error)?;
+            let other = find_node(cluster, name, "I don't know about node")?;
+            (other != cluster.me).then_some(()).ok_or(TO_MYSELF)?;
+            cluster.open.insert(slot as u16, Open { other, is_taken });
+        }
+        _ => return Err(BAD_ACTION.into()),
+    }
+    Ok(())
+}
+
+fn forget(cluster: &mut Cluster, name: &[u8]) -> Result<(), String> {
+    let id = find_node(cluster, name, "Unknown node")?;
+    (id != cluster.me).then_some(()).ok_or(FORGET_MYSELF)?;
+    cluster.forget(id, now() as u64);
+    Ok(())
+}
+
+fn reset(cluster: &mut Cluster, words: &[Key], count: usize) -> Result<(), String> {
+    let kind = words.first().map(|word| word.to_ascii_uppercase());
+    let new = match (kind.as_deref(), words.len()) {
+        (None | Some(b"SOFT"), 0..=1) => None,
+        (Some(b"HARD"), 1) => Some(new_id()),
+        _ => return Err(SYNTAX_ERROR.into()),
+    };
+    (count == 0).then_some(()).ok_or(HAS_KEYS)?;
+    cluster.reset(new);
+    Ok(())
+}
+
+fn delete_all(cluster: &mut Cluster, count: usize) -> Result<(), String> {
+    (count == 0).then_some(()).ok_or(NOT_EMPTY)?;
+    let slots: Vec<_> = cluster.slots_of(cluster.me).collect();
+    cluster.delete_slots(slots.into_iter());
+    Ok(())
+}
+
+fn new_id() -> Id {
+    Id([(); 20].map(|()| random() as u8))
+}
+
+fn lock_and_count(slots: Range<usize>, held: &mut Locks) -> Option<usize> {
+    keys::lock(slots.clone(), held)?;
+    let mut count = 0;
+    for slot in slots {
+        count += keys::read_present(slot, held, |table| {
+            table.rows.items.len() + table.leaving.len()
+        })?;
+    }
+    Some(count)
 }
 
 fn meet(cluster: &mut Cluster, words: &[Key]) -> Result<(), String> {
@@ -339,7 +516,11 @@ fn show(subcommand: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let state = STATE.get()?.lock().ok()?;
     let cluster = &state.cluster;
     match subcommand {
-        b"INFO" => show_text(&cluster.show_information(), protocol, replies),
+        b"INFO" => show_text(
+            &cluster.show_information(state.answers()),
+            protocol,
+            replies,
+        ),
         b"MYID" => bulk(cluster.me.to_string().as_bytes(), replies),
         b"NODES" => show_text(&cluster.show_nodes(), protocol, replies),
         b"SLOTS" => show_slots(cluster, protocol, replies),
@@ -368,21 +549,39 @@ pub fn run(
     replies: &mut Vec<u8>,
 ) -> Option<()> {
     match (subcommand, words, is_on()) {
-        (b"ADDSLOTS" | b"ADDSLOTSRANGE" | b"MEET" | b"SET-CONFIG-EPOCH", _, true) => {
-            let mut error = None;
-            change(|cluster| {
+        (
+            b"ADDSLOTS" | b"ADDSLOTSRANGE" | b"BUMPEPOCH" | b"DELSLOTS" | b"DELSLOTSRANGE"
+            | b"FLUSHSLOTS" | b"FORGET" | b"MEET" | b"RESET" | b"SET-CONFIG-EPOCH" | b"SETSLOT",
+            _,
+            true,
+        ) => {
+            let slots = match subcommand {
+                b"RESET" | b"FLUSHSLOTS" => 0..SLOTS,
+                b"SETSLOT" => read_slot(&words[0], "").map_or(0..0, |slot| slot..slot + 1),
+                _ => 0..0,
+            };
+            let count = lock_and_count(slots, held)?;
+            let mut reply = "+OK\r\n".to_string();
+            change(held, |cluster| {
                 let done = match subcommand {
-                    b"ADDSLOTS" | b"ADDSLOTSRANGE" => {
-                        let step = 1 + usize::from(subcommand == b"ADDSLOTSRANGE");
-                        add_slots(cluster, words, step)
+                    b"BUMPEPOCH" => {
+                        let (is_raised, epoch) = cluster.raise_epoch()?;
+                        let word = ["STILL", "BUMPED"][usize::from(is_raised)];
+                        reply = format!("+{word} {epoch}\r\n");
+                        Ok(())
                     }
+                    b"FLUSHSLOTS" => delete_all(cluster, count),
+                    b"FORGET" => forget(cluster, &words[0]),
                     b"MEET" => meet(cluster, words),
-                    _ => set_epoch(cluster, words),
+                    b"RESET" => reset(cluster, words, count),
+                    b"SET-CONFIG-EPOCH" => set_epoch(cluster, words),
+                    b"SETSLOT" => set_slot(cluster, words, count),
+                    _ => change_owners(cluster, subcommand, words),
                 };
-                error = done.err();
+                reply = done.err().unwrap_or(mem::take(&mut reply));
                 Some(cluster.tell_all())
             })?;
-            replies.extend(error.unwrap_or("+OK\r\n".into()).into_bytes());
+            replies.extend(reply.into_bytes());
         }
         (b"INFO" | b"MYID" | b"NODES" | b"SHARDS" | b"SLOTS", _, true) => {
             show(subcommand, protocol, replies)?

@@ -10,8 +10,8 @@ use tokio::time::timeout;
 use crate::watch::Watching;
 use crate::{
     CLOCK, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REMOVE_PAUSE, SYNTAX_ERROR, Value,
-    bulk, bulks, find_shard, hash_key, keys, lock_shard, missing, now, parse_number, read_line,
-    values,
+    bulk, bulks, cluster, find_shard, hash_key, keys, lock_shard, missing, now, parse_number,
+    read_line, values,
 };
 
 const BUSY: &str = "-BUSYKEY Target key name already exists.\r\n";
@@ -49,6 +49,7 @@ pub struct MigrateOptions<'a> {
 
 pub struct Migration {
     from: usize,
+    names: Vec<Key>,
     keys: VecDeque<(Key, usize)>,
     address: String,
     limit: Duration,
@@ -205,6 +206,7 @@ impl MigrateOptions<'_> {
         greeting.push(vec![b"SELECT"[..].into(), database.into()]);
         Migration {
             from,
+            names: self.keys.to_vec(),
             keys: self.keys.iter().map(|key| (key.clone(), 0)).collect(),
             address: self.address,
             limit: self.limit,
@@ -243,6 +245,9 @@ impl Migration {
             let (requests, sent) = self.next_requests()?;
             target.write(&requests).await?;
             for mut sent in sent {
+                if cluster::is_on() {
+                    let _ = target.read_reply().await?;
+                }
                 let reply = target.read_reply().await?;
                 if reply.is_err() {
                     refused = refused.and(reply);
@@ -270,6 +275,9 @@ impl Migration {
             let words = [b"RESTORE", &*key, expiry.as_bytes(), &bytes, b"ABSTTL"];
             let replace = (self.replaces || tries > 0).then_some(&b"REPLACE"[..]);
             let words = words.into_iter().chain(replace);
+            if cluster::is_on() {
+                bulks('*', 1, [b"ASKING"].iter(), &mut requests);
+            }
             bulks('*', words.clone().count(), words, &mut requests);
             sent.push(Sent {
                 key,
@@ -278,6 +286,16 @@ impl Migration {
             });
         }
         Ok((requests, sent))
+    }
+}
+
+impl Drop for Migration {
+    fn drop(&mut self) {
+        for key in &self.names {
+            let mut held = Locks::new(self.from);
+            let table = lock_shard(hash_key(key), &mut held);
+            table.map(|mut table| table.leaving.remove(key));
+        }
     }
 }
 
@@ -317,7 +335,8 @@ fn read_key(database: usize, key: &Key, watching: &mut Watching) -> Option<(Vec<
     watching.add(database, &mut [key.clone()])?;
     let hash = hash_key(key);
     let mut held = Locks::new(database);
-    let shard = lock_shard(hash, &mut held)?;
+    let mut shard = lock_shard(hash, &mut held)?;
+    shard.leaving.insert(key.clone());
     let item = shard.get(hash, key)?;
     Some((values::to_bytes(&item.value), item.expiry))
 }
@@ -328,7 +347,10 @@ fn remove(database: usize, key: &[u8], watching: &mut Watching) -> Option<bool> 
     keys::lock([find_shard(hash)].into_iter(), &mut held)?;
     let is_same = !watching.end(&mut held)?;
     let mut shard = lock_shard(hash, &mut held)?;
-    let removed = is_same.then(|| shard.remove(hash, key));
+    let removed = is_same.then(|| {
+        shard.leaving.remove(key);
+        shard.remove(hash, key)
+    });
     drop(shard);
     drop(held);
     drop(removed);

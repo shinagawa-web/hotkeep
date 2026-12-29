@@ -176,6 +176,16 @@ pub fn serve_ready() {
     }
 }
 
+pub fn send_away(slot: usize, reply: &str, held: &mut Locks) -> Option<()> {
+    let table = lock_shard((slot as u64) << 32, held)?;
+    let waiters: Vec<_> = table.waiting.values().flatten().cloned().collect();
+    drop(table);
+    for waiter in waiters {
+        let _ = waiter.leave(held).map(|sender| sender.send(reply.into()));
+    }
+    Some(())
+}
+
 fn serve_first(database: usize, key: &[u8]) -> Option<()> {
     let hash = hash_key(key);
     let mut held = Locks::new(database);
