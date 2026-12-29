@@ -59,17 +59,23 @@ impl Options<'_> {
         held: &mut Locks,
         found: &mut Found,
     ) -> Option<(u64, usize)> {
-        let table = lock_shard(cursor, held)?;
+        let mut table = lock_shard(cursor, held)?;
+        let mut expired = Vec::new();
         let count = left.min(MOST_IN_LOCK);
         let (next, looked) = table.rows.walk(cursor as u32, count, |_, item| {
-            let is_wanted = item.is_present()
-                && self.kind.is_none_or(|kind| kind == item.value.kind())
-                && self.matches(&item.key);
-            if is_wanted {
+            let is_wanted =
+                self.kind.is_none_or(|kind| kind == item.value.kind()) && self.matches(&item.key);
+            if is_wanted && !item.is_unexpired() {
+                expired.push(item.key.clone());
+            } else if is_wanted && item.is_present() {
                 found.add(&item.key)?;
             }
             Some(())
         })?;
+        let removed = expired.iter().map(|key| table.remove(hash_key(key), key));
+        let removed: Vec<_> = removed.collect();
+        drop(table);
+        drop(removed);
         Some(((cursor >> 32 << 32) + next, left.saturating_sub(looked)))
     }
 }
