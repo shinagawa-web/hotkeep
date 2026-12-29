@@ -8,7 +8,7 @@ use KeyPlaces::{
     All, AllAfterFirst, AllButLast, AllNotInMulti, AllShards, Counted, CountedPairs, EverySecond,
     First, FirstTwo, NotInMulti, Nothing, Second, Sorted, TargetAndCounted, TimeoutAndCounted,
 };
-use Kind::{Blocking, Connections, Hashes, Keys, Lists, Server, Sets, SortedSets, Strings};
+use Kind::{Blocking, Connections, Hashes, Keys, Lists, Places, Server, Sets, SortedSets, Strings};
 
 const MANY: usize = usize::MAX;
 const NO_KEYS: &str = "-ERR numkeys should be greater than 0\r\n";
@@ -22,6 +22,7 @@ pub enum Kind {
     Lists,
     Sets,
     SortedSets,
+    Places,
     Server,
     Blocking,
 }
@@ -240,6 +241,11 @@ commands! {
         b"ZSCORE" => (SortedSets, 3..=3, First),
         b"ZUNION" => (SortedSets, 3..=MANY, Counted),
         b"ZUNIONSTORE" => (SortedSets, 4..=MANY, TargetAndCounted),
+
+        b"GEOADD" => (Places, 5..=MANY, First),
+        b"GEODIST" => (Places, 4..=MANY, First),
+        b"GEOHASH" => (Places, 2..=MANY, First),
+        b"GEOPOS" => (Places, 2..=MANY, First),
 
         b"ACL" => (Server, 2..=MANY, Nothing),
         b"COMMAND" => (Server, 1..=MANY, Nothing),
