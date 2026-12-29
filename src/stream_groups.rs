@@ -12,7 +12,7 @@ use crate::streams::{
 };
 use crate::{
     ERROR_LIMIT, Key, Locks, Outcome, SYNTAX_ERROR, Table, allocated, bulk, missing, now,
-    parse_number, server, shorten, wrong_number,
+    parse_number, server, shorten, values, wrong_number,
 };
 
 pub const NAMES: [&[u8]; 7] = [
@@ -126,6 +126,55 @@ impl Readers {
             + self.pending.len() * PENDING_MEMORY
             + self.consumers.len() * CONSUMER_MEMORY
             + self.names_memory
+    }
+
+    pub fn save(&self, bytes: &mut Vec<u8>) {
+        values::write_id(self.last, bytes);
+        write_optional(self.read, bytes);
+        values::write_number(self.consumers.len() as u64, bytes);
+        for (name, consumer) in &self.consumers {
+            values::write_bytes(name, bytes);
+            values::write_number(consumer.seen as u64, bytes);
+            write_optional(consumer.active, bytes);
+        }
+        let names: Vec<_> = self.consumers.keys().collect();
+        values::write_number(self.pending.len() as u64, bytes);
+        for (id, pending) in &self.pending {
+            let place = names.binary_search(&&pending.consumer).unwrap_or_default();
+            values::write_id(*id, bytes);
+            values::write_number(place as u64, bytes);
+            values::write_number(pending.time as u64, bytes);
+            values::write_number(pending.count, bytes);
+        }
+    }
+
+    pub fn load(rest: &mut &[u8]) -> Option<Readers> {
+        let mut group = Readers {
+            last: values::read_id(rest)?,
+            read: read_optional(rest)?,
+            ..Readers::default()
+        };
+        let mut names = Vec::new();
+        for _ in 0..values::read_number(rest)? {
+            let (name, _) = group.see(&values::read_bytes(rest)?);
+            let consumer = Consumer {
+                seen: values::read_signed(rest)?,
+                active: read_optional(rest)?,
+            };
+            group.consumers.insert(name.clone(), consumer);
+            names.push(name);
+        }
+        for _ in 0..values::read_number(rest)? {
+            let id = values::read_id(rest)?;
+            let place = values::read_signed(rest)?;
+            let pending = Pending {
+                consumer: names.get(place as usize)?.clone(),
+                time: values::read_signed(rest)?,
+                count: values::read_signed(rest)? as u64,
+            };
+            group.pending.insert(id, pending);
+        }
+        Some(group)
     }
 
     fn add_consumer(&mut self, name: &[u8]) -> bool {
@@ -272,6 +321,15 @@ impl Table {
             last.is_some_and(|entry| entry.id > group.last)
         })
     }
+}
+
+fn write_optional(number: Option<i64>, bytes: &mut Vec<u8>) {
+    values::write_number(number.map_or(0, |number| number as u64 + 1), bytes);
+}
+
+fn read_optional(rest: &mut &[u8]) -> Option<Option<i64>> {
+    let number = values::read_number(rest)?.checked_sub(1);
+    number.map(i64::try_from).transpose().ok()
 }
 
 fn no_group(key: &[u8], name: &[u8], end: &str) -> Vec<u8> {

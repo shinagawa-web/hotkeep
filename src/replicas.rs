@@ -18,9 +18,9 @@ use tokio::time::{sleep, timeout};
 use crate::clients::Client;
 use crate::{
     Item, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
-    Transaction, blocking, bulk, bulks, cluster, commands, database_count, hash_key, keys,
-    operating, parse_number, random, read_buffered, read_line, read_request, send, shard_count,
-    values,
+    Transaction, blocking, bulk, bulks, cluster, commands, database_count, find_shard, hash_key,
+    keys, operating, parse_number, random, read_buffered, read_line, read_request, send,
+    shard_count, streams, values,
 };
 
 pub const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
@@ -29,6 +29,7 @@ const NO_LINK: &str = "-NOMASTERLINK This replica has no whole copy yet.\r\n";
 const BAD_PORT: &str = "-ERR Invalid master port\r\n";
 const NO_WAIT: &str = "-ERR WAIT cannot be used with replica instances. \
     Writes to a replica are refused, so that there is nothing to wait for.\r\n";
+const ADDITIONS: [&[u8]; 6] = [b"HSET", b"LPUSH", b"RPUSH", b"SADD", b"XADD", b"ZADD"];
 const QUEUE_LIMIT: usize = 256 * 1024 * 1024;
 const POSITION_PAUSE: Duration = Duration::from_secs(1);
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
@@ -263,6 +264,36 @@ fn send_to_all(message: Vec<u8>) {
 
 pub fn are_there() -> bool {
     ARE_THERE.load(Relaxed)
+}
+
+pub fn read_addition(name: &[u8], request: &[Key], held: &mut Locks) -> Option<Vec<Key>> {
+    let is_addition = are_there() && ADDITIONS.contains(&name) && request.len() > 2;
+    let has_options = name == b"XADD" && streams::read_new_id(request.get(2)?).is_err();
+    if !is_addition || has_options {
+        return None;
+    }
+    let hash = hash_key(&request[1]);
+    let number = held.database * SHARDS + find_shard(hash);
+    keys::lock_tables([number].into(), held)?;
+    let table = held.tables.get(&number)?;
+    let item = &table.rows.items[table.find(hash, &request[1])?];
+    let expires = item.expiry != NEVER || item.value.first_expiry() != NEVER;
+    let is_whole = !expires && !table.dirty.contains(&request[1]);
+    is_whole.then(|| [&[name.into()], &request[1..]].concat())
+}
+
+pub fn note_addition(mut words: Vec<Key>, held: &mut Locks) -> Option<()> {
+    let number = held.database * SHARDS + find_shard(hash_key(&words[1]));
+    let table = held.tables.get_mut(&number)?;
+    if table.dirty.remove(&words[1]) {
+        if let Ok(Some(stream)) = table.stream(&words[1]) {
+            words[2] = stream.last.text().into();
+        }
+        let words: Vec<_> = words.iter().map(|word| &**word).collect();
+        held.changes.select(held.database);
+        held.changes.add(&words);
+    }
+    Some(())
 }
 
 pub fn is_following() -> bool {
