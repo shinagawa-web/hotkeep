@@ -1,0 +1,565 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+use std::{array, mem, thread};
+
+use crate::clients::Client;
+use crate::commands::{self, Shards};
+use crate::{Key, NAME_LIMIT, PASSWORD, REPLIES_LIMIT, channels, parse_number, random};
+
+pub const MONITORED: u8 = 1;
+pub const ALL_TIMED: u8 = 2;
+pub const HOT_KEYS: u8 = 4;
+pub const ASLEEP: u8 = 8;
+
+const SHOWN_ARGUMENTS: usize = 32;
+const SHOWN_LENGTH: usize = 128;
+const SHORT_TIME: i64 = 1000;
+const SPIKES: usize = 160;
+const HOT_LIMIT: usize = 10_000;
+const BUCKETS: usize = 32;
+const QUICK_LIMIT: usize = 16;
+const BUFFER: i64 = 8192;
+const LENGTH_LINE: usize = 8;
+const KEYS_REFUSED: &[u8] = b"-ERR Replica can't interact with the keyspace\r\n";
+
+static FLAGS: AtomicU8 = AtomicU8::new(0);
+static LARGE: AtomicI64 = AtomicI64::new(1 << 20);
+static SLEEP: Mutex<()> = Mutex::new(());
+static LOGS: Mutex<[Log; 3]> = Mutex::new(
+    [const {
+        Log {
+            next: 0,
+            entries: VecDeque::new(),
+        }
+    }; 3],
+);
+static TIMES: Mutex<BTreeMap<Name, Arc<Times>>> = Mutex::new(BTreeMap::new());
+static HOT: Mutex<Hot> = Mutex::new(Hot {
+    second: 0,
+    counts: BTreeMap::new(),
+    last: Vec::new(),
+});
+pub static SPIKED: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
+
+macro_rules! settings {
+    ($($name:literal => $value:expr, $least:literal..=$most:expr;)*) => {
+        [$(Setting {
+            name: $name,
+            value: AtomicI64::new($value),
+            least: $least,
+            most: $most,
+        }),*]
+    };
+}
+
+pub static SETTINGS: [Setting; 9] = settings! {
+    "slowlog-log-slower-than" => 10_000, -1..=i64::MAX;
+    "commandlog-request-larger-than" => 1 << 20, -1..=i64::MAX;
+    "commandlog-reply-larger-than" => 1 << 20, -1..=i64::MAX;
+    "slowlog-max-len" => 128, 0..=i64::MAX;
+    "commandlog-large-request-max-len" => 128, 0..=i64::MAX;
+    "commandlog-large-reply-max-len" => 128, 0..=i64::MAX;
+    "latency-monitor-threshold" => 0, 0..=i64::MAX;
+    "hotkeys-top-k" => 0, 0..=1000;
+    "hotkeys-sampling-percentage" => 1, 1..=100;
+};
+const LATENCY: usize = 6;
+const TOP: usize = 7;
+const PERCENTAGE: usize = 8;
+
+type Name = ([u8; NAME_LIMIT], usize);
+type Times = [AtomicU64; BUCKETS];
+type HotKey = (usize, Key);
+
+pub struct Setting {
+    pub name: &'static str,
+    value: AtomicI64,
+    least: i64,
+    most: i64,
+}
+
+pub struct Entry {
+    pub id: u64,
+    pub time: u64,
+    pub value: u64,
+    pub arguments: Vec<Key>,
+    pub address: String,
+    pub client: Key,
+}
+
+pub struct Log {
+    next: u64,
+    pub entries: VecDeque<Entry>,
+}
+
+struct Hot {
+    second: u64,
+    counts: BTreeMap<HotKey, u64>,
+    last: Vec<(u64, HotKey)>,
+}
+
+struct Watched {
+    name: Name,
+    size: usize,
+    arguments: Vec<Key>,
+    line: String,
+    was_open: bool,
+}
+
+struct Counted {
+    word: Key,
+    name: Name,
+    times: Arc<Times>,
+    count: u32,
+}
+
+#[derive(Default)]
+pub struct Meter {
+    started: Option<Instant>,
+    limit: usize,
+    last: u64,
+    count: u32,
+    place: usize,
+    is_long: bool,
+    quick: Vec<Counted>,
+    watched: Option<Watched>,
+}
+
+impl Setting {
+    pub fn get(&self) -> i64 {
+        self.value.load(Relaxed)
+    }
+
+    pub fn read(&self, text: &[u8]) -> Result<i64, String> {
+        let (least, most) = (self.least, self.most);
+        let number = parse_number(text, i64::MIN..=i64::MAX)
+            .ok_or("argument couldn't be parsed into an integer".to_string())?;
+        (least..=most)
+            .contains(&number)
+            .then_some(number)
+            .ok_or(format!(
+                "argument must be between {least} and {most} inclusive"
+            ))
+    }
+
+    pub fn set(&self, value: i64) {
+        self.value.store(value, Relaxed);
+        let [slow, request, reply, ..] = &SETTINGS;
+        let large = (request.get() as u64).min(reply.get() as u64);
+        LARGE.store(large as i64, Relaxed);
+        change_flag(ALL_TIMED, (0..SHORT_TIME).contains(&slow.get()));
+        change_flag(HOT_KEYS, SETTINGS[TOP].get() > 0);
+        shorten_logs();
+    }
+}
+
+pub fn hold<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn change_flag(flag: u8, is_on: bool) {
+    if is_on {
+        FLAGS.fetch_or(flag, Relaxed);
+    } else {
+        FLAGS.fetch_and(!flag, Relaxed);
+    }
+}
+
+pub fn is_monitored() -> bool {
+    FLAGS.load(Relaxed) & MONITORED != 0
+}
+
+pub fn sleep_for_all(time: Duration) {
+    let held = hold(&SLEEP);
+    change_flag(ASLEEP, true);
+    thread::sleep(time);
+    change_flag(ASLEEP, false);
+    drop(held);
+}
+
+pub fn has_password() -> bool {
+    !hold(&PASSWORD).is_empty()
+}
+
+pub fn logs() -> MutexGuard<'static, [Log; 3]> {
+    hold(&LOGS)
+}
+
+fn shorten_logs() {
+    for (log, limit) in logs().iter_mut().zip(&SETTINGS[3..]) {
+        log.entries.truncate(limit.get() as usize);
+    }
+}
+
+pub fn time() -> Duration {
+    SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default()
+}
+
+fn find_name(first: &[u8]) -> Name {
+    let length = first.len().min(NAME_LIMIT);
+    let mut name = [0; NAME_LIMIT];
+    name[..length].copy_from_slice(&first[..length]);
+    name.make_ascii_uppercase();
+    (name, length)
+}
+
+fn hide_passwords(name: &[u8], mut request: Vec<Key>) -> Vec<Key> {
+    let is = |word: &Key, text: &str| word.eq_ignore_ascii_case(text.as_bytes());
+    let hidden = match name {
+        b"AUTH" => 1..request.len(),
+        b"HELLO" => {
+            let login = request.iter().position(|word| is(word, "AUTH"));
+            login.map_or(0..0, |place| place + 1..place + 3)
+        }
+        b"CONFIG" => {
+            let place = request.iter().position(|word| is(word, "requirepass"));
+            place.map_or(0..0, |place| place + 1..place + 2)
+        }
+        _ => 0..0,
+    };
+    let words = request.iter_mut().skip(hidden.start).take(hidden.len());
+    words.for_each(|word| *word = b"(redacted)".as_slice().into());
+    request
+}
+
+fn trim(request: &[Key]) -> Vec<Key> {
+    let is_long = request.len() > SHOWN_ARGUMENTS;
+    let count = SHOWN_ARGUMENTS - usize::from(is_long);
+    let left = request.len().saturating_sub(count);
+    let words = request.iter().take(count).map(|word| {
+        let Some((start, left)) = word.split_at_checked(SHOWN_LENGTH) else {
+            return word.clone();
+        };
+        let end = [String::new(), format!("... ({} more bytes)", left.len())];
+        let end = &end[usize::from(!left.is_empty())];
+        [start, end.as_bytes()].concat().into()
+    });
+    let end = is_long.then_some(format!("... ({left} more arguments)"));
+    words
+        .chain(end.map(|end| end.into_bytes().into()))
+        .collect()
+}
+
+fn write_line(request: &[Key]) -> String {
+    let words = request.iter().map(|word| {
+        let parts = word.split(|byte| *byte == b'\'');
+        let parts: Vec<_> = parts.map(|part| part.escape_ascii().to_string()).collect();
+        format!("\"{}\"", parts.join("'"))
+    });
+    words.collect::<Vec<_>>().join(" ")
+}
+
+pub fn prepare_line(name: &[u8], request: &[Key]) -> String {
+    let is_left_out = matches!(
+        name,
+        b"ACL"
+            | b"COMMANDLOG"
+            | b"CONFIG"
+            | b"DEBUG"
+            | b"HOTKEYS"
+            | b"LATENCY"
+            | b"MODULE"
+            | b"MONITOR"
+            | b"SHUTDOWN"
+            | b"SLOWLOG"
+    );
+    if is_left_out || !commands::is_valid(name, request) {
+        return String::new();
+    }
+    write_line(&hide_passwords(name, request.to_vec()))
+}
+
+pub fn show_line(line: &str, client: &Client) {
+    if !line.is_empty() {
+        let (time, database) = (time(), client.database);
+        let (seconds, micros) = (time.as_secs(), time.subsec_micros());
+        let address = client.address;
+        let line = format!("+{seconds}.{micros:06} [{database} {address}] {line}\r\n");
+        channels::tell_monitors(line.into_bytes());
+    }
+}
+
+fn is_quick(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"GET"
+            | b"SET"
+            | b"PING"
+            | b"INCR"
+            | b"DECR"
+            | b"INCRBY"
+            | b"EXISTS"
+            | b"EXPIRE"
+            | b"TTL"
+            | b"SETEX"
+            | b"HGET"
+            | b"HSET"
+            | b"HINCRBY"
+            | b"LPUSH"
+            | b"RPUSH"
+            | b"LPOP"
+            | b"RPOP"
+            | b"SADD"
+            | b"SREM"
+            | b"SISMEMBER"
+            | b"ZADD"
+            | b"ZSCORE"
+            | b"ZINCRBY"
+    )
+}
+
+fn count_hot_keys(request: &[Key], database: usize) {
+    let mut hot = hold(&HOT);
+    hot.turn();
+    let is_chosen = random() % 100 < SETTINGS[PERCENTAGE].get() as usize;
+    let keys = commands::list_keys(request).unwrap_or_default();
+    let room = HOT_LIMIT.saturating_sub(hot.counts.len()) * usize::from(is_chosen);
+    for key in keys.into_iter().take(room) {
+        *hot.counts.entry((database, key.clone())).or_default() += 1;
+    }
+}
+
+impl Hot {
+    fn turn(&mut self) {
+        let second = time().as_secs();
+        if self.second != second {
+            let counts = mem::take(&mut self.counts);
+            let is_next = self.second + 1 == second;
+            let counts = counts.into_iter().filter(|_| is_next);
+            self.last = counts.map(|(key, count)| (count, key)).collect();
+            self.last.sort_unstable();
+            self.last.reverse();
+            self.last.truncate(SETTINGS[TOP].get() as usize);
+            self.second = second;
+        }
+    }
+}
+
+pub fn hot_keys() -> Vec<(HotKey, u64)> {
+    let mut hot = hold(&HOT);
+    hot.turn();
+    let share = SETTINGS[PERCENTAGE].get() as u64;
+    let keys = hot.last.iter();
+    keys.map(|(count, key)| (key.clone(), count * 100 / share))
+        .collect()
+}
+
+pub fn forget_hot_keys() {
+    let mut hot = hold(&HOT);
+    hot.counts.clear();
+    hot.last.clear();
+}
+
+fn find_times(name: Name) -> Arc<Times> {
+    hold(&TIMES).entry(name).or_default().clone()
+}
+
+pub fn histogram(name: &[u8]) -> [u64; BUCKETS] {
+    let times = hold(&TIMES).get(&find_name(name)).cloned();
+    let times = times.unwrap_or_default();
+    array::from_fn(|bucket| times[bucket].load(Relaxed))
+}
+
+fn shorten_word(word: &[u8]) -> u64 {
+    match *word {
+        [a, b, c] => u64::from_le_bytes([a, b, c, 0, 3, 0, 0, 0]),
+        [a, b, c, d] => u64::from_le_bytes([a, b, c, d, 4, 0, 0, 0]),
+        _ => 0,
+    }
+}
+
+impl Meter {
+    pub fn pause(&mut self) {
+        self.started = None;
+    }
+
+    pub fn expect_long(&mut self) {
+        self.is_long = true;
+        self.last = 0;
+    }
+
+    pub fn begin(&mut self, now: Instant) {
+        self.started = Some(now);
+        let large = LARGE.load(Relaxed);
+        self.limit = match FLAGS.load(Relaxed) {
+            0 if large as u64 >= BUFFER as u64 => (large as usize).min(REPLIES_LIMIT),
+            _ => 0,
+        };
+        self.last *= u64::from(self.limit > 0);
+    }
+
+    #[inline(always)]
+    pub fn is_quick(&mut self, request: &[Key]) -> bool {
+        let word = shorten_word(&request[0]);
+        if word != 0 && word == self.last {
+            self.count += 1;
+            return true;
+        }
+        self.turn(&request[0])
+    }
+
+    #[inline(never)]
+    fn turn(&mut self, word: &Key) -> bool {
+        if self.started.is_none() {
+            self.begin(Instant::now());
+        }
+        self.add_counted();
+        self.last = 0;
+        if mem::take(&mut self.is_long) || self.limit == 0 {
+            return false;
+        }
+        let mut quick = self.quick.iter();
+        if let Some(place) = quick.position(|counted| counted.word == *word) {
+            self.place = place;
+        } else {
+            let name = find_name(word);
+            if self.quick.len() == QUICK_LIMIT || !is_quick(&name.0[..name.1]) {
+                return false;
+            }
+            self.place = self.quick.len();
+            self.quick.push(Counted {
+                word: word.clone(),
+                name,
+                times: find_times(name),
+                count: 0,
+            });
+        }
+        self.last = shorten_word(word);
+        self.count = 1;
+        true
+    }
+
+    fn add_counted(&mut self) {
+        if let Some(counted) = self.quick.get_mut(self.place) {
+            counted.count += mem::take(&mut self.count);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn watch(
+        &mut self,
+        request: &[Key],
+        was_open: bool,
+        client: &Client,
+        replies: &mut Vec<u8>,
+    ) -> bool {
+        let found = find_name(&request[0]);
+        let name = &found.0[..found.1];
+        let mut watched = Watched {
+            name: found,
+            size: request.iter().map(|word| word.len() + LENGTH_LINE).sum(),
+            arguments: hide_passwords(name, trim(request)),
+            line: String::new(),
+            was_open,
+        };
+        self.limit = 0;
+        self.last = 0;
+        let flags = FLAGS.load(Relaxed);
+        if flags != 0 {
+            drop(hold(&SLEEP));
+            let shards = commands::find_shards(name, request);
+            if client.is_monitor && matches!(shards, Some(Shards::All | Shards::Certain(_))) {
+                replies.extend(KEYS_REFUSED);
+                self.watched = Some(watched);
+                return true;
+            }
+            if flags & MONITORED != 0 {
+                watched.line = prepare_line(name, request);
+            }
+            if flags & HOT_KEYS != 0 {
+                count_hot_keys(request, client.database);
+            }
+        }
+        self.watched = Some(watched);
+        false
+    }
+
+    #[inline(always)]
+    pub fn is_noted(&self, reply: usize) -> bool {
+        reply >= self.limit
+    }
+
+    pub fn was_open(&self) -> bool {
+        self.watched
+            .as_ref()
+            .is_some_and(|watched| watched.was_open)
+    }
+
+    pub fn end(&mut self, request: &[Key], client: &Client) {
+        if self.count > 0 {
+            self.note(request, client, 0, false);
+        }
+        self.started = None;
+    }
+
+    #[inline(never)]
+    pub fn note(&mut self, request: &[Key], client: &Client, reply: usize, is_hidden: bool) {
+        self.add_counted();
+        let watched = self.watched.take();
+        if let Some(watched) = watched.as_ref().filter(|_| !is_hidden) {
+            show_line(&watched.line, client);
+        }
+        let now = Instant::now();
+        let spent = now - self.started.unwrap_or(now);
+        self.begin(now);
+        self.note_times(watched.as_ref(), spent);
+        note_spike(spent);
+        let size = watched.as_ref().map_or(0, |watched| watched.size);
+        let values = [spent.as_micros() as u64, size as u64, reply as u64];
+        let mut limits = values.iter().zip(&SETTINGS);
+        if limits.any(|(value, setting)| *value >= setting.get() as u64) {
+            let (name, arguments) = watched.map_or_else(
+                || (self.quick[self.place].name, trim(request)),
+                |watched| (watched.name, watched.arguments),
+            );
+            log(client, &name.0[..name.1], values, &arguments);
+        }
+    }
+
+    fn note_times(&mut self, watched: Option<&Watched>, spent: Duration) {
+        let quick = self.quick.iter().map(|counted| counted.count).sum::<u32>();
+        let count = quick + u32::from(watched.is_some());
+        let micros = (spent / count.max(1)).as_micros() as u64;
+        let bucket = (64 - micros.leading_zeros() as usize).min(BUCKETS - 1);
+        for counted in self.quick.iter_mut().filter(|counted| counted.count > 0) {
+            let count = mem::take(&mut counted.count);
+            counted.times[bucket].fetch_add(count.into(), Relaxed);
+        }
+        if let Some(Watched { name, .. }) = watched
+            && commands::find(&name.0[..name.1]).is_some()
+        {
+            find_times(*name)[bucket].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+fn log(client: &Client, name: &[u8], values: [u64; 3], arguments: &[Key]) {
+    let mut logs = logs();
+    for ((log, value), setting) in logs.iter_mut().zip(values).zip(&SETTINGS) {
+        if value >= setting.get() as u64 && commands::find(name).is_some() {
+            log.entries.push_front(Entry {
+                id: log.next,
+                time: time().as_secs(),
+                value,
+                arguments: arguments.to_vec(),
+                address: client.address.to_string(),
+                client: client.name().unwrap_or_default(),
+            });
+            log.next += 1;
+        }
+    }
+    drop(logs);
+    shorten_logs();
+}
+fn note_spike(spent: Duration) {
+    let (millis, limit) = (spent.as_millis() as u64, SETTINGS[LATENCY].get() as u64);
+    if limit > 0 && millis >= limit {
+        let mut spikes = hold(&SPIKED);
+        spikes.push_back((time().as_secs(), millis));
+        let extra = spikes.len().saturating_sub(SPIKES);
+        spikes.drain(..extra);
+    }
+}

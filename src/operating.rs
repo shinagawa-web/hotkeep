@@ -1,0 +1,400 @@
+use std::io::Write;
+use std::process;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Duration;
+
+use crate::clients::Client;
+use crate::measures::{self, SETTINGS, SPIKED, hold};
+use crate::{
+    ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
+    bulks, channels, commands, hash_key, lock_shard, missing, now, parse_number, set_kind, shorten,
+    show_text, wrong_number,
+};
+
+pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
+static REMOVES_EXPIRED: AtomicBool = AtomicBool::new(true);
+
+const MANY: usize = usize::MAX;
+const POPULATE_LIMIT: i64 = 100_000_000;
+const NO_DEBUG: &str = "-ERR DEBUG command not allowed. Start the server with \
+    --enable-debug-command yes to allow it.\r\n";
+const NO_TYPE: &str =
+    "-ERR type should be one of the following: slow, large-request, large-reply\r\n";
+const BAD_COUNT: &str = "-ERR count should be greater than or equal to -1\r\n";
+const NO_MONITOR: &str = "-ERR MONITOR isn't allowed for DENY BLOCKING client\r\n";
+const NO_SHUTDOWN: &str = "-ERR No shutdown in progress.\r\n";
+const NO_FILE: &str =
+    "-ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.\r\n";
+const BAD_LOCAL: &str = "-ERR value is out of range, value must between 0 and 1\r\n";
+const BAD_TIMEOUT: &str = "-ERR timeout is not an integer or out of range\r\n";
+const NEGATIVE_TIMEOUT: &str = "-ERR timeout is negative\r\n";
+const NO_KEY: &str = "-ERR no such key\r\n";
+const BIG_NUMBER: &str = "1234567999999999999999999999999999999";
+const HOT_KEYS_HELP: &str = "*3\r\n\
+    +GET: the keys used most in the last second\r\n\
+    +HELP: these lines\r\n\
+    +RESET: forget the counted keys\r\n";
+
+pub fn removal_time() -> i64 {
+    [NEVER, now()][usize::from(REMOVES_EXPIRED.load(Relaxed))]
+}
+
+pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
+    let subcommand = request.get(1).map(|word| word.to_ascii_uppercase());
+    let subcommand = subcommand.unwrap_or_default();
+    let lengths = match (name, &*subcommand) {
+        (_, b"") => return Ok(()),
+        (b"SLOWLOG", b"GET") => 2..=3,
+        (b"SLOWLOG", b"LEN" | b"RESET")
+        | (b"LATENCY", b"DOCTOR" | b"LATEST")
+        | (b"MODULE", b"LIST")
+        | (b"HOTKEYS", b"GET" | b"HELP" | b"RESET") => 2..=2,
+        (b"COMMANDLOG", b"GET") => 4..=4,
+        (b"COMMANDLOG", b"LEN" | b"RESET") | (b"LATENCY", b"HISTORY") => 3..=3,
+        (b"LATENCY", b"HISTOGRAM" | b"RESET") => 2..=MANY,
+        (b"SLOWLOG" | b"LATENCY" | b"MODULE" | b"HOTKEYS" | b"COMMANDLOG", _) => {
+            let shown = shorten(&request[1], ERROR_LIMIT);
+            let start = b"-ERR unknown subcommand '";
+            return Err([start, &*shown, b"'. Try ", name, b" HELP.\r\n"].concat());
+        }
+        _ => return Ok(()),
+    };
+    let mut error = Vec::new();
+    wrong_number(&[name, b"|", &subcommand].concat(), &mut error);
+    lengths.contains(&request.len()).then_some(()).ok_or(error)
+}
+
+pub fn run(
+    name: &[u8],
+    request: &[Key],
+    client: &mut Client,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let (_, lengths, _) = commands::find(name)?;
+    if !lengths.contains(&request.len()) {
+        wrong_number(name, replies);
+        return Some(());
+    }
+    let start = replies.len();
+    let answered = check(name, request).and_then(|()| {
+        let words = &request[1..];
+        match name {
+            b"SLOWLOG" => slow_log(words, replies),
+            b"COMMANDLOG" => command_log(words, replies),
+            b"LATENCY" => latency(words, client.protocol, replies),
+            b"HOTKEYS" => hot_keys(words, client.protocol, replies),
+            b"MODULE" => bulks('*', 0, [""; 0].iter(), replies).ok_or(""),
+            b"MONITOR" => monitor(client, held.in_multi, replies),
+            b"SHUTDOWN" => shut_down(words),
+            b"LOLWUT" => show_version(words, client.protocol, replies),
+            b"WAITAOF" => wait_for_file(words, replies),
+            _ => debug(words, client.protocol, held, replies),
+        }
+        .map_err(|error| error.as_bytes().to_vec())
+    });
+    if let Err(error) = answered {
+        replies.truncate(start);
+        replies.extend(error);
+    }
+    Some(())
+}
+
+pub fn change_settings(pairs: &[Key]) -> Result<(), String> {
+    let mut changes = Vec::new();
+    let mut password = None;
+    for pair in pairs.chunks(2) {
+        let name = String::from_utf8_lossy(&pair[0]).to_lowercase();
+        let value = pair.get(1);
+        if name == "requirepass" {
+            password = value;
+            continue;
+        }
+        let unknown = format!(
+            "-ERR Unknown option or number of arguments for CONFIG SET - '{}'\r\n",
+            String::from_utf8_lossy(&shorten(&pair[0], ERROR_LIMIT))
+        );
+        let found = SETTINGS.iter().find(|setting| setting.name == name);
+        let (setting, value) = found.zip(value).ok_or(unknown)?;
+        let start = "-ERR CONFIG SET failed (possibly related to argument";
+        let read = setting.read(value);
+        changes.push((
+            setting,
+            read.map_err(|error| format!("{start} '{name}') - {error}\r\n"))?,
+        ));
+    }
+    if let Some(password) = password {
+        *hold(&PASSWORD) = password.to_vec();
+    }
+    changes
+        .iter()
+        .for_each(|(setting, value)| setting.set(*value));
+    Ok(())
+}
+
+fn show_log(kind: usize, count: &[u8], replies: &mut Vec<u8>) -> Outcome<()> {
+    let count = parse_number(count, -1..=i64::MAX).ok_or(BAD_COUNT)?;
+    let logs = measures::logs();
+    let entries = &logs[kind].entries;
+    let count = entries.len().min(count as usize);
+    write!(replies, "*{count}\r\n").map_err(|_| "")?;
+    for entry in entries.iter().take(count) {
+        let (id, time, value) = (entry.id, entry.time, entry.value);
+        write!(replies, "*6\r\n:{id}\r\n:{time}\r\n:{value}\r\n").map_err(|_| "")?;
+        let arguments = &entry.arguments;
+        bulks('*', arguments.len(), arguments.iter(), replies).ok_or("")?;
+        bulk(entry.address.as_bytes(), replies).ok_or("")?;
+        bulk(&entry.client, replies).ok_or("")?;
+    }
+    Ok(())
+}
+
+fn change_log(kind: usize, subcommand: &[u8], replies: &mut Vec<u8>) -> Outcome<()> {
+    let entries = &mut measures::logs()[kind].entries;
+    if subcommand.eq_ignore_ascii_case(b"LEN") {
+        return write!(replies, ":{}\r\n", entries.len()).map_err(|_| "");
+    }
+    entries.clear();
+    replies.extend(b"+OK\r\n");
+    Ok(())
+}
+
+fn slow_log(words: &[Key], replies: &mut Vec<u8>) -> Outcome<()> {
+    if words[0].eq_ignore_ascii_case(b"GET") {
+        let count = words.get(1).map_or(b"10".as_slice(), |count| count);
+        return show_log(0, count, replies);
+    }
+    change_log(0, &words[0], replies)
+}
+
+fn command_log(words: &[Key], replies: &mut Vec<u8>) -> Outcome<()> {
+    let kinds = ["slow", "large-request", "large-reply"];
+    let given = &words[words.len() - 1];
+    let mut known = kinds.iter();
+    let kind = known.position(|kind| given.eq_ignore_ascii_case(kind.as_bytes()));
+    let kind = kind.ok_or(NO_TYPE)?;
+    match words {
+        [_, count, _] => show_log(kind, count, replies),
+        _ => change_log(kind, &words[0], replies),
+    }
+}
+
+fn map(count: usize, protocol: i64) -> String {
+    let (kind, size) = [('*', 2), ('%', 1)][usize::from(protocol == 3)];
+    format!("{kind}{}\r\n", count * size)
+}
+
+fn latency(words: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()> {
+    let subcommand = words[0].to_ascii_uppercase();
+    if subcommand == b"HISTOGRAM" {
+        return histograms(&words[1..], protocol, replies);
+    }
+    let mut spikes = hold(&SPIKED);
+    let names = &words[1..];
+    let is_named = names.is_empty() || names.iter().any(|name| **name == *b"command");
+    match &*subcommand {
+        b"DOCTOR" => {
+            let text = format!("{} slow commands were noted.\n", spikes.len());
+            show_text(&text, protocol, replies).ok_or("")
+        }
+        b"RESET" => {
+            let is_cleared = is_named && !spikes.is_empty();
+            spikes.retain(|_| !is_named);
+            write!(replies, ":{}\r\n", u8::from(is_cleared)).map_err(|_| "")
+        }
+        b"HISTORY" => {
+            let shown = spikes.len() * usize::from(is_named);
+            write!(replies, "*{shown}\r\n").map_err(|_| "")?;
+            for (time, millis) in spikes.iter().take(shown) {
+                write!(replies, "*2\r\n:{time}\r\n:{millis}\r\n").map_err(|_| "")?;
+            }
+            Ok(())
+        }
+        _ => {
+            let Some((time, last)) = spikes.back() else {
+                replies.extend(b"*0\r\n");
+                return Ok(());
+            };
+            let times = spikes.iter().map(|(_, millis)| *millis);
+            let (most, count) = (times.clone().fold(0, u64::max), spikes.len());
+            let sum = times.sum::<u64>();
+            let start = "*1\r\n*6\r\n$7\r\ncommand\r\n";
+            let numbers = format!(":{time}\r\n:{last}\r\n:{most}\r\n:{sum}\r\n:{count}\r\n");
+            write!(replies, "{start}{numbers}").map_err(|_| "")
+        }
+    }
+}
+
+fn histograms(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()> {
+    let is_wanted = |name: &&&[u8]| {
+        let mut names_left = names.iter();
+        names.is_empty() || names_left.any(|wanted| wanted.eq_ignore_ascii_case(name))
+    };
+    let known = commands::NAMES.iter().filter(is_wanted);
+    let found = known.map(|name| (name.to_ascii_lowercase(), measures::histogram(name)));
+    let found: Vec<_> = found
+        .filter(|(_, counts)| counts.iter().any(|count| *count > 0))
+        .collect();
+    replies.extend(map(found.len(), protocol).into_bytes());
+    for (name, counts) in found {
+        bulk(&name, replies).ok_or("")?;
+        let calls = counts.iter().sum::<u64>();
+        let filled = counts.iter().filter(|count| **count > 0).count();
+        let (outer, inner) = (map(2, protocol), map(filled, protocol));
+        write!(
+            replies,
+            "{outer}$5\r\ncalls\r\n:{calls}\r\n$14\r\nhistogram_usec\r\n{inner}"
+        )
+        .map_err(|_| "")?;
+        let mut sum = 0;
+        for (bucket, count) in counts.iter().enumerate().filter(|(_, count)| **count > 0) {
+            sum += count;
+            write!(replies, ":{}\r\n:{sum}\r\n", 1_u64 << bucket).map_err(|_| "")?;
+        }
+    }
+    Ok(())
+}
+
+fn hot_keys(words: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()> {
+    match &*words[0].to_ascii_uppercase() {
+        b"HELP" => replies.extend(HOT_KEYS_HELP.as_bytes()),
+        b"RESET" => {
+            measures::forget_hot_keys();
+            replies.extend(b"+OK\r\n");
+        }
+        _ => {
+            let keys = measures::hot_keys();
+            write!(replies, "*{}\r\n", keys.len()).map_err(|_| "")?;
+            for ((database, key), count) in keys {
+                write!(replies, "{}$3\r\nkey\r\n", map(3, protocol)).map_err(|_| "")?;
+                bulk(&key, replies).ok_or("")?;
+                let end = format!("$2\r\ndb\r\n:{database}\r\n$3\r\nqps\r\n:{count}\r\n");
+                replies.extend(end.into_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn monitor(client: &mut Client, in_multi: bool, replies: &mut Vec<u8>) -> Outcome<()> {
+    (!in_multi).then_some(()).ok_or(NO_MONITOR)?;
+    channels::start_monitor(client);
+    replies.extend(b"+OK\r\n");
+    Ok(())
+}
+
+fn shut_down(words: &[Key]) -> Outcome<()> {
+    let words: Vec<_> = words.iter().map(|word| word.to_ascii_uppercase()).collect();
+    let has = |wanted: &[u8]| words.iter().any(|word| word == wanted);
+    let known: [&[u8]; 5] = [b"NOSAVE", b"SAVE", b"NOW", b"FORCE", b"ABORT"];
+    let is_known = words.iter().all(|word| known.contains(&&**word));
+    let is_mixed = has(b"SAVE") && has(b"NOSAVE") || has(b"ABORT") && words.len() > 1;
+    (is_known && !is_mixed).then_some(()).ok_or(SYNTAX_ERROR)?;
+    (!has(b"ABORT")).then_some(()).ok_or(NO_SHUTDOWN)?;
+    process::exit(0)
+}
+
+fn show_version(words: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()> {
+    let is_chosen = words
+        .first()
+        .is_some_and(|word| word.eq_ignore_ascii_case(b"VERSION"));
+    let numbers = words.iter().skip(usize::from(is_chosen));
+    let are_numbers = numbers
+        .map(|word| parse_number(word, i64::MIN..=i64::MAX))
+        .all(|number| number.is_some());
+    are_numbers.then_some(()).ok_or(NOT_A_NUMBER)?;
+    let text = concat!("Hotkeep ver. ", env!("CARGO_PKG_VERSION"), "\n");
+    show_text(text, protocol, replies).ok_or("")
+}
+
+pub fn read_wait_time(text: &[u8]) -> Outcome<i64> {
+    let time = parse_number(text, i64::MIN..=i64::MAX).ok_or(BAD_TIMEOUT)?;
+    (time >= 0).then_some(time).ok_or(NEGATIVE_TIMEOUT)
+}
+
+fn wait_for_file(words: &[Key], replies: &mut Vec<u8>) -> Outcome<()> {
+    let local = parse_number(&words[0], 0..=1).ok_or(BAD_LOCAL)?;
+    parse_number(&words[1], i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER)?;
+    read_wait_time(&words[2])?;
+    (local == 0).then_some(()).ok_or(NO_FILE)?;
+    replies.extend(b"*2\r\n:0\r\n:0\r\n");
+    Ok(())
+}
+
+fn debug(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Outcome<()> {
+    DEBUG_ALLOWED.get().ok_or(NO_DEBUG)?;
+    let subcommand = words[0].to_ascii_uppercase();
+    let word = words.get(1).ok_or(SYNTAX_ERROR)?;
+    match &*subcommand {
+        b"PROTOCOL" => return show_kind(word, protocol, replies),
+        b"OBJECT" => return describe(word, held, replies),
+        b"SLEEP" => {
+            let seconds = str::from_utf8(word).ok().and_then(|text| text.parse().ok());
+            let time = Duration::try_from_secs_f64(seconds.unwrap_or_default());
+            measures::sleep_for_all(time.unwrap_or_default());
+        }
+        b"POPULATE" => populate(word, &words[2..], held)?,
+        _ => {
+            let is_known = subcommand == b"SET-ACTIVE-EXPIRE";
+            is_known.then_some(()).ok_or(SYNTAX_ERROR)?;
+            REMOVES_EXPIRED.store(**word != *b"0", Relaxed);
+        }
+    }
+    replies.extend(b"+OK\r\n");
+    Ok(())
+}
+
+fn populate(count: &[u8], options: &[Key], held: &mut Locks) -> Outcome<()> {
+    let count = parse_number(count, 0..=POPULATE_LIMIT).ok_or(NOT_A_NUMBER)?;
+    let prefix = options.first().map_or(b"key".as_slice(), |prefix| prefix);
+    let size = options.get(1).map_or(b"0".as_slice(), |size| size);
+    let size = parse_number(size, 0..=POPULATE_LIMIT).ok_or(NOT_A_NUMBER)? as usize;
+    for number in 0..count {
+        let key: Key = [prefix, format!(":{number}").as_bytes()].concat().into();
+        let mut value = format!("value:{number}").into_bytes();
+        value.resize([value.len(), size][usize::from(size > 0)], 0);
+        let hash = hash_key(&key);
+        let mut table = lock_shard(hash, held).ok_or("")?;
+        if table.get(hash, &key).is_none() {
+            table.insert(hash, key, Value::Text(value.into()), NEVER);
+        }
+    }
+    Ok(())
+}
+
+fn describe(key: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Outcome<()> {
+    let hash = hash_key(key);
+    let table = lock_shard(hash, held).ok_or("")?;
+    let item = table.get(hash, key).ok_or(NO_KEY)?;
+    let (encoding, memory) = (item.value.encoding(), item.memory());
+    let text = format!("+Value refcount:1 encoding:{encoding} serializedlength:{memory}\r\n");
+    replies.extend(text.into_bytes());
+    Ok(())
+}
+
+fn show_kind(kind: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()> {
+    let is_new = protocol == 3;
+    let choose = |old: &str, new: &str| [old, new][usize::from(is_new)].to_string();
+    let text = match &*kind.to_ascii_lowercase() {
+        b"double" => choose("$5\r\n3.141\r\n", ",3.141\r\n"),
+        b"true" => choose(":1\r\n", "#t\r\n"),
+        b"set" => format!("{}3\r\n:0\r\n:1\r\n:2\r\n", set_kind(protocol)),
+        b"map" => {
+            let (no, yes) = (choose(":0", "#f"), choose(":1", "#t"));
+            let start = map(3, protocol);
+            format!("{start}:0\r\n{no}\r\n:1\r\n{yes}\r\n:2\r\n{no}\r\n")
+        }
+        b"bignum" => choose(
+            &format!("$37\r\n{BIG_NUMBER}\r\n"),
+            &format!("({BIG_NUMBER}\r\n"),
+        ),
+        kind => {
+            (kind == b"null").then_some(()).ok_or(SYNTAX_ERROR)?;
+            missing(protocol, replies);
+            String::new()
+        }
+    };
+    replies.extend(text.into_bytes());
+    Ok(())
+}

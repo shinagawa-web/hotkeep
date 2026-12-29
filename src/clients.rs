@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -48,10 +49,12 @@ pub struct Client {
     pub wait: Option<Wait>,
     pub task: Arc<OnceLock<AbortHandle>>,
     pub subscriptions: Option<Subscriptions>,
+    pub address: SocketAddr,
+    pub is_monitor: bool,
 }
 
 impl Client {
-    pub fn new() -> Client {
+    pub fn new(address: SocketAddr) -> Client {
         let id = NEXT_ID.fetch_add(1, Relaxed);
         let mut client = Client {
             id,
@@ -64,6 +67,8 @@ impl Client {
             wait: None,
             task: Arc::default(),
             subscriptions: None,
+            address,
+            is_monitor: false,
         };
         client.change(2, None);
         client
@@ -78,6 +83,10 @@ impl Client {
             listed.name = name;
         }
         Some(())
+    }
+
+    pub fn name(&self) -> Option<Key> {
+        Some(lock()?.get(&self.id)?.name.clone())
     }
 
     pub fn select(&mut self, database: usize) -> Option<()> {
@@ -122,7 +131,7 @@ pub fn check(subcommand: &[u8], count: usize) -> Result<&'static str, Vec<u8>> {
 pub fn run(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
     let changed = match check(&request[1], request.len()) {
         Ok("getname") => {
-            let name = lock()?.get(&client.id)?.name.clone();
+            let name = client.name()?;
             if name.is_empty() {
                 missing(client.protocol, replies);
                 return Some(());

@@ -8,7 +8,8 @@ use crate::sorted_set::SortedSet;
 use crate::{
     CLOCK, ERROR_LIMIT, Group, Hash, Item, Key, List, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome,
     REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk, bulks, channels, cluster, database_count,
-    hash_key, lock_shard, missing, parse_number, replicas, scan, set_kind, shorten, wrong_number,
+    hash_key, lock_shard, measures, missing, operating, parse_number, replicas, scan, set_kind,
+    shorten, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
@@ -31,7 +32,7 @@ impl Table {
 }
 
 impl Value {
-    fn encoding(&self) -> &'static str {
+    pub fn encoding(&self) -> &'static str {
         let group = match self {
             Value::Text(text) if parse_number(text, i64::MIN..=i64::MAX).is_some() => return "int",
             Value::Text(text) if text.len() <= SHORT => return "embstr",
@@ -104,6 +105,7 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
         {
             4..=4
         }
+        (b"CONFIG", b"SET") => 4..=MANY,
         (b"CONFIG", b"GET") | (b"MEMORY", b"USAGE") | (b"XINFO", b"STREAM") => 3..=MANY,
         (b"XGROUP", b"CREATE" | b"SETID") => 5..=MANY,
         (b"XGROUP", b"CREATECONSUMER" | b"DELCONSUMER") => 5..=5,
@@ -199,6 +201,11 @@ fn settings(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
         ["maxmemory-policy", "allkeys-lru"],
         ["save", ""],
     ];
+    let measured = measures::SETTINGS.iter();
+    let measured: Vec<_> = measured
+        .map(|setting| (setting.name, setting.get().to_string()))
+        .collect();
+    settings.extend(measured.iter().map(|(name, value)| [*name, &**value]));
     let names: Vec<_> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
     settings.retain(|[setting, _]| {
         let mut names = names.iter();
@@ -293,7 +300,15 @@ pub fn run(
         (b"CLUSTER", subcommand, [_, _, words @ ..]) => {
             cluster::run(subcommand, words, protocol, held, replies)?
         }
-        (b"CONFIG", b"SET", [.., password]) => replicas::set_password(password, replies)?,
+        (b"CONFIG", b"SET", [_, _, setting, password])
+            if PASSWORD_SETTINGS.contains(&&*setting.to_ascii_lowercase()) =>
+        {
+            replicas::set_password(password, replies)?
+        }
+        (b"CONFIG", b"SET", [_, _, pairs @ ..]) => {
+            let error = operating::change_settings(pairs).err();
+            replies.extend(error.unwrap_or("+OK\r\n".into()).into_bytes());
+        }
         (b"CONFIG", _, [_, _, names @ ..]) => settings(names, protocol, replies)?,
         (b"MEMORY", _, [_, _, key, options @ ..]) => memory(key, options, protocol, held, replies)?,
         (b"OBJECT", b"HELP", _) => replies.extend(OBJECT_HELP.as_bytes()),
