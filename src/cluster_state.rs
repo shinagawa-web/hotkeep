@@ -618,8 +618,9 @@ impl Cluster {
         self.epoch = self.epoch.saturating_add(is_raised as u64);
         let me = self.nodes.get_mut(&self.me)?;
         me.epoch = [me.epoch, self.epoch][is_raised];
-        let is_replaced = lost > 0 && lost == claimed && !self.has_slots(followed);
+        let is_replaced = lost > 0 && lost == claimed;
         let next = next.or(is_replaced.then_some(from));
+        let next = next.filter(|_| !self.has_slots(followed));
         next.map_or(Some(()), |next| self.follow(next))
     }
 

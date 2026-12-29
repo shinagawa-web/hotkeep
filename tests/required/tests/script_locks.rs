@@ -342,6 +342,12 @@ fn clients_are_refused_above_the_threshold() {
         "GET",
         b"-ERR wrong number of arguments for 'get' command\r\n",
     );
+    let is_over = (0..2000).any(|_| {
+        sleep(Duration::from_millis(10));
+        run_line(&mut late, "PING");
+        receive_line(&mut late) == "+PONG\r\n"
+    });
+    assert!(is_over, "the script did not end");
     runner.expect_reply(b":1\r\n");
     run(&mut early, "INCR n", b":2\r\n");
     run(&mut late, "INCR n", b":3\r\n");
