@@ -589,18 +589,18 @@ impl Cluster {
         let told = [&message.slots, &NO_SLOTS[..]][usize::from(message.primary.is_some())];
         let is_same = self.bits(from) == told;
         let is_old = me.epoch < message.epoch;
-        let taken = self.taken.iter().filter(|(slot, (other, until))| {
-            let is_mine = self.owners[**slot] == Some(self.me);
-            let is_kept = is_mine & !self.open.contains_key(&(**slot as u16));
-            is_kept & is_old & has(told, **slot) & (*other == from) & (now < *until)
+        let mut taken = self.taken.clone();
+        taken.retain(|slot, (other, until)| {
+            let is_mine = self.owners[*slot] == Some(self.me);
+            let is_kept = is_mine & !self.open.contains_key(&(*slot as u16));
+            is_kept & is_old & has(told, *slot) & (*other == from) & (now < *until)
         });
-        let taken: BTreeSet<_> = taken.map(|(slot, _)| *slot).collect();
         let confirmed = self.slots.get_mut(&from).map_or(0, |slots| {
             slots.confirmed = [slots.confirmed, now][usize::from(is_same)];
             slots.confirmed
         });
         for slot in 0..SLOTS * usize::from(!is_same) {
-            let has = has(told, slot) && !taken.contains(&slot);
+            let has = has(told, slot) && !taken.contains_key(&slot);
             claimed += usize::from(has);
             let owner = self.owners[slot];
             let before = || self.nodes.get(&owner?);
