@@ -11,4 +11,5 @@ build_server
 
 run_tests --volume "$work/server:/server:ro" --env HOTKEEP_BIN=/server/debug/hotkeep \
   --env VALKEY_BIN=/usr/local/bin/valkey-server \
-  hotkeep-tests timeout -k 5 120 cargo run --locked --package compare
+  --env FIRST_SEED --env SEQUENCES --env MOST_DIFFERENCES \
+  hotkeep-tests timeout -k 5 "${TIME_LIMIT:-120}" cargo run --locked --package compare
