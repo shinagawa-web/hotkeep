@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
-use std::{array, env, mem, slice, thread};
+use std::{env, mem, slice, thread};
 
 use tikv_jemalloc_ctl::{epoch, stats};
 use tikv_jemallocator::Jemalloc;
@@ -31,6 +31,7 @@ use clients::Client;
 use commands::Kind::{Blocking, Hashes, Lists, Nearby, Places, Server, Sets, SortedSets, Strings};
 use field_expiry::ExpiringHash;
 use packed::Packed;
+use slots::{SLOTS, find_slot};
 use sorted_set::SortedSet;
 use watch::{Mark, Watching};
 
@@ -40,6 +41,7 @@ mod bits;
 mod blocking;
 mod channels;
 mod clients;
+mod cluster;
 mod commands;
 mod decimal;
 mod field_expiry;
@@ -69,6 +71,8 @@ type Key = Box<[u8]>;
 type Filled = [AtomicU64; SHARDS / 64];
 type Outcome<T> = std::result::Result<T, &'static str>;
 
+const USAGE: &str = "usage: hotkeep --port <port> [--cluster-enabled yes|no] \
+    [--cluster-port <port>] [--cluster-config-file <name>] [--cluster-node-timeout <milliseconds>]";
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
 const ARGUMENT_MEMORY: u64 = 56;
 const COUNT_LIMIT_BEFORE_LOGIN: i64 = 10;
@@ -113,16 +117,15 @@ const WRONG_LOGIN: &str = "-WRONGPASS invalid username-password pair or user is 
 const NO_PASSWORD: &str = "-ERR AUTH <password> called without any password configured for the \
     default user. Are you sure your configuration is correct?\r\n";
 
-const SHARDS: usize = 1024;
+const SHARDS: usize = SLOTS;
 const DATABASES: usize = 16;
-const LAST_DATABASE: i64 = DATABASES as i64 - 1;
 const FREE: u32 = u32::MAX;
 const NO_INDEX_LIMIT: usize = 16;
 
 #[global_allocator]
 static ALLOCATOR: Jemalloc = Jemalloc;
 
-static DATA: [OnceLock<Box<[Shard; SHARDS]>>; DATABASES] = [const { OnceLock::new() }; DATABASES];
+static DATA: [OnceLock<Box<[Shard]>>; DATABASES] = [const { OnceLock::new() }; DATABASES];
 static FILLED: [Filled; DATABASES] =
     [const { [const { AtomicU64::new(0) }; SHARDS / 64] }; DATABASES];
 static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
@@ -174,6 +177,7 @@ struct Transaction {
     database: usize,
     requests: Vec<Vec<Key>>,
     shards: BTreeSet<usize>,
+    slots: BTreeSet<usize>,
     memory_left: u64,
     failed: bool,
 }
@@ -335,6 +339,7 @@ impl Transaction {
         let mut names = conditions.iter().map(|[name, ..]| name);
         let is_valid = rest.is_empty() && names.all(|name| name.eq_ignore_ascii_case(b"IFEQ"));
         let keys = conditions.iter().map(|[_, key, _]| key);
+        self.slots.extend(keys.clone().map(|key| find_slot(key)));
         self.shards
             .extend(keys.map(|key| held.database * SHARDS + find_shard(hash_key(key))));
         self.shards.extend(watching.shards());
@@ -359,6 +364,12 @@ impl Transaction {
                 "*-1\r\n"
             };
             replies.extend(reply.as_bytes());
+            return Some(());
+        }
+        if cluster::is_on()
+            && let Err(error) = cluster::check_slots(self.slots.into_iter())
+        {
+            replies.extend(error.as_bytes());
             return Some(());
         }
         replies.extend(format!("*{}\r\n", self.requests.len()).into_bytes());
@@ -401,7 +412,7 @@ impl Hash {
                 let position = packed.find::<2>(field)? / 2;
                 (position < packed.len() / 3).then_some(position)
             }
-            Hash::Large(large) => large.fields.find(hash_key(field) as u32, field),
+            Hash::Large(large) => large.fields.find(hash_member(field), field),
             Hash::Expiring(expiring) => expiring.fields.find(field),
         }
     }
@@ -527,7 +538,7 @@ impl Field {
 
 impl LargeHash {
     fn insert(&mut self, name: &[u8], value: &[u8]) -> (usize, Option<Key>) {
-        let hash = hash_key(name) as u32;
+        let hash = hash_member(name);
         let length = name.len() + value.len();
         if let Some(position) = self.fields.find(hash, name) {
             let texts = &mut self.fields.items[position].texts;
@@ -755,11 +766,11 @@ impl Set {
 
 impl LargeSet {
     fn find(&self, name: &[u8]) -> Option<usize> {
-        self.members.find(hash_key(name) as u32, name)
+        self.members.find(hash_member(name), name)
     }
 
     fn add(&mut self, name: &mut Key) -> bool {
-        let hash = hash_key(name) as u32;
+        let hash = hash_member(name);
         let is_new = self.members.find(hash, name).is_none();
         if is_new {
             self.memory += allocated(name.len());
@@ -1132,11 +1143,8 @@ impl Table {
 }
 
 fn main() -> Result<()> {
-    let arguments = env::args().skip(1).collect::<Vec<_>>().join(" ");
-    let port = arguments
-        .strip_prefix("--port ")
-        .and_then(|port| port.parse::<NonZeroU16>().ok())
-        .ok_or("usage: hotkeep --port <port>")?;
+    let arguments = env::args().skip(1).collect::<Vec<_>>();
+    let port = read_arguments(&arguments).ok_or(USAGE)?;
     if let Some(limit) = env::var_os("MAX_MEMORY") {
         let limit = limit.to_str().and_then(read_memory_limit);
         let limit = limit.ok_or("MAX_MEMORY must be a size such as 100mb or 1gb")?;
@@ -1166,6 +1174,31 @@ fn main() -> Result<()> {
         scope.spawn(remove_expired);
         Ok(())
     })
+}
+
+fn read_arguments(arguments: &[String]) -> Option<NonZeroU16> {
+    let (pairs, rest) = arguments.as_chunks::<2>();
+    let are_known = pairs.iter().all(|[name, value]| {
+        let is_number = value.parse::<u32>().is_ok();
+        matches!(
+            (name.as_str(), value.as_str(), is_number),
+            (
+                "--port" | "--cluster-port" | "--cluster-node-timeout",
+                _,
+                true
+            ) | ("--cluster-enabled", "yes" | "no", _)
+                | ("--cluster-config-file", ..)
+        )
+    });
+    let find = |wanted| {
+        let mut pairs = pairs.iter().rev();
+        pairs.find_map(|[name, value]| (name == wanted).then_some(value))
+    };
+    if find("--cluster-enabled").is_some_and(|value| value == "yes") {
+        cluster::turn_on();
+    }
+    let port = find("--port").filter(|_| are_known && rest.is_empty())?;
+    port.parse().ok()
 }
 
 fn read_memory_limit(text: &str) -> Option<usize> {
@@ -1240,7 +1273,8 @@ fn remove_unused() {
 }
 
 fn choose_filled(filled: &Filled) -> Option<usize> {
-    let shard = random() % SHARDS;
+    let filled = &filled[..shard_count() / 64];
+    let shard = random() % shard_count();
     if filled[shard / 64].load(Relaxed) >> (shard % 64) & 1 == 1 {
         return Some(shard);
     }
@@ -1308,31 +1342,48 @@ fn lock_table(number: usize, held: &mut Locks) -> Option<Access<'_>> {
 
 fn find_table(number: usize) -> Option<&'static Mutex<Table>> {
     let shards = DATA[number / SHARDS].get()?;
-    Some(&shards[number % SHARDS].0)
+    Some(&shards.get(number % SHARDS)?.0)
 }
 
 fn open(database: usize) {
     if DATA[database].get().is_none() {
         let first = find_table(0).map(Mutex::lock);
         DATA[database].get_or_init(|| {
-            Box::new(array::from_fn(|shard| {
+            let tables = (0..shard_count()).map(|shard| {
                 let number = database * SHARDS + shard;
                 Shard(Mutex::new(Table {
                     number,
                     ..Table::default()
                 }))
-            }))
+            });
+            tables.collect()
         });
         drop(first);
     }
 }
 
 fn hash_key(key: &[u8]) -> u64 {
-    HASHER.hash_one(key)
+    let hash = HASHER.hash_one(key);
+    if cluster::is_on() {
+        return hash & 0xffff_ffff | (find_slot(key) as u64) << 32;
+    }
+    hash
+}
+
+fn hash_member(name: &[u8]) -> u32 {
+    HASHER.hash_one(name) as u32
+}
+
+fn shard_count() -> usize {
+    if cluster::is_on() { SLOTS } else { 1024 }
+}
+
+fn database_count() -> usize {
+    if cluster::is_on() { 1 } else { DATABASES }
 }
 
 fn find_shard(hash: u64) -> usize {
-    (hash >> 32) as usize % SHARDS
+    (hash >> 32) as usize & (shard_count() - 1)
 }
 
 async fn accept(listener: tokio::net::TcpListener) {
@@ -1691,6 +1742,21 @@ async fn answer(
         replies.extend(b"+RESET\r\n");
         return Some(());
     }
+    let mut slot = None;
+    if cluster::is_on()
+        && let Some(keys) = commands::find_valid_keys(name, request)
+    {
+        match cluster::check_slots(keys.map(|key| find_slot(key))) {
+            Ok(found) => slot = found,
+            Err(error) => {
+                if let Some(open) = transaction {
+                    open.failed = true;
+                }
+                replies.extend(error.as_bytes());
+                return Some(());
+            }
+        }
+    }
     if let Some(open) = transaction {
         if let Some(shards) = commands::find_shards(name, request) {
             let databases = keys::find_databases(name, request, open.database);
@@ -1699,6 +1765,7 @@ async fn answer(
                 let numbers = shards.iter().map(|shard| database * SHARDS + shard);
                 open.shards.extend(numbers);
             }
+            open.slots.extend(slot);
             if name == b"SELECT" {
                 open.database = *databases.last()?;
             }
@@ -1714,6 +1781,7 @@ async fn answer(
             database: client.database,
             requests: Vec::new(),
             shards: BTreeSet::new(),
+            slots: BTreeSet::new(),
             memory_left: REQUEST_LIMIT,
             failed: false,
         });
@@ -1918,6 +1986,10 @@ fn run(
     Some(())
 }
 
+fn mode() -> &'static str {
+    ["standalone", "cluster"][usize::from(cluster::is_on())]
+}
+
 fn info(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let shows = |name: &[u8]| {
         let mut sections = sections.iter();
@@ -1927,7 +1999,8 @@ fn info(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     };
     let mut shown = Vec::new();
     if shows(b"server") {
-        shown.push("# Server\r\nserver_mode:standalone\r\n".into());
+        let mode = mode();
+        shown.push(format!("# Server\r\nserver_mode:{mode}\r\n"));
     }
     if shows(b"memory") {
         epoch::advance().ok()?;
@@ -1938,7 +2011,8 @@ fn info(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
         shown.push("# Persistence\r\nloading:0\r\n".into());
     }
     if shows(b"cluster") {
-        shown.push("# Cluster\r\ncluster_enabled:0\r\n".into());
+        let enabled = i32::from(cluster::is_on());
+        shown.push(format!("# Cluster\r\ncluster_enabled:{enabled}\r\n"));
     }
     show_text(&shown.join("\r\n"), protocol, replies)
 }
@@ -2489,7 +2563,7 @@ fn is_same(password: &[u8], given: &[u8]) -> bool {
 
 fn select(number: &[u8]) -> Outcome<usize> {
     match parse_number(number, i64::MIN..=i64::MAX) {
-        Some(database @ 0..=LAST_DATABASE) => {
+        Some(database) if (0..database_count() as i64).contains(&database) => {
             open(database as usize);
             Ok(database as usize)
         }
@@ -2551,7 +2625,7 @@ fn describe_server(Client { id, protocol, .. }: &Client) -> Vec<u8> {
         "$6\r\nserver\r\n$7\r\nhotkeep",
         &format!("$7\r\nversion\r\n${}\r\n{version}", version.len()),
         &format!("$5\r\nproto\r\n:{protocol}\r\n$2\r\nid\r\n:{id}"),
-        "$4\r\nmode\r\n$10\r\nstandalone\r\n",
+        &format!("$4\r\nmode\r\n${}\r\n{}\r\n", mode().len(), mode()),
     ];
     fields.join("\r\n").into_bytes()
 }

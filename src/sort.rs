@@ -2,13 +2,19 @@ use std::io::Write;
 
 use crate::commands::Shards;
 use crate::sets::check_length;
+use crate::slots::may_leave_slot;
 use crate::sorted_set::read_score;
 use crate::{
     Group, Key, List, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Value, WRONG_TYPE, bulk,
-    find_shard, hash_key, keys, lock_shard, missing, parse_number,
+    cluster, find_shard, hash_key, keys, lock_shard, missing, parse_number,
 };
 
 const NOT_A_SCORE: &str = "-ERR One or more scores can't be converted into double\r\n";
+
+const BY_REFUSED: &str = "-ERR BY option of SORT denied in Cluster mode when keys formed by the \
+    pattern may be in different slots.\r\n";
+const GET_REFUSED: &str = "-ERR GET option of SORT denied in Cluster mode when keys formed by the \
+    pattern may be in different slots.\r\n";
 
 struct Options<'a> {
     by: Option<&'a Key>,
@@ -81,7 +87,18 @@ impl Options<'_> {
     fn reads_other_keys(&self) -> bool {
         let by = self.by.map(|pattern| &**pattern);
         let mut patterns = self.patterns.iter().copied().chain(by);
-        patterns.any(|pattern| pattern.contains(&b'*'))
+        !cluster::is_on() && patterns.any(|pattern| pattern.contains(&b'*'))
+    }
+
+    fn check_slots(&self, key: &[u8]) -> Outcome<()> {
+        let leaves = |pattern: &[u8]| cluster::is_on() && may_leave_slot(pattern, key);
+        if self.by.is_some_and(|pattern| leaves(pattern)) {
+            return Err(BY_REFUSED);
+        }
+        if self.patterns.iter().any(|pattern| leaves(pattern)) {
+            return Err(GET_REFUSED);
+        }
+        Ok(())
     }
 
     fn shards(&self, key: &[u8]) -> Shards {
@@ -170,7 +187,9 @@ pub fn run(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let mut options = match read_options(command, words) {
+    let read = read_options(command, words);
+    let checked = read.and_then(|options| options.check_slots(key).map(|()| options));
+    let mut options = match checked {
         Ok(options) => options,
         Err(error) => {
             replies.extend(error.as_bytes());

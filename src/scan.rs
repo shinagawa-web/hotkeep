@@ -2,8 +2,8 @@ use std::io::Write;
 
 use crate::field_expiry::is_past;
 use crate::{
-    ERROR_LIMIT, FREE, Group, Hash, Key, Locks, NOT_A_NUMBER, Row, Rows, SHARDS, SYNTAX_ERROR, Set,
-    WRONG_TYPE, bulk, hash_key, lock_shard, parse_number, shorten,
+    ERROR_LIMIT, FREE, Group, Hash, Key, Locks, NOT_A_NUMBER, Row, Rows, SYNTAX_ERROR, Set,
+    WRONG_TYPE, bulk, hash_key, lock_shard, parse_number, shard_count, shorten,
 };
 
 const DEFAULT_COUNT: usize = 10;
@@ -97,7 +97,7 @@ pub fn keys(cursor: &[u8], options: &[Key], held: &mut Locks, replies: &mut Vec<
     };
     let mut found = Found::default();
     let mut left = options.count;
-    let end = (SHARDS as u64) << 32;
+    let end = (shard_count() as u64) << 32;
     while cursor < end && left > 0 {
         let table = lock_shard(cursor, held)?;
         let count = left.min(MOST_IN_LOCK);
