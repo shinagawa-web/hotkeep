@@ -1,0 +1,260 @@
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering::Acquire, Ordering::Relaxed,
+    Ordering::Release,
+};
+use std::{mem, process};
+
+use tokio::task::spawn_blocking;
+
+use crate::{
+    CHANGES, DATA, Key, Outcome, Result, SHARDS, SYNTAX_ERROR, database_count, find_shard,
+    find_table, hash_key, now, open, values,
+};
+
+const FILE: &str = "hotkeep.data";
+const NEW_FILE: &str = "hotkeep.data.new";
+const VERSION: &[u8; 8] = b"hotkeep1";
+const DAMAGED: &str =
+    "hotkeep.data is damaged or of another version; move it away to start without its keys";
+const RUNNING: &str = "-ERR Background save already in progress\r\n";
+const NOT_RUNNING: &str = "-ERR Background saving is currently not in progress or scheduled\r\n";
+const ONLY_CANCEL: &str = "-ERR Cancel cannot be combined with other options\r\n";
+const STARTED: &[u8] = b"+Background saving started\r\n";
+const CANCELLED: &[u8] = b"+Background saving cancelled\r\n";
+const REPLIES: [&[u8]; 2] = [b"-ERR The data could not be saved\r\n", b"+OK\r\n"];
+
+const IDLE: u8 = 0;
+const WRITING: u8 = 1;
+const STOPPED: u8 = 2;
+const RENAMING: u8 = 3;
+
+static PHASE: AtomicU8 = AtomicU8::new(IDLE);
+static STARTED_AT: AtomicI64 = AtomicI64::new(0);
+static SAVED_AT: AtomicI64 = AtomicI64::new(0);
+static SECONDS: AtomicI64 = AtomicI64::new(-1);
+static IS_SAVED: AtomicBool = AtomicBool::new(true);
+static SAVED_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum After {
+    Reply,
+    GoOn,
+    End,
+}
+
+pub struct Saving {
+    after: After,
+    changes: u64,
+    pieces: Vec<Vec<u8>>,
+}
+
+impl Drop for Saving {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(NEW_FILE);
+        PHASE.store(IDLE, Release);
+    }
+}
+
+impl Saving {
+    pub fn start(after: After) -> Outcome<Saving> {
+        change_phase(IDLE, WRITING).ok_or(RUNNING)?;
+        STARTED_AT.store(now(), Relaxed);
+        Ok(Saving {
+            after,
+            changes: count_changes(),
+            pieces: Vec::new(),
+        })
+    }
+
+    pub async fn run(self, replies: &mut Vec<u8>) {
+        let after = self.after;
+        let copying = spawn_blocking(move || self.copy());
+        let copied = copying.await.ok().flatten();
+        let writing = spawn_blocking(move || copied.is_some_and(Saving::finish));
+        if after == After::GoOn {
+            replies.extend(STARTED);
+            return;
+        }
+        let is_saved = writing.await.is_ok_and(|is_saved| is_saved);
+        if is_saved && after == After::End {
+            process::exit(0);
+        }
+        replies.extend(REPLIES[usize::from(is_saved)]);
+    }
+
+    fn copy(mut self) -> Option<Saving> {
+        for (database, shards) in DATA.iter().enumerate() {
+            for shard in shards.get().into_iter().flatten() {
+                let mut piece = Vec::new();
+                for item in &shard.lock()?.rows.items {
+                    let value = values::to_bytes(&item.value);
+                    piece.push(database as u8);
+                    piece.extend(item.expiry.to_le_bytes());
+                    for bytes in [&*item.key, &value] {
+                        piece.extend((bytes.len() as u64).to_le_bytes());
+                        piece.extend(bytes);
+                    }
+                }
+                self.pieces.push(piece);
+            }
+        }
+        Some(self)
+    }
+
+    fn finish(mut self) -> bool {
+        let is_saved = self.write().is_ok();
+        let is_stopped = PHASE.load(Relaxed) == STOPPED;
+        IS_SAVED.store(is_saved || is_stopped, Relaxed);
+        SECONDS.store((now() - STARTED_AT.load(Relaxed)) / 1000, Relaxed);
+        is_saved
+    }
+
+    fn write(&mut self) -> io::Result<()> {
+        let mut file = BufWriter::new(File::create(NEW_FILE)?);
+        file.write_all(VERSION)?;
+        let mut sum = 0;
+        for piece in mem::take(&mut self.pieces) {
+            if !piece.is_empty() {
+                (PHASE.load(Relaxed) == WRITING)
+                    .then_some(())
+                    .ok_or(ErrorKind::Interrupted)?;
+                file.write_all(&(piece.len() as u64).to_le_bytes())?;
+                file.write_all(&piece)?;
+                sum = add_piece(sum, &piece);
+            }
+        }
+        file.write_all(&0_u64.to_le_bytes())?;
+        file.write_all(&sum.to_le_bytes())?;
+        file.into_inner()?.sync_all()?;
+        change_phase(WRITING, RENAMING).ok_or(ErrorKind::Interrupted)?;
+        fs::rename(NEW_FILE, FILE)?;
+        File::open(".")?.sync_all()?;
+        SAVED_AT.store(now() / 1000, Relaxed);
+        SAVED_CHANGES.store(self.changes, Relaxed);
+        Ok(())
+    }
+}
+
+fn change_phase(from: u8, to: u8) -> Option<()> {
+    let changed = PHASE.compare_exchange(from, to, Relaxed, Relaxed);
+    changed.ok().map(|_| ())
+}
+
+fn count_changes() -> u64 {
+    CHANGES.iter().map(|changes| changes.load(Relaxed)).sum()
+}
+
+fn add_piece(sum: u64, piece: &[u8]) -> u64 {
+    let sums = [sum, piece.len() as u64, values::add_up(piece)];
+    values::add_up(sums.map(u64::to_le_bytes).as_flattened())
+}
+
+pub fn save_behind(words: &[Key], replies: &mut Vec<u8>) -> Outcome<Option<Saving>> {
+    let words: Vec<_> = words.iter().map(|word| word.to_ascii_uppercase()).collect();
+    let words: Vec<_> = words.iter().map(Vec::as_slice).collect();
+    match &*words {
+        [] | [b"SCHEDULE"] => Saving::start(After::GoOn).map(Some),
+        [b"CANCEL"] => {
+            change_phase(WRITING, STOPPED).ok_or(NOT_RUNNING)?;
+            replies.extend(CANCELLED);
+            Ok(None)
+        }
+        [b"CANCEL", _] | [_, b"CANCEL"] => Err(ONLY_CANCEL),
+        _ => Err(SYNTAX_ERROR),
+    }
+}
+
+pub fn last_time() -> i64 {
+    SAVED_AT.load(Relaxed)
+}
+
+pub fn describe() -> String {
+    let is_running = PHASE.load(Acquire) != IDLE;
+    let seconds = (now() - STARTED_AT.load(Relaxed)) / 1000;
+    let changes = count_changes().saturating_sub(SAVED_CHANGES.load(Relaxed));
+    [
+        "# Persistence".into(),
+        "loading:0".into(),
+        format!("rdb_changes_since_last_save:{changes}"),
+        format!("rdb_bgsave_in_progress:{}", i32::from(is_running)),
+        format!("rdb_last_save_time:{}", last_time()),
+        format!(
+            "rdb_last_bgsave_status:{}",
+            ["err", "ok"][usize::from(IS_SAVED.load(Relaxed))]
+        ),
+        format!("rdb_last_bgsave_time_sec:{}", SECONDS.load(Relaxed)),
+        format!(
+            "rdb_current_bgsave_time_sec:{}",
+            [-1, seconds][usize::from(is_running)]
+        ),
+        "aof_enabled:0".into(),
+        "aof_rewrite_in_progress:0".into(),
+        "aof_last_bgrewrite_status:ok".into(),
+        "aof_last_write_status:ok\r\n".into(),
+    ]
+    .join("\r\n")
+}
+
+pub fn load() -> Result<()> {
+    SAVED_AT.store(now() / 1000, Relaxed);
+    let file = match File::open(FILE) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        file => file?,
+    };
+    let length = file.metadata()?.len();
+    read(BufReader::new(file), length).ok_or(DAMAGED)?;
+    SAVED_CHANGES.store(count_changes(), Relaxed);
+    Ok(())
+}
+
+fn read_number(input: &mut impl Read) -> Option<u64> {
+    let mut number = [0; 8];
+    input.read_exact(&mut number).ok()?;
+    Some(u64::from_le_bytes(number))
+}
+
+fn read(mut input: impl Read, length: u64) -> Option<()> {
+    (read_number(&mut input)? == u64::from_le_bytes(*VERSION)).then_some(())?;
+    let mut sum = 0;
+    loop {
+        let size = read_number(&mut input)?;
+        if size == 0 {
+            break;
+        }
+        (size <= length).then_some(())?;
+        let mut piece = vec![0; usize::try_from(size).ok()?];
+        input.read_exact(&mut piece).ok()?;
+        sum = add_piece(sum, &piece);
+        let mut rest = &*piece;
+        while !rest.is_empty() {
+            load_key(&mut rest)?;
+        }
+    }
+    let is_whole = read_number(&mut input)? == sum && input.read(&mut [0]).ok()? == 0;
+    is_whole.then_some(())
+}
+
+fn load_key(rest: &mut &[u8]) -> Option<()> {
+    let (database, after) = rest.split_first()?;
+    let (expiry, after) = after.split_first_chunk()?;
+    *rest = after;
+    let database = usize::from(*database);
+    (database < database_count()).then_some(())?;
+    let expiry = i64::from_le_bytes(*expiry);
+    let key = read_bytes(rest)?;
+    let value = values::from_bytes(read_bytes(rest)?)?;
+    let hash = hash_key(key);
+    open(database);
+    let mut table = find_table(database * SHARDS + find_shard(hash))?.lock()?;
+    table.insert_unless_past(hash, key.into(), value, expiry);
+    Some(())
+}
+
+fn read_bytes<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let length = usize::try_from(read_number(rest)?).ok()?;
+    let (bytes, after) = rest.split_at_checked(length)?;
+    *rest = after;
+    Some(bytes)
+}

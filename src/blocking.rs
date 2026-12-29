@@ -2,18 +2,22 @@ use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io::{self, ErrorKind};
 use std::mem;
-use std::pin::pin;
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
 use tokio::io::Interest;
 use tokio::net::tcp::ReadHalf;
+use tokio::sync::Notify;
+use tokio::sync::futures::Notified;
 use tokio::sync::oneshot::{self, Receiver, Sender};
 use tokio::time::{sleep, timeout};
 
 use crate::clients::Client;
 use crate::commands::find_shards;
+use crate::replicas::first_of;
 use crate::sorted_set::read_float;
 use crate::{
     Key, Locks, Outcome, Table, hash_key, keys, lists, lock_shard, now, parse_number,
@@ -25,7 +29,12 @@ const NOT_MILLISECONDS: &str = "-ERR timeout is not an integer or out of range\r
 const TOO_LONG: &str = "-ERR timeout is out of range\r\n";
 const NEGATIVE: &str = "-ERR timeout is negative\r\n";
 const NOTHING: [&[u8]; 3] = [b"$-1\r\n", b"*-1\r\n", b"_\r\n"];
+const ROLE_CHANGED: &str = "-UNBLOCKED force unblock from blocking operation, \
+    instance state changed (master -> replica?)\r\n";
 const LOOK_PAUSE: Duration = Duration::from_millis(100);
+
+static COUNT: AtomicUsize = AtomicUsize::new(0);
+static CHANGED: Notify = Notify::const_new();
 
 thread_local! {
     static READY: RefCell<Vec<(usize, Key)>> = const { RefCell::new(Vec::new()) };
@@ -45,6 +54,7 @@ pub struct Waiting {
     waiter: Arc<Waiter>,
     receiver: Receiver<Vec<u8>>,
     timeout: Duration,
+    changed: Pin<Box<Notified<'static>>>,
 }
 
 impl Table {
@@ -101,8 +111,14 @@ impl Waiting {
     }
 
     async fn receive(&mut self) -> Vec<u8> {
-        let served = match timeout(self.timeout, &mut self.receiver).await {
-            Ok(served) => served,
+        let receiver = async { Some((&mut self.receiver).await) };
+        let changed = async {
+            self.changed.as_mut().await;
+            None
+        };
+        let served = match timeout(self.timeout, first_of(receiver, changed)).await {
+            Ok(None) => return ROLE_CHANGED.into(),
+            Ok(Some(served)) => served,
             Err(_) => {
                 self.leave();
                 (&mut self.receiver).await
@@ -118,8 +134,17 @@ impl Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
+        COUNT.fetch_sub(1, Relaxed);
         self.leave();
     }
+}
+
+pub fn count() -> usize {
+    COUNT.load(Relaxed)
+}
+
+pub fn note_changed_role() {
+    CHANGED.notify_waiters();
 }
 
 pub async fn notice_close(input: &ReadHalf<'_>) -> io::Error {
@@ -303,10 +328,12 @@ pub fn run(
         let waiters = table.waiting.entry(key.clone()).or_default();
         waiters.push(waiter.clone());
     }
+    COUNT.fetch_add(1, Relaxed);
     client.waiting = Some(Waiting {
         waiter,
         receiver,
         timeout,
+        changed: Box::pin(CHANGED.notified()),
     });
     Some(())
 }

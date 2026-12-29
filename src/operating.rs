@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::clients::Client;
 use crate::measures::{self, SETTINGS, SPIKED, hold};
+use crate::saving::{self, After, Saving};
 use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
     bulks, channels, commands, hash_key, lock_shard, missing, now, parse_number, set_kind, shorten,
@@ -87,7 +88,13 @@ pub fn run(
             b"HOTKEYS" => hot_keys(words, client.protocol, replies),
             b"MODULE" => bulks('*', 0, [""; 0].iter(), replies).ok_or(""),
             b"MONITOR" => monitor(client, held.in_multi, replies),
-            b"SHUTDOWN" => shut_down(words),
+            b"SHUTDOWN" => shut_down(words).map(|saving| client.saving = saving),
+            b"SAVE" => Saving::start(After::Reply).map(|saving| client.saving = Some(saving)),
+            b"BGSAVE" => saving::save_behind(words, replies).map(|saving| client.saving = saving),
+            b"BGREWRITEAOF" => {
+                replies.extend(b"+Background append only file rewriting started\r\n");
+                Ok(())
+            }
             b"LOLWUT" => show_version(words, client.protocol, replies),
             b"WAITAOF" => wait_for_file(words, replies),
             _ => debug(words, client.protocol, held, replies),
@@ -284,7 +291,7 @@ fn monitor(client: &mut Client, in_multi: bool, replies: &mut Vec<u8>) -> Outcom
     Ok(())
 }
 
-fn shut_down(words: &[Key]) -> Outcome<()> {
+fn shut_down(words: &[Key]) -> Outcome<Option<Saving>> {
     let words: Vec<_> = words.iter().map(|word| word.to_ascii_uppercase()).collect();
     let has = |wanted: &[u8]| words.iter().any(|word| word == wanted);
     let known: [&[u8]; 5] = [b"NOSAVE", b"SAVE", b"NOW", b"FORCE", b"ABORT"];
@@ -292,6 +299,9 @@ fn shut_down(words: &[Key]) -> Outcome<()> {
     let is_mixed = has(b"SAVE") && has(b"NOSAVE") || has(b"ABORT") && words.len() > 1;
     (is_known && !is_mixed).then_some(()).ok_or(SYNTAX_ERROR)?;
     (!has(b"ABORT")).then_some(()).ok_or(NO_SHUTDOWN)?;
+    if has(b"SAVE") {
+        return Saving::start(After::End).map(Some);
+    }
     process::exit(0)
 }
 

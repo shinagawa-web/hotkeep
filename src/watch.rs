@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::{
-    Key, Locks, REQUEST_LIMIT, SHARDS, Table, find_shard, find_table, hash_key, lock_table, now,
-    replicas,
+    CHANGES, Key, Locks, REQUEST_LIMIT, SHARDS, Table, find_shard, find_table, hash_key,
+    lock_table, now, replicas,
 };
 
 const WATCH_MEMORY: u64 = 256;
@@ -87,6 +87,7 @@ impl Table {
     }
 
     pub fn mark_changed(&mut self, key: &[u8]) {
+        CHANGES[self.number % SHARDS].fetch_add(1, Relaxed);
         self.note_dirty(key);
         if !self.watched.is_empty() {
             for (mark, _) in self.watched.remove(key).unwrap_or_default() {
