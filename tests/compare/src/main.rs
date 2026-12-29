@@ -914,7 +914,6 @@ const WAKING_COMMANDS: [(usize, &[u8], &[Argument]); 20] = [
 ];
 
 // No command here answers with a time or with a number that the server chooses.
-// XSETID is left out until hotkeep keeps the largest deleted ID (#281).
 const STREAM_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
     (24, b"XADD", &[STREAM, One(&NEW_IDS), Pairs]),
     (
@@ -936,6 +935,7 @@ const STREAM_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
     (4, b"XDELEX", &[STREAM, One(&REFERENCES), CountedIds]),
     (4, b"XDELEX", &[STREAM, CountedIds]),
     (6, b"XTRIM", &[STREAM, Trim]),
+    (4, b"XSETID", &[STREAM, One(&START_IDS)]),
     (
         6,
         b"XREAD",
@@ -1116,7 +1116,7 @@ const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 12] = [
     (1, b"RESET", &[]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 77] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 66] = [
     KnownDifference {
         command: "HELLO",
         reason: "each server describes itself, only the protocol must be the same",
@@ -1240,38 +1240,6 @@ const KNOWN_DIFFERENCES: [KnownDifference; 77] = [
     },
     other_order("SCAN"),
     other_order("HSCAN"),
-    no_group_later("XCLAIM"),
-    no_group_later("XAUTOCLAIM"),
-    no_group_later("XREADGROUP"),
-    no_group_later("XPENDING"),
-    id_refused("XACK"),
-    id_refused("XACKDEL"),
-    id_refused("XDEL"),
-    id_refused("XDELEX"),
-    id_refused("XGROUP"),
-    KnownDifference {
-        command: "XDELEX",
-        reason: "hotkeep does not find an entry that was trimmed but is still pending (#281)",
-        is_expected: |words, valkey, hotkeep| {
-            let mut replies = split_lines(valkey).into_iter().zip(split_lines(hotkeep));
-            has_word(words, b"ACKED")
-                && replies.all(|pair| pair.0 == pair.1 || pair == (b":2\r", b":-1\r"))
-        },
-    },
-    KnownDifference {
-        command: "XINFO",
-        reason: "hotkeep counts the entries read and the lag in another way (#281)",
-        is_expected: |_, valkey, hotkeep| {
-            let [valkey, hotkeep] = [valkey, hotkeep].map(split_lines);
-            valkey.len() == hotkeep.len()
-                && (0..valkey.len()).all(|place| {
-                    valkey[place] == hotkeep[place]
-                        || place > 0
-                            && (valkey[place - 1].starts_with(b"lag")
-                                || valkey[place - 1].starts_with(b"entries-read"))
-                })
-        },
-    },
     KnownDifference {
         command: "PHGETALL",
         reason: "the order of the fields is not fixed, everything else must be the same",
@@ -1428,7 +1396,19 @@ const NEW_IDS: [&[u8]; 14] = [
 const IDS: [&[u8]; 14] = [
     b"-", b"+", b"$", b"0", b"1", b"1-1", b"1-2", b"2", b"2-1", b"3", b"(1-1", b"(2", b"9", b"text",
 ];
-const START_IDS: [&[u8]; 9] = [b"$", b"0", b"1", b"1-1", b"2", b"2-1", b"3", b"9", b"text"];
+const START_IDS: [&[u8]; 11] = [
+    b"$",
+    b"+",
+    b"+9223372036854775807",
+    b"0",
+    b"1",
+    b"1-1",
+    b"2",
+    b"2-1",
+    b"3",
+    b"9",
+    b"text",
+];
 const EXACT_IDS: [&[u8]; 9] = [
     b"1-0", b"1-1", b"1-2", b"2-0", b"2-1", b"3-0", b"3-1", b"77", b"text",
 ];
@@ -2144,30 +2124,6 @@ fn sort_fields(reply: &[u8], parts: usize) -> Option<(&[u8], Vec<Vec<u8>>)> {
 fn is_same_sorted(valkey: &[u8], hotkeep: &[u8], parts: usize) -> bool {
     let sorted = sort_fields(valkey, parts);
     sorted.is_some() && sorted == sort_fields(hotkeep, parts)
-}
-
-fn split_lines(reply: &[u8]) -> Vec<&[u8]> {
-    reply.split(|byte| *byte == b'\n').collect()
-}
-
-const fn no_group_later(command: &'static str) -> KnownDifference {
-    KnownDifference {
-        command,
-        reason: "with a missing group and another error, hotkeep names the other error (#281)",
-        is_expected: |_, valkey, hotkeep| {
-            valkey.starts_with(b"-NOGROUP") && hotkeep.starts_with(b"-ERR")
-        },
-    }
-}
-
-const fn id_refused(command: &'static str) -> KnownDifference {
-    KnownDifference {
-        command,
-        reason: "hotkeep refuses a wrong ID before a missing key or group (#281)",
-        is_expected: |_, valkey, hotkeep| {
-            valkey != hotkeep && hotkeep.starts_with(b"-ERR Invalid stream ID")
-        },
-    }
 }
 
 const fn other_digits(command: &'static str) -> KnownDifference {
@@ -3040,13 +2996,7 @@ fn any_words_of(
         0 => words.truncate(1 + random.below(words.len())),
         1 => {
             for _ in 0..1 + random.below(2) {
-                let is_stream = name.starts_with(b"X");
-                let texts = if is_stream {
-                    &[b"text".as_slice()]
-                } else {
-                    &TEXTS[..]
-                };
-                words.push(random.pick(texts).to_vec());
+                words.push(random.pick(&TEXTS).to_vec());
             }
             if is_waiting(&words) {
                 words.push(b"0.01".to_vec());
