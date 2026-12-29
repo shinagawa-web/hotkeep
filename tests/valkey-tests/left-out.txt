@@ -1,0 +1,206 @@
+# Sets a limit for the encodings of Valkey with CONFIG SET
+list-3: Check compression with recompress
+list-3: Crash due to wrongly recompress after lrem
+list-3: LINSERT correctly recompress full quicklistNode after inserting a element before it
+list-3: LINSERT correctly recompress full quicklistNode after inserting a element after it
+zset: ZCOUNT/ZRANGEBYSCORE fuzzy test with dense duplicate scores - listpack
+zset: ZREMRANGEBYSCORE fuzzy test with dense duplicate scores - listpack
+zset: ZCOUNT/ZRANGEBYSCORE fuzzy test with dense duplicate scores - btree
+zset: ZREMRANGEBYSCORE fuzzy test with dense duplicate scores - btree
+zset: ZSET btree signed zero score matches numeric zero in range ops
+zset: ZSET btree unbounded lex range includes high-byte members
+zset: ZSET btree lex range delete does not skip non-empty middle leaves
+zset: ZSET btree MEMORY USAGE reflects member sizes
+zset: ZSET btree order consistency when elements are moved
+zset: ZRANGESTORE with zset-max-listpack-entries 0 #10767 case
+zset: ZRANGESTORE with zset-max-listpack-entries 1 dst key should use btree encoding
+zset: ZRANDMEMBER with <count> - btree
+zset: ZRANDMEMBER with <count> - listpack
+zset: zunionInterDiffGenericCommand acts on SET and ZSET
+zset: ZADD overflows the maximum allowed elements in a listpack - single
+zset: ZADD overflows the maximum allowed elements in a listpack - multiple
+zset: ZADD overflows the maximum allowed elements in a listpack - single_multiple
+zset: ZUNIONSTORE with btree-encoded inputs
+zset: ZUNIONSTORE with btree-encoded inputs and WEIGHTS
+zset: ZINTERSTORE with btree-encoded inputs
+zset: ZINTERSTORE with btree-encoded inputs and AGGREGATE MIN
+zset: ZRANGEBYSCORE with LIMIT on btree-encoded set
+zset: ZRANGEBYLEX with LIMIT on btree-encoded set
+zset: ZPOPMIN on btree-encoded set
+zset: ZPOPMAX on btree-encoded set
+zset: ZPOP keeps btree index and hashtable consistent across leaves
+zset: ZPOP drains both ends of a three-level btree
+zset: ZPOPMIN/ZPOPMAX empty btree-encoded set
+zset: ZCOUNT on btree-encoded set
+zset: ZCOUNT with a duplicate-score run spanning multiple btree leaves
+zset: ZREMRANGEBYSCORE with duplicate-score runs spanning multiple btree leaves
+zset: ZREMRANGEBYSCORE exclusive bound keeps members sitting on the bound
+zset: btree range delete over a deep tree keeps the full set consistent
+zset: ZLEXCOUNT on btree-encoded set
+zset: Lex range commands agree across encodings on mixed-score sets
+stream: XADD with MAXLEN option and the '~' argument
+stream: XADD with LIMIT consecutive calls
+stream: XTRIM with ~ is limited
+stream: XTRIM without ~ is not limited
+stream: XTRIM without ~ and with LIMIT
+stream: XTRIM with LIMIT delete entries no more than limit
+stream: XTRIM MINID marking last entry in listpack as deleted
+stream: XADD with ~ MAXLEN can propagate correctly
+stream: XADD with ~ MINID can propagate correctly
+stream: XADD across macro nodes persists every entry (stream-node-max-bytes)
+list: Test LSET with packed is split in the middle
+list: Test LSET with packed consist only one item
+list: Test LSET with packed is split in the middle #2
+list: Test LSET with packed consist only one item #2
+list: List listpack -> quicklist encoding conversion
+list: List listpack -> quicklist encoding conversion #2
+list: List quicklist -> listpack encoding conversion
+list: List encoding conversion when RDB loading
+list: List invalid list-max-listpack-size config
+hash: HRANDFIELD with <count> - hashtable
+hash: HRANDFIELD with <count> - listpack
+hash: Is a ziplist encoded Hash promoted on big payload?
+hash: HINCRBYFLOAT over hash-max-listpack-value encoded with a listpack
+hash: Stress test the hash ziplist -> hashtable encoding conversion
+hash: Hash ziplist of various encodings
+hash: HGETALL/HKEYS/HVALS exact-length header - listpack - RESP2
+hash: HGETALL/HKEYS/HVALS exact-length header - hashtable - RESP2
+hash: HGETALL/HKEYS/HVALS exact-length header - listpack - RESP3
+hash: HGETALL/HKEYS/HVALS exact-length header - hashtable - RESP3
+hash: HGETALL fused bulk reply boundaries
+hash: HGETALL fused bulk reply crosses the static reply buffer boundary
+hash: HGETALL/HKEYS/HVALS on a hash with volatile fields (deferred header path)
+hash: HGETALL exact-length path after the last field TTL is removed - listpack
+hash: HGETALL exact-length path after the last field TTL is removed - hashtable
+stream-cgroups: XCLAIM with trimming
+stream-cgroups: XCLAIM with trimming #2
+path_hash: PHSCAN handles payload promotion between calls
+stream: XADD with ~ MAXLEN and LIMIT can propagate correctly
+stream: XADD with ~ MINID and LIMIT can propagate correctly
+stream: XTRIM with ~ MAXLEN can propagate correctly
+
+# Needs DEBUG RELOAD or another DEBUG command that hotkeep does not have
+zset: ZSCORE after a DEBUG RELOAD - listpack
+zset: ZSCORE after a DEBUG RELOAD - btree
+stream: XADD with MAXLEN > xlen can propagate correctly
+stream: XADD with MINID > lastid can propagate correctly
+stream: Empty stream can be rewrite into AOF correctly
+stream: Stream can be rewrite into AOF correctly after XDEL lastid
+list: Test LPUSH and LPOP on plain nodes
+list: Test LINDEX and LINSERT on plain nodes
+list: Test LTRIM on plain nodes
+list: Test LREM on plain nodes
+list: Test LPOS on plain nodes
+list: Test LMOVE on plain nodes
+list: Test LSET with packed / plain combinations
+list: Crash due to delete entry from a compress quicklist node
+list: Crash due to split quicklist node wrongly
+list: Test LPUSH and LPOP on plain nodes #2
+list: Test LINDEX and LINSERT on plain nodes #2
+list: Test LTRIM on plain nodes #2
+list: Test LREM on plain nodes #2
+list: Test LPOS on plain nodes #2
+list: Test LMOVE on plain nodes #2
+list: Test LSET with packed / plain combinations #2
+list: Crash due to delete entry from a compress quicklist node #2
+list: Crash due to split quicklist node wrongly #2
+list: Check if list is still ok after a DEBUG RELOAD - listpack
+list: Check if list is still ok after a DEBUG RELOAD - listpack #2
+list: Check if list is still ok after a DEBUG RELOAD - quicklist
+list: Check if list is still ok after a DEBUG RELOAD - quicklist #2
+set: Set encoding after DEBUG RELOAD
+set: SINTERSTORE with two sets, after a DEBUG RELOAD - regular
+set: SINTERSTORE with two sets, after a DEBUG RELOAD - intset
+stream-cgroups: XREADGROUP with NOACK creates consumer
+stream-cgroups: Consumer without PEL is present in AOF after AOFRW
+stream-cgroups: Empty stream with no lastid can be rewrite into AOF correctly
+stream-cgroups: AOF rewrite keeps PEL entries whose stream entry was deleted
+path_hash: COPY, DUMP/RESTORE, TTL, MEMORY USAGE, and DEBUG DIGEST support path hash values
+path_hash: RDB reload restores path hash paths, binary data, root payload, and TTL
+path_hash: RESTORE rejects malformed path hash payloads without destabilizing the server
+path_hash: Large per-path payload promotes and survives RDB round trip
+path_hash: AOF rewrite and reload preserve populated Path Hash values and final deletion
+
+# Reads what is sent to a replica, with settings hotkeep does not have
+zset: ZMPOP propagate as pop with count command to replica
+zset: BZMPOP propagate as pop with count command to replica
+list: SWAPDB wants to wake blocked client, but the key already expired
+list: MULTI + LPUSH + EXPIRE + DEBUG SLEEP on blocked client, key already expired
+list: BLMPOP propagate as pop with count command to replica
+list: LMPOP propagate as pop with count command to replica
+list: Command being unblocked cause another command to get unblocked execution order test
+string: GETDEL propagate as DEL command to replica
+string: GETEX without argument does not propagate to replica
+string: MSETEX with past EXAT/PXAT - key stored but logically expired
+string: MSETEX lazy expire with all expiration options
+string: MSETEX propagate as MSETEX with PXAT to replica
+string: SET IFEQ/IFNE with GET propagates a comparison value spelled GET
+string: SET EXAT / PXAT Expiration time is expired
+string: DELIFEQ propagate as DEL command to replica
+set: SPOP new implementation: code path #1 propagate as DEL or UNLINK
+list: BRPOPLPUSH does not affect WATCH while still blocked
+
+# Other reply: INCREX BYFLOAT where the number gets too large
+incr: INCREX BYFLOAT positive arithmetic overflow returns [curr_val, 0]
+incr: INCREX BYFLOAT negative arithmetic overflow returns [curr_val, 0]
+incr: INCREX BYFLOAT overflow preserves existing TTL
+incr: INCREX BYFLOAT overflow does not apply the command's expiration
+incr: INCREX LBOUND, UBOUND, SATURATE in float mode
+incr: INCREX BYFLOAT applied delta Infinity errors
+incr: INCREX BYFLOAT overflow with PERSIST preserves existing TTL
+
+# Needs CONFIG RESETSTAT
+list: Blocking command accounted only once in commandstats
+list: Blocking command accounted only once in commandstats after timeout
+string: MSETEX active expire with all expiration options
+set: SRANDMEMBER with <count> on case variants of one member
+hash: HRANDFIELD with <count> on case variants of one field
+stream-cgroups: XGROUP DESTROY should unblock XREADGROUP with -NOGROUP
+
+# Needs a field of INFO that hotkeep does not have
+zset: ZRANGEBYLEX with LIMIT offset across leaves - listpack
+zset: ZRANGEBYLEX with LIMIT offset across leaves - btree
+stream-cgroups: Blocking XREADGROUP for stream key that has clients blocked on list
+path_hash: PHPREFIXES validates COUNT and MAXPATHLEN against the server long range
+path_hash: UNLINK asynchronously frees a large path hash object
+
+# Needs keyspace notifications
+string: MSETEX keyspace notifications
+incr: INCREX keyspace notifications
+path_hash: Path hash keyspace notifications use the p class
+path_hash: Partial Path Hash deletions do not emit a generic del notification
+
+# Needs CLIENT UNBLOCK or CLIENT PAUSE
+list: client unblock tests
+list: client unblock tests #2
+list: Blocking timeout following PAUSE should honor the timeout
+
+# Needs COMMAND LIST, COMMAND DOCS or ACL DELUSER
+path_hash: Path Hash commands are registered with the PH prefix
+path_hash: Path Hash ACL category grants and revokes access to PH commands
+path_hash: Command metadata, ACL category, RESP3, and transactions expose the native type
+
+# Reads the append only file of Valkey
+stream: XADD/XTRIM strip redundant LIMIT when rewriting for propagation
+stream: XADD/XTRIM strip every repeated LIMIT when rewriting for propagation
+
+# Other reply: ZRANGEBYLEX with mixed scores
+zset: ZRANGEBYLEX/ZREVRANGEBYLEX/ZRANGESTORE BYLEX with mixed scores - listpack
+zset: ZRANGEBYLEX/ZREVRANGEBYLEX/ZRANGESTORE BYLEX with mixed scores - btree
+
+# Counts rdb_changes_since_last_save as Valkey does
+list: BLPOP/BLMOVE should increase dirty
+path_hash: Path Hash write commands account server dirty by logical mutations
+
+# Restores a payload in a format of Redis that hotkeep does not read
+stream-cgroups: Loading from legacy (Redis <= v6.2.x, rdb_ver < 10) persistence
+stream-cgroups: Loading from legacy (Redis <= v7.0.x, rdb_ver < 11) persistence
+
+# Uses the value of a test that is left out
+hash: Hash ziplist of various encodings - sanitize dump
+
+# Checks the address of an object in memory
+incr: INCR can modify objects in-place
+
+# Passes only sometimes: the time it takes depends on the load of the machine
+list: BLPOP unblock but the key is expired and then block again - reprocessing command
