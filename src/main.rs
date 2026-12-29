@@ -56,6 +56,7 @@ mod places;
 mod scan;
 mod server;
 mod sets;
+mod slots;
 mod sort;
 mod sorted_set;
 mod sorted_set_algebra;
@@ -1920,9 +1921,14 @@ fn run(
 fn info(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let shows = |name: &[u8]| {
         let mut sections = sections.iter();
-        sections.len() == 0 || sections.any(|section| section.eq_ignore_ascii_case(name))
+        let names = [name, b"all", b"default", b"everything"];
+        let is_shown = |section: &Key| names.iter().any(|name| section.eq_ignore_ascii_case(name));
+        sections.len() == 0 || sections.any(is_shown)
     };
     let mut shown = Vec::new();
+    if shows(b"server") {
+        shown.push("# Server\r\nserver_mode:standalone\r\n".into());
+    }
     if shows(b"memory") {
         epoch::advance().ok()?;
         let used = stats::allocated::read().ok()?;
@@ -1930,6 +1936,9 @@ fn info(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     }
     if shows(b"persistence") {
         shown.push("# Persistence\r\nloading:0\r\n".into());
+    }
+    if shows(b"cluster") {
+        shown.push("# Cluster\r\ncluster_enabled:0\r\n".into());
     }
     show_text(&shown.join("\r\n"), protocol, replies)
 }
@@ -2536,12 +2545,13 @@ fn check_client_name(name: &[u8]) -> std::result::Result<(), &'static str> {
 
 fn describe_server(Client { id, protocol, .. }: &Client) -> Vec<u8> {
     let version = env!("CARGO_PKG_VERSION");
-    let start = if *protocol == 3 { "%4" } else { "*8" };
+    let start = if *protocol == 3 { "%5" } else { "*10" };
     let fields = [
         start,
         "$6\r\nserver\r\n$7\r\nhotkeep",
         &format!("$7\r\nversion\r\n${}\r\n{version}", version.len()),
-        &format!("$5\r\nproto\r\n:{protocol}\r\n$2\r\nid\r\n:{id}\r\n"),
+        &format!("$5\r\nproto\r\n:{protocol}\r\n$2\r\nid\r\n:{id}"),
+        "$4\r\nmode\r\n$10\r\nstandalone\r\n",
     ];
     fields.join("\r\n").into_bytes()
 }

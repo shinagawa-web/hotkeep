@@ -73,15 +73,19 @@ fn read_options<'a>(command: &[u8], words: &'a [Key]) -> Outcome<Options<'a>> {
     Ok(options)
 }
 
-pub fn find_shards(command: &[u8], key: &[u8], words: &[Key]) -> Shards {
-    read_options(command, words).map_or(Shards::Nowhere, |options| options.shards(key))
+pub fn reads_other_keys(command: &[u8], words: &[Key]) -> bool {
+    read_options(command, words).is_ok_and(|options| options.reads_other_keys())
 }
 
 impl Options<'_> {
-    fn shards(&self, key: &[u8]) -> Shards {
+    fn reads_other_keys(&self) -> bool {
         let by = self.by.map(|pattern| &**pattern);
         let mut patterns = self.patterns.iter().copied().chain(by);
-        if patterns.any(|pattern| pattern.contains(&b'*')) {
+        patterns.any(|pattern| pattern.contains(&b'*'))
+    }
+
+    fn shards(&self, key: &[u8]) -> Shards {
+        if self.reads_other_keys() {
             return Shards::All;
         }
         let target = self.target.map(|target| &**target);

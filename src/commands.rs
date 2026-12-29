@@ -16,6 +16,10 @@ use Kind::{
 const MANY: usize = usize::MAX;
 const NO_KEYS: &str = "-ERR numkeys should be greater than 0\r\n";
 const BAD_COUNT: &str = "-ERR invalid numkeys value or out of range\r\n";
+const UNKNOWN: &str = "-ERR Invalid command specified\r\n";
+const WITHOUT_KEYS: &str = "-ERR The command has no key arguments\r\n";
+const WRONG_LENGTH: &str = "-ERR Invalid number of arguments specified for command\r\n";
+const WRONG_COUNT: &str = "-ERR Invalid arguments specified for command\r\n";
 
 pub enum Kind {
     Connections,
@@ -289,12 +293,16 @@ commands! {
         b"GEOSEARCHSTORE" => (Nearby, 8..=MANY, FirstTwo),
 
         b"ACL" => (Server, 2..=MANY, Nothing),
+        b"ASKING" => (Server, 1..=1, Nothing),
+        b"CLUSTER" => (Server, 2..=MANY, Nothing),
         b"COMMAND" => (Server, 1..=MANY, Nothing),
         b"CONFIG" => (Server, 2..=MANY, Nothing),
         b"LASTSAVE" => (Server, 1..=1, Nothing),
         b"MEMORY" => (Server, 2..=MANY, Second),
         b"OBJECT" => (Server, 2..=MANY, Second),
         b"PUBSUB" => (Server, 2..=MANY, Nothing),
+        b"READONLY" => (Server, 1..=1, Nothing),
+        b"READWRITE" => (Server, 1..=1, Nothing),
         b"TIME" => (Server, 1..=1, Nothing),
 
         b"BLMOVE" => (Blocking, 6..=6, FirstTwo),
@@ -316,9 +324,13 @@ pub fn split_keys<'a>(
     arguments.split_at_checked(count as usize).ok_or(too_few)
 }
 
-fn find_counted(words: &[Key]) -> &[Key] {
-    let split = split_keys(&words[0], &words[1..], "");
-    split.unwrap_or_default().0
+fn find_counted(words: &[Key]) -> Option<&[Key]> {
+    Some(split_keys(&words[0], &words[1..], "").ok()?.0)
+}
+
+fn find_paired(words: &[Key]) -> Option<&[Key]> {
+    let count = parse_number(&words[0], 1..=COUNT_LIMIT)? as usize;
+    words.get(1..count * 2)
 }
 
 pub fn count_pair_words(count: &[u8], words: &[Key]) -> Outcome<usize> {
@@ -329,11 +341,21 @@ pub fn count_pair_words(count: &[u8], words: &[Key]) -> Outcome<usize> {
         .ok_or(SYNTAX_ERROR)
 }
 
+fn check_subcommand(kind: &Kind, name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
+    match (kind, request) {
+        (Server, _) => server::check(name, request),
+        (_, [_, subcommand, ..]) if name == b"CLIENT" => {
+            clients::check(subcommand, request.len()).map(drop)
+        }
+        _ => Ok(()),
+    }
+}
+
 fn find_valid(name: &[u8], request: &[Key]) -> Option<KeyPlaces> {
     let (kind, lengths, places) = find(name)?;
-    let is_refused = name == b"CLIENT" && clients::check(request.get(1)?, request.len()).is_err()
-        || matches!(kind, Server) && server::check(name, request).is_err();
-    (!is_refused && lengths.contains(&request.len())).then_some(places)
+    let is_valid =
+        lengths.contains(&request.len()) && check_subcommand(&kind, name, request).is_ok();
+    is_valid.then_some(places)
 }
 
 pub fn is_refused_to_listeners(name: &[u8], request: &[Key]) -> bool {
@@ -350,49 +372,85 @@ pub fn is_refused_to_listeners(name: &[u8], request: &[Key]) -> bool {
     !is_allowed && find_valid(name, request).is_some()
 }
 
-fn find_stored<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a Key> {
-    let start = if name == b"GEORADIUS" { 6 } else { 5 };
-    let mut options = request[start..].iter();
-    let mut target = None;
-    while let Some(option) = options.next() {
-        match option.to_ascii_uppercase().as_slice() {
-            b"COUNT" => _ = options.next(),
-            b"STORE" | b"STOREDIST" => target = options.next(),
-            _ => {}
-        }
+fn find_stored<'a>(name: &[u8], request: &'a [Key]) -> &'a [Key] {
+    let mut rest = match name {
+        b"SORT_RO" => &[],
+        b"SORT" => &request[2..],
+        _ => &request[5..],
+    };
+    let mut target = &[][..];
+    while let [option, after @ ..] = rest {
+        let used = match (name, &*option.to_ascii_uppercase()) {
+            (b"SORT", b"LIMIT") => 2,
+            (b"SORT", b"BY" | b"GET") => 1,
+            (_, b"STORE") | (b"GEORADIUS" | b"GEORADIUSBYMEMBER", b"STOREDIST") => {
+                target = after.get(..1).unwrap_or(target);
+                1
+            }
+            _ => 0,
+        };
+        rest = after.get(used..).unwrap_or_default();
     }
     target
 }
 
+fn find_keys<'a>(
+    name: &[u8],
+    request: &'a [Key],
+    places: &KeyPlaces,
+) -> Option<impl Iterator<Item = &'a Key> + use<'a>> {
+    let (first, rest, step) = match places {
+        Nothing | AllShards | NotInMulti => (&[][..], &[][..], 1),
+        First => (&request[1..2], &[][..], 1),
+        Second => (request.get(2..3).unwrap_or_default(), &[][..], 1),
+        FirstTwo => (&request[1..3], &[][..], 1),
+        All | AllNotInMulti => (&request[1..], &[][..], 1),
+        AllAfterFirst => (&request[2..], &[][..], 1),
+        AllButLast => (&request[1..request.len() - 1], &[][..], 1),
+        EverySecond => (&[][..], &request[1..], 2),
+        Counted => (find_counted(&request[1..])?, &[][..], 1),
+        TimeoutAndCounted => (find_counted(&request[2..])?, &[][..], 1),
+        CountedPairs => (&[][..], find_paired(&request[1..])?, 2),
+        TargetAndCounted => (&request[1..2], find_counted(&request[2..])?, 1),
+        FirstAndStored | Sorted => (&request[1..2], find_stored(name, request), 1),
+    };
+    Some(first.iter().chain(rest.iter().step_by(step)))
+}
+
 pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Shards> {
     let places = find_valid(name, request)?;
-    let (keys, step) = match places {
-        Nothing => (&[][..], 1),
-        First => (&request[1..2], 1),
-        Second => (request.get(2..3).unwrap_or_default(), 1),
-        FirstTwo => (&request[1..3], 1),
-        All => (&request[1..], 1),
-        AllAfterFirst => (&request[2..], 1),
-        AllButLast => (&request[1..request.len() - 1], 1),
-        EverySecond => (&request[1..], 2),
-        Counted => (find_counted(&request[1..]), 1),
-        TimeoutAndCounted => (find_counted(&request[2..]), 1),
-        CountedPairs => {
-            let length = count_pair_words(&request[1], &request[2..]).unwrap_or(0);
-            (&request[2..2 + length], 2)
-        }
-        TargetAndCounted => {
-            let keys = find_counted(&request[2..]);
-            let target = request[1..2].iter().take(keys.len());
-            return Some(Shards::of(target.chain(keys)));
-        }
-        FirstAndStored => {
-            let target = find_stored(name, request);
-            return Some(Shards::of(request[1..2].iter().chain(target)));
-        }
-        AllShards => return Some(Shards::All),
-        Sorted => return Some(sort::find_shards(name, &request[1], &request[2..])),
+    Some(match places {
         NotInMulti | AllNotInMulti => return None,
+        AllShards => Shards::All,
+        Sorted if sort::reads_other_keys(name, &request[2..]) => Shards::All,
+        _ => find_keys(name, request, &places).map_or(Shards::Nowhere, Shards::of),
+    })
+}
+
+pub fn list_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
+    let name = request[0].to_ascii_uppercase();
+    let (kind, lengths, places) = find(&name).ok_or(UNKNOWN)?;
+    let refused = check_subcommand(&kind, &name, request).err();
+    if refused
+        .as_ref()
+        .is_some_and(|error| error.starts_with(b"-ERR unknown"))
+    {
+        return Err(UNKNOWN);
+    }
+    let has_keys = match places {
+        Nothing | AllShards | NotInMulti => false,
+        Second => request
+            .get(1)
+            .is_some_and(|word| !word.eq_ignore_ascii_case(b"HELP")),
+        _ => true,
     };
-    Some(Shards::of(keys.iter().step_by(step)))
+    if !has_keys {
+        return Err(WITHOUT_KEYS);
+    }
+    if refused.is_some() || !lengths.contains(&request.len()) {
+        return Err(WRONG_LENGTH);
+    }
+    Ok(find_keys(&name, request, &places)
+        .ok_or(WRONG_COUNT)?
+        .collect())
 }
