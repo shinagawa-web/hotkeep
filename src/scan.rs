@@ -19,6 +19,7 @@ const BAD_CLUSTER_CURSOR: &str = "-ERR Invalid cursor\r\n";
 const OTHER_SLOT: &str = "-ERR Cursor slot mismatch with SLOT argument\r\n";
 const TWO_SLOTS: &str = "-ERR SLOT option can only be specified once\r\n";
 const NO_VALUES: &str = "-ERR NOVALUES option can only be used in HSCAN\r\n";
+const NO_SCORES: &str = "-ERR NOSCORES option can only be used in ZSCAN\r\n";
 const KINDS: [&str; 7] = [
     "string", "hash", "list", "set", "zset", "pathhash", "stream",
 ];
@@ -37,7 +38,7 @@ struct Options<'a> {
     count: usize,
     kind: Option<&'static str>,
     slot: Option<usize>,
-    no_values: bool,
+    names_only: bool,
 }
 
 #[derive(Default)]
@@ -268,7 +269,7 @@ pub fn fields(
             return Some(());
         }
     };
-    let with_values = name != b"SSCAN" && !options.no_values;
+    let with_values = name != b"SSCAN" && !options.names_only;
     let mut found = Found::default();
     let mut show = |name: &[u8], value: &[u8]| {
         if options.matches(name) {
@@ -312,7 +313,7 @@ fn read_options<'a>(words: &'a [Key], name: &[u8]) -> Result<Options<'a>, Vec<u8
         count: DEFAULT_COUNT,
         kind: None,
         slot: None,
-        no_values: false,
+        names_only: false,
     };
     let mut rest = words.iter();
     while let Some(word) = rest.next() {
@@ -320,7 +321,14 @@ fn read_options<'a>(words: &'a [Key], name: &[u8]) -> Result<Options<'a>, Vec<u8
             if name != b"HSCAN" {
                 return Err(NO_VALUES.into());
             }
-            options.no_values = true;
+            options.names_only = true;
+            continue;
+        }
+        if word.eq_ignore_ascii_case(b"NOSCORES") {
+            if name != b"ZSCAN" {
+                return Err(NO_SCORES.into());
+            }
+            options.names_only = true;
             continue;
         }
         let value = rest.next().ok_or(SYNTAX_ERROR)?;
@@ -353,13 +361,22 @@ fn read_options<'a>(words: &'a [Key], name: &[u8]) -> Result<Options<'a>, Vec<u8
     Ok(options)
 }
 
+const MOST_STARS: usize = 1000;
+
 pub fn matches(mut pattern: &[u8], mut text: &[u8]) -> bool {
     if text.is_empty() && pattern.starts_with(b"**") {
         return false;
     }
     let mut retry = None;
+    let mut stars = 0;
     loop {
         if let Some(rest) = pattern.strip_prefix(b"*") {
+            if !rest.is_empty() && !rest.starts_with(b"*") {
+                stars += 1;
+            }
+            if stars > MOST_STARS {
+                return false;
+            }
             pattern = rest;
             retry = Some((rest, text));
             continue;

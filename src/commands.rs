@@ -1,8 +1,8 @@
 use std::ops::RangeInclusive;
 
 use crate::{
-    COUNT_LIMIT, Key, Outcome, SYNTAX_ERROR, clients, find_shard, functions, hash_key, migrate,
-    operating, parse_number, server, shard_count, sort, streams,
+    COUNT_LIMIT, Key, Outcome, SYNTAX_ERROR, clients, conditions, find_shard, functions, hash_key,
+    migrate, operating, parse_number, server, shard_count, sort, streams,
 };
 use KeyPlaces::{
     AfterStreams, All, AllAfterFirst, AllButLast, AllNotInMulti, AllShards, Counted, CountedPairs,
@@ -109,7 +109,7 @@ commands! {
         b"CLIENT" => (Connections, 2..=MANY, Nothing),
         b"DISCARD" => (Connections, 1..=1, NotInMulti),
         b"ECHO" => (Connections, 2..=2, Nothing),
-        b"EXEC" => (Connections, 1..=1, NotInMulti),
+        b"EXEC" => (Connections, 1..=MANY, NotInMulti),
         b"FAILOVER" => (Connections, 1..=MANY, Nothing),
         b"HELLO" => (Connections, 1..=MANY, Nothing),
         b"INFO" => (Connections, 1..=MANY, Nothing),
@@ -348,8 +348,8 @@ commands! {
         b"CONFIG" => (Server, 2..=MANY, Nothing),
         b"FUNCTION" => (Server, 2..=MANY, Nothing),
         b"LASTSAVE" => (Server, 1..=1, Nothing),
-        b"MEMORY" => (Server, 2..=MANY, Second),
-        b"OBJECT" => (Server, 2..=MANY, Second),
+        b"MEMORY" => (Server, 2..=MANY, OfSubcommand),
+        b"OBJECT" => (Server, 2..=MANY, OfSubcommand),
         b"PUBSUB" => (Server, 2..=MANY, Nothing),
         b"READONLY" => (Server, 1..=1, Nothing),
         b"READWRITE" => (Server, 1..=1, Nothing),
@@ -445,6 +445,15 @@ fn find_valid(name: &[u8], request: &[Key]) -> Option<KeyPlaces> {
     let is_valid =
         lengths.contains(&request.len()) && check_subcommand(&kind, name, request).is_ok();
     is_valid.then_some(places)
+}
+
+pub fn is_known(request: &[Key]) -> bool {
+    let name = request[0].to_ascii_uppercase();
+    find(&name).is_some_and(|(kind, lengths, _)| {
+        let is_unknown = |error: Vec<u8>| error.starts_with(b"-ERR unknown subcommand");
+        !lengths.contains(&request.len())
+            || !check_subcommand(&kind, &name, request).is_err_and(is_unknown)
+    })
 }
 
 pub fn is_valid(name: &[u8], request: &[Key]) -> bool {
@@ -661,6 +670,10 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Shards> {
 
 pub fn list_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
     let name = request[0].to_ascii_uppercase();
+    if name == b"EXEC" {
+        let conditions = conditions::read(&request[1..]).unwrap_or_default();
+        return Ok(conditions.iter().map(|condition| condition.key).collect());
+    }
     let (kind, lengths, places) = find(&name).ok_or(UNKNOWN)?;
     let refused = check_subcommand(&kind, &name, request).err();
     if refused
@@ -669,6 +682,7 @@ pub fn list_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
     {
         return Err(UNKNOWN);
     }
+    let is_script = matches!(kind, Scripts);
     let has_keys = match places {
         Nothing | AllShards | NotInMulti => false,
         Second | OfSubcommand => request
@@ -682,7 +696,9 @@ pub fn list_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
     if refused.is_some() || !lengths.contains(&request.len()) {
         return Err(WRONG_LENGTH);
     }
-    Ok(find_keys(&name, request, &places)
-        .ok_or(WRONG_COUNT)?
-        .collect())
+    match find_keys(&name, request, &places) {
+        Some(keys) => Ok(keys.collect()),
+        None if is_script => Ok(Vec::new()),
+        None => Err(WRONG_COUNT),
+    }
 }

@@ -24,6 +24,35 @@ pub const NAMES: [&[u8]; 7] = [
     b"XGROUP",
     b"XPENDING",
 ];
+const LARGEST_COUNT: i64 = i64::MAX / 16;
+const GROUP_HELP: &str = "*17\r\n\
+    +XGROUP <subcommand> [<arg> [value] [opt] ...]. Subcommands are:\r\n\
+    +CREATE <key> <groupname> <id|$> [option]\r\n\
+    +    Create a new consumer group. Options are:\r\n\
+    +    * MKSTREAM\r\n\
+    +      Create the empty stream if it does not exist.\r\n\
+    +    * ENTRIESREAD entries_read\r\n\
+    +      Set the group's entries_read counter (internal use).\r\n\
+    +CREATECONSUMER <key> <groupname> <consumer>\r\n\
+    +    Create a new consumer in the specified group.\r\n\
+    +DELCONSUMER <key> <groupname> <consumer>\r\n\
+    +    Remove the specified consumer.\r\n\
+    +DESTROY <key> <groupname>\r\n\
+    +    Remove the specified group.\r\n\
+    +SETID <key> <groupname> <id|$> [ENTRIESREAD entries_read]\r\n\
+    +    Set the current group ID and entries_read counter.\r\n\
+    +HELP\r\n\
+    +    Print this help.\r\n";
+const INFO_HELP: &str = "*9\r\n\
+    +XINFO <subcommand> [<arg> [value] [opt] ...]. Subcommands are:\r\n\
+    +CONSUMERS <key> <groupname>\r\n\
+    +    Show consumers of <groupname>.\r\n\
+    +GROUPS <key>\r\n\
+    +    Show the stream consumer groups.\r\n\
+    +STREAM <key> [FULL [COUNT <count>]\r\n\
+    +    Show information about the stream.\r\n\
+    +HELP\r\n\
+    +    Print this help.\r\n";
 const NO_STREAM: &str = "-ERR The XGROUP subcommand requires the key to exist. Note that \
     for CREATE you may want to use the MKSTREAM option to create an empty stream \
     automatically.\r\n";
@@ -910,8 +939,8 @@ fn claim_next(
                 after
             }
             (b"COUNT", [number, after @ ..]) => {
-                let number = parse_number(number, 1..=i64::MAX).ok_or(COUNT_TOO_SMALL)?;
-                count = number as usize;
+                let number = parse_number(number, 1..=LARGEST_COUNT);
+                count = number.ok_or(COUNT_TOO_SMALL)? as usize;
                 after
             }
             _ => return Err(SYNTAX_ERROR.into()),
@@ -988,6 +1017,15 @@ pub fn run(
     let done = match (name, request) {
         _ if find_valid_keys(name, request).is_none() => {
             wrong_number(name, replies);
+            return Some(());
+        }
+        (b"XGROUP" | b"XINFO", [_, _]) => {
+            let help = if name == b"XGROUP" {
+                GROUP_HELP
+            } else {
+                INFO_HELP
+            };
+            replies.extend(help.as_bytes());
             return Some(());
         }
         (b"XACK", [_, key, group, ids @ ..]) => acknowledge(key, group, ids, held, replies),

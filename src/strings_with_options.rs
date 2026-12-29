@@ -84,7 +84,7 @@ fn read_add_options(options: &[Key]) -> Result<AddOptions<'_>, String> {
     let is_float = step.as_ref().is_some_and(|(name, _)| name == b"BYFLOAT");
     let words = [step, lower, upper].map(|choice| choice.map(|(_, word)| word));
     let numbers = if is_float {
-        let defaults = [1.0, f64::NEG_INFINITY, f64::INFINITY];
+        let defaults = [1.0, f64::MIN, f64::MAX];
         let kind = "a valid float";
         let [step, lower, upper] = words;
         let numbers = read_numbers([step, None, None], defaults, kind, read_score)?;

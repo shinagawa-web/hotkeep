@@ -1,34 +1,42 @@
 local pcall, error, type, tostring, select = pcall, error, type, tostring, select
 local pairs, setmetatable, getmetatable, rawset, loadstring, ipairs = pairs, setmetatable, getmetatable, rawset, loadstring, ipairs
+local native = native
 local unpack, format, concat = unpack, string.format, table.concat
 local find, gsub, rep, sub, tonumber = string.find, string.gsub, string.rep, string.sub, tonumber
+local lower, find_version, next = string.lower, string.match, next
 local globals, inner, server, runner = _G, {}, {}, nil
 
+local contents = { [globals] = inner }
+
 local function locked(values)
-    return setmetatable({}, {
+    local table = setmetatable({}, {
         __index = values,
         __newindex = function() error('Attempt to modify a readonly table', 2) end,
         __metatable = false,
     })
+    contents[table] = values
+    return table
 end
+
+local function refuse(text) error({ err = 'ERR ' .. text }, 0) end
 
 local function checked_text(value, name)
     if type(value) == 'number' then return tostring(value) end
     if type(value) == 'string' then return value end
     local found = value == nil and 'no value' or type(value)
-    error("bad argument #1 to '" .. name .. "' (string expected, got " .. found .. ')', 3)
+    error("bad argument #1 to '" .. name .. "' (string expected, got " .. found .. ')', 4)
 end
 
 local run_search = searchtext
 
 local function search(kind, text, pattern, start)
     local succeeded, first, last, captures = run_search(kind, text, pattern, start)
-    if not succeeded then error(first, 3) end
+    if not succeeded then error(first, 4) end
     return first, last, captures
 end
 
 local function find_start(text, start)
-    start = tonumber(start or 1) or error('number expected', 3)
+    start = tonumber(start or 1) or error('number expected', 4)
     return start < 0 and #text + start + 1 or start
 end
 
@@ -47,7 +55,7 @@ end
 string.gmatch = function(text, pattern)
     text, pattern = checked_text(text, 'gmatch'), checked_text(pattern, 'gmatch')
     local place = 1
-    return function()
+    return native(function()
         if place > #text + 1 then return nil end
         local first, last, captures = search('gmatch', text, pattern, place)
         if not first then
@@ -56,9 +64,8 @@ string.gmatch = function(text, pattern)
         end
         place = last < first and first + 1 or last + 1
         return unpack(captures)
-    end
+    end)
 end
-string.gfind = string.gmatch
 
 local function find_replacement(replacement, whole, captures)
     if type(replacement) == 'function' then return replacement(unpack(captures)) end
@@ -66,7 +73,7 @@ local function find_replacement(replacement, whole, captures)
     return (gsub(replacement, '%%(.?)', function(mark)
         if mark == '0' then return whole end
         if not find(mark, '%d') then return mark == '' and '\0' or mark end
-        return captures[tonumber(mark)] or error('invalid capture index', 0)
+        return captures[tonumber(mark)] or error('invalid capture index', 6)
     end))
 end
 
@@ -74,7 +81,7 @@ string.gsub = function(text, pattern, replacement, most)
     text, pattern = checked_text(text, 'gsub'), checked_text(pattern, 'gsub')
     if type(replacement) == 'number' then replacement = tostring(replacement) end
     if type(replacement) ~= 'string' and type(replacement) ~= 'table' and type(replacement) ~= 'function' then
-        error("bad argument #2 to 'gsub' (string/function/table expected)", 2)
+        error("bad argument #2 to 'gsub' (string/function/table expected)", 3)
     end
     local parts, place, count = {}, 1, 0
     most = most or #text + 1
@@ -84,7 +91,7 @@ string.gsub = function(text, pattern, replacement, most)
         local whole = sub(text, first, last)
         local value = find_replacement(replacement, whole, captures) or whole
         if type(value) ~= 'string' and type(value) ~= 'number' then
-            error('invalid replacement value (a ' .. type(value) .. ')', 2)
+            error('invalid replacement value (a ' .. type(value) .. ')', 3)
         end
         parts[#parts + 1] = sub(text, place, first - 1)
         parts[#parts + 1] = value
@@ -96,22 +103,39 @@ string.gsub = function(text, pattern, replacement, most)
     return concat(parts), count
 end
 string.rep = function(text, count)
+    text = checked_text(text, 'rep')
+    if not tonumber(count) then
+        local found = count == nil and 'no value' or type(count)
+        error("bad argument #2 to 'rep' (number expected, got " .. found .. ')', 3)
+    end
+    count = tonumber(count)
     if #text == 0 or count < 1 then return '' end
-    if #text * count > 2 ^ 29 then error('resulting string too large', 2) end
+    if #text * count > 2 ^ 29 then error('resulting string too large', 3) end
     return rep(text, count)
 end
+for _, name in ipairs({ 'find', 'match', 'gmatch', 'gsub', 'rep' }) do
+    string[name] = native(string[name])
+end
+string.gfind = string.gmatch
 string.dump = nil
 getmetatable('').__metatable = false
 
-inner.unpack = function(values, first, last)
+inner.unpack = native(function(values, first, last)
+    local room = 8000 - (last and 3 or first and 2 or 1)
     first, last = first or 1, last or #values
-    if not (last - first < 7000) then error('too many results to unpack', 2) end
+    if not (last - first < room) then error('too many results to unpack', 3) end
     return unpack(values, first, last)
-end
-inner.rawset = function(values, key, value)
-    if getmetatable(values) == false then error('Attempt to modify a readonly table', 2) end
+end)
+inner.rawset = native(function(values, key, value)
+    if getmetatable(values) == false then error('Attempt to modify a readonly table', 0) end
     return rawset(values, key, value)
-end
+end)
+inner.setmetatable = native(function(...)
+    if getmetatable((...)) == false then error('Attempt to modify a readonly table', 0) end
+    local succeeded, result = pcall(setmetatable, ...)
+    if not succeeded then error((gsub(result, "'%?'", "'setmetatable'")), 3) end
+    return result
+end)
 inner.loadstring = function(text, name)
     if sub(text, 1, 1) == '\27' then return nil, 'only text can be loaded' end
     return loadstring(text, name)
@@ -123,6 +147,17 @@ inner.load = function(read, name)
         parts[#parts + 1] = part
     end
     return inner.loadstring(concat(parts), name or '=(load)')
+end
+
+inner.pairs = function(...)
+    local values = ...
+    if type(values) ~= 'table' then
+        local found = select('#', ...) == 0 and 'no value' or type(values)
+        error("bad argument #1 to 'pairs' (table expected, got " .. found .. ')', 2)
+    end
+    local source = contents[values]
+    if not source then return next, values end
+    return function(_, key) return next(source, key) end, values
 end
 
 local function pass(...)
@@ -144,52 +179,156 @@ server.call = function(...)
     if type(reply) == 'table' and reply.err then error(reply, 0) end
     return reply
 end
-server.error_reply = function(text)
+local function read_text(...)
+    local text = ...
+    return select('#', ...) == 1 and type(text) == 'string' and text
+end
+server.error_reply = function(...)
+    local text = read_text(...)
+    if not text then return { err = 'ERR wrong number or type of arguments' } end
+    text = gsub(text, '^%-', '')
     return { err = find(text, ' ', 1, true) and text or 'ERR ' .. text }
 end
-server.status_reply = function(text) return { ok = text } end
-server.sha1hex = sha1hex
-server.setresp = setresp
+server.status_reply = function(...)
+    local text = read_text(...)
+    return text and { ok = text } or { err = 'ERR wrong number or type of arguments' }
+end
+local run_sha1hex, set_protocol = sha1hex, setresp
+server.sha1hex = function(...)
+    if select('#', ...) ~= 1 then refuse('wrong number of arguments') end
+    local text = ...
+    return run_sha1hex((type(text) == 'string' or type(text) == 'number') and text or '')
+end
+server.setresp = function(...)
+    if select('#', ...) ~= 1 then refuse('server.setresp() requires one argument.') end
+    local version = tonumber((...)) or 0
+    version = version - version % 1
+    if version ~= 2 and version ~= 3 then refuse('RESP version must be 2 or 3.') end
+    set_protocol(version)
+end
 server.replicate_commands = function() return true end
-server.log = function() end
+server.log = function(...)
+    if select('#', ...) < 2 then refuse('server.log() requires two arguments or more.') end
+    local level = tonumber((...)) or refuse('First argument must be a number (log level).')
+    if level <= -1 or level >= 4 then refuse('Invalid log level.') end
+end
+server.breakpoint = function() return false end
+server.debug = function() end
+server.REPL_NONE, server.REPL_AOF, server.REPL_REPLICA, server.REPL_SLAVE, server.REPL_ALL = 0, 1, 2, 2, 3
+server.set_repl = function(...)
+    if select('#', ...) ~= 1 then refuse('server.set_repl() requires one argument.') end
+    local places = tonumber((...)) or 0
+    if places <= -1 or places >= 4 then
+        refuse('Invalid replication flags. Use REPL_AOF, REPL_REPLICA, REPL_ALL or REPL_NONE.')
+    end
+end
 
-local registered
+local is_known = isknown
+server.acl_check_cmd = function(...)
+    local words = { ... }
+    if select('#', ...) == 0 then refuse('Please specify at least one argument for this call') end
+    for position = 1, select('#', ...) do
+        local kind = type(words[position])
+        if kind ~= 'string' and kind ~= 'number' then
+            refuse('Command arguments must be strings or integers')
+        end
+    end
+    if not is_known(words) then refuse('Invalid command passed to server.acl_check_cmd()') end
+    return true
+end
+
+local major, minor, patch = find_version(ownversion, '(%d+)%.(%d+)%.(%d+)')
+server.SERVER_NAME = 'hotkeep'
+server.REDIS_VERSION, server.VALKEY_VERSION = ownversion, ownversion
+server.REDIS_VERSION_NUM = major * 65536 + minor * 256 + patch
+server.VALKEY_VERSION_NUM = server.REDIS_VERSION_NUM
+
+local create, wrap, running, check_run = coroutine.create, coroutine.wrap, coroutine.running, checkrun
+local threads = coroutinesmade
+
+local function make(name, run)
+    check_run()
+    local succeeded, made = pcall(create, run)
+    if not succeeded then error((gsub(made, "'%?'", "'" .. name .. "'")), 3) end
+    return made
+end
+
+coroutine.create = function(run)
+    local thread = make('create', run)
+    threads[thread] = true
+    return thread
+end
+coroutine.wrap = function(run)
+    make('wrap', run)
+    return wrap(function(...)
+        threads[running()] = true
+        return run(...)
+    end)
+end
+
+local run_guarded = xpcall
+xpcall = function(run, ...)
+    if select('#', ...) == 0 then error("bad argument #2 to 'xpcall' (value expected)", 2) end
+    local handler = ...
+    return run_guarded(run, function(problem)
+        check_run()
+        return handler(problem)
+    end)
+end
+
+local find_place, registered = findplace, nil
 local known_flags = {
     ['no-writes'] = true, ['allow-oom'] = true, ['allow-stale'] = true,
     ['no-cluster'] = true, ['allow-cross-slot-keys'] = true,
 }
 local known_fields = { function_name = true, callback = true, description = true, flags = true }
 
-server.register_function = function(...)
-    if not registered then error('register_function can only be called on FUNCTION LOAD command', 2) end
+local function is_text(value) return type(value) == 'string' or type(value) == 'number' end
+
+local function register(...)
+    if not registered then refuse('server.register_function can only be called on FUNCTION LOAD command') end
     local given, callback = ...
-    if select('#', ...) == 2 then
+    local count = select('#', ...)
+    if count == 2 then
+        if not is_text(given) then refuse('first argument to server.register_function must be a string') end
+        if type(callback) ~= 'function' then refuse('second argument to server.register_function must be a function') end
         given = { function_name = given, callback = callback }
-    elseif select('#', ...) ~= 1 or type(given) ~= 'table' then
-        error('wrong number of arguments to register_function', 2)
+    elseif count ~= 1 then
+        refuse('wrong number of arguments to server.register_function')
+    elseif type(given) ~= 'table' then
+        refuse('calling server.register_function with a single argument is only applicable to Lua table (representing named arguments).')
     end
-    for field in pairs(given) do
-        if not known_fields[field] then error('unknown argument given to register_function', 2) end
+    local fields = {}
+    for field, value in pairs(given) do
+        if not is_text(field) then
+            refuse('named argument key given to server.register_function is not a string')
+        end
+        field = lower(field)
+        if not known_fields[field] then refuse('unknown argument given to server.register_function') end
+        fields[field] = value
     end
-    local name, description, flags = given.function_name, given.description, {}
-    callback = given.callback
-    if type(name) ~= 'string' then error('function_name argument given to register_function must be a string', 2) end
-    if name == '' or find(name, '[^%w_]') then
-        error('Function names can only contain letters, numbers, or underscores(_) and must be at least one character long', 2)
+    local name, description, flags = fields.function_name, fields.description, {}
+    callback = fields.callback
+    if name == nil then refuse('server.register_function must get a function name argument') end
+    if callback == nil then refuse('server.register_function must get a callback argument') end
+    if type(callback) ~= 'function' then refuse('callback argument given to server.register_function must be a function') end
+    if not is_text(name) then refuse('function_name argument given to server.register_function must be a string') end
+    if description ~= nil and not is_text(description) then
+        refuse('description argument given to server.register_function must be a string')
     end
-    if type(callback) ~= 'function' then error('callback argument given to register_function must be a function', 2) end
-    if description ~= nil and type(description) ~= 'string' then
-        error('description argument given to register_function must be a string', 2)
+    if fields.flags ~= nil and type(fields.flags) ~= 'table' then
+        refuse('flags argument to server.register_function must be a table representing function flags')
     end
-    if given.flags ~= nil and type(given.flags) ~= 'table' then
-        error('flags argument to register_function must be a table representing function flags', 2)
-    end
-    for position, flag in ipairs(given.flags or {}) do
-        if not known_flags[flag] then error('unknown flag given', 2) end
+    for position, flag in ipairs(fields.flags or {}) do
+        if not known_flags[flag] then refuse('unknown flag given') end
         flags[position] = flag
     end
+    name = tostring(name)
+    if name == '' or find(name, '[^%w_]') then
+        error({ whole = 'Function names can only contain letters, numbers, or underscores(_) and must be at least one character long' })
+    end
     for _, other in ipairs(registered) do
-        if other.name == name then error('Function already exists in the library', 2) end
+        if lower(other.name) == lower(name) then error({ whole = 'Function already exists in the library' }) end
     end
     registered[#registered + 1] = {
         name = name,
@@ -202,21 +341,42 @@ server.register_function = function(...)
         end,
     }
 end
+register = native(register)
+for _, name in ipairs({ 'call', 'log', 'setresp', 'set_repl', 'sha1hex', 'acl_check_cmd' }) do
+    server[name] = native(server[name])
+end
 server.LOG_DEBUG, server.LOG_VERBOSE, server.LOG_NOTICE, server.LOG_WARNING = 0, 1, 2, 3
 
-for _, name in ipairs({ 'assert', 'error', 'getmetatable', 'ipairs', 'next', 'pairs', 'pcall',
-    'rawequal', 'rawget', 'select', 'setmetatable', 'tonumber', 'tostring', 'type', 'xpcall',
+for _, name in ipairs({ 'assert', 'error', 'getmetatable', 'ipairs', 'next', 'pcall',
+    'rawequal', 'rawget', 'select', 'tonumber', 'tostring', 'type', 'xpcall',
     '_VERSION' }) do
     inner[name] = globals[name]
 end
+local keeps_buffer = true
+cjson.encode_keep_buffer = function(...)
+    local value = ...
+    local start = "bad argument #1 to 'encode_keep_buffer' ("
+    if select('#', ...) > 1 then
+        return false, "bad argument #2 to 'encode_keep_buffer' (found too many arguments)"
+    elseif type(value) == 'boolean' then
+        keeps_buffer = value
+    elseif value == 'on' or value == 'off' then
+        keeps_buffer = value == 'on'
+    elseif type(value) == 'string' or type(value) == 'number' then
+        return false, start .. "invalid option '" .. value .. "')"
+    elseif value ~= nil then
+        return false, start .. 'string expected, got ' .. type(value) .. ')'
+    end
+    return true, keeps_buffer
+end
 local function finish(succeeded, ...)
     if succeeded then return ... end
-    error((...), 3)
+    error((...), 4)
 end
 for _, name in ipairs({ 'cjson', 'cmsgpack', 'struct', 'bit' }) do
     local library = {}
     for action, run in pairs(globals[name]) do
-        library[action] = type(run) == 'function' and function(...) return finish(run(...)) end or run
+        library[action] = type(run) == 'function' and native(function(...) return finish(run(...)) end) or run
     end
     inner[name] = locked(library)
 end
@@ -228,8 +388,8 @@ inner.redis = locked(server)
 inner.server = inner.redis
 inner._G = globals
 for name in pairs(inner) do globals[name] = nil end
-for _, name in ipairs({ 'collectgarbage', 'dofile', 'gcinfo', 'getfenv', 'loadfile', 'module',
-    'newproxy', 'print', 'require', 'setfenv', 'searchtext', 'sha1hex', 'setresp', 'package', 'io', 'debug' }) do
+for _, name in ipairs({ 'collectgarbage', 'dofile', 'gcinfo', 'getfenv', 'loadfile', 'module', 'pairs',
+    'newproxy', 'print', 'require', 'setfenv', 'searchtext', 'isknown', 'ownversion', 'native', 'findplace', 'setmetatable', 'checkrun', 'coroutinesmade', 'sha1hex', 'setresp', 'package', 'io', 'debug' }) do
     globals[name] = nil
 end
 setmetatable(inner, {
@@ -243,23 +403,31 @@ setmetatable(globals, {
     __metatable = false,
 })
 
+local function explain(problem)
+    local text = 'ERR ' .. tostring(problem)
+    if type(problem) == 'table' then text = tostring(problem.err or 'ERR unknown error') end
+    local place = find_place()
+    return { err = place and text .. ' script: on ' .. place .. '.' or text }
+end
+
 local function start(script, keys, values, run)
     registered = nil
     inner.KEYS, inner.ARGV, runner = keys, values, run
-    local succeeded, result = pcall(script)
+    local succeeded, result = run_guarded(script, explain)
     if succeeded or type(result) == 'table' then return result end
     return { err = 'ERR ' .. tostring(result) }
 end
 
 local function load(library)
     inner.KEYS, inner.ARGV, registered = nil, nil, {}
+    server.register_function = register
     runner = function() error('commands can only be called inside a function', 0) end
     local succeeded, problem = pcall(library)
     local found = registered
-    registered = nil
+    registered, server.register_function = nil, nil
     if succeeded then return found end
-    if type(problem) == 'table' then problem = problem.err end
-    return nil, tostring(problem)
+    if type(problem) ~= 'table' then problem = { err = 'ERR ' .. tostring(problem) } end
+    return nil, problem.whole or 'Error registering functions: ' .. tostring(problem.err)
 end
 
 return start, load

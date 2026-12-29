@@ -33,6 +33,7 @@ use commands::Kind::{
     Strings,
 };
 use commands::Shards;
+use conditions::Condition;
 use field_expiry::ExpiringHash;
 use measures::{Meter, has_password, hold};
 use packed::Packed;
@@ -52,7 +53,9 @@ mod clients;
 mod cluster;
 mod cluster_state;
 mod commands;
+mod conditions;
 mod decimal;
+mod descriptions;
 mod failover;
 mod field_expiry;
 mod fields_with_options;
@@ -305,7 +308,7 @@ struct SetOptions<'a> {
     expiry: Option<i64>,
     keeps_expiry: bool,
     condition: Option<bool>,
-    equal: Option<&'a Key>,
+    compared: Option<(&'a Key, bool)>,
     reply: SetReply,
 }
 
@@ -466,27 +469,29 @@ impl Transaction {
 
     fn check(
         &self,
-        conditions: &[Key],
+        conditions: &[Condition],
         client: &Client,
         held: &mut Locks,
-    ) -> Option<Option<String>> {
+    ) -> Option<[Option<String>; 2]> {
         if !cluster::is_on() {
-            return Some(None);
+            return Some([None, None]);
         }
         let requests = self.requests.iter();
         let used = requests.filter_map(|words| commands::find_valid_keys(&words[0], words));
-        let (conditions, _) = conditions.as_chunks::<3>();
-        let conditions = conditions.iter().map(|[_, key, _]| key);
-        let used: Vec<_> = conditions.chain(used.flatten()).collect();
-        let checked = cluster::check_keys(
-            b"EXEC",
-            &used,
-            self.is_asking,
-            client.is_reading,
-            self.changes_data(),
-            held,
-        );
-        Some(checked?.err())
+        let compared: Vec<_> = conditions.iter().map(|condition| condition.key).collect();
+        let used: Vec<_> = compared.iter().copied().chain(used.flatten()).collect();
+        let mut check = |keys: &[&Key]| {
+            let checked = cluster::check_keys(
+                b"EXEC",
+                keys,
+                self.is_asking,
+                client.is_reading,
+                self.changes_data(),
+                held,
+            );
+            Some(checked?.err())
+        };
+        Some([check(&compared)?, check(&used)?])
     }
 
     async fn run(
@@ -496,61 +501,42 @@ impl Transaction {
         client: &mut Client,
         replies: &mut Vec<u8>,
     ) -> Option<()> {
-        let keys = conditions.as_chunks::<3>().0.iter().map(|[_, key, _]| key);
+        let read = conditions::read(conditions);
+        let conditions = read.as_deref().unwrap_or_default();
+        let keys = conditions.iter().map(|condition| condition.key);
         self.shards
             .extend(keys.map(|key| client.database * SHARDS + find_shard(hash_key(key))));
         self.shards.extend(watching.shards());
-        let (error, held) = loop {
+        let (errors, mut held) = loop {
             cluster::wait_to_write(self.changes_data()).await;
             let mut held = Locks::new(client.database);
             held.in_multi = true;
             keys::lock_tables(self.shards.clone(), &mut held)?;
-            let error = self.check(conditions, client, &mut held)?;
-            if error.as_deref() != Some(cluster::HELD_BACK) {
-                break (error, held);
+            let errors = self.check(conditions, client, &mut held)?;
+            let mut found = errors.iter().flatten();
+            if found.all(|error| error != cluster::HELD_BACK) {
+                break (errors, held);
             }
         };
-        self.run_checked(error, conditions, watching, client, held, replies)
+        let is_changed = watching.end(&mut held)?;
+        let [compared, used] = errors;
+        let refused = if is_changed { compared } else { used };
+        let error = match (refused, read) {
+            (Some(error), _) => Some(error),
+            _ if is_changed => None,
+            (_, Err(error)) => Some(error.into()),
+            (_, Ok(conditions)) => match conditions::are_met(&conditions, &mut held)? {
+                Ok(true) => return self.start(held, client, replies),
+                Ok(false) => None,
+                Err(error) => Some(error.into()),
+            },
+        };
+        let stopped = blocking::nothing(client.protocol);
+        replies.extend(error.as_deref().unwrap_or(stopped).as_bytes());
+        Some(())
     }
 
-    fn run_checked(
-        self,
-        error: Option<String>,
-        conditions: &[Key],
-        watching: &mut Watching,
-        client: &mut Client,
-        mut held: Locks,
-        replies: &mut Vec<u8>,
-    ) -> Option<()> {
-        let (conditions, rest) = conditions.as_chunks::<3>();
-        let mut names = conditions.iter().map(|[name, ..]| name);
-        let is_valid = rest.is_empty() && names.all(|name| name.eq_ignore_ascii_case(b"IFEQ"));
-        let mut is_stopped = watching.end(&mut held)?;
-        if !is_stopped && !is_valid {
-            replies.extend(
-                b"-EXECABORT Transaction discarded because of: invalid check condition syntax\r\n",
-            );
-            return Some(());
-        }
-        for [_, key, value] in conditions {
-            let (mut found, mut wanted) = (Vec::new(), Vec::new());
-            get(b"GET", key, client.protocol, &mut held, &mut found)?;
-            bulk(value, &mut wanted)?;
-            is_stopped |= found != wanted;
-        }
-        if is_stopped {
-            let reply = if client.protocol == 3 {
-                "_\r\n"
-            } else {
-                "*-1\r\n"
-            };
-            replies.extend(reply.as_bytes());
-            return Some(());
-        }
-        if let Some(error) = error {
-            replies.extend(error.as_bytes());
-            return Some(());
-        }
+    fn start(self, held: Locks, client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
         replies.extend(format!("*{}\r\n", self.requests.len()).into_bytes());
         self.go_on(held, client, replies)
     }
@@ -1337,6 +1323,7 @@ impl Table {
             return false;
         };
         let memory = item.memory();
+        item.mark_used();
         let before = mem::replace(&mut item.expiry, expiry);
         change_stored(memory, item.memory());
         change_expiry(&mut self.expiries, key, before, expiry);
@@ -2131,6 +2118,7 @@ async fn answer(
         watching.end(&mut Locks::default())?;
         client.subscriptions = None;
         client.is_reading = false;
+        client.leaves_idle_time = false;
         client.change(2, Some(Key::default()))?;
         client.select(0)?;
         replies.extend(b"+RESET\r\n");
@@ -2141,7 +2129,12 @@ async fn answer(
     {
         return replicas::accept(port, client, replies);
     }
-    if name == b"MGET" && request.len() > 1 && transaction.is_none() && !cluster::is_on() {
+    if name == b"MGET"
+        && request.len() > 1
+        && transaction.is_none()
+        && !cluster::is_on()
+        && !client.leaves_idle_time
+    {
         let mut is_sent = false;
         replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
         let mut keys = &request[1..];
@@ -2161,7 +2154,6 @@ async fn answer(
     let is_asking = transaction.as_ref().is_some_and(|open| open.is_asking);
     let is_asking = mem::replace(&mut client.is_asking, name == b"ASKING") || is_asking;
     let is_asking = is_asking || name == b"RESTORE-ASKING";
-    client.is_reading = (client.is_reading || name == b"READONLY") && name != b"READWRITE";
     let (error, mut held) = loop {
         cluster::wait_to_write(cluster::is_holding() && changes_data()).await;
         let mut held = Locks::new(client.database);
@@ -2228,6 +2220,19 @@ fn run(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
+    if client.leaves_idle_time && name != b"TOUCH" {
+        return keys::run_unnoticed(name, request, client, held, replies);
+    }
+    run_noted(name, request, client, held, replies)
+}
+
+fn run_noted(
+    name: &[u8],
+    request: &mut [Key],
+    client: &mut Client,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
     let addition = replicas::read_addition(name, request, held);
     let done = run_command(name, request, client, held, replies);
     addition.map(|words| replicas::note_addition(words, held));
@@ -2256,7 +2261,14 @@ fn run_command(
         Some(Places) => return geo::run(name, request, *protocol, held, replies),
         Some(Nearby) => return geo_search::run(name, request, *protocol, held, replies),
         Some(Operating) => return operating::run(name, request, client, held, replies),
-        Some(Server) => return server::run(name, request, *protocol, held, replies),
+        Some(Server) => {
+            client.is_reading = match name {
+                b"READONLY" => true,
+                b"READWRITE" => false,
+                _ => client.is_reading,
+            };
+            return server::run(name, request, *protocol, held, replies);
+        }
         Some(Scripts) => return scripts::run(name, request, client, held, replies),
         Some(Blocking) => return blocking::run(name, request, client, held, replies),
         _ => {}
@@ -2329,7 +2341,12 @@ fn run_command(
             let mut found = 0;
             for key in &request[1..] {
                 let hash = hash_key(key);
-                found += usize::from(lock_shard(hash, held)?.get(hash, key).is_some());
+                let shard = lock_shard(hash, held)?;
+                let item = shard.look_at(key);
+                found += usize::from(item.is_some());
+                if name == b"TOUCH" {
+                    item.map(Item::mark_used);
+                }
             }
             replies.extend(format!(":{found}\r\n").into_bytes());
         }
@@ -2351,11 +2368,8 @@ fn run_command(
             replies.extend(format!(":{deleted}\r\n").into_bytes());
         }
         (b"TYPE", [_, key]) => {
-            let hash = hash_key(key);
-            let shard = lock_shard(hash, held)?;
-            let kind = shard
-                .get(hash, key)
-                .map_or("none", |item| item.value.kind());
+            let shard = lock_shard(hash_key(key), held)?;
+            let kind = shard.look_at(key).map_or("none", |item| item.value.kind());
             write!(replies, "+{kind}\r\n").ok()?;
         }
         (b"PERSIST", [_, key]) => {
@@ -2383,9 +2397,8 @@ fn run_command(
             }
         }
         (b"TTL" | b"PTTL", [_, key]) => {
-            let hash = hash_key(key);
-            let left = match lock_shard(hash, held)?
-                .get(hash, key)
+            let left = match lock_shard(hash_key(key), held)?
+                .look_at(key)
                 .map(|item| item.expiry)
             {
                 Some(NEVER) => -1,
@@ -2789,7 +2802,7 @@ fn set(
             let hash = hash_key(key);
             let mut shard = lock_shard(hash, held)?;
             let shows_before = options.reply == SetReply::Before;
-            let needs_text = shows_before || options.equal.is_some();
+            let needs_text = shows_before || options.compared.is_some();
             let reads = options.keeps_expiry || options.condition.is_some() || needs_text;
             let before = if reads { shard.get(hash, key) } else { None };
             if needs_text {
@@ -2804,9 +2817,11 @@ fn set(
                 }
             }
             let is_present = before.is_some();
-            let is_equal = |wanted: &Key| matches!(before.map(|item| &item.value), Some(Value::Text(text)) if text == wanted);
+            let found = before.map(|item| &item.value);
+            let is_equal = |other: &Key| matches!(found, Some(Value::Text(text)) if text == other);
+            let agrees = |(other, wanted)| is_equal(other) == wanted;
             let is_set = options.condition.is_none_or(|wanted| wanted == is_present)
-                && options.equal.is_none_or(is_equal);
+                && options.compared.is_none_or(agrees);
             if is_set {
                 let kept = before.filter(|_| options.keeps_expiry);
                 let expiry = options.expiry.or(kept.map(|item| item.expiry));
@@ -2873,7 +2888,7 @@ fn get_and_remove(
 fn read_options(options: &[Key]) -> std::result::Result<SetOptions<'_>, String> {
     let mut time = None;
     let mut condition = None;
-    let mut equal = None;
+    let mut compared = None;
     let mut keeps_expiry = false;
     let mut reply = SetReply::Status;
     let mut rest = options.iter();
@@ -2886,9 +2901,9 @@ fn read_options(options: &[Key]) -> std::result::Result<SetOptions<'_>, String> 
                     .replace(present)
                     .is_none_or(|before| before == present)
             }
-            b"IFEQ" if equal.is_none() => {
-                equal = rest.next();
-                equal.is_some()
+            b"IFEQ" | b"IFNE" if compared.is_none() => {
+                compared = rest.next().map(|other| (other, option == b"IFEQ"));
+                compared.is_some()
             }
             b"EX" | b"PX" | b"EXAT" | b"PXAT" => {
                 let unit = if option.starts_with(b"EX") { 1000 } else { 1 };
@@ -2909,7 +2924,7 @@ fn read_options(options: &[Key]) -> std::result::Result<SetOptions<'_>, String> 
         if !agrees
             || matches!(time, Some((None, _)))
             || keeps_expiry && time.is_some()
-            || equal.is_some() && condition.is_some()
+            || compared.is_some() && condition.is_some()
         {
             return Err(SYNTAX_ERROR.into());
         }
@@ -2925,7 +2940,7 @@ fn read_options(options: &[Key]) -> std::result::Result<SetOptions<'_>, String> 
         expiry,
         keeps_expiry,
         condition,
-        equal,
+        compared,
         reply,
     })
 }

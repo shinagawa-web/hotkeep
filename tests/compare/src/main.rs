@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 use std::{env, fs, process};
 
 use Argument::{
-    Any, BitFields, Center, Change, CopyOptions, Count, Counted, CountedFieldPairs, CountedFields,
-    CountedIds, CountedPairs, Cursor, Database, Field, FieldOptions, Fields, FoundOptions,
-    GeoPlace, GetOptions, Key, Keys, Least, Limit, Most, NamePairs, NamedPlaces, Numbers, One,
-    Options, Pairs, Pattern, PlaceOptions, Position, Protocol, Radius, ReadCount, ScanOptions,
-    Score, ScoredFields, ScoredTexts, SetName, Several, Shape, SomeIds, SortOptions, Subcommand,
-    Text, Texts, Time, Trim, UniqueTime, User, Weights, Word,
+    Any, BitFields, Center, Change, Conditions, CopyOptions, Count, Counted, CountedFieldPairs,
+    CountedFields, CountedIds, CountedPairs, Cursor, Database, Field, FieldOptions, Fields,
+    FoundOptions, GeoPlace, GetOptions, Key, Keys, Least, Limit, Most, NamePairs, NamedPlaces,
+    Numbers, One, Options, Pairs, Pattern, PlaceOptions, Position, Protocol, Radius, ReadCount,
+    ScanOptions, Score, ScoredFields, ScoredTexts, SetName, Several, Shape, SomeIds, SortOptions,
+    Subcommand, Text, Texts, Time, Trim, UniqueTime, User, Weights, Word,
 };
 
 const SEQUENCES: u64 = 500;
@@ -36,12 +36,35 @@ const LAST_PONGS: [&[u8]; 2] = [
     b"*2\r\n$4\r\npong\r\n$9\r\nlast ping\r\n",
 ];
 
-const COMMANDS: [(usize, &[u8], &[Argument]); 351] = [
+const COMMANDS: [(usize, &[u8], &[Argument]); 360] = [
     (2, b"PING", &[]),
     (1, b"PING", &[Text]),
     (6, b"GET", &[Key]),
     (8, b"SET", &[Key, Text]),
     (8, b"SET", &[Key, Text, Options]),
+    (
+        8,
+        b"SET",
+        &[
+            Key,
+            One(&FEW_TEXTS),
+            IFNE,
+            One(&FEW_TEXTS),
+            Several(&OPTIONS),
+        ],
+    ),
+    (
+        24,
+        b"SET",
+        &[
+            Key,
+            One(&FEW_TEXTS),
+            Any(&[b"GET"]),
+            GetOptions,
+            IFNE,
+            One(&FEW_TEXTS),
+        ],
+    ),
     (6, b"SETEX", &[Key, Time, Text]),
     (8, b"EXPIRE", &[Key, Time]),
     (6, b"TTL", &[Key]),
@@ -89,6 +112,8 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 351] = [
     (16, b"SMEMBERS", &[Key]),
     (2, b"SISMEMBER", &[Key, Text]),
     (12, b"SISMEMBER", &[Key, Field]),
+    (12, b"SISMEMBER", &[Key, Field, One(&[b"XX"])]),
+    (2, b"SISMEMBER", &[Key, One(&[b"XX"]), Field]),
     (6, b"SCARD", &[Key]),
     (16, b"SPOP", &[Key, Count]),
     (96, b"ZADD", &[Key, ScoredFields]),
@@ -110,7 +135,7 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 351] = [
     (
         48,
         b"ZRANGEBYSCORE",
-        &[Key, Least, Most, Any(&[b"WITHSCORES"]), Limit],
+        &[Key, Least, Most, Any(&[b"WITHSCORES", b"XX"]), Limit],
     ),
     (8, b"MSET", &[Pairs]),
     (6, b"SETNX", &[Key, Text]),
@@ -210,7 +235,7 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 351] = [
     (
         24,
         b"ZREVRANGEBYSCORE",
-        &[Key, Most, Least, Any(&[b"WITHSCORES"]), Limit],
+        &[Key, Most, Least, Any(&[b"WITHSCORES", b"XX"]), Limit],
     ),
     (12, b"ZREMRANGEBYRANK", &[Key, Position, Position]),
     (32, b"ZSCAN", &[Key, Cursor, ScanOptions]),
@@ -317,6 +342,19 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 351] = [
     ),
     (
         12,
+        b"ZRANGE",
+        &[
+            OTHER_KIND,
+            LEAST_NAME,
+            MOST_NAME,
+            One(&[b"BYLEX"]),
+            Any(&[b"XX"]),
+            Limit,
+        ],
+    ),
+    (2, b"ZRANGE", &[Key, One(&[b"XX"]), Position, Position]),
+    (
+        12,
         b"ZRANGESTORE",
         &[Key, Key, Position, Position, Any(&[b"REV"])],
     ),
@@ -378,12 +416,22 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 351] = [
     (
         24,
         b"ZRANGEBYLEX",
-        &[SAME_SCORE, LEAST_NAME, MOST_NAME, Limit],
+        &[SAME_SCORE, LEAST_NAME, MOST_NAME, Any(&[b"XX"]), Limit],
+    ),
+    (
+        12,
+        b"ZRANGEBYLEX",
+        &[OTHER_KIND, LEAST_NAME, MOST_NAME, Any(&[b"XX"]), Limit],
     ),
     (
         24,
         b"ZREVRANGEBYLEX",
-        &[SAME_SCORE, MOST_NAME, LEAST_NAME, Limit],
+        &[SAME_SCORE, MOST_NAME, LEAST_NAME, Any(&[b"XX"]), Limit],
+    ),
+    (
+        12,
+        b"ZREVRANGEBYLEX",
+        &[OTHER_KIND, MOST_NAME, LEAST_NAME, Any(&[b"XX"]), Limit],
     ),
     (
         2,
@@ -652,6 +700,7 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 351] = [
     (1, b"QUIT", &[]),
     (1, b"MULTI", &[]),
     (2, b"EXEC", &[]),
+    (2, b"EXEC", &[Conditions]),
     (24, b"SETBIT", &[Key, One(&BIT_PLACES), One(&BITS)]),
     (12, b"GETBIT", &[Key, One(&BIT_PLACES)]),
     (6, b"BITCOUNT", &[Key]),
@@ -991,6 +1040,25 @@ const DUMP_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
     (24, b"DUMP", &[One(&DUMPED_KEYS)]),
     (4, b"DUMP", &[SAME_SCORE]),
 ];
+const DUMPED_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
+    (2, b"SET", &[Key, Text]),
+    (2, b"RPUSH", &[Key, Texts]),
+    (2, b"SADD", &[Key, Texts]),
+    (2, b"ZADD", &[Key, ScoredFields]),
+    (2, b"HSET", &[Key, Pairs]),
+    (2, b"HINCRBY", &[HASH, Field, Change]),
+    (4, b"XADD", &[STREAM, One(&NEW_IDS), Pairs]),
+    (
+        4,
+        b"PHSET",
+        &[
+            PATHS,
+            One(&PATH_NAMES),
+            One(&[b"FIELDS"]),
+            CountedFieldPairs,
+        ],
+    ),
+];
 const RESTORE_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
     (12, b"RESTORE", &[Key, One(&RESTORE_TIMES), DUMP]),
     (
@@ -1326,7 +1394,7 @@ const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 16] = [
     (1, b"RESET", &[]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 80] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 79] = [
     KnownDifference {
         command: "XPENDING",
         reason: "open issue: the number of words is checked first",
@@ -1566,7 +1634,7 @@ const KNOWN_DIFFERENCES: [KnownDifference; 80] = [
     other_order("SSCAN"),
     KnownDifference {
         command: "ZSCAN",
-        reason: "as for SCAN, and Valkey writes scores with 17 digits, the numbers must be the same",
+        reason: "as for SCAN, and Valkey writes some scores with other digits",
         is_expected: is_same_scan,
     },
     other_order("SCAN"),
@@ -1615,14 +1683,6 @@ const KNOWN_DIFFERENCES: [KnownDifference; 80] = [
     },
     any_set_order("SORT"),
     any_set_order("SORT_RO"),
-    KnownDifference {
-        command: "PFCOUNT",
-        reason: "the count is an estimate, 3 percent are accepted",
-        is_expected: |_, valkey, hotkeep| {
-            let most = read_time(valkey).map(|count| (count * 3).div_ceil(100));
-            time_between(valkey, hotkeep).is_some_and(|between| Some(between) <= most)
-        },
-    },
     other_name("GEOSEARCH"),
     other_name("GEOSEARCHSTORE"),
     other_name("GEORADIUSBYMEMBER"),
@@ -1825,6 +1885,11 @@ const PATTERNS: [&[u8]; 12] = [
 const SORT_OPTIONS: [&[u8]; 9] = [
     b"ASC", b"DESC", b"ALPHA", b"LIMIT", b"BY", b"BY", b"GET", b"GET", b"STORE",
 ];
+const IFNE: Argument = One(&[b"IFNE"]);
+const FEW_TEXTS: [&[u8]; 2] = [b"text", b"1"];
+const CONDITIONS: [&[u8]; 9] = [
+    b"IFEQ", b"IFEQ", b"IFNE", b"IFNE", b"NX", b"NX", b"XX", b"XX", b"text",
+];
 const EQUAL_OPTIONS: [&[u8]; 6] = [b"IFEQ", b"IFEQ", b"IFNE", b"IFNE", b"text", b""];
 const STEP_OPTIONS: [&[u8]; 14] = [
     b"BYINT",
@@ -1859,8 +1924,8 @@ const SAME_SCORE_KEY: &[u8] = b"SAME";
 const LEAST_NAME: Argument = One(&LEAST_NAMES);
 const MOST_NAME: Argument = One(&MOST_NAMES);
 const EXPIRY_OPTIONS: [&[u8]; 4] = [b"NX", b"XX", b"GT", b"LT"];
-const RANGE_OPTIONS: [&[u8]; 2] = [b"REV", b"WITHSCORES"];
-const ALL_RANGE_OPTIONS: [&[u8]; 4] = [b"BYSCORE", b"BYLEX", b"REV", b"WITHSCORES"];
+const RANGE_OPTIONS: [&[u8]; 3] = [b"REV", b"WITHSCORES", b"XX"];
+const ALL_RANGE_OPTIONS: [&[u8]; 5] = [b"BYSCORE", b"BYLEX", b"REV", b"WITHSCORES", b"XX"];
 const LEAST_NAMES: [&[u8]; 12] = [
     b"-", b"-", b"-", b"-", b"[", b"(", b"[A", b"(A", b"(\r\n", b"+", b"a", b"",
 ];
@@ -1927,8 +1992,8 @@ const SUBCOMMANDS: [&[u8]; 16] = [
     &[b'\n'; 5000],
     &[0; 5000],
 ];
-const OPTIONS: [&[u8]; 9] = [
-    b"EX", b"PX", b"NX", b"XX", b"KEEPTTL", b"GET", b"EXAT", b"PXAT", b"IFEQ",
+const OPTIONS: [&[u8]; 10] = [
+    b"EX", b"PX", b"NX", b"XX", b"KEEPTTL", b"GET", b"EXAT", b"PXAT", b"IFEQ", b"IFNE",
 ];
 const USED_DATABASE: Argument = One(&USED_DATABASES);
 const USED_DATABASES: [&[u8]; 3] = [b"0", b"1", b"2"];
@@ -2262,6 +2327,7 @@ enum Argument {
     BitFields,
     Center,
     Change,
+    Conditions,
     CopyOptions,
     Count,
     Counted,
@@ -2816,9 +2882,8 @@ fn read_sum(reply: &[u8]) -> Option<i128> {
 }
 
 fn parts_of_item(words: &[Vec<u8>]) -> usize {
-    let mut options = words.iter();
-    let no_values = options.any(|word| word.eq_ignore_ascii_case(b"NOVALUES"));
-    if is_one_of(words, &["SCAN", "SSCAN"]) || no_values {
+    let no_scores = is_one_of(words, &["ZSCAN"]) && has_word(words, b"NOSCORES");
+    if is_one_of(words, &["SCAN", "SSCAN"]) || has_word(words, b"NOVALUES") || no_scores {
         1
     } else {
         2
@@ -2975,13 +3040,26 @@ fn add_option(random: &mut Random, options: &[&[u8]], words: &mut Vec<Vec<u8>>) 
     let values: &[&[u8]] = match option {
         b"EX" | b"PX" => &TIMES,
         b"EXAT" | b"PXAT" => &END_TIMES,
-        b"IFEQ" => &TEXTS,
+        b"IFEQ" | b"IFNE" => &TEXTS,
         b"BYINT" => &CHANGES,
         b"BYFLOAT" => &STEPS,
         b"LBOUND" | b"UBOUND" | b"MINMATCHLEN" => &POSITIONS,
         _ => return,
     };
     words.push(random.pick(values).to_vec());
+}
+
+fn add_conditions(random: &mut Random, key: &[u8], words: &mut Vec<Vec<u8>>) {
+    for _ in 0..random.pick(&[1, 1, 2, 3]) {
+        let condition = random.pick(&CONDITIONS);
+        words.push(any_case(random, condition));
+        let other = random.pick(&KEYS);
+        words.push(random.pick(&[key, other]).to_vec());
+        if condition.starts_with(b"IF") {
+            let texts = random.pick(&[&TEXTS[..], &FEW_TEXTS]);
+            words.push(random.pick(texts).to_vec());
+        }
+    }
 }
 
 fn is_inland(words: &[Vec<u8>]) -> bool {
@@ -3123,6 +3201,7 @@ fn any_words_of(
                 }
             }
             Change => words.push(random.pick(&CHANGES).to_vec()),
+            Conditions => add_conditions(random, KEYS[0], &mut words),
             CopyOptions => {
                 if random.below(4) == 0 {
                     words.push(any_case(random, b"DB"));
@@ -3301,13 +3380,14 @@ fn any_words_of(
             }
             ScanOptions => {
                 for _ in 0..random.below(4) {
-                    let (option, value) = match random.below(6) {
+                    let (option, value) = match random.below(7) {
                         0 => (
                             b"COUNT".as_slice(),
                             Some(random.pick(&SCAN_COUNTS).to_vec()),
                         ),
                         1 => (b"TYPE".as_slice(), Some(random.pick(&KINDS).to_vec())),
                         2 => (b"NOVALUES".as_slice(), None),
+                        3 => (b"NOSCORES".as_slice(), None),
                         _ => (
                             b"MATCH".as_slice(),
                             Some(any_text(random, PATTERN_BYTES, 6)),
@@ -3429,13 +3509,6 @@ fn any_words_of(
     if name.starts_with(b"GEOSEARCH") || name.starts_with(b"GEORADIUS") {
         fix_search(&mut words);
     }
-    if *name == b"INCREX" && has_word(&words, b"SATURATE") {
-        for word in &mut words {
-            if word.starts_with(b"9223") || word.starts_with(b"-9223") {
-                *word = b"500000".to_vec();
-            }
-        }
-    }
     if *name == b"SPOP" && words.len() == 2 {
         words.pop();
     }
@@ -3536,7 +3609,12 @@ fn any_dump_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
         read.insert(if read[0] == b"XINFO" { 2 } else { 1 }, key.clone());
         reads.push(read);
     }
-    let mut commands = VecDeque::from([any_words_of(random, DUMP_COMMANDS), restore]);
+    let write = any_words_of(random, DUMPED_COMMANDS);
+    let dump = match write.get(1) {
+        Some(key) if random.below(4) > 0 => vec![b"DUMP".to_vec(), key.clone()],
+        _ => any_words_of(random, DUMP_COMMANDS),
+    };
+    let mut commands = VecDeque::from([write, dump, restore]);
     commands.extend(reads);
     commands
 }
@@ -3591,7 +3669,16 @@ fn any_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
         commands.push_back(any_words(random));
     }
     let last = random.pick(&[b"EXEC".as_slice(), b"EXEC", b"EXEC", b"EXEC", b"DISCARD"]);
-    commands.push_back(vec![any_case(random, last)]);
+    let mut end = vec![any_case(random, last)];
+    if last == b"EXEC" && random.below(2) == 0 {
+        let key = random.pick(&KEYS);
+        if random.below(2) == 0 {
+            let set = [b"SET".as_slice(), key, random.pick(&FEW_TEXTS)];
+            commands.push_front(set.map(<[u8]>::to_vec).to_vec());
+        }
+        add_conditions(random, key, &mut end);
+    }
+    commands.push_back(end);
     commands
 }
 
