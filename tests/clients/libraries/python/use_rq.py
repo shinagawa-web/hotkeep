@@ -1,8 +1,7 @@
-"""Uses job queues of RQ and the locks of redis-py."""
+"""Uses job queues of RQ."""
 
 import subprocess
 import sys
-import threading
 import time
 from datetime import timedelta
 
@@ -54,55 +53,15 @@ def later():
     expect(time.time() - start >= 1.5, True)
 
 
-def locks():
-    counts = {'count': 0, 'inside': 0, 'most': 0}
-
-    def work():
-        for _ in range(5):
-            with connection.lock('lock', timeout=10, sleep=0.005):
-                counts['inside'] += 1
-                counts['most'] = max(counts['most'], counts['inside'])
-                before = counts['count']
-                time.sleep(0.002)
-                counts['count'] = before + 1
-                counts['inside'] -= 1
-
-    threads = [threading.Thread(target=work) for _ in range(20)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    expect([counts['most'], counts['count']], [1, 100])
-
-
-def lost_locks():
-    first = connection.lock('short', timeout=0.5)
-    second = connection.lock('short', timeout=5)
-    expect([first.acquire(blocking=False), second.acquire(blocking=False)], [True, False])
-    first.extend(0.5)
-    time.sleep(0.7)
-    expect(second.acquire(blocking=False), False)
-    time.sleep(0.5)
-    expect(second.acquire(blocking=False), True)
-    try:
-        first.release()
-    except redis.exceptions.LockError:
-        second.release()
-        return
-    raise AssertionError('a lost lock was released')
-
-
 worker = subprocess.Popen([sys.executable, '-c', WORK], stdout=sys.stderr, stderr=sys.stderr)
 time.sleep(2)
 if worker.poll() is None:
-    check('RQ: many jobs', many)
-    check('RQ: a job waits for another that is tried again', dependent)
-    check('RQ: jobs that fail or die', failing)
-    check('RQ: jobs for later', later)
+    check('many jobs', many)
+    check('a job waits for another that is tried again', dependent)
+    check('jobs that fail or die', failing)
+    check('jobs for later', later)
     worker.terminate()
     worker.wait()
 else:
-    print('RQ: the worker starts\tit ended', flush=True)
-check('redis-py: locks', locks)
-check('redis-py: locks that expire', lost_locks)
+    print('the worker starts\tit ended', flush=True)
 check('done', lambda: None)

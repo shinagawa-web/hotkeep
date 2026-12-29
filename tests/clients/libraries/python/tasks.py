@@ -11,7 +11,7 @@ client = redis.Redis(decode_responses=True)
 app = Celery('tasks', broker='redis://127.0.0.1/1', backend='redis://127.0.0.1/2')
 app.conf.update(
     broker_connection_retry_on_startup=True,
-    broker_transport_options={'visibility_timeout': 3, 'unacked_restore_limit': 1, 'polling_interval': 0.1},
+    broker_transport_options={'visibility_timeout': 3, 'unacked_restore_interval': 1, 'unacked_restore_throttle': 1},
     task_acks_late=True,
     worker_prefetch_multiplier=1,
     result_expires=60,

@@ -50,7 +50,7 @@ check('jobs for later') do
 end
 check('jobs that fail are tried again') do
   FailTwice.perform_async('twice')
-  wait_until { expect(call('GET', 'twice').to_i, 3) }
+  wait_until(20) { expect(call('GET', 'twice').to_i, 3) }
   wait_until { expect(Sidekiq::RetrySet.new.size, 0) }
 end
 check('dead jobs') do

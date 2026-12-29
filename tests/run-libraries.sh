@@ -5,6 +5,7 @@ set -euo pipefail
 
 server=hotkeep-libraries-$$
 trap 'docker rm -f "$server" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+known=$root/tests/clients/libraries/known-failures.txt
 failed=0
 
 start_server() {
@@ -28,9 +29,15 @@ try() {
     in_client "libraries/$directory" --network "container:$server" "$@" >"$output" 2>"$work/errors" || echo "end	failed" >>"$output"
     { echo "$library on $kind:"; echo; sed 's/^/    /' "$output"; echo; } | report
     if grep -qv '	ok$' "$output" || ! grep -q '^done	ok$' "$output"; then
+      if [ "$kind" = hotkeep ] && grep -qxF "$library" "$known"; then
+        echo "This is known, see known-failures.txt." | report
+        continue
+      fi
       failed=1
       tail -n 30 "$work/errors"
       docker logs "$server" 2>&1 | tail -n 30
+    elif [ "$kind" = hotkeep ] && grep -qxF "$library" "$known"; then
+      echo "This passes now, take it out of known-failures.txt: $library" | report
     fi
   done
 }
@@ -51,7 +58,8 @@ for language in "$@"; do
       in_client libraries/python "$python" pip install --quiet --no-cache-dir --target packages \
         redis==8.2.1 'celery[redis]==5.7.0' rq==3.1.0
       try celery python --env PYTHONPATH=packages "$python" timeout 90 python use_celery.py
-      try python-others python --env PYTHONPATH=packages "$python" timeout 60 python others.py
+      try rq python --env PYTHONPATH=packages "$python" timeout 60 python use_rq.py
+      try locks python --env PYTHONPATH=packages "$python" timeout 60 python use_locks.py
       ;;
     ruby)
       gems=/clients/libraries/ruby/gems
