@@ -15,7 +15,7 @@ use Kind::{
 };
 
 const MANY: usize = usize::MAX;
-pub const TAKE_CHANNELS: [&[u8]; 3] = [b"SPUBLISH", b"SSUBSCRIBE", b"SUNSUBSCRIBE"];
+pub const TAKE_NO_KEYS: [&[u8]; 4] = [b"CLUSTERSCAN", b"SPUBLISH", b"SSUBSCRIBE", b"SUNSUBSCRIBE"];
 const NO_KEYS: &str = "-ERR numkeys should be greater than 0\r\n";
 const BAD_COUNT: &str = "-ERR invalid numkeys value or out of range\r\n";
 const UNKNOWN: &str = "-ERR Invalid command specified\r\n";
@@ -133,6 +133,7 @@ commands! {
         b"WATCH" => (Connections, 2..=MANY, AllNotInMulti),
 
         b"COPY" => (Keys, 3..=MANY, FirstTwo),
+        b"CLUSTERSCAN" => (Keys, 2..=MANY, First),
         b"DBSIZE" => (Keys, 1..=1, AllShards),
         b"DEL" => (Keys, 2..=MANY, All),
         b"DUMP" => (Keys, 2..=2, First),
@@ -154,6 +155,7 @@ commands! {
         b"RENAME" => (Keys, 3..=3, FirstTwo),
         b"RENAMENX" => (Keys, 3..=3, FirstTwo),
         b"RESTORE" => (Keys, 4..=MANY, First),
+        b"RESTORE-ASKING" => (Keys, 4..=MANY, First),
         b"SCAN" => (Keys, 2..=MANY, AllShards),
         b"SORT" => (Keys, 2..=MANY, Sorted),
         b"SORT_RO" => (Keys, 2..=MANY, Sorted),
@@ -457,6 +459,7 @@ pub fn is_write(name: &[u8]) -> bool {
             | b"RENAME"
             | b"RENAMENX"
             | b"RESTORE"
+            | b"RESTORE-ASKING"
             | b"SORT"
             | b"SWAPDB"
             | b"UNLINK"
@@ -663,7 +666,7 @@ pub fn list_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
             .is_some_and(|word| !word.eq_ignore_ascii_case(b"HELP")),
         _ => true,
     };
-    if !has_keys || TAKE_CHANNELS.contains(&&*name) {
+    if !has_keys || TAKE_NO_KEYS.contains(&&*name) {
         return Err(WITHOUT_KEYS);
     }
     if refused.is_some() || !lengths.contains(&request.len()) {

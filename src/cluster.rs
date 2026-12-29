@@ -16,7 +16,7 @@ use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::time::{sleep, timeout};
 
 use crate::cluster_state::{Cluster, Id, Letter, Message, Open, Place, ranges};
-use crate::commands::TAKE_CHANNELS;
+use crate::commands::TAKE_NO_KEYS;
 use crate::measures::hold;
 use crate::slots::{SLOTS, find_slot};
 use crate::{
@@ -33,7 +33,7 @@ const NOT_SERVED: &str = "-CLUSTERDOWN Hash slot not served\r\n";
 const DOWN: &str = "-CLUSTERDOWN The cluster is down\r\n";
 const BAD_SLOT: &str = "-ERR Invalid slot\r\n";
 const BAD_SLOT_OR_COUNT: &str = "-ERR Invalid slot or number of keys\r\n";
-const NOT_A_SLOT: &str = "-ERR Invalid or out of range slot\r\n";
+pub const NOT_A_SLOT: &str = "-ERR Invalid or out of range slot\r\n";
 const HALF_ADDED: &str = "-ERR wrong number of arguments for 'cluster|addslotsrange' command\r\n";
 const HALF_DELETED: &str = "-ERR wrong number of arguments for 'cluster|delslotsrange' command\r\n";
 const TRY_AGAIN: &str = "-TRYAGAIN Multiple keys request during rehashing of slot\r\n";
@@ -278,6 +278,10 @@ pub fn is_on() -> bool {
     IS_ON.load(Relaxed)
 }
 
+pub fn is_here(slot: usize) -> bool {
+    [HERE, GIVING].contains(&OWNERS[slot].load(Relaxed))
+}
+
 fn point_to(slot: usize, state: u8) -> Option<String> {
     let held = STATE.get()?.lock().ok()?;
     let cluster = &held.cluster;
@@ -318,7 +322,7 @@ pub fn check_keys(
     let is_missing = |key: &&&Key| table.get(hash_key(key), key).is_none();
     let missing = keys.iter().filter(is_missing);
     let missing = missing.filter(|key| !table.leaving.contains(**key)).count();
-    let missing = missing * usize::from(name != b"MIGRATE" && !TAKE_CHANNELS.contains(&name));
+    let missing = missing * usize::from(name != b"MIGRATE" && !TAKE_NO_KEYS.contains(&name));
     let is_open = state == GIVING || state == TAKING && is_asking;
     let is_answered = missing == 0 || state == TAKING && keys.len() == 1;
     let is_mixed = state == TAKING || missing < keys.len();
@@ -528,7 +532,7 @@ fn show(subcommand: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     }
 }
 
-fn read_slot(text: &[u8], error: &'static str) -> Outcome<usize> {
+pub fn read_slot(text: &[u8], error: &'static str) -> Outcome<usize> {
     let slot = parse_number(text, i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER)?;
     let slot = usize::try_from(slot).ok();
     slot.filter(|slot| *slot < SLOTS).ok_or(error)
