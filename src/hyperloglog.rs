@@ -16,6 +16,8 @@ const SMALL_LIMIT: usize = 1000;
 const LARGE_LENGTH: usize = MARK.len() + REGISTERS / 4 * 3;
 const NOT_VALID: &str = "-WRONGTYPE Key is not a valid HyperLogLog string value.\r\n";
 
+const DAMAGED: &str = "-INVALIDOBJ Corrupted HLL object detected\r\n";
+
 type Entry = [u8; 3];
 
 fn to_number([first, second, third]: Entry) -> u32 {
@@ -36,19 +38,18 @@ fn split(entry: Entry) -> (usize, u8) {
     (number / RANKS, (number % RANKS) as u8)
 }
 
-fn is_valid(text: &[u8]) -> bool {
-    let Some(content) = text.strip_prefix(MARK) else {
-        return false;
-    };
+fn check(text: &[u8]) -> Outcome<()> {
+    let content = text.strip_prefix(MARK).ok_or(NOT_VALID)?;
     let (entries, rest) = content.as_chunks();
     let mut registers = entries.iter().map(|entry| split(*entry).0);
-    text.len() == LARGE_LENGTH
+    let is_valid = text.len() == LARGE_LENGTH
         || rest.is_empty()
             && entries.len() <= SMALL_LIMIT
             && registers
                 .clone()
                 .is_sorted_by(|first, second| first < second)
-            && registers.all(|register| register < REGISTERS)
+            && registers.all(|register| register < REGISTERS);
+    is_valid.then_some(()).ok_or(DAMAGED)
 }
 
 fn find_place(element: &[u8]) -> (usize, u8) {
@@ -174,8 +175,8 @@ fn add(key: &mut Key, elements: &[Key], held: &mut Locks) -> Option<Outcome<bool
     let Value::Text(text) = &mut item.value else {
         return Some(Err(WRONG_TYPE));
     };
-    if !is_valid(text) {
-        return Some(Err(NOT_VALID));
+    if let Err(error) = check(text) {
+        return Some(Err(error));
     }
     let mut bytes = mem::take(text).into_vec();
     let mut is_changed = is_new;
@@ -199,8 +200,10 @@ fn merge_all(keys: &[Key], held: &Locks) -> Outcome<Vec<u8>> {
         let hash = hash_key(key);
         let item = held[&find_shard(hash)].get(hash, key);
         match item.map(|item| &item.value) {
-            Some(Value::Text(text)) if is_valid(text) => merge(text, &mut highest),
-            Some(Value::Text(_)) => return Err(NOT_VALID),
+            Some(Value::Text(text)) => {
+                check(text)?;
+                merge(text, &mut highest);
+            }
             Some(Value::Group(_)) => return Err(WRONG_TYPE),
             None => {}
         }

@@ -96,7 +96,7 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
         ) => 4..=MANY,
         (b"ACL", b"WHOAMI")
         | (b"COMMAND", b"COUNT")
-        | (b"OBJECT", b"HELP")
+        | (b"OBJECT" | b"XGROUP" | b"XINFO", b"HELP")
         | (b"PUBSUB", b"NUMPAT") => 2..=2,
         (b"COMMAND", b"INFO")
         | (b"PUBSUB", b"CHANNELS" | b"NUMSUB" | b"SHARDCHANNELS" | b"SHARDNUMSUB") => 2..=MANY,

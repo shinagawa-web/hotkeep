@@ -9,7 +9,8 @@ use crate::{
     wrong_number,
 };
 
-const HALF_WORLD: f64 = (1 << 25) as f64;
+const HALF_TURN: f64 = 20_037_726.37;
+const COLD_LATITUDES: [f64; 2] = [66.0, 80.0];
 const MARGIN: f64 = 1e-6;
 
 const NOT_A_RADIUS: &str = "-ERR need numeric radius\r\n";
@@ -248,23 +249,52 @@ impl<'a> Search<'a> {
         let (west, east) = (west - MARGIN, east + MARGIN);
         let south = (south - MARGIN).max(-LATITUDE_LIMIT);
         let north = (north + MARGIN).min(LATITUDE_LIMIT);
-        let part = ((east - west) / 360.0).max((north - south) / (2.0 * LATITUDE_LIMIT));
-        let shift = 2 * (part * HALF_WORLD).log2().ceil().max(1.0) as u32;
-        let columns = [west, (west + east) / 2.0, east];
-        let rows = [south, (south + north) / 2.0, north];
-        let columns = columns.map(|column| (column + 540.0).rem_euclid(360.0) - 180.0);
+        let reach = match self.by {
+            b"BYBOX" => self.reach.0.hypot(self.reach.1),
+            _ => self.reach.0,
+        };
+        let widened = COLD_LATITUDES.map(|latitude| self.center.1.abs() > latitude);
+        let widened = widened.map(u32::from).iter().sum::<u32>();
+        let halves = (HALF_TURN / reach).log2().floor().clamp(3.0, 25.0) as u32 - widened;
+        let middle = ((west + east) / 2.0, (south + north) / 2.0);
+        let is_near = |low: f64, middle: f64, high: f64, turn: f64, halves: u32| {
+            let numbers = [low, middle, high];
+            let numbers = numbers.map(|at| ((at / turn + 0.5) * f64::from(1 << halves)).floor());
+            numbers[2] <= numbers[1] + 1.0 && numbers[0] >= numbers[1] - 1.0
+        };
+        let holds_all = |halves: &u32| {
+            is_near(west, middle.0, east, 360.0, *halves)
+                && is_near(south, middle.1, north, 2.0 * LATITUDE_LIMIT, *halves)
+        };
+        let halves = (1..=halves).rev().find(holds_all).unwrap_or(1);
+        let shift = 2 * (26 - halves);
+        let turn = |longitude: f64| (longitude + 540.0).rem_euclid(360.0) - 180.0;
+        let (x, y) = (turn(middle.0), middle.1);
         let edge = (west <= -180.0 || east >= 180.0).then_some(180.0);
+        let (west, east, edge) = (turn(west), turn(east), edge.unwrap_or(x));
+        let places = [
+            (x, y),
+            (x, north),
+            (x, south),
+            (east, y),
+            (west, y),
+            (east, north),
+            (west, north),
+            (east, south),
+            (west, south),
+            (edge, y),
+            (edge, north),
+            (edge, south),
+        ];
         let mut cells = Vec::new();
-        for longitude in columns.into_iter().chain(edge) {
-            cells.extend(rows.map(|latitude| cell(longitude, latitude) >> shift));
+        for (longitude, latitude) in places {
+            let cell = cell(longitude, latitude) >> shift;
+            if !cells.contains(&cell) {
+                cells.push(cell);
+            }
         }
-        cells.sort_unstable();
-        cells.dedup();
-        let joined = cells.chunk_by(|one, next| one + 1 == *next);
-        let ranges = joined.map(|cells| {
-            let end = cells[0] + cells.len() as u64;
-            (cells[0] << shift) as f64..(end << shift) as f64
-        });
+        let ranges = cells.into_iter();
+        let ranges = ranges.map(|cell| (cell << shift) as f64..((cell + 1) << shift) as f64);
         ranges.collect()
     }
 

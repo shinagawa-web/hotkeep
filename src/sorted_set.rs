@@ -1060,7 +1060,8 @@ fn read_limits<'a>(least: &[u8], most: &[u8]) -> Outcome<Limits<'a>> {
 fn read_limit<'a>(text: &[u8]) -> Option<Limit<'a>> {
     let score = text.strip_prefix(b"(");
     let is_open = score.is_some();
-    Some(Limit::Score(read_float(score.unwrap_or(text))?, is_open))
+    let score = score.unwrap_or(text).trim_ascii_start();
+    Some(Limit::Score(read_float(score)?, is_open))
 }
 
 fn read_names<'a>(least: &'a [u8], most: &'a [u8]) -> Outcome<Limits<'a>> {
