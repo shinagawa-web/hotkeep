@@ -20,6 +20,7 @@ const LEAST_GOSSIP: usize = 3;
 const MEETING_TIME: u64 = 10_000;
 const FORGET_TIME: u64 = 60_000;
 const RELEASE_TIME: u64 = 1000;
+const TAKEN_TIME: u64 = 10_000;
 const BY_HAND_TIME: u64 = 5000;
 const ELECTION_PAUSE: u64 = 500;
 const RANK_PAUSE: u64 = 1000;
@@ -112,6 +113,7 @@ pub struct Cluster {
     slots: BTreeMap<Id, Slots>,
     pub open: BTreeMap<u16, Open>,
     claimed: Vec<u64>,
+    taken: BTreeMap<usize, (Id, u64)>,
     epoch: u64,
     timeout: u64,
     needs_all_slots: bool,
@@ -287,6 +289,7 @@ impl Cluster {
             slots: BTreeMap::new(),
             open: own.open,
             claimed: vec![0; SLOTS],
+            taken: BTreeMap::new(),
             epoch: 0,
             timeout,
             needs_all_slots,
@@ -496,7 +499,8 @@ impl Cluster {
         self.claimed[slot] = now;
         self.set_owner(slot, Some(id));
         let open = self.open.remove(&(slot as u16));
-        if id == self.me && open.is_some_and(|open| open.is_taken) {
+        if let Some(open) = open.filter(|open| id == self.me && open.is_taken) {
+            self.taken.insert(slot, (open.other, now + TAKEN_TIME));
             self.raise_epoch();
         }
     }
@@ -536,6 +540,7 @@ impl Cluster {
         self.owners = vec![None; SLOTS];
         self.slots.clear();
         self.open.clear();
+        self.taken.clear();
         self.by_hand_until = 0;
         self.held_until = 0;
         self.meeting.clear();
@@ -583,12 +588,19 @@ impl Cluster {
         self.epoch = self.epoch.max(message.current_epoch).max(message.epoch);
         let told = [&message.slots, &NO_SLOTS[..]][usize::from(message.primary.is_some())];
         let is_same = self.bits(from) == told;
+        let is_old = me.epoch < message.epoch;
+        let taken = self.taken.iter().filter(|(slot, (other, until))| {
+            let is_mine = self.owners[**slot] == Some(self.me);
+            let is_kept = is_mine & !self.open.contains_key(&(**slot as u16));
+            is_kept & is_old & has(told, **slot) & (*other == from) & (now < *until)
+        });
+        let taken: BTreeSet<_> = taken.map(|(slot, _)| *slot).collect();
         let confirmed = self.slots.get_mut(&from).map_or(0, |slots| {
             slots.confirmed = [slots.confirmed, now][usize::from(is_same)];
             slots.confirmed
         });
         for slot in 0..SLOTS * usize::from(!is_same) {
-            let has = has(told, slot);
+            let has = has(told, slot) && !taken.contains(&slot);
             claimed += usize::from(has);
             let owner = self.owners[slot];
             let before = || self.nodes.get(&owner?);
@@ -602,6 +614,10 @@ impl Cluster {
                 self.set_owner(slot, None);
             }
         }
+        let is_raised = usize::from(!taken.is_empty());
+        self.epoch = self.epoch.saturating_add(is_raised as u64);
+        let me = self.nodes.get_mut(&self.me)?;
+        me.epoch = [me.epoch, self.epoch][is_raised];
         let is_replaced = lost > 0 && lost == claimed && !self.has_slots(followed);
         let next = next.or(is_replaced.then_some(from));
         next.map_or(Some(()), |next| self.follow(next))
