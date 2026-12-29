@@ -221,7 +221,7 @@ struct Locks {
 
 struct Transaction {
     database: usize,
-    requests: VecDeque<Vec<Key>>,
+    requests: VecDeque<(Key, Vec<Key>)>,
     shards: BTreeSet<usize>,
     is_asking: bool,
     memory_left: u64,
@@ -447,23 +447,22 @@ impl Transaction {
         if name == b"SELECT" {
             self.database = *databases.last()?;
         }
-        request[0] = name.into();
         request.shrink_to_fit();
-        self.queue(mem::take(request))
+        self.queue(name, mem::take(request))
     }
 
     fn changes_data(&self) -> bool {
         let mut requests = self.requests.iter();
-        requests.any(|request| commands::is_write(&request[0]))
+        requests.any(|(name, _)| commands::is_write(name))
     }
 
-    fn queue(&mut self, request: Vec<Key>) -> Option<()> {
+    fn queue(&mut self, name: &[u8], request: Vec<Key>) -> Option<()> {
         let memory = request
             .iter()
             .map(|part| part.len() as u64 + ARGUMENT_MEMORY)
             .sum::<u64>();
         self.memory_left = self.memory_left.checked_sub(memory + ARGUMENT_MEMORY)?;
-        self.requests.push_back(request);
+        self.requests.push_back((name.into(), request));
         Some(())
     }
 
@@ -477,7 +476,7 @@ impl Transaction {
             return Some([None, None]);
         }
         let requests = self.requests.iter();
-        let used = requests.filter_map(|words| commands::find_valid_keys(&words[0], words));
+        let used = requests.filter_map(|(name, words)| commands::find_valid_keys(name, words));
         let compared: Vec<_> = conditions.iter().map(|condition| condition.key).collect();
         let used: Vec<_> = compared.iter().copied().chain(used.flatten()).collect();
         let mut check = |keys: &[&Key]| {
@@ -549,20 +548,23 @@ impl Transaction {
     }
 
     fn go_on(mut self, mut held: Locks, client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
-        while let Some(mut request) = self.requests.pop_front() {
-            let mut line = String::new();
-            if measures::is_monitored() {
-                line = measures::prepare_line(&request[0], &request);
-            }
-            let name = mem::take(&mut request[0]);
+        let line = mem::take(&mut client.line);
+        while let Some((name, mut request)) = self.requests.pop_front() {
+            let size = measures::find_size(&request);
+            let inner = measures::watch_inner(&name, &request, size, client);
+            let before = replies.len();
             run(&name, &mut request, client, &mut held, replies)?;
-            measures::show_line(&line, client);
+            if let Some(inner) = inner {
+                measures::show_line(client, client.database, client.address);
+                inner.note(&name, &request, client, replies.len() - before);
+            }
             if client.migration.is_some() {
                 self.shards = held.tables.keys().copied().collect();
                 client.stopped = Some(self);
                 break;
             }
         }
+        client.line = line;
         Some(())
     }
 }
@@ -1757,7 +1759,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                 writing = failover::start_write(&request, transaction.as_ref()).await;
                 let before = replies.len();
                 let is_refused = !meter.is_quick(&request)
-                    && meter.watch(&request, transaction.is_some(), &client, &mut replies);
+                    && meter.watch(&request, transaction.is_some(), &mut client, &mut replies);
                 scripts::REFUSED.set(false);
                 let answered = if is_refused {
                     Some(())
@@ -1781,7 +1783,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                 let added = replies.len().saturating_sub(before);
                 if meter.is_noted(added) {
                     let is_hidden = !logged_in || meter.was_open() && transaction.is_some();
-                    meter.note(&request, &client, added, is_hidden);
+                    meter.note(&request, &mut client, added, is_hidden);
                 }
                 answered
             }
@@ -1813,7 +1815,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             Box::pin(saving.run(&mut replies)).await;
         }
         if input.buffer().is_empty() {
-            meter.end(&request, &client);
+            meter.end(&request, &mut client);
         }
         request.clear();
         request.shrink_to(KEPT_ARGUMENTS);
@@ -1832,6 +1834,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
         }
         if let Some(waiting) = waiting {
             Box::pin(waiting.wait(input.get_ref(), &mut replies)).await?;
+            meter.note(&request, &mut client, replies.len(), false);
         }
     }
 }

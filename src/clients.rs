@@ -56,6 +56,7 @@ pub struct Client {
     pub subscriptions: Option<Subscriptions>,
     pub address: SocketAddr,
     pub is_monitor: bool,
+    pub line: String,
 }
 
 impl Client {
@@ -78,6 +79,7 @@ impl Client {
             subscriptions: None,
             address,
             is_monitor: false,
+            line: String::new(),
         };
         client.change(2, None);
         client
