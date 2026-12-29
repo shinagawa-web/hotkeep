@@ -54,7 +54,7 @@ macro_rules! settings {
     };
 }
 
-pub static SETTINGS: [Setting; 9] = settings! {
+pub static SETTINGS: [Setting; 10] = settings! {
     "slowlog-log-slower-than" => 10_000, -1..=i64::MAX;
     "commandlog-request-larger-than" => 1 << 20, -1..=i64::MAX;
     "commandlog-reply-larger-than" => 1 << 20, -1..=i64::MAX;
@@ -64,10 +64,12 @@ pub static SETTINGS: [Setting; 9] = settings! {
     "latency-monitor-threshold" => 0, 0..=i64::MAX;
     "hotkeys-top-k" => 0, 0..=1000;
     "hotkeys-sampling-percentage" => 1, 1..=100;
+    "busy-reply-threshold" => 5000, 0..=i64::MAX;
 };
 const LATENCY: usize = 6;
 const TOP: usize = 7;
 const PERCENTAGE: usize = 8;
+pub const BUSY: usize = 9;
 
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];

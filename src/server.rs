@@ -10,7 +10,7 @@ use crate::{
     CLOCK, ERROR_LIMIT, Group, Hash, Item, Key, List, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome,
     REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk, bulks, channels, cluster, database_count,
     hash_key, lock_shard, measures, missing, operating, parse_number, replicas, saving, scan,
-    set_kind, shorten, wrong_number,
+    scripts, set_kind, shorten, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
@@ -105,6 +105,10 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
         | (b"PUBSUB", b"NUMPAT") => 2..=2,
         (b"COMMAND", b"INFO")
         | (b"PUBSUB", b"CHANNELS" | b"NUMSUB" | b"SHARDCHANNELS" | b"SHARDNUMSUB") => 2..=MANY,
+        (b"SCRIPT", b"KILL") => 2..=2,
+        (b"SCRIPT", b"FLUSH") => 2..=3,
+        (b"SCRIPT", b"LOAD" | b"SHOW") => 3..=3,
+        (b"SCRIPT", b"EXISTS") => 3..=MANY,
         (b"CONFIG", b"SET")
             if let Some(setting) = request.get(2)
                 && PASSWORD_SETTINGS.contains(&&*setting.to_ascii_lowercase()) =>
@@ -198,7 +202,7 @@ fn memory(
 }
 
 fn settings(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
-    let limit = MEMORY_LIMIT.get().copied().unwrap_or_default().to_string();
+    let limit = MEMORY_LIMIT.load(Relaxed).to_string();
     let databases = database_count().to_string();
     let directory = env::current_dir().unwrap_or_default();
     let directory = directory.to_string_lossy();
@@ -216,6 +220,8 @@ fn settings(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
         .map(|setting| (setting.name, setting.get().to_string()))
         .collect();
     settings.extend(measured.iter().map(|(name, value)| [*name, &**value]));
+    let threshold = measures::SETTINGS[measures::BUSY].get().to_string();
+    settings.push(["lua-time-limit", &threshold]);
     let names: Vec<_> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
     settings.retain(|[setting, _]| {
         let mut names = names.iter();
@@ -230,6 +236,7 @@ fn settings(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
 
 fn time(replies: &mut Vec<u8>) -> Option<()> {
     let time = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default();
+    let time = scripts::frozen_time().unwrap_or(time);
     let parts = [time.as_secs(), time.subsec_micros().into()];
     bulks('*', 2, parts.iter().map(u64::to_string), replies)
 }
@@ -310,13 +317,14 @@ pub fn run(
         (b"CLUSTER", subcommand, [_, _, words @ ..]) => {
             cluster::run(subcommand, words, protocol, held, replies)?
         }
+        (b"SCRIPT", subcommand, [_, _, words @ ..]) => scripts::manage(subcommand, words, replies)?,
         (b"CONFIG", b"SET", [_, _, setting, password])
             if PASSWORD_SETTINGS.contains(&&*setting.to_ascii_lowercase()) =>
         {
             replicas::set_password(password, replies)?
         }
         (b"CONFIG", b"SET", [_, _, pairs @ ..]) => {
-            let error = operating::change_settings(pairs).err();
+            let error = operating::change_settings(pairs, held).err();
             replies.extend(error.unwrap_or("+OK\r\n".into()).into_bytes());
         }
         (b"CONFIG", _, [_, _, names @ ..]) => settings(names, protocol, replies)?,

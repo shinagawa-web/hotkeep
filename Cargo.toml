@@ -9,6 +9,7 @@ members = ["tests/compare", "tests/fuzz", "tests/support", "tests/pending", "tes
 resolver = "3"
 
 [dependencies]
+mlua = { version = "=0.12.3", default-features = false, features = ["lua51", "vendored"] }
 tikv-jemalloc-ctl = { version = "0.8.0", features = ["stats"] }
 tikv-jemallocator = "0.8.0"
-tokio = { version = "1.55.0", features = ["net", "rt", "io-util", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["net", "rt-multi-thread", "io-util", "sync", "time"] }

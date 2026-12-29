@@ -1,0 +1,853 @@
+use std::borrow::Cow;
+use std::iter::once;
+use std::slice;
+
+use mlua::{Error, Lua, MultiValue, Result, Table, Value};
+
+const JSON_DEPTH: usize = 1000;
+const PACKED_DEPTH: usize = 16;
+const READ_DEPTH: usize = 128;
+const SIZE: usize = 64 * 1024 * 1024;
+const MISSING_BYTES: &str = "Missing bytes in input.";
+const BAD_DATA: &str = "Bad data format in input.";
+const BAD_UNICODE: &str = "Expected value but found invalid unicode escape code";
+const BAD_ESCAPE: &str = "Expected value but found invalid escape code";
+const OPEN_TEXT: &str = "Expected value but found unexpected end of string";
+const ONE_ARGUMENT: &str = "bad argument #1 to '?' (expected 1 argument)";
+const SHORT_DATA: &str = "bad argument #2 to '?' (data string too short)";
+const TOKENS: &[(&str, &str)] = &[
+    ("{", "T_OBJ_BEGIN"),
+    ("}", "T_OBJ_END"),
+    ("[", "T_ARR_BEGIN"),
+    ("]", "T_ARR_END"),
+    ("\"", "T_STRING"),
+    (":", "T_COLON"),
+    (",", "T_COMMA"),
+    ("null", "T_NULL"),
+    ("true", "T_BOOLEAN"),
+    ("false", "T_BOOLEAN"),
+];
+
+type Action = fn(&Lua, &[Value]) -> Result<Vec<Value>>;
+
+struct Shape {
+    is_list: bool,
+    count: usize,
+    last: usize,
+}
+
+struct Reader<'a> {
+    text: &'a [u8],
+    place: usize,
+}
+
+struct Part {
+    kind: u8,
+    size: usize,
+    align: usize,
+    is_little: bool,
+}
+
+fn error(text: impl Into<String>) -> Error {
+    Error::RuntimeError(text.into())
+}
+
+fn require(is_true: bool, text: &str) -> Result<()> {
+    is_true.then_some(()).ok_or(error(text))
+}
+
+fn wrong_type(values: &[Value], place: usize, wanted: &str) -> Error {
+    let found = values.get(place).map_or("no value", Value::type_name);
+    let place = place + 1;
+    error(format!(
+        "bad argument #{place} to '?' ({wanted} expected, got {found})"
+    ))
+}
+
+fn text(lua: &Lua, values: &[Value], place: usize) -> Result<Vec<u8>> {
+    let value = values.get(place).cloned().unwrap_or(Value::Nil);
+    let text = lua.coerce_string(value)?;
+    let text = text.ok_or(wrong_type(values, place, "string"))?;
+    Ok(text.as_bytes().to_vec())
+}
+
+fn read_argument(lua: &Lua, values: &[Value], place: usize) -> Result<f64> {
+    let value = values.get(place).cloned().unwrap_or(Value::Nil);
+    let number = lua.coerce_number(value)?;
+    number.ok_or(wrong_type(values, place, "number"))
+}
+
+fn argument_or(lua: &Lua, values: &[Value], place: usize, usual: f64) -> Result<f64> {
+    if values.len() <= place {
+        return Ok(usual);
+    }
+    read_argument(lua, values, place)
+}
+
+fn string(lua: &Lua, bytes: &[u8]) -> Result<Value> {
+    Ok(Value::String(lua.create_string(bytes)?))
+}
+
+pub fn number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Integer(number) => Some(*number as f64),
+        value => value.as_f64(),
+    }
+}
+
+fn whole(value: &Value) -> Option<i64> {
+    let range = -2f64.powi(63)..2f64.powi(63);
+    let number = number(value).filter(|number| number.fract() == 0.0 && range.contains(number));
+    number.map(|number| number as i64)
+}
+
+fn take<'a>(rest: &mut &'a [u8], count: usize, text: &str) -> Result<&'a [u8]> {
+    let (taken, after) = rest.split_at_checked(count).ok_or(error(text))?;
+    *rest = after;
+    Ok(taken)
+}
+
+fn find_shape(table: &Table) -> Result<Shape> {
+    let (mut is_list, mut count, mut last) = (true, 0, 0);
+    table.for_each(|key: Value, _: Value| {
+        let place = whole(&key).unwrap_or(0).max(0) as usize;
+        is_list &= place > 0;
+        (count, last) = (count + 1, last.max(place));
+        Ok(())
+    })?;
+    Ok(Shape {
+        is_list,
+        count,
+        last,
+    })
+}
+
+fn write_json_text(text: &[u8], output: &mut Vec<u8>) {
+    output.push(b'"');
+    for byte in text {
+        match byte {
+            b'"' | b'\\' | b'/' => output.extend([b'\\', *byte]),
+            b'\n' => output.extend(b"\\n"),
+            b'\r' => output.extend(b"\\r"),
+            b'\t' => output.extend(b"\\t"),
+            8 => output.extend(b"\\b"),
+            12 => output.extend(b"\\f"),
+            0..32 | 127 => output.extend(format!("\\u{byte:04x}").into_bytes()),
+            _ => output.push(*byte),
+        }
+    }
+    output.push(b'"');
+}
+
+fn write_json(lua: &Lua, value: &Value, depth: usize, output: &mut Vec<u8>) -> Result<()> {
+    require(output.len() < SIZE, "the result is too large")?;
+    match value {
+        Value::Boolean(is_true) => output.extend(is_true.to_string().into_bytes()),
+        Value::Integer(_) | Value::Number(_) => {
+            require(
+                number(value).is_some_and(f64::is_finite),
+                "Cannot serialise number: must not be NaN or Inf",
+            )?;
+            output.extend(text(lua, slice::from_ref(value), 0)?);
+        }
+        Value::String(text) => write_json_text(&text.as_bytes(), output),
+        Value::Table(table) => write_json_table(lua, table, depth + 1, output)?,
+        value => {
+            let kind = value.type_name();
+            require(
+                value.is_nil() || value.is_null(),
+                &format!("Cannot serialise {kind}: type not supported"),
+            )?;
+            output.extend(b"null");
+        }
+    }
+    Ok(())
+}
+
+fn write_json_table(lua: &Lua, table: &Table, depth: usize, output: &mut Vec<u8>) -> Result<()> {
+    require(
+        depth <= JSON_DEPTH,
+        &format!("Cannot serialise, excessive nesting ({depth})"),
+    )?;
+    let shape = find_shape(table)?;
+    if shape.is_list && shape.count > 0 {
+        require(
+            shape.last <= 10 || shape.last <= shape.count.saturating_mul(2),
+            "Cannot serialise table: excessively sparse array",
+        )?;
+        for place in 1..=shape.last {
+            output.push(if place == 1 { b'[' } else { b',' });
+            write_json(lua, &table.raw_get(place)?, depth, output)?;
+        }
+        output.push(b']');
+        return Ok(());
+    }
+    output.push(b'{');
+    for (place, pair) in table.pairs::<Value, Value>().enumerate() {
+        let (key, value) = pair?;
+        let kind = key.type_name();
+        require(
+            number(&key).is_some() || key.is_string(),
+            &format!("Cannot serialise {kind}: table key must be a number or string"),
+        )?;
+        if place > 0 {
+            output.push(b',');
+        }
+        write_json_text(&text(lua, &[key], 0)?, output);
+        output.push(b':');
+        write_json(lua, &value, depth, output)?;
+    }
+    output.push(b'}');
+    Ok(())
+}
+
+fn count_digits(text: &[u8]) -> usize {
+    text.iter().take_while(|byte| byte.is_ascii_digit()).count()
+}
+
+fn read_number(text: &[u8]) -> Option<(f64, usize)> {
+    let signs = usize::from(text.starts_with(b"-") || text.starts_with(b"+"));
+    let sign = if text.starts_with(b"-") { -1.0 } else { 1.0 };
+    let body = &text[signs..];
+    let start = body[..body.len().min(8)].to_ascii_lowercase();
+    for word in ["infinity", "inf", "nan"] {
+        if start.starts_with(word.as_bytes()) {
+            let number = word.parse::<f64>().ok()?;
+            return Some((sign * number, signs + word.len()));
+        }
+    }
+    if start.starts_with(b"0x") {
+        let digits = body[2..]
+            .iter()
+            .map_while(|byte| (*byte as char).to_digit(16));
+        let length = digits.clone().count();
+        let number = digits.fold(0.0, |number, digit| number * 16.0 + f64::from(digit));
+        return Some((sign * number, signs + 2 + length));
+    }
+    let mut end = count_digits(body);
+    if end > 0 && body.get(end) == Some(&b'.') {
+        end += 1 + count_digits(&body[end + 1..]);
+    }
+    if let [b'e' | b'E', rest @ ..] = &body[end..] {
+        let signs = usize::from(matches!(rest, [b'+' | b'-', ..]));
+        let digits = count_digits(&rest[signs..]);
+        end += (1 + signs + digits) * usize::from(digits > 0);
+    }
+    let number = str::from_utf8(&body[..end]).ok()?.parse::<f64>().ok()?;
+    Some((sign * number, signs + end))
+}
+
+impl Reader<'_> {
+    fn rest(&self) -> &[u8] {
+        &self.text[self.place..]
+    }
+
+    fn fail_here(&self, text: &str) -> Error {
+        error(format!("{text} at character {}", self.place + 1))
+    }
+
+    fn starts(&mut self, word: &str) -> bool {
+        self.place = self.text.len() - self.rest().trim_ascii_start().len();
+        let is_there = self.rest().starts_with(word.as_bytes());
+        self.place += word.len() * usize::from(is_there);
+        is_there
+    }
+
+    fn expect(&mut self, word: &str, wanted: &str) -> Result<()> {
+        let is_there = self.starts(word);
+        is_there.then_some(()).ok_or(self.unexpected(wanted))
+    }
+
+    fn unexpected(&self, wanted: &str) -> Error {
+        let rest = self.rest();
+        let mut tokens = TOKENS.iter();
+        let token = tokens.find(|(word, _)| rest.starts_with(word.as_bytes()));
+        let is_number = read_number(rest).is_some();
+        let found = match rest {
+            [] => "T_END",
+            _ if is_number => "T_NUMBER",
+            [b'-' | b'+', ..] => "invalid number",
+            _ => token.map_or("invalid token", |(_, name)| name),
+        };
+        self.fail_here(&format!("Expected {wanted} but found {found}"))
+    }
+
+    fn read_unit(&self, place: usize) -> Option<u32> {
+        let digits = self.text.get(self.place + place..)?.strip_prefix(b"\\u")?;
+        let mut digits = digits.get(..4)?.iter();
+        digits.try_fold(0, |unit, digit| {
+            Some(unit * 16 + (*digit as char).to_digit(16)?)
+        })
+    }
+
+    fn read_letter(&self) -> Option<(char, usize)> {
+        let first = self.read_unit(0)?;
+        let second = self.read_unit(6).unwrap_or(0);
+        if (0xd800..0xdc00).contains(&first) && (0xdc00..0xe000).contains(&second) {
+            let letter = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
+            return Some((char::from_u32(letter)?, 12));
+        }
+        Some((char::from_u32(first)?, 6))
+    }
+
+    fn read_text(&mut self) -> Result<Vec<u8>> {
+        let mut text = Vec::new();
+        loop {
+            match *self.rest() {
+                [] | [0, ..] => return Err(self.fail_here(OPEN_TEXT)),
+                [b'"', ..] => {
+                    self.place += 1;
+                    return Ok(text);
+                }
+                [b'\\', b'u', ..] => {
+                    let letter = self.read_letter().ok_or(self.fail_here(BAD_UNICODE));
+                    let (letter, length) = letter?;
+                    text.extend(letter.encode_utf8(&mut [0; 4]).as_bytes());
+                    self.place += length;
+                }
+                [b'\\', ref rest @ ..] => {
+                    let mut known = b"\"\\/bfnrt".iter().zip(b"\"\\/\x08\x0c\n\r\t");
+                    let found = known.find(|(mark, _)| rest.first() == Some(mark));
+                    let (_, byte) = found.ok_or(self.fail_here(BAD_ESCAPE))?;
+                    text.push(*byte);
+                    self.place += 2;
+                }
+                [byte, ..] => {
+                    text.push(byte);
+                    self.place += 1;
+                }
+            }
+        }
+    }
+
+    fn check_depth(&self, depth: usize) -> Result<()> {
+        let text = format!("Found too many nested data structures ({depth})");
+        let error = error(format!("{text} at character {}", self.place));
+        (depth <= JSON_DEPTH).then_some(()).ok_or(error)
+    }
+
+    fn read_value(&mut self, lua: &Lua, depth: usize) -> Result<Value> {
+        if self.starts("{") {
+            return self.read_fields(lua, depth + 1);
+        }
+        if self.starts("[") {
+            return self.read_list(lua, depth + 1);
+        }
+        if self.starts("\"") {
+            return string(lua, &self.read_text()?);
+        }
+        for (word, value) in [
+            ("null", Value::NULL),
+            ("true", Value::Boolean(true)),
+            ("false", Value::Boolean(false)),
+        ] {
+            if self.starts(word) {
+                return Ok(value);
+            }
+        }
+        let number = read_number(self.rest());
+        let (number, length) = number.ok_or(self.unexpected("value"))?;
+        self.place += length;
+        Ok(Value::Number(number))
+    }
+
+    fn read_fields(&mut self, lua: &Lua, depth: usize) -> Result<Value> {
+        self.check_depth(depth)?;
+        let table = lua.create_table()?;
+        if self.starts("}") {
+            return Ok(Value::Table(table));
+        }
+        loop {
+            self.expect("\"", "object key string")?;
+            let key = string(lua, &self.read_text()?)?;
+            self.expect(":", "colon")?;
+            table.raw_set(key, self.read_value(lua, depth)?)?;
+            if self.starts("}") {
+                return Ok(Value::Table(table));
+            }
+            self.expect(",", "comma or object end")?;
+        }
+    }
+
+    fn read_list(&mut self, lua: &Lua, depth: usize) -> Result<Value> {
+        self.check_depth(depth)?;
+        let table = lua.create_table()?;
+        if self.starts("]") {
+            return Ok(Value::Table(table));
+        }
+        loop {
+            table.raw_push(self.read_value(lua, depth)?)?;
+            if self.starts("]") {
+                return Ok(Value::Table(table));
+            }
+            self.expect(",", "comma or array end")?;
+        }
+    }
+}
+
+fn encode(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
+    require(values.len() == 1, ONE_ARGUMENT)?;
+    let mut output = Vec::new();
+    write_json(lua, &values[0], 0, &mut output)?;
+    Ok(vec![string(lua, &output)?])
+}
+
+fn decode(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
+    require(values.len() == 1, ONE_ARGUMENT)?;
+    let text = text(lua, values, 0)?;
+    let mut reader = Reader {
+        text: &text,
+        place: 0,
+    };
+    let value = reader.read_value(lua, 0)?;
+    reader.starts("");
+    let is_done = reader.rest().is_empty();
+    is_done.then_some(()).ok_or(reader.unexpected("the end"))?;
+    Ok(vec![value])
+}
+
+fn write_length(count: usize, few: (usize, u8), marks: [u8; 3], output: &mut Vec<u8>) {
+    let bytes = (count as u32).to_be_bytes();
+    match count {
+        _ if count < few.0 => output.push(few.1 | count as u8),
+        0..256 if marks[0] != 0 => output.extend([marks[0], bytes[3]]),
+        0..65536 => output.extend([marks[1], bytes[2], bytes[3]]),
+        _ => output.extend([&[marks[2]], &bytes[..]].concat()),
+    }
+}
+
+fn write_number(value: &Value, output: &mut Vec<u8>) {
+    let Some(whole) = whole(value) else {
+        let number = number(value).unwrap_or_default();
+        let short = number as f32;
+        if f64::from(short) == number {
+            output.push(0xca);
+            output.extend(short.to_be_bytes());
+        } else {
+            output.push(0xcb);
+            output.extend(number.to_be_bytes());
+        }
+        return;
+    };
+    let (mark, length) = match whole {
+        -32..128 => (None, 1),
+        128..256 => (Some(0xcc), 1),
+        256..65536 => (Some(0xcd), 2),
+        65536..0x1_0000_0000 => (Some(0xce), 4),
+        0x1_0000_0000.. => (Some(0xcf), 8),
+        -128.. => (Some(0xd0), 1),
+        -32768.. => (Some(0xd1), 2),
+        -0x8000_0000.. => (Some(0xd2), 4),
+        _ => (Some(0xd3), 8),
+    };
+    output.extend(mark);
+    output.extend(&whole.to_be_bytes()[8 - length..]);
+}
+
+fn write_packed(value: &Value, depth: usize, output: &mut Vec<u8>) -> Result<()> {
+    require(output.len() < SIZE, "the result is too large")?;
+    match value {
+        Value::Boolean(is_true) => output.push(0xc2 + u8::from(*is_true)),
+        Value::Integer(_) | Value::Number(_) => write_number(value, output),
+        Value::String(text) => {
+            let text = text.as_bytes();
+            write_length(text.len(), (32, 0xa0), [0xd9, 0xda, 0xdb], output);
+            output.extend(&*text);
+        }
+        Value::Table(table) if depth < PACKED_DEPTH => {
+            let shape = find_shape(table)?;
+            if shape.is_list && shape.count == shape.last {
+                write_length(shape.count, (16, 0x90), [0, 0xdc, 0xdd], output);
+                for place in 1..=shape.count {
+                    write_packed(&table.raw_get(place)?, depth + 1, output)?;
+                }
+                return Ok(());
+            }
+            write_length(shape.count, (16, 0x80), [0, 0xde, 0xdf], output);
+            for pair in table.pairs::<Value, Value>() {
+                let (key, value) = pair?;
+                write_packed(&key, depth + 1, output)?;
+                write_packed(&value, depth + 1, output)?;
+            }
+        }
+        _ => output.push(0xc0),
+    }
+    Ok(())
+}
+
+fn read_whole(bytes: &[u8], is_signed: bool) -> f64 {
+    let is_negative = is_signed && bytes.first().is_some_and(|byte| *byte > 127);
+    let start = -i64::from(is_negative);
+    let bytes = bytes.iter();
+    let number = bytes.fold(start, |number, byte| number << 8 | i64::from(*byte));
+    if is_signed {
+        number as f64
+    } else {
+        number as u64 as f64
+    }
+}
+
+fn read_float(bytes: &[u8]) -> f64 {
+    match bytes.try_into() {
+        Ok(bytes) => f32::from_be_bytes(bytes).into(),
+        Err(_) => bytes.try_into().map_or(0.0, f64::from_be_bytes),
+    }
+}
+
+fn read_packed(lua: &Lua, rest: &mut &[u8], depth: usize) -> Result<Value> {
+    require(depth < READ_DEPTH, "too many nested values")?;
+    let mark = take(rest, 1, MISSING_BYTES)?[0];
+    let mut size = |first: u8| -> Result<&[u8]> { take(rest, 1 << (mark - first), MISSING_BYTES) };
+    let count = match mark {
+        0..0x80 => return Ok(Value::Number(mark.into())),
+        0xe0.. => return Ok(Value::Number((mark as i8).into())),
+        0xc0 => return Ok(Value::Nil),
+        0xc2 | 0xc3 => return Ok(Value::Boolean(mark == 0xc3)),
+        0xca | 0xcb => return Ok(Value::Number(read_float(size(0xc8)?))),
+        0xcc..=0xcf => return Ok(Value::Number(read_whole(size(0xcc)?, mark == 0xcf))),
+        0xd0..=0xd3 => return Ok(Value::Number(read_whole(size(0xd0)?, true))),
+        0x80..0xa0 => (mark & 15).into(),
+        0xa0..0xc0 => (mark & 31).into(),
+        0xd9..=0xdb => read_whole(size(0xd9)?, false),
+        0xdc | 0xdd => read_whole(size(0xdb)?, false),
+        0xde | 0xdf => read_whole(size(0xdd)?, false),
+        _ => return Err(error(BAD_DATA)),
+    } as usize;
+    if matches!(mark, 0xa0..0xc0 | 0xd9..=0xdb) {
+        return string(lua, take(rest, count, MISSING_BYTES)?);
+    }
+    let table = lua.create_table()?;
+    let is_list = matches!(mark, 0x90..0xa0 | 0xdc | 0xdd);
+    for place in 1..=count {
+        let key = if is_list {
+            Value::Number(place as f64)
+        } else {
+            read_packed(lua, rest, depth + 1)?
+        };
+        let value = read_packed(lua, rest, depth + 1)?;
+        let is_key = !key.is_nil() && !number(&key).is_some_and(f64::is_nan);
+        require(is_key, "table index is nil")?;
+        table.raw_set(key, value)?;
+    }
+    Ok(Value::Table(table))
+}
+
+fn pack(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
+    require(
+        !values.is_empty(),
+        "bad argument #0 to '?' (MessagePack pack needs input.)",
+    )?;
+    let mut output = Vec::new();
+    for value in values {
+        write_packed(value, 0, &mut output)?;
+    }
+    Ok(vec![string(lua, &output)?])
+}
+
+fn unpack_some(lua: &Lua, text: &[u8], limit: f64, offset: f64) -> Result<Vec<Value>> {
+    let length = text.len();
+    require(
+        limit >= 0.0 && offset >= 0.0 && offset <= length as f64,
+        &format!("Invalid request to unpack with offset of {offset} and limit of {length}."),
+    )?;
+    let is_all = limit == 0.0 && offset == 0.0;
+    let mut rest = &text[offset as usize..];
+    let mut found = Vec::new();
+    while !rest.is_empty() && (is_all || (found.len() as f64) < limit) {
+        found.push(read_packed(lua, &mut rest, 0)?);
+    }
+    if !is_all {
+        let next = if rest.is_empty() {
+            -1.0
+        } else {
+            (length - rest.len()) as f64
+        };
+        found.insert(0, Value::Number(next));
+    }
+    Ok(found)
+}
+
+fn unpack(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
+    unpack_some(lua, &text(lua, values, 0)?, 0.0, 0.0)
+}
+
+fn unpack_one(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
+    let offset = argument_or(lua, values, 1, 0.0)?;
+    unpack_some(lua, &text(lua, values, 0)?, 1.0, offset)
+}
+
+fn unpack_limit(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
+    let limit = read_argument(lua, values, 1)?;
+    let offset = argument_or(lua, values, 2, 0.0)?;
+    unpack_some(lua, &text(lua, values, 0)?, limit, offset)
+}
+
+fn read_format(format: &[u8]) -> Result<Vec<Part>> {
+    let (mut parts, mut rest, mut is_little, mut align) = (Vec::new(), format, true, 1);
+    while let [kind, after @ ..] = rest {
+        rest = after;
+        let mut size = match kind {
+            b'b' | b'B' | b'x' | b'c' => 1,
+            b'h' | b'H' => 2,
+            b'f' | b'i' | b'I' => 4,
+            b'l' | b'L' | b'T' | b'd' | b'!' => 8,
+            _ => 0,
+        };
+        let digits = count_digits(rest);
+        if digits > 0 && b"iIc!".contains(kind) {
+            let number = str::from_utf8(&rest[..digits]).unwrap_or_default();
+            let number = number.parse::<u32>().ok();
+            let number = number.filter(|number| *number <= i32::MAX as u32);
+            size = number.ok_or(error("integral size overflow"))? as usize;
+            rest = &rest[digits..];
+        }
+        match kind {
+            b' ' => continue,
+            b'<' | b'>' => {
+                is_little = *kind == b'<';
+                continue;
+            }
+            b'!' => {
+                require(
+                    size.is_power_of_two(),
+                    &format!("alignment {size} is not a power of 2"),
+                )?;
+                align = size;
+                continue;
+            }
+            _ => {}
+        }
+        require(
+            size <= 32 || *kind == b'c',
+            &format!("integral size {size} is larger than limit of 32"),
+        )?;
+        parts.push(Part {
+            kind: *kind,
+            size,
+            align,
+            is_little,
+        });
+    }
+    Ok(parts)
+}
+
+impl Part {
+    fn gap(&self, length: usize) -> usize {
+        let size = self.size.min(self.align);
+        if size < 2 || self.kind == b'c' {
+            return 0;
+        }
+        (size - (length & (size - 1))) & (size - 1)
+    }
+
+    fn check(&self) -> Result<()> {
+        let kind = self.kind.escape_ascii();
+        require(
+            b"bBhHiIlLTfdxsc".contains(&self.kind),
+            &format!("bad argument #1 to '?' (invalid format option '{kind}')"),
+        )
+    }
+
+    fn turn<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
+        if self.is_little {
+            return bytes.iter().rev().copied().collect();
+        }
+        bytes.into()
+    }
+}
+
+fn struct_size(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
+    let mut size = 0;
+    for part in read_format(&text(lua, values, 0)?)? {
+        let shown = if part.kind == b's' { "s" } else { "c0" };
+        require(
+            part.kind != b's' && (part.kind != b'c' || part.size > 0),
+            &format!("bad argument #1 to '?' (option '{shown}' has no fixed size)"),
+        )?;
+        size += part.gap(size) + part.size;
+    }
+    Ok(vec![Value::Number(size as f64)])
+}
+
+fn struct_pack(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
+    let format = text(lua, values, 0)?;
+    let values = [values, &[Value::Nil]].concat();
+    let mut output = Vec::new();
+    let mut place = 0;
+    for part in read_format(&format)? {
+        part.check()?;
+        require(output.len() < SIZE, "the result is too large")?;
+        output.resize(output.len() + part.gap(output.len()), 0);
+        if part.kind == b'x' {
+            output.push(0);
+            continue;
+        }
+        place += 1;
+        if matches!(part.kind, b's' | b'c') {
+            let text = text(lua, &values, place)?;
+            let length = [part.size, text.len()][usize::from(part.size == 0)];
+            let short = format!("bad argument #{} to '?' (string too short)", place + 2);
+            output.extend(text.get(..length).ok_or(error(short))?);
+            if part.kind == b's' {
+                output.push(0);
+            }
+            continue;
+        }
+        let number = read_argument(lua, &values, place)?;
+        let bytes = match part.kind {
+            b'f' => (number as f32).to_be_bytes().to_vec(),
+            b'd' => number.to_be_bytes().to_vec(),
+            _ => {
+                let bytes = (number as i128 as u64 as u128).to_be_bytes();
+                [&[0; 16], &bytes[..]].concat()[32 - part.size..].to_vec()
+            }
+        };
+        output.extend(&*part.turn(&bytes));
+    }
+    Ok(vec![string(lua, &output)?])
+}
+
+fn struct_unpack(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
+    let data = text(lua, values, 1)?;
+    let start = argument_or(lua, values, 2, 1.0)?;
+    require(
+        start != 0.0,
+        "bad argument #3 to '?' (offset must be 1 or greater)",
+    )?;
+    let start = if start > 0.0 {
+        start as usize - 1
+    } else {
+        usize::MAX
+    };
+    let mut rest = &*data;
+    take(&mut rest, start, SHORT_DATA)?;
+    let mut found = Vec::new();
+    for part in read_format(&text(lua, values, 0)?)? {
+        part.check()?;
+        let gap = part.gap(data.len() - rest.len());
+        take(&mut rest, gap, SHORT_DATA)?;
+        let size = match (part.kind, part.size) {
+            (b's', _) => {
+                let end = rest.iter().position(|byte| *byte == 0);
+                end.ok_or(error("unfinished string in data"))?
+            }
+            (b'c', 0) => {
+                let size = found.pop().as_ref().and_then(whole);
+                size.ok_or(error("format 'c0' needs a previous size"))? as usize
+            }
+            (_, size) => size,
+        };
+        let bytes = take(&mut rest, size, SHORT_DATA)?;
+        match part.kind {
+            b'x' => {}
+            b's' => {
+                found.push(string(lua, bytes)?);
+                rest = &rest[1..];
+            }
+            b'c' => found.push(string(lua, bytes)?),
+            b'f' | b'd' => found.push(Value::Number(read_float(&part.turn(bytes)))),
+            kind => {
+                let number = read_whole(&part.turn(bytes), kind.is_ascii_lowercase());
+                found.push(Value::Number(number));
+            }
+        }
+    }
+    found.push(Value::Number((data.len() - rest.len() + 1) as f64));
+    Ok(found)
+}
+
+fn bits(lua: &Lua, values: &[Value], place: usize) -> Result<u32> {
+    let number = read_argument(lua, values, place)?;
+    Ok(number.round_ties_even() as i128 as u32)
+}
+
+fn combine(lua: &Lua, values: &[Value], action: fn(u32, u32) -> u32) -> Result<Vec<Value>> {
+    let mut result = bits(lua, values, 0)?;
+    for place in 1..values.len() {
+        result = action(result, bits(lua, values, place)?);
+    }
+    signed(result)
+}
+
+fn shift(lua: &Lua, values: &[Value], action: fn(u32, u32) -> u32) -> Result<Vec<Value>> {
+    signed(action(bits(lua, values, 0)?, bits(lua, values, 1)? & 31))
+}
+
+fn signed(bits: u32) -> Result<Vec<Value>> {
+    Ok(vec![Value::Number((bits as i32).into())])
+}
+
+fn hexadecimal(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
+    let mut shown = format!("{:08x}", bits(lua, values, 0)?);
+    let digits = argument_or(lua, values, 1, 8.0)? as i32;
+    if digits < 0 {
+        shown.make_ascii_uppercase();
+    }
+    let start = 8 - digits.unsigned_abs().min(8) as usize;
+    Ok(vec![string(lua, &shown.as_bytes()[start..])?])
+}
+
+const LIBRARIES: &[(&str, &[(&str, Action)])] = &[
+    ("cjson", &[("encode", encode), ("decode", decode)]),
+    (
+        "cmsgpack",
+        &[
+            ("pack", pack),
+            ("unpack", unpack),
+            ("unpack_one", unpack_one),
+            ("unpack_limit", unpack_limit),
+        ],
+    ),
+    (
+        "struct",
+        &[
+            ("pack", struct_pack),
+            ("unpack", struct_unpack),
+            ("size", struct_size),
+        ],
+    ),
+    (
+        "bit",
+        &[
+            ("band", |lua, values| combine(lua, values, |a, b| a & b)),
+            ("bor", |lua, values| combine(lua, values, |a, b| a | b)),
+            ("bxor", |lua, values| combine(lua, values, |a, b| a ^ b)),
+            ("bnot", |lua, values| signed(!bits(lua, values, 0)?)),
+            ("lshift", |lua, values| shift(lua, values, |a, b| a << b)),
+            ("rshift", |lua, values| shift(lua, values, |a, b| a >> b)),
+            ("arshift", |lua, values| {
+                shift(lua, values, |a, b| (a as i32 >> b) as u32)
+            }),
+            ("rol", |lua, values| shift(lua, values, u32::rotate_left)),
+            ("ror", |lua, values| shift(lua, values, u32::rotate_right)),
+            ("tobit", |lua, values| signed(bits(lua, values, 0)?)),
+            ("bswap", |lua, values| {
+                signed(bits(lua, values, 0)?.swap_bytes())
+            }),
+            ("tohex", hexadecimal),
+        ],
+    ),
+];
+
+pub fn add(lua: &Lua) -> Result<()> {
+    for (library, actions) in LIBRARIES {
+        let table = lua.create_table()?;
+        for (name, action) in *actions {
+            let run = lua.create_function(move |lua, values: MultiValue| {
+                let values: Vec<_> = values.into_iter().collect();
+                match action(lua, &values) {
+                    Err(Error::RuntimeError(error)) => {
+                        let shown = error.replacen("'?'", &format!("'{name}'"), 1);
+                        let error = string(lua, shown.as_bytes())?;
+                        Ok(MultiValue::from_iter([Value::Boolean(false), error]))
+                    }
+                    result => Ok(once(Value::Boolean(true)).chain(result?).collect()),
+                }
+            })?;
+            table.set(*name, run)?;
+        }
+        lua.globals().set(*library, table)?;
+    }
+    let json = lua.globals().get::<Table>("cjson")?;
+    json.set("null", Value::NULL)
+}
