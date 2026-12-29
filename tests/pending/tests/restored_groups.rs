@@ -31,7 +31,11 @@ fn consumer_groups_are_restored() {
               *2\r\n$3\r\n1-0\r\n*2\r\n$1\r\nf\r\n$1\r\n1\r\n\
               *2\r\n$3\r\n2-0\r\n*2\r\n$1\r\nf\r\n$1\r\n2\r\n",
         );
-        run(connection, "XGROUP CREATECONSUMER groups first two", b":1\r\n");
+        run(
+            connection,
+            "XGROUP CREATECONSUMER groups first two",
+            b":1\r\n",
+        );
         let copy = copy(connection, "groups");
         run(
             connection,
@@ -47,7 +51,11 @@ fn consumer_groups_are_restored() {
         );
         let line = format!("XGROUP DELCONSUMER {copy} first one");
         run(connection, &line, b":1\r\n");
-        run(connection, &format!("XGROUP DESTROY {copy} second"), b":1\r\n");
+        run(
+            connection,
+            &format!("XGROUP DESTROY {copy} second"),
+            b":1\r\n",
+        );
         run(connection, "XGROUP DELCONSUMER groups first one", b":2\r\n");
     });
 }
