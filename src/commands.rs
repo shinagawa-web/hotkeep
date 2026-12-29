@@ -15,7 +15,7 @@ use Kind::{
 };
 
 const MANY: usize = usize::MAX;
-const TAKE_CHANNELS: [&[u8]; 3] = [b"SPUBLISH", b"SSUBSCRIBE", b"SUNSUBSCRIBE"];
+pub const TAKE_CHANNELS: [&[u8]; 3] = [b"SPUBLISH", b"SSUBSCRIBE", b"SUNSUBSCRIBE"];
 const NO_KEYS: &str = "-ERR numkeys should be greater than 0\r\n";
 const BAD_COUNT: &str = "-ERR invalid numkeys value or out of range\r\n";
 const UNKNOWN: &str = "-ERR Invalid command specified\r\n";
@@ -343,6 +343,7 @@ commands! {
         b"CLUSTER" => (Server, 2..=MANY, AllShards),
         b"COMMAND" => (Server, 1..=MANY, Nothing),
         b"CONFIG" => (Server, 2..=MANY, Nothing),
+        b"FUNCTION" => (Server, 2..=MANY, Nothing),
         b"LASTSAVE" => (Server, 1..=1, Nothing),
         b"MEMORY" => (Server, 2..=MANY, Second),
         b"OBJECT" => (Server, 2..=MANY, Second),

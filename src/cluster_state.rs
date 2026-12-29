@@ -5,12 +5,14 @@ use std::net::{IpAddr, Ipv6Addr};
 
 use crate::slots::SLOTS;
 
-const START: [u8; 4] = *b"HKC1";
+const START: [u8; 4] = *b"HKC2";
 const PONG: u8 = 0;
 const PING: u8 = 1;
 const MEET: u8 = 2;
 const LEAST_GOSSIP: usize = 3;
 const MEETING_TIME: u64 = 1000;
+const FORGET_TIME: u64 = 60_000;
+const RELEASE_TIME: u64 = 1000;
 const EPOCH_WITH_OTHERS: &str = "-ERR The user can assign a config epoch only when the node \
     does not know any other node.\r\n";
 const EPOCH_IS_SET: &str = "-ERR Node config epoch is already non-zero\r\n";
@@ -36,6 +38,12 @@ pub struct Node {
     reports: BTreeMap<Id, u64>,
 }
 
+#[derive(Clone, Copy)]
+pub struct Open {
+    pub other: Id,
+    pub is_taken: bool,
+}
+
 struct Gossip {
     id: Id,
     place: Place,
@@ -49,6 +57,7 @@ pub struct Message {
     epoch: u64,
     current_epoch: u64,
     slots: Vec<u8>,
+    open: BTreeMap<u16, Open>,
     gossip: Vec<Gossip>,
 }
 
@@ -61,10 +70,13 @@ pub struct Cluster {
     pub me: Id,
     pub nodes: BTreeMap<Id, Node>,
     pub owners: Vec<Option<Id>>,
+    pub open: BTreeMap<u16, Open>,
+    claimed: Vec<u64>,
     epoch: u64,
     timeout: u64,
     needs_all_slots: bool,
     meeting: BTreeMap<Place, u64>,
+    forgotten: BTreeMap<Id, u64>,
     turn: usize,
 }
 
@@ -114,6 +126,7 @@ impl Message {
             epoch: 0,
             current_epoch: 0,
             slots: vec![0; SLOTS / 8],
+            open: BTreeMap::new(),
             gossip: Vec::new(),
         }
     }
@@ -126,6 +139,12 @@ impl Message {
         bytes.extend(self.epoch.to_be_bytes());
         bytes.extend(self.current_epoch.to_be_bytes());
         bytes.extend(&self.slots);
+        bytes.extend((self.open.len() as u16).to_be_bytes());
+        for (slot, open) in &self.open {
+            bytes.extend(slot.to_be_bytes());
+            bytes.extend(open.other.0);
+            bytes.push(open.is_taken.into());
+        }
         bytes.extend((self.gossip.len() as u32).to_be_bytes());
         for told in &self.gossip {
             bytes.extend(told.id.0);
@@ -144,8 +163,17 @@ impl Message {
             epoch: u64::from_be_bytes(take(rest)?),
             current_epoch: u64::from_be_bytes(take(rest)?),
             slots: take::<{ SLOTS / 8 }>(rest)?.to_vec(),
+            open: BTreeMap::new(),
             gossip: Vec::new(),
         };
+        for _ in 0..u16::from_be_bytes(take(rest)?) {
+            let slot = u16::from_be_bytes(take(rest)?);
+            let open = Open {
+                other: Id(take(rest)?),
+                is_taken: take::<1>(rest)? != [0],
+            };
+            message.open.insert(slot, open);
+        }
         for _ in 0..u32::from_be_bytes(take(rest)?) {
             message.gossip.push(Gossip {
                 id: Id(take(rest)?),
@@ -175,15 +203,19 @@ impl Cluster {
         needs_all_slots: bool,
         now: u64,
     ) -> Option<Cluster> {
-        let me = Message::read(&mut { bytes })?.from;
+        let own = Message::read(&mut { bytes })?;
+        let me = own.from;
         let mut cluster = Cluster {
             me,
             nodes: BTreeMap::new(),
             owners: vec![None; SLOTS],
+            open: own.open,
+            claimed: vec![0; SLOTS],
             epoch: 0,
             timeout,
             needs_all_slots,
             meeting: BTreeMap::new(),
+            forgotten: BTreeMap::new(),
             turn: 0,
         };
         while !bytes.is_empty() {
@@ -218,6 +250,7 @@ impl Cluster {
             epoch: node.epoch,
             current_epoch: self.epoch,
             slots,
+            open: [BTreeMap::new(), self.open.clone()][usize::from(node.id == self.me)].clone(),
             ..Message::new(node.id, node.place)
         }
     }
@@ -276,6 +309,63 @@ impl Cluster {
         Ok(())
     }
 
+    pub fn raise_epoch(&mut self) -> Option<(bool, u64)> {
+        let top = self.nodes.values().map(|node| node.epoch).max()?;
+        let top = top.max(self.epoch);
+        let count = self.nodes.values().filter(|node| node.epoch == top).count();
+        let me = self.nodes.get_mut(&self.me)?;
+        let is_raised = me.epoch != top || count > 1 || top == 0;
+        self.epoch = top.saturating_add(is_raised.into());
+        me.epoch = self.epoch;
+        Some((is_raised, me.epoch))
+    }
+
+    pub fn give(&mut self, slot: usize, id: Id, now: u64) {
+        self.claimed[slot] = now;
+        self.owners[slot] = Some(id);
+        let open = self.open.remove(&(slot as u16));
+        if id == self.me && open.is_some_and(|open| open.is_taken) {
+            self.raise_epoch();
+        }
+    }
+
+    fn close_slots(&mut self) {
+        let (owners, me) = (&self.owners, self.me);
+        self.open.retain(|slot, open| {
+            let is_mine = owners.get(usize::from(*slot)) == Some(&Some(me));
+            is_mine != open.is_taken
+        });
+    }
+
+    pub fn delete_slots(&mut self, slots: impl Iterator<Item = usize>) {
+        for slot in slots {
+            self.owners[slot] = None;
+        }
+        self.close_slots();
+    }
+
+    pub fn forget(&mut self, id: Id, now: u64) {
+        self.delete_slots(self.slots_of(id).collect::<Vec<_>>().into_iter());
+        self.nodes.remove(&id);
+        self.open.retain(|_, open| open.other != id);
+        self.forgotten.insert(id, now + FORGET_TIME);
+    }
+
+    pub fn reset(&mut self, new: Option<Id>) -> Option<()> {
+        let mut me = self.nodes.remove(&self.me)?;
+        let keeps = u64::from(new.is_none());
+        me.id = new.unwrap_or(self.me);
+        me.epoch *= keeps;
+        self.epoch *= keeps;
+        self.me = me.id;
+        self.nodes = BTreeMap::from([(me.id, me)]);
+        self.owners = vec![None; SLOTS];
+        self.open.clear();
+        self.meeting.clear();
+        self.forgotten.clear();
+        Some(())
+    }
+
     fn learn(&mut self, message: &Message, now: u64) {
         let from = message.from;
         let node = self.nodes.entry(from).or_insert_with(|| Node {
@@ -299,9 +389,12 @@ impl Cluster {
             let owner = self.owners[slot];
             let before = owner.and_then(|owner| self.nodes.get(&owner));
             let is_newer = before.is_none_or(|node| node.epoch < message.epoch);
-            let is_lost = !has && owner == Some(from);
-            if is_lost || has && is_newer {
-                self.owners[slot] = has.then_some(from);
+            let is_kept = owner == Some(from);
+            if has && (is_kept || is_newer) {
+                self.owners[slot] = Some(from);
+                self.claimed[slot] = now;
+            } else if is_kept && now > self.claimed[slot] + RELEASE_TIME {
+                self.owners[slot] = None;
             }
         }
     }
@@ -324,6 +417,7 @@ impl Cluster {
         let is_met = self.meeting.len() < count || message.kind == MEET;
         (is_met || self.nodes.contains_key(&from)).then_some(())?;
         self.learn(&message, now);
+        self.close_slots();
 
         let me = self.nodes.get_mut(&self.me)?;
         if me.place.address.is_unspecified() {
@@ -336,7 +430,7 @@ impl Cluster {
         for told in message.gossip {
             if let Some(node) = self.nodes.get_mut(&told.id) {
                 node.reports.insert(from, now * u64::from(told.down));
-            } else if !told.down {
+            } else if !told.down && self.forgotten.get(&told.id) < Some(&now) {
                 self.meet(told.place, now);
             }
         }
@@ -386,9 +480,14 @@ impl Cluster {
         let slots = slots.map(|(first, last)| {
             [format!(" {first}-{last}"), format!(" {first}")][usize::from(first == last)].clone()
         });
+        let open = self.open.iter().filter(|_| node.id == self.me);
+        let open = open.map(|(slot, open)| {
+            let arrow = ["->-", "-<-"][usize::from(open.is_taken)];
+            format!(" [{slot}{arrow}{}]", open.other)
+        });
         let down = usize::from(node.suspected) + usize::from(node.failed);
         format!(
-            "{} {}:{}@{} {}master{} - {} {} {} {}{}\n",
+            "{} {}:{}@{} {}master{} - {} {} {} {}{}{}\n",
             node.id,
             node.place.show_address(),
             node.place.port,
@@ -399,17 +498,18 @@ impl Cluster {
             [node.seen, 0][is_me],
             node.epoch,
             ["connected", "disconnected"][usize::from(node.suspected)],
-            slots.collect::<String>()
+            slots.collect::<String>(),
+            open.collect::<String>()
         )
     }
 
-    pub fn show_information(&self) -> String {
+    pub fn show_information(&self, is_ok: bool) -> String {
         let owners = self.owners.iter().flatten();
         let owners = owners.filter_map(|id| self.nodes.get(id));
         let assigned = owners.clone().count();
         let failed = owners.clone().filter(|node| node.failed).count();
         let suspected = owners.filter(|node| node.suspected).count() - failed;
-        let state = ["fail", "ok"][usize::from(self.is_ok())];
+        let state = ["fail", "ok"][usize::from(is_ok)];
         let my_epoch = self.nodes.get(&self.me).map_or(0, |node| node.epoch);
         format!(
             "cluster_state:{state}\r\ncluster_slots_assigned:{assigned}\r\n\
