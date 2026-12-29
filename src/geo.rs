@@ -51,11 +51,7 @@ pub fn show_distance(distance: f64) -> String {
     format!("{rounded:.4}")
 }
 
-pub fn write_place(
-    place: Option<(f64, f64)>,
-    protocol: i64,
-    replies: &mut Vec<u8>,
-) -> Option<()> {
+pub fn write_place(place: Option<(f64, f64)>, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let Some((longitude, latitude)) = place else {
         let reply: &[u8] = if protocol == 3 { b"_\r\n" } else { b"*-1\r\n" };
         replies.extend(reply);
