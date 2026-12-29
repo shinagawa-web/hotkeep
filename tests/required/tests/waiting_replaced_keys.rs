@@ -1,3 +1,4 @@
+use std::thread::scope;
 use support::{
     Connection, OK, array, bulk, exchange, expect_list, on_connections, request, run, start_server,
 };
@@ -13,6 +14,9 @@ enum Way {
 }
 
 const REPLACED: [Way; 2] = [Way::OneByOne, Way::InTransaction];
+const WAKES: [(Way, bool); 2] = [(Way::OneByOne, true), (Way::InTransaction, true)];
+
+type Steps = Vec<(Vec<u8>, &'static [u8])>;
 
 struct Kind {
     waiting: &'static [&'static str],
@@ -49,10 +53,19 @@ fn popped(waiting: &str, key: &str, member: &str, score: &str) -> Vec<u8> {
     }
 }
 
-fn start_waiting(connection: &mut Connection, line: &str) {
-    let words: Vec<_> = line.split(' ').map(str::as_bytes).collect();
-    connection.send(&request(&words));
-    connection.expect_nothing_more();
+fn expect_silence(connections: &mut [Connection]) {
+    scope(|scope| {
+        for connection in connections {
+            scope.spawn(|| connection.expect_nothing_more());
+        }
+    });
+}
+
+fn start_waiting(connections: &mut [Connection], scenes: &[Scene]) {
+    for (connection, scene) in connections.iter_mut().zip(scenes) {
+        connection.send(&scene.words(scene.waiting));
+    }
+    expect_silence(connections);
 }
 
 fn change(connection: &mut Connection, way: Way, steps: &[(Vec<u8>, &[u8])]) {
@@ -85,6 +98,20 @@ fn read_bulk(connection: &mut Connection, request: &[u8]) -> Vec<u8> {
     let bytes = connection.receive_exactly(length);
     connection.expect_reply(b"\r\n");
     bytes
+}
+
+impl Kind {
+    fn scenes(&self, name: &str) -> Vec<Scene<'_>> {
+        let lines = self.waiting.iter().enumerate();
+        lines
+            .map(|(number, line)| Scene {
+                kind: self,
+                waiting: line,
+                key: format!("{name}-{}-{number}", &line[..2]),
+                score: "1".into(),
+            })
+            .collect()
+    }
 }
 
 struct Scene<'a> {
@@ -120,8 +147,7 @@ impl Scene<'_> {
         self.step(other, "EXISTS KEY", b":0\r\n");
     }
 
-    fn expect_still_waiting(&self, waiting: &mut Connection, other: &mut Connection) {
-        waiting.expect_nothing_more();
+    fn expect_not_woken(&self, waiting: &mut Connection, other: &mut Connection) {
         self.expect_whole(other);
         self.step(other, "DEL KEY", ONE);
         self.step(other, self.kind.fresh, ONE);
@@ -129,109 +155,139 @@ impl Scene<'_> {
     }
 }
 
+fn expect_still_waiting(waiting: &mut [Connection], scenes: &[Scene], other: &mut Connection) {
+    expect_silence(waiting);
+    for (connection, scene) in waiting.iter_mut().zip(scenes) {
+        scene.expect_not_woken(connection, other);
+    }
+}
+
+fn prepare_replaced<'a>(
+    other: &mut Connection,
+    mut scene: Scene<'a>,
+    way: Way,
+    another_type: &str,
+    replacing: &[(&str, &'static [u8])],
+) -> (Scene<'a>, Steps) {
+    scene.step(other, scene.kind.add, ONE);
+    scene.step(other, "GEOADD KEY-places 1 1 m", ONE);
+    if replacing[0].0.starts_with("GEO") {
+        let elsewhere = replacing[0].0.replace("KEY ", "KEY-elsewhere ");
+        let elsewhere = match elsewhere.strip_suffix("KEY") {
+            Some(start) => format!("{start}KEY-elsewhere"),
+            None => elsewhere,
+        };
+        scene.step(other, &elsewhere, ONE);
+        let score = read_bulk(other, &scene.words("ZSCORE KEY-elsewhere m"));
+        scene.score = String::from_utf8(score).unwrap();
+    }
+    let dump = read_bulk(other, &scene.words("DUMP KEY-source"));
+    let mut steps = Vec::new();
+    if way != Way::WithoutAnotherType {
+        let reply = match another_type.split(' ').next().unwrap() {
+            "SET" => OK,
+            "XADD" => b"$3\r\n1-0\r\n",
+            _ => ONE,
+        };
+        steps.push((scene.words(another_type), reply));
+    }
+    for (line, reply) in replacing {
+        let request = if line.starts_with("RESTORE") {
+            let key = scene.key.as_bytes();
+            request(&[b"RESTORE", key, b"0", &dump, b"REPLACE"])
+        } else {
+            scene.words(line)
+        };
+        steps.push((request, *reply));
+    }
+    (scene, steps)
+}
+
 fn check_replaced(
     name: &str,
     kind: &Kind,
-    (way, wakes): (Way, bool),
+    ways: &[(Way, bool)],
     another_type: &str,
-    replacing: &[(&str, &[u8])],
+    replacing: &[(&str, &'static [u8])],
 ) {
-    for (number, line) in kind.waiting.iter().enumerate() {
-        on_connections(2, |connections| {
-            let [waiting, other] = connections else {
-                unreachable!()
-            };
-            let mut scene = Scene {
-                kind,
-                waiting: line,
-                key: format!("{name}-{number}-{}", way as u8),
-                score: "1".into(),
-            };
-            scene.step(other, kind.add, ONE);
-            scene.step(other, "GEOADD KEY-places 1 1 m", ONE);
-            if replacing[0].0.starts_with("GEO") {
-                let elsewhere = replacing[0].0.replace("KEY ", "KEY-elsewhere ");
-                let elsewhere = match elsewhere.strip_suffix("KEY") {
-                    Some(start) => format!("{start}KEY-elsewhere"),
-                    None => elsewhere,
+    let count = kind.waiting.len();
+    on_connections(ways.len() * count + 1, |connections| {
+        let (other, waiting) = connections.split_first_mut().unwrap();
+        let mut scenes = Vec::new();
+        let mut changes = Vec::new();
+        for (way, _) in ways {
+            for (number, line) in kind.waiting.iter().enumerate() {
+                let scene = Scene {
+                    kind,
+                    waiting: line,
+                    key: format!("{name}-{number}-{}", *way as u8),
+                    score: "1".into(),
                 };
-                scene.step(other, &elsewhere, ONE);
-                let score = read_bulk(other, &scene.words("ZSCORE KEY-elsewhere m"));
-                scene.score = String::from_utf8(score).unwrap();
+                let (scene, steps) = prepare_replaced(other, scene, *way, another_type, replacing);
+                scenes.push(scene);
+                changes.push((*way, steps));
             }
-            let dump = read_bulk(other, &scene.words("DUMP KEY-source"));
-            let mut steps = Vec::new();
-            if way != Way::WithoutAnotherType {
-                let reply = match another_type.split(' ').next().unwrap() {
-                    "SET" => OK,
-                    "XADD" => b"$3\r\n1-0\r\n",
-                    _ => ONE,
-                };
-                steps.push((scene.words(another_type), reply));
+        }
+        start_waiting(waiting, &scenes);
+        for (way, steps) in &changes {
+            change(other, *way, steps);
+        }
+        let groups = waiting.chunks_mut(count).zip(scenes.chunks(count));
+        for ((_, wakes), (waiting, scenes)) in ways.iter().zip(groups) {
+            if *wakes {
+                for (connection, scene) in waiting.iter_mut().zip(scenes) {
+                    scene.expect_popped(connection, other, "m");
+                }
             }
-            for (line, reply) in replacing {
-                let request = if line.starts_with("RESTORE") {
-                    let key = scene.key.as_bytes();
-                    request(&[b"RESTORE", key, b"0", &dump, b"REPLACE"])
-                } else {
-                    scene.words(line)
-                };
-                steps.push((request, *reply));
+        }
+        let groups = waiting.chunks_mut(count).zip(scenes.chunks(count));
+        for ((_, wakes), (waiting, scenes)) in ways.iter().zip(groups) {
+            if !wakes {
+                expect_still_waiting(waiting, scenes, other);
             }
-            start_waiting(waiting, &line.replace("KEY", &scene.key));
-            change(other, way, &steps);
-            if wakes {
-                scene.expect_popped(waiting, other, "m");
-            } else {
-                scene.expect_still_waiting(waiting, other);
-            }
-        });
-    }
+        }
+    });
 }
 
 fn check_stored(name: &str, kind: &Kind, line: &str) {
-    for way in REPLACED {
-        check_replaced(name, kind, (way, false), "SADD KEY a", &[(line, ONE)]);
-    }
-    let way = (Way::WithoutAnotherType, true);
-    check_replaced(name, kind, way, "", &[(line, ONE)]);
+    let ways = [
+        (Way::OneByOne, false),
+        (Way::InTransaction, false),
+        (Way::WithoutAnotherType, true),
+    ];
+    check_replaced(name, kind, &ways, "SADD KEY a", &[(line, ONE)]);
 }
 
-fn check_wakes(name: &str, kind: &Kind, replacing: &[(&str, &[u8])]) {
-    for way in REPLACED {
-        check_replaced(name, kind, (way, true), "SADD KEY a", replacing);
-    }
+fn check_wakes(name: &str, kind: &Kind, replacing: &[(&str, &'static [u8])]) {
+    check_replaced(name, kind, &WAKES, "SADD KEY a", replacing);
 }
 
-fn check_wakes_both(name: &str, replacing: &[(&str, &[u8])]) {
+fn check_wakes_both(name: &str, replacing: &[(&str, &'static [u8])]) {
     check_wakes(&format!("{name}-list"), &LISTS, replacing);
     check_wakes(&format!("{name}-sorted-set"), &SORTED_SETS, replacing);
 }
 
 #[test]
 fn a_union_over_the_replaced_set_does_not_wake() {
-    for way in REPLACED {
-        for (number, line) in SORTED_SETS.waiting.iter().enumerate() {
-            on_connections(2, |connections| {
-                let [waiting, other] = connections else {
-                    unreachable!()
-                };
-                let scene = Scene {
-                    kind: &SORTED_SETS,
-                    waiting: line,
-                    key: format!("union-itself-{number}-{}", way as u8),
-                    score: "1".into(),
-                };
-                let steps = [
-                    (scene.words("SADD KEY m"), ONE),
-                    (scene.words("ZUNIONSTORE KEY 1 KEY"), ONE),
-                ];
-                start_waiting(waiting, &line.replace("KEY", &scene.key));
-                change(other, way, &steps);
-                scene.expect_still_waiting(waiting, other);
+    scope(|scope| {
+        for way in REPLACED {
+            scope.spawn(move || {
+                let scenes = SORTED_SETS.scenes(&format!("union-itself-{}", way as u8));
+                on_connections(scenes.len() + 1, |connections| {
+                    let (other, waiting) = connections.split_first_mut().unwrap();
+                    start_waiting(waiting, &scenes);
+                    for scene in &scenes {
+                        let steps = [
+                            (scene.words("SADD KEY m"), ONE),
+                            (scene.words("ZUNIONSTORE KEY 1 KEY"), ONE),
+                        ];
+                        change(other, way, &steps);
+                    }
+                    expect_still_waiting(waiting, &scenes, other);
+                });
             });
         }
-    }
+    });
 }
 
 #[test]
@@ -326,102 +382,134 @@ fn a_push_after_del_of_another_type_wakes() {
 fn a_stored_result_over_any_other_type_does_not_wake() {
     let store_union: [(&str, &[u8]); 1] = [("ZUNIONSTORE KEY 1 KEY-source", ONE)];
     let store_sort: [(&str, &[u8]); 1] = [("SORT KEY-source ALPHA STORE KEY", ONE)];
-    let way = (Way::InTransaction, false);
-    for (name, line) in [
-        ("string", "SET KEY a"),
-        ("hash", "HSET KEY a 1"),
-        ("stream", "XADD KEY 1-0 a 1"),
-    ] {
-        let list = format!("over-{name}-list");
-        check_replaced(&list, &LISTS, way, line, &store_sort);
-        let sorted_set = format!("over-{name}-sorted-set");
-        check_replaced(&sorted_set, &SORTED_SETS, way, line, &store_union);
-    }
-    let way = (Way::OneByOne, false);
-    check_replaced("over-list", &SORTED_SETS, way, "RPUSH KEY a", &store_union);
-    check_replaced("over-sorted-set", &LISTS, way, "ZADD KEY 1 a", &store_sort);
+    let in_transaction = [(Way::InTransaction, false)];
+    let one_by_one = [(Way::OneByOne, false)];
+    scope(|scope| {
+        for (name, line) in [
+            ("string", "SET KEY a"),
+            ("hash", "HSET KEY a 1"),
+            ("stream", "XADD KEY 1-0 a 1"),
+        ] {
+            scope.spawn(move || {
+                let list = format!("over-{name}-list");
+                check_replaced(&list, &LISTS, &in_transaction, line, &store_sort);
+            });
+            scope.spawn(move || {
+                let sorted_set = format!("over-{name}-sorted-set");
+                check_replaced(
+                    &sorted_set,
+                    &SORTED_SETS,
+                    &in_transaction,
+                    line,
+                    &store_union,
+                );
+            });
+        }
+        scope.spawn(|| {
+            let line = "RPUSH KEY a";
+            check_replaced("over-list", &SORTED_SETS, &one_by_one, line, &store_union);
+        });
+        scope.spawn(|| {
+            let line = "ZADD KEY 1 a";
+            check_replaced("over-sorted-set", &LISTS, &one_by_one, line, &store_sort);
+        });
+    });
 }
 
 #[test]
 fn a_transaction_over_a_type_others_wait_for_wakes_only_while_they_wait() {
     let server = start_server();
+    let connect = |name: &str| -> Vec<_> {
+        let numbers = 0..LISTS.waiting.len();
+        numbers
+            .map(|number| server.connect(&format!("{name} {number}: ")))
+            .collect()
+    };
     for (kind, first, store, elsewhere) in [
         (
             &LISTS,
             "ZADD KEY 1 a",
             "SORT KEY-source ALPHA STORE KEY",
-            "BZPOPMIN elsewhere 0",
+            "BZPOPMIN KEY 0",
         ),
         (
             &SORTED_SETS,
             "RPUSH KEY a",
             "ZUNIONSTORE KEY 1 KEY-source",
-            "BLPOP elsewhere 0",
+            "BLPOP KEY 0",
         ),
     ] {
-        for (number, line) in kind.waiting.iter().enumerate() {
-            let scene = |others: &str| Scene {
-                kind,
-                waiting: line,
-                key: format!("{others}-{}-{number}", &line[..2]),
-                score: "1".into(),
-            };
-            let (alone, together) = (scene("alone"), scene("together"));
-            let mut other = server.connect("other: ");
-            let mut waiting = server.connect("waiting alone: ");
-            alone.step(&mut other, kind.add, ONE);
-            start_waiting(&mut waiting, &line.replace("KEY", &alone.key));
-            let steps = [(alone.words(first), ONE), (alone.words(store), ONE)];
+        let mut other = server.connect("other: ");
+        let mut waiting = connect("waiting");
+        let alone = kind.scenes("alone");
+        for scene in &alone {
+            scene.step(&mut other, kind.add, ONE);
+        }
+        start_waiting(&mut waiting, &alone);
+        for scene in &alone {
+            let steps = [(scene.words(first), ONE), (scene.words(store), ONE)];
             change(&mut other, Way::InTransaction, &steps);
-            alone.expect_still_waiting(&mut waiting, &mut other);
+        }
+        expect_still_waiting(&mut waiting, &alone, &mut other);
 
-            let mut third = server.connect("waiting elsewhere: ");
-            start_waiting(&mut third, elsewhere);
-            together.step(&mut other, kind.add, ONE);
-            start_waiting(&mut waiting, &line.replace("KEY", &together.key));
-            let steps = [(together.words(first), ONE), (together.words(store), ONE)];
+        let mut third = connect("waiting elsewhere");
+        let mut others = kind.scenes("elsewhere");
+        for scene in &mut others {
+            scene.waiting = elsewhere;
+        }
+        start_waiting(&mut third, &others);
+        let together = kind.scenes("together");
+        for scene in &together {
+            scene.step(&mut other, kind.add, ONE);
+        }
+        start_waiting(&mut waiting, &together);
+        for (scene, connection) in together.iter().zip(&mut waiting) {
+            let steps = [(scene.words(first), ONE), (scene.words(store), ONE)];
             change(&mut other, Way::InTransaction, &steps);
-            together.expect_popped(&mut waiting, &mut other, "m");
-            third.expect_nothing_more();
-            let add = if elsewhere.starts_with("BZ") {
-                "ZADD elsewhere 1 m"
-            } else {
-                "RPUSH elsewhere m"
-            };
-            run(&mut other, add, ONE);
-            third.expect_reply(&popped(elsewhere, "elsewhere", "m", "1"));
+            scene.expect_popped(connection, &mut other, "m");
+        }
+        expect_silence(&mut third);
+        let add = if elsewhere.starts_with("BZ") {
+            "ZADD KEY 1 m"
+        } else {
+            "RPUSH KEY m"
+        };
+        for (scene, connection) in others.iter().zip(&mut third) {
+            scene.step(&mut other, add, ONE);
+            connection.expect_reply(&popped(elsewhere, &scene.key, "m", "1"));
         }
     }
 }
 
 #[test]
 fn adding_to_the_key_that_woke_nobody_still_wakes_nobody() {
-    for (kind, store, add) in [
-        (&LISTS, "SORT KEY-source ALPHA STORE KEY", "RPUSH KEY n"),
-        (&SORTED_SETS, "ZUNIONSTORE KEY 1 KEY-source", "ZADD KEY 2 n"),
-    ] {
-        for (number, line) in kind.waiting.iter().enumerate() {
-            on_connections(2, |connections| {
-                let [waiting, other] = connections else {
-                    unreachable!()
-                };
-                let scene = Scene {
-                    kind,
-                    waiting: line,
-                    key: format!("added-{}-{number}", &line[..2]),
-                    score: "1".into(),
-                };
-                scene.step(other, kind.add, ONE);
-                start_waiting(waiting, &line.replace("KEY", &scene.key));
-                scene.step(other, "SADD KEY a", ONE);
-                scene.step(other, store, ONE);
-                let length: &[u8] = if add.starts_with('R') { b":2\r\n" } else { ONE };
-                scene.step(other, add, length);
-                waiting.expect_nothing_more();
-                scene.step(other, "DEL KEY", ONE);
-                scene.step(other, kind.fresh, ONE);
-                scene.expect_popped(waiting, other, "fresh");
+    scope(|scope| {
+        for (kind, store, add) in [
+            (&LISTS, "SORT KEY-source ALPHA STORE KEY", "RPUSH KEY n"),
+            (&SORTED_SETS, "ZUNIONSTORE KEY 1 KEY-source", "ZADD KEY 2 n"),
+        ] {
+            scope.spawn(move || {
+                let scenes = kind.scenes("added");
+                on_connections(scenes.len() + 1, |connections| {
+                    let (other, waiting) = connections.split_first_mut().unwrap();
+                    for scene in &scenes {
+                        scene.step(other, kind.add, ONE);
+                    }
+                    start_waiting(waiting, &scenes);
+                    let length: &[u8] = if add.starts_with('R') { b":2\r\n" } else { ONE };
+                    for scene in &scenes {
+                        scene.step(other, "SADD KEY a", ONE);
+                        scene.step(other, store, ONE);
+                        scene.step(other, add, length);
+                    }
+                    expect_silence(waiting);
+                    for (scene, connection) in scenes.iter().zip(waiting) {
+                        scene.step(other, "DEL KEY", ONE);
+                        scene.step(other, kind.fresh, ONE);
+                        scene.expect_popped(connection, other, "fresh");
+                    }
+                });
             });
         }
-    }
+    });
 }

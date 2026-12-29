@@ -75,6 +75,11 @@ fn now() -> u64 {
         .as_secs()
 }
 
+fn wait_for_a_later_second(second: u64) {
+    let later = UNIX_EPOCH + Duration::from_millis((second + 1) * 1000 + 50);
+    wait_until("a later second has begun", || SystemTime::now() >= later);
+}
+
 fn wait_until_saved(connection: &mut Connection) {
     wait_until("the save has ended", || {
         field(connection, "persistence", "rdb_bgsave_in_progress") == "0"
@@ -116,19 +121,12 @@ fn saved_files(connection: &mut Connection) -> Vec<PathBuf> {
         .collect()
 }
 
-fn refuses_changed_files(change: impl Fn(&mut Vec<u8>)) {
-    let server = start_server();
-    let mut connection = server.connect("");
-    for number in 0..1000 {
-        run(
-            &mut connection,
-            &format!("SET key:{number} value:{number}"),
-            OK,
-        );
-    }
-    run(&mut connection, "SAVE", OK);
-    let files = saved_files(&mut connection);
-    assert!(!files.is_empty(), "SAVE has left no file");
+fn refuses_changed_files(
+    server: &OwnServer,
+    connection: &mut Connection,
+    files: &[PathBuf],
+    change: impl Fn(&mut Vec<u8>),
+) {
     server.kill();
     let whole: Vec<_> = files.iter().map(|file| fs::read(file).unwrap()).collect();
     for (file, content) in files.iter().zip(&whole) {
@@ -145,8 +143,8 @@ fn refuses_changed_files(change: impl Fn(&mut Vec<u8>)) {
     for (file, content) in files.iter().zip(&whole) {
         fs::write(file, content).unwrap();
     }
-    let mut connection = start_after_kill(&server);
-    run(&mut connection, "DBSIZE", b":1000\r\n");
+    *connection = start_after_kill(server);
+    run(connection, "DBSIZE", b":1000\r\n");
 }
 
 #[test]
@@ -155,7 +153,7 @@ fn save_and_lastsave() {
     let mut connection = server.connect("");
     let first = number(&mut connection, "LASTSAVE");
     assert!((now() - 5..=now()).contains(&first));
-    sleep(Duration::from_millis(1100));
+    wait_for_a_later_second(first);
     run(&mut connection, "SET a 1", OK);
     assert_eq!(number(&mut connection, "LASTSAVE"), first);
     let before = now();
@@ -183,7 +181,7 @@ fn bgsave_ends_with_a_saved_state() {
     let server = start_server();
     let mut connection = server.connect("");
     let first = number(&mut connection, "LASTSAVE");
-    sleep(Duration::from_millis(1100));
+    wait_for_a_later_second(first);
     for (line, value) in [("BGSAVE", "one"), ("BGSAVE SCHEDULE", "two")] {
         run(&mut connection, &format!("SET a {value}"), OK);
         run(&mut connection, line, STARTED);
@@ -405,9 +403,24 @@ fn a_killed_server_has_only_what_was_saved() {
 
 #[test]
 fn a_cut_or_damaged_file_stops_the_start() {
-    refuses_changed_files(|content| content.truncate(content.len() / 2));
-    refuses_changed_files(|content| content.truncate(content.len() - 1));
-    refuses_changed_files(|content| {
+    let server = start_server();
+    let mut connection = server.connect("");
+    for number in 0..1000 {
+        run(
+            &mut connection,
+            &format!("SET key:{number} value:{number}"),
+            OK,
+        );
+    }
+    run(&mut connection, "SAVE", OK);
+    let files = saved_files(&mut connection);
+    assert!(!files.is_empty(), "SAVE has left no file");
+    let mut check = |change: fn(&mut Vec<u8>)| {
+        refuses_changed_files(&server, &mut connection, &files, change);
+    };
+    check(|content| content.truncate(content.len() / 2));
+    check(|content| content.truncate(content.len() - 1));
+    check(|content| {
         let middle = content.len() / 2;
         content[middle] ^= 1;
     });
