@@ -9,6 +9,7 @@ COPY --from=$valkey /usr/local/bin/valkey-server /usr/local/bin/
 COPY --chmod=755 <<'WRAPPER' /usr/local/bin/valkey-for-tests
 #!/bin/sh
 exec valkey-server --bind 127.0.0.1 --protected-mode yes --save "" --client-output-buffer-limit normal 64mb 0 0 \\
+  --repl-diskless-sync-delay 0 --repl-diskless-load swapdb --dual-channel-replication-enabled yes \\
   \${MAX_MEMORY:+--maxmemory "\$MAX_MEMORY" --maxmemory-policy allkeys-lru} \\
   \${PASSWORD:+--requirepass "\$PASSWORD"} "\$@"
 WRAPPER
