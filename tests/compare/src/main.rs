@@ -3509,6 +3509,14 @@ fn any_words_of(
     if name.starts_with(b"GEOSEARCH") || name.starts_with(b"GEORADIUS") {
         fix_search(&mut words);
     }
+    // Without ABSTTL this would be a life of one millisecond.
+    if *name == b"RESTORE" && !has_word(&words, b"ABSTTL") {
+        for word in words.iter_mut().skip(2).take(1) {
+            if word == b"1" {
+                *word = b"0".to_vec();
+            }
+        }
+    }
     if *name == b"SPOP" && words.len() == 2 {
         words.pop();
     }
