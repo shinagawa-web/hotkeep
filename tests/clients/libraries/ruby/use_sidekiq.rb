@@ -17,7 +17,7 @@ def expect(actual, expected)
   raise "#{actual.inspect} instead of #{expected.inspect}" unless actual == expected
 end
 
-def wait_until(seconds = 25)
+def wait_until(seconds = 10)
   limit = Time.now + seconds
   begin
     yield
@@ -31,9 +31,11 @@ end
 
 def call(*words) = Sidekiq.redis { |redis| redis.call(*words) }
 
-def start_worker = spawn('sidekiq', '-r', './jobs.rb', '-c', '10', '-t', '2', out: :err)
+def start_worker = spawn('sidekiq', '-r', './jobs.rb', '-c', '10', '-t', '3', out: :err)
 
 worker = start_worker
+sleep 3
+abort('the worker ended') if Process.wait(worker, Process::WNOHANG)
 check('many jobs') do
   Note.perform_bulk((0...1000).map { |number| ['many', number] })
   wait_until { expect(call('LLEN', 'many'), 1000) }

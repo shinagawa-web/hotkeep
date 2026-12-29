@@ -66,7 +66,8 @@ await check('jobs that fail are tried again', async () => {
 await check('a parent waits for its children', async () => {
   open(Worker, 'children', async job => job.data * 2);
   open(Worker, 'parents', async job => Object.values(await job.getChildrenValues()).reduce((a, b) => a + b, 0));
-  const flow = open(FlowProducer, {connection});
+  const flow = new FlowProducer({connection});
+  opened.push(flow);
   const children = numbers(20).map(data => ({name: 'child', queueName: 'children', data}));
   const {job} = await flow.add({name: 'parent', queueName: 'parents', children});
   const events = open(QueueEvents, 'parents');

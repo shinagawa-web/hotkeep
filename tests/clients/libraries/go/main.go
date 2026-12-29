@@ -34,7 +34,7 @@ func expect(actual, expected any) error {
 }
 
 func until(call func() error) error {
-	end := time.Now().Add(25 * time.Second)
+	end := time.Now().Add(10 * time.Second)
 	for {
 		err := call()
 		if err == nil || time.Now().After(end) {
@@ -112,12 +112,13 @@ func main() {
 		return expect(len(different), 1000)
 	})
 	check("tasks for later", func() error {
+		// asynq counts in whole seconds, so this can be up to one second early.
 		begin := time.Now()
 		if err := add("later", "", asynq.ProcessIn(2*time.Second)); err != nil {
 			return err
 		}
 		err := until(func() error { return expect(len(finished("later")), 1) })
-		return errors.Join(err, expect(time.Since(begin) >= 1900*time.Millisecond, true))
+		return errors.Join(err, expect(time.Since(begin) >= 900*time.Millisecond, true))
 	})
 	check("tasks that fail", func() error {
 		err := errors.Join(add("failing", ""), add("wrong", "", asynq.MaxRetry(1)))

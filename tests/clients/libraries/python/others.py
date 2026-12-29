@@ -93,12 +93,16 @@ def lost_locks():
 
 
 worker = subprocess.Popen([sys.executable, '-c', WORK], stdout=sys.stderr, stderr=sys.stderr)
-check('RQ: many jobs', many)
-check('RQ: a job waits for another that is tried again', dependent)
-check('RQ: jobs that fail or die', failing)
-check('RQ: jobs for later', later)
-worker.terminate()
-worker.wait()
+time.sleep(2)
+if worker.poll() is None:
+    check('RQ: many jobs', many)
+    check('RQ: a job waits for another that is tried again', dependent)
+    check('RQ: jobs that fail or die', failing)
+    check('RQ: jobs for later', later)
+    worker.terminate()
+    worker.wait()
+else:
+    print('RQ: the worker starts\tit ended', flush=True)
 check('redis-py: locks', locks)
 check('redis-py: locks that expire', lost_locks)
 check('done', lambda: None)

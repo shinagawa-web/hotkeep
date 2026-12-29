@@ -15,7 +15,7 @@ def expect(actual, expected):
         raise AssertionError(f'{actual!r} instead of {expected!r}')
 
 
-def until(call, seconds=20):
+def until(call, seconds=10):
     end = time.monotonic() + seconds
     while True:
         try:

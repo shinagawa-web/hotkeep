@@ -43,11 +43,15 @@ jobs:
       - run: tests/run-clients-on-clusters.sh
 
   libraries:
-    name: Use libraries for queues, sessions and locks
+    name: Use libraries in ${{ matrix.language }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [node, python, ruby, go]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: tests/run-libraries.sh
+      - run: tests/run-libraries.sh ${{ matrix.language }}

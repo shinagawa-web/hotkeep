@@ -63,6 +63,8 @@ def killed():
 
 worker = start_worker('main', 'celery')
 check('workers answer', lambda: until(lambda: expect(len(tasks.app.control.ping(timeout=1)), 1), 30))
+if worker.poll() is not None:
+    sys.exit('the worker ended')
 check('many tasks', many)
 check('groups, chains and chords', together)
 check('tasks that fail', again)

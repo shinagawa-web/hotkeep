@@ -38,16 +38,32 @@ try() {
 build_image </dev/null
 build_server
 
-in_client libraries/node "$node" npm install --no-audit --no-fund --ignore-scripts
-in_client libraries/python "$python" pip install --quiet --no-cache-dir --target packages redis==8.2.1 celery==5.7.0 rq==3.1.0
-in_client libraries/ruby --env GEM_HOME=/clients/libraries/ruby/gems "$ruby" gem install --no-document sidekiq:8.1.8
-in_client libraries/go "$go" sh -c 'go mod init client && go get github.com/hibiken/asynq@v0.26.0 && go build -o client .'
-
-try bullmq node "$node" timeout 200 node bullmq.mjs
-try node-others node "$node" timeout 100 node others.mjs
-try celery python --env PYTHONPATH=packages "$python" timeout 200 python use_celery.py
-try python-others python --env PYTHONPATH=packages "$python" timeout 200 python others.py
-try sidekiq ruby --env GEM_HOME=/clients/libraries/ruby/gems --env PATH=/clients/libraries/ruby/gems/bin:/usr/local/bin:/usr/bin:/bin \
-  "$ruby" timeout 200 ruby use_sidekiq.rb
-try asynq go "$go" timeout 200 ./client
+# With names of languages as arguments only their libraries are used.
+[ $# -gt 0 ] || set -- node python ruby go
+for language in "$@"; do
+  case $language in
+    node)
+      in_client libraries/node "$node" npm install --no-audit --no-fund --ignore-scripts
+      try bullmq node "$node" timeout 90 node bullmq.mjs
+      try node-others node "$node" timeout 60 node others.mjs
+      ;;
+    python)
+      in_client libraries/python "$python" pip install --quiet --no-cache-dir --target packages \
+        redis==8.2.1 'celery[redis]==5.7.0' rq==3.1.0
+      try celery python --env PYTHONPATH=packages "$python" timeout 90 python use_celery.py
+      try python-others python --env PYTHONPATH=packages "$python" timeout 60 python others.py
+      ;;
+    ruby)
+      gems=/clients/libraries/ruby/gems
+      in_client libraries/ruby --env GEM_HOME=$gems "$ruby" gem install --no-document sidekiq:8.1.8
+      try sidekiq ruby --env GEM_HOME=$gems --env PATH=$gems/bin:/usr/local/bin:/usr/bin:/bin \
+        "$ruby" timeout 90 ruby use_sidekiq.rb
+      ;;
+    go)
+      in_client libraries/go "$go" sh -c \
+        'go mod init client && go get github.com/hibiken/asynq@v0.26.0 && go build -o client .'
+      try asynq go "$go" timeout 60 ./client
+      ;;
+  esac
+done
 exit "$failed"
