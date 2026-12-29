@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::mem;
+use std::sync::atomic::Ordering::Relaxed;
 
 use crate::hashes::{WRONG_COUNT, read_fields};
 use crate::{
@@ -266,6 +267,13 @@ impl Value {
 }
 
 impl Table {
+    pub fn end_fields(&mut self, hash: u64, key: &[u8]) {
+        let used = self.look_at(key).map(|item| item.used.load(Relaxed));
+        if let Some((item, used)) = self.get_current(hash, key).zip(used) {
+            item.used.store(used, Relaxed);
+        }
+    }
+
     pub fn get_current(&mut self, hash: u64, key: &[u8]) -> Option<&Item> {
         let position = self.find(hash, key)?;
         let item = &self.rows.items[position];

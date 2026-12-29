@@ -4,13 +4,14 @@ use std::io::Write;
 use std::mem;
 use std::sync::atomic::Ordering::Relaxed;
 
-use crate::operating;
+use crate::clients::Client;
 use crate::{
     DATA, Item, Key, Locks, MEMORY_LIMIT, NEVER, NO_DATABASE, NOT_A_NUMBER, Outcome, Row, Rows,
     SHARDS, STORED, SYNTAX_ERROR, Table, bulk, change_stored, cluster, database_count, find_shard,
-    find_table, hash_key, lock_shard, lock_table, missing, parse_number, random, scan, select,
-    shard_count, shorten, wait_for,
+    find_table, hash_key, lock_shard, lock_table, missing, parse_number, random, run_noted, scan,
+    select, shard_count, shorten, wait_for,
 };
+use crate::{commands, operating};
 
 pub const NO_KEY: &str = "-ERR no such key\r\n";
 const NO_SWAP: &str = "-ERR SWAPDB is not allowed in cluster mode\r\n";
@@ -167,9 +168,8 @@ pub fn expire_at(
 }
 
 pub fn expiry_time(name: &[u8], key: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
-    let hash = hash_key(key);
-    let shard = lock_shard(hash, held)?;
-    let time = match shard.get(hash, key).map(|item| item.expiry) {
+    let shard = lock_shard(hash_key(key), held)?;
+    let time = match shard.look_at(key).map(|item| item.expiry) {
         Some(NEVER) => -1,
         Some(expiry) if name == b"PEXPIRETIME" => expiry,
         Some(expiry) => (expiry / 500 + 1) / 2,
@@ -304,7 +304,7 @@ fn put(
     let source = held.database * SHARDS + find_shard(old);
     let target = database * SHARDS + find_shard(new);
     lock_tables([source, target].into(), held)?;
-    let is_taken = lock_table(target, held)?.get(new, to).is_some();
+    let is_taken = lock_table(target, held)?.look_at(to).is_some();
     let mut shard = lock_table(source, held)?;
     let Some(item) = shard.get(old, from) else {
         return Some(Err(NO_KEY));
@@ -444,4 +444,29 @@ pub fn change_memory_limit(limit: usize, held: &mut Locks) -> Option<()> {
     MEMORY_LIMIT.store(limit, Relaxed);
     held.tables.values().for_each(|table| table.note_filled());
     Some(())
+}
+
+pub fn run_unnoticed(
+    name: &[u8],
+    request: &mut [Key],
+    client: &mut Client,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let keys = commands::find_valid_keys(name, request);
+    let keys: Vec<_> = keys.into_iter().flatten().cloned().collect();
+    let mut idle = Vec::new();
+    for key in keys {
+        let shard = lock_shard(hash_key(&key), held)?;
+        let used = shard.look_at(&key).map(|item| item.used.load(Relaxed));
+        drop(shard);
+        idle.extend(used.map(|used| (key, used)));
+    }
+    let done = run_noted(name, request, client, held, replies);
+    for (key, used) in idle {
+        if let Some(item) = lock_shard(hash_key(&key), held)?.look_at(&key) {
+            item.used.store(used, Relaxed);
+        }
+    }
+    done
 }
