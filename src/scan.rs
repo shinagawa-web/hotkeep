@@ -2,8 +2,8 @@ use std::io::Write;
 
 use crate::field_expiry::is_past;
 use crate::{
-    ERROR_LIMIT, FREE, Group, Hash, Key, Locks, NOT_A_NUMBER, Outcome, Row, Rows, SYNTAX_ERROR, Set,
-    WRONG_TYPE, bulk, hash_key, lock_shard, parse_number, shard_count, shorten,
+    ERROR_LIMIT, FREE, Group, Hash, Key, Locks, NOT_A_NUMBER, Outcome, Row, Rows, SYNTAX_ERROR,
+    Set, WRONG_TYPE, bulk, hash_key, lock_shard, parse_number, shard_count, shorten,
 };
 
 const DEFAULT_COUNT: usize = 10;
