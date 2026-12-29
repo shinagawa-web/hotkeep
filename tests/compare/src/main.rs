@@ -1303,8 +1303,11 @@ const KNOWN_DIFFERENCES: [KnownDifference; 65] = [
     },
     KnownDifference {
         command: "MEMORY",
-        reason: "each server uses its own memory, only the form must be the same",
-        is_expected: |_, valkey, hotkeep| time_between(valkey, hotkeep).is_some(),
+        reason: "each server uses its own memory, and Valkey keeps some ended keys as in DBSIZE",
+        is_expected: |_, valkey, hotkeep| {
+            let is_gone = hotkeep == b"$-1\r\n" || hotkeep == b"_\r\n";
+            time_between(valkey, hotkeep).is_some() || is_gone && valkey.starts_with(b":")
+        },
     },
     KnownDifference {
         command: "INCREX",
