@@ -198,6 +198,14 @@ fn acl_check_cmd_with_an_unknown_command() {
 }
 
 #[test]
+fn acl_check_cmd_with_an_unknown_subcommand() {
+    check_eval(
+        "return redis.acl_check_cmd('config', 'nope')",
+        b"-ERR Invalid command passed to server.acl_check_cmd() script: on @user_script:1.\r\n",
+    );
+}
+
+#[test]
 fn breakpoint() {
     check_eval("return redis.breakpoint()", b"$-1\r\n");
 }
