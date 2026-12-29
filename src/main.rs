@@ -45,6 +45,7 @@ mod blocking;
 mod channels;
 mod clients;
 mod cluster;
+mod cluster_state;
 mod commands;
 mod decimal;
 mod field_expiry;
@@ -80,7 +81,8 @@ type Outcome<T> = std::result::Result<T, &'static str>;
 
 const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--cluster-enabled yes|no] [--cluster-port <port>] [--cluster-config-file <name>] \
-    [--cluster-node-timeout <milliseconds>]";
+    [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
+    [--cluster-allow-replica-migration yes|no]";
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
 const ARGUMENT_MEMORY: u64 = 56;
 const COUNT_LIMIT_BEFORE_LOGIN: i64 = 10;
@@ -1267,7 +1269,7 @@ impl Table {
 
 fn main() -> Result<()> {
     let arguments = env::args().skip(1).collect::<Vec<_>>();
-    let (port, addresses) = read_arguments(&arguments).ok_or(USAGE)?;
+    let (port, addresses, settings) = read_arguments(&arguments).ok_or(USAGE)?;
     if let Some(limit) = env::var_os("MAX_MEMORY") {
         let limit = limit.to_str().and_then(read_memory_limit);
         let limit = limit.ok_or("MAX_MEMORY must be a size such as 100mb or 1gb")?;
@@ -1279,6 +1281,8 @@ fn main() -> Result<()> {
     let is_safe = PASSWORD.get().is_some() || addresses.iter().all(IpAddr::is_loopback);
     is_safe.then_some(()).ok_or(PASSWORD_NEEDED)?;
     replicas::PORT.store(port.get(), Relaxed);
+    let links = settings.map(|settings| cluster::start(port.get(), settings));
+    let links = links.transpose()?;
     open(0);
     let mut listeners = Vec::new();
     for address in addresses {
@@ -1303,7 +1307,7 @@ fn main() -> Result<()> {
         workers.push(runtime);
     }
     thread::scope(|scope| {
-        for runtime in workers {
+        for runtime in workers.into_iter().chain(links) {
             scope.spawn(move || runtime.block_on(pending::<()>()));
         }
         scope.spawn(remove_expired);
@@ -1311,8 +1315,17 @@ fn main() -> Result<()> {
     })
 }
 
-fn read_arguments(arguments: &[String]) -> Option<(NonZeroU16, Vec<IpAddr>)> {
+type Arguments = (NonZeroU16, Vec<IpAddr>, Option<cluster::Settings>);
+
+fn read_arguments(arguments: &[String]) -> Option<Arguments> {
     let mut port = None;
+    let mut is_cluster = false;
+    let mut settings = cluster::Settings {
+        bus_port: None,
+        file: "nodes.conf".into(),
+        timeout: 15_000,
+        needs_all_slots: true,
+    };
     let mut addresses = vec![IpAddr::from(Ipv4Addr::LOCALHOST)];
     for words in arguments.chunk_by(|_, word| !word.starts_with("--")) {
         let (name, values) = words.split_first()?;
@@ -1322,21 +1335,27 @@ fn read_arguments(arguments: &[String]) -> Option<(NonZeroU16, Vec<IpAddr>)> {
             continue;
         }
         let value = values.first().filter(|_| values.len() == 1)?;
-        let is_known = match name.as_str() {
-            "--port" | "--cluster-port" | "--cluster-node-timeout" => value.parse::<u32>().is_ok(),
-            "--cluster-enabled" => ["yes", "no"].contains(&value.as_str()),
-            name => name == "--cluster-config-file",
-        };
-        is_known.then_some(())?;
-        if name == "--port" {
-            port = value.parse().ok();
-        }
-        if name == "--cluster-enabled" && value == "yes" {
-            cluster::turn_on();
+        match name.as_str() {
+            "--port" => port = Some(value.parse().ok()?),
+            "--cluster-port" => settings.bus_port = Some(value.parse().ok()?),
+            "--cluster-node-timeout" => settings.timeout = value.parse::<u32>().ok()?.into(),
+            "--cluster-config-file" => settings.file = value.clone(),
+            name => {
+                let switches = [
+                    "--cluster-enabled",
+                    "--cluster-require-full-coverage",
+                    "--cluster-allow-replica-migration",
+                ];
+                let is_known = switches.contains(&name) && ["yes", "no"].contains(&value.as_str());
+                is_known.then_some(())?;
+                let words = [name, value.as_str()];
+                is_cluster |= words == ["--cluster-enabled", "yes"];
+                settings.needs_all_slots &= words != ["--cluster-require-full-coverage", "no"];
+            }
         }
     }
     port.filter(|_| !addresses.is_empty())
-        .map(|port| (port, addresses))
+        .map(|port| (port, addresses, is_cluster.then_some(settings)))
 }
 
 fn read_memory_limit(text: &str) -> Option<usize> {
@@ -1594,6 +1613,9 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
         };
         let mut answered = match read {
             Ok(()) if request.is_empty() => continue,
+            Ok(()) if logged_in && cluster::is_on() && *request[0] == *cluster::MESSAGE => {
+                cluster::receive(&request[1..], input.get_ref().as_ref())
+            }
             Ok(()) => {
                 answer(
                     &mut request,
@@ -2004,6 +2026,7 @@ fn run(
             channels::change(name, names, client, replies)?
         }
         (b"PUBLISH", [_, channel, text]) => {
+            cluster::publish(channel, text);
             replicas::publish(name, channel, text);
             channels::publish(channel, text, replies)?
         }
@@ -2800,13 +2823,14 @@ fn check_client_name(name: &[u8]) -> std::result::Result<(), &'static str> {
 
 fn describe_server(Client { id, protocol, .. }: &Client) -> Vec<u8> {
     let version = env!("CARGO_PKG_VERSION");
-    let start = if *protocol == 3 { "%5" } else { "*10" };
+    let start = if *protocol == 3 { "%6" } else { "*12" };
     let fields = [
         start,
         "$6\r\nserver\r\n$7\r\nhotkeep",
         &format!("$7\r\nversion\r\n${}\r\n{version}", version.len()),
         &format!("$5\r\nproto\r\n:{protocol}\r\n$2\r\nid\r\n:{id}"),
-        &format!("$4\r\nmode\r\n${}\r\n{}\r\n", mode().len(), mode()),
+        &format!("$4\r\nmode\r\n${}\r\n{}", mode().len(), mode()),
+        "$4\r\nrole\r\n$6\r\nmaster\r\n",
     ];
     fields.join("\r\n").into_bytes()
 }
