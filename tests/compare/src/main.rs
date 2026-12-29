@@ -8,24 +8,32 @@ use std::time::{Duration, Instant};
 use std::{env, fs, process};
 
 use Argument::{
-    Any, Change, CopyOptions, Count, Counted, CountedFieldPairs, CountedFields, CountedPairs,
-    Cursor, Database, Field, FieldOptions, Fields, GetOptions, Key, Keys, Least, Limit, Most,
-    NamePairs, Numbers, One, Options, Pairs, Pattern, PlaceOptions, Position, Protocol,
-    ScanOptions, Score, ScoredFields, ScoredTexts, SetName, Several, SortOptions, Subcommand, Text,
-    Texts, Time, UniqueTime, User, Weights, Word,
+    Any, BitFields, Change, CopyOptions, Count, Counted, CountedFieldPairs, CountedFields,
+    CountedPairs, Cursor, Database, Field, FieldOptions, Fields, GetOptions, Key, Keys, Least,
+    Limit, Most, NamePairs, Numbers, One, Options, Pairs, Pattern, PlaceOptions, Position,
+    Protocol, ScanOptions, Score, ScoredFields, ScoredTexts, SetName, Several, SortOptions,
+    Subcommand, Text, Texts, Time, UniqueTime, User, Weights, Word,
 };
 
-const SEQUENCES: u64 = 550;
+const SEQUENCES: u64 = 500;
 const LENGTH: usize = 80;
 const CONNECTIONS: usize = 3;
+const READER: usize = CONNECTIONS;
+const WAITER: usize = CONNECTIONS + 1;
+const SUBSCRIBER: usize = CONNECTIONS + 2;
 const TIMEOUT: Duration = Duration::from_secs(3);
 const SHORTEN_TIME: Duration = Duration::from_secs(20);
 const SHOWN: usize = 20;
 const MOST_IN_WALK: usize = 10_000;
 const FAR: u64 = 10_000_000_000;
 const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+const LAST_PING: &[u8] = b"*2\r\n$4\r\nPING\r\n$9\r\nlast ping\r\n";
+const LAST_PONGS: [&[u8]; 2] = [
+    b"$9\r\nlast ping\r\n",
+    b"*2\r\n$4\r\npong\r\n$9\r\nlast ping\r\n",
+];
 
-const COMMANDS: [(usize, &[u8], &[Argument]); 274] = [
+const COMMANDS: [(usize, &[u8], &[Argument]); 302] = [
     (2, b"PING", &[]),
     (1, b"PING", &[Text]),
     (6, b"GET", &[Key]),
@@ -639,6 +647,70 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 274] = [
     (1, b"QUIT", &[]),
     (1, b"MULTI", &[]),
     (2, b"EXEC", &[]),
+    (24, b"SETBIT", &[Key, One(&BIT_PLACES), One(&BITS)]),
+    (12, b"GETBIT", &[Key, One(&BIT_PLACES)]),
+    (6, b"BITCOUNT", &[Key]),
+    (
+        16,
+        b"BITCOUNT",
+        &[Key, Position, Position, Any(&[b"BYTE", b"BIT"])],
+    ),
+    (6, b"BITPOS", &[Key, One(&BITS)]),
+    (6, b"BITPOS", &[Key, One(&BITS), Position]),
+    (
+        16,
+        b"BITPOS",
+        &[Key, One(&BITS), Position, Position, Any(&[b"BYTE", b"BIT"])],
+    ),
+    (24, b"BITOP", &[One(&BIT_OPERATIONS), Key, Keys]),
+    (6, b"BITOP", &[One(&[b"NOT"]), Key, Key]),
+    (48, b"BITFIELD", &[Key, BitFields]),
+    (16, b"BITFIELD_RO", &[Key, BitFields]),
+    (
+        12,
+        b"BITFIELD_RO",
+        &[Key, One(&[b"GET"]), One(&BIT_KINDS), One(&BIT_PLACES)],
+    ),
+    (12, b"SUBSTR", &[Key, Position, Position]),
+    (24, b"DELIFEQ", &[Key, Text]),
+    (6, b"BLPOP", &[Keys, One(&TIMEOUTS)]),
+    (6, b"BRPOP", &[Keys, One(&TIMEOUTS)]),
+    (
+        6,
+        b"BLMOVE",
+        &[Key, Key, One(&SIDES), One(&SIDES), One(&TIMEOUTS)],
+    ),
+    (6, b"BRPOPLPUSH", &[Key, Key, One(&TIMEOUTS)]),
+    (4, b"BLMPOP", &[One(&TIMEOUTS), Counted, One(&SIDES)]),
+    (
+        4,
+        b"BLMPOP",
+        &[
+            One(&TIMEOUTS),
+            Counted,
+            One(&SIDES),
+            One(&[b"COUNT"]),
+            Position,
+        ],
+    ),
+    (6, b"BZPOPMIN", &[Keys, One(&TIMEOUTS)]),
+    (6, b"BZPOPMAX", &[Keys, One(&TIMEOUTS)]),
+    (4, b"BZMPOP", &[One(&TIMEOUTS), Counted, One(&ENDS)]),
+    (
+        4,
+        b"BZMPOP",
+        &[
+            One(&TIMEOUTS),
+            Counted,
+            One(&ENDS),
+            One(&[b"COUNT"]),
+            Position,
+        ],
+    ),
+    (64, b"PUBLISH", &[One(&CHANNELS), Text]),
+    (12, b"PUBSUB", &[One(&[b"NUMSUB"]), Fields]),
+    (4, b"PUBSUB", &[One(&[b"NUMPAT"])]),
+    (1, b"PUBSUB", &[Subcommand]),
     (1, b"UNKNOWN", &[Keys]),
     (1, b"GETS", &[Key, Text]),
     (1, b"", &[Text]),
@@ -646,7 +718,100 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 274] = [
     (1, b"\xff\0x", &[Text]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 53] = [
+const WAITING_COMMANDS: [(usize, &[u8], &[Argument]); 9] = [
+    (3, b"BLPOP", &[Keys, One(&LONG_TIMEOUTS)]),
+    (3, b"BRPOP", &[Keys, One(&LONG_TIMEOUTS)]),
+    (
+        3,
+        b"BLMOVE",
+        &[
+            Key,
+            Key,
+            One(&[b"LEFT", b"RIGHT"]),
+            One(&[b"LEFT", b"RIGHT"]),
+            One(&LONG_TIMEOUTS),
+        ],
+    ),
+    (3, b"BRPOPLPUSH", &[Key, Key, One(&LONG_TIMEOUTS)]),
+    (
+        2,
+        b"BLMPOP",
+        &[
+            One(&LONG_TIMEOUTS),
+            One(&[b"1"]),
+            Key,
+            One(&[b"LEFT", b"RIGHT"]),
+        ],
+    ),
+    (
+        2,
+        b"BLMPOP",
+        &[
+            One(&LONG_TIMEOUTS),
+            One(&[b"2"]),
+            Key,
+            Key,
+            One(&[b"LEFT", b"RIGHT"]),
+            One(&[b"COUNT"]),
+            One(&[b"1", b"2", b"100"]),
+        ],
+    ),
+    (3, b"BZPOPMIN", &[Keys, One(&LONG_TIMEOUTS)]),
+    (3, b"BZPOPMAX", &[Keys, One(&LONG_TIMEOUTS)]),
+    (
+        3,
+        b"BZMPOP",
+        &[
+            One(&LONG_TIMEOUTS),
+            One(&[b"2"]),
+            Key,
+            Key,
+            One(&[b"MIN", b"MAX"]),
+            One(&[b"COUNT"]),
+            One(&[b"1", b"2", b"100"]),
+        ],
+    ),
+];
+
+const WAKING_COMMANDS: [(usize, &[u8], &[Argument]); 20] = [
+    (8, b"LPUSH", &[Key, Texts]),
+    (8, b"RPUSH", &[Key, Texts]),
+    (16, b"ZADD", &[Key, ScoredFields]),
+    (4, b"ZINCRBY", &[Key, Score, Field]),
+    (4, b"DEL", &[Keys]),
+    (4, b"RENAME", &[Key, Key]),
+    (2, b"RENAMENX", &[Key, Key]),
+    (4, b"COPY", &[Key, Key, CopyOptions]),
+    (4, b"LMOVE", &[Key, Key, One(&SIDES), One(&SIDES)]),
+    (2, b"RPOPLPUSH", &[Key, Key]),
+    (2, b"LPOP", &[Key]),
+    (2, b"ZPOPMIN", &[Key]),
+    (4, b"SORT", &[LIST, One(&[b"ALPHA"]), One(&[b"STORE"]), Key]),
+    (4, b"ZUNIONSTORE", &[Key, Counted, Weights]),
+    (4, b"ZRANGESTORE", &[Key, Key, Position, Position]),
+    (2, b"SET", &[Key, Text]),
+    (2, b"RPUSH", &[LIST, Numbers]),
+    (2, b"SWAPDB", &[USED_DATABASE, USED_DATABASE]),
+    (2, b"MOVE", &[Key, USED_DATABASE]),
+    (1, b"FLUSHALL", &[]),
+];
+
+const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 12] = [
+    (8, b"SUBSCRIBE", &[Fields]),
+    (8, b"PSUBSCRIBE", &[Pattern]),
+    (4, b"PSUBSCRIBE", &[Pattern, Pattern, One(&[b"*"])]),
+    (4, b"UNSUBSCRIBE", &[Fields]),
+    (2, b"UNSUBSCRIBE", &[]),
+    (4, b"PUNSUBSCRIBE", &[Pattern, One(&[b"*"])]),
+    (2, b"PUNSUBSCRIBE", &[]),
+    (4, b"PUBLISH", &[One(&CHANNELS), Text]),
+    (2, b"PING", &[Text]),
+    (2, b"HELLO", &[One(&[b"2", b"3"])]),
+    (2, b"GET", &[Key]),
+    (1, b"RESET", &[]),
+];
+
+const KNOWN_DIFFERENCES: [KnownDifference; 56] = [
     KnownDifference {
         command: "HELLO",
         reason: "each server describes itself, only the protocol must be the same",
@@ -755,6 +920,9 @@ const KNOWN_DIFFERENCES: [KnownDifference; 53] = [
     other_digits("ZINTER"),
     other_digits("ZDIFF"),
     other_digits("ZMPOP"),
+    other_digits("BZPOPMIN"),
+    other_digits("BZPOPMAX"),
+    other_digits("BZMPOP"),
     any_choice("ZRANDMEMBER"),
     any_choice("SRANDMEMBER"),
     any_choice("HRANDFIELD"),
@@ -812,6 +980,75 @@ const KNOWN_DIFFERENCES: [KnownDifference; 53] = [
     any_set_order("SORT"),
     any_set_order("SORT_RO"),
 ];
+
+const TIMEOUTS: [&[u8]; 23] = [
+    b"0.01",
+    b"0.01",
+    b"0.01",
+    b"0.01",
+    b"0.01",
+    b"0.01",
+    b"0.01",
+    b"0.01",
+    b"0.01",
+    b"0.01",
+    b"0.01",
+    b"0.01",
+    b"1e-2",
+    b"+0.01",
+    b"-1",
+    b"-0.01",
+    b"inf",
+    b"nan",
+    b"9223372036854775807",
+    b"0.01 ",
+    b" 0.01",
+    b"text",
+    b"",
+];
+const CHANNELS: [&[u8]; 5] = [b"a", b"a", b"A", b"\xff\0", b"\r\n"];
+const LONG_TIMEOUTS: [&[u8]; 2] = [b"0", b"100.5"];
+const BITS: [&[u8]; 10] = [
+    b"0", b"0", b"0", b"1", b"1", b"1", b"2", b"-1", b"text", b"",
+];
+const BIT_PLACES: [&[u8]; 18] = [
+    b"0",
+    b"0",
+    b"1",
+    b"2",
+    b"5",
+    b"7",
+    b"8",
+    b"9",
+    b"31",
+    b"63",
+    b"100",
+    b"1000",
+    b"-1",
+    b"4294967296",
+    b"9223372036854775808",
+    b"+1",
+    b"text",
+    b"",
+];
+const COUNTED_BIT_PLACES: [&[u8]; 8] = [
+    b"#0",
+    b"#1",
+    b"#2",
+    b"#10",
+    b"#-1",
+    b"#4294967296",
+    b"#",
+    b"#text",
+];
+const BIT_KINDS: [&[u8]; 20] = [
+    b"u1", b"u2", b"u8", b"u8", b"u16", b"u63", b"i1", b"i5", b"i8", b"i8", b"i32", b"i63", b"i64",
+    b"i64", b"u64", b"i65", b"u0", b"I8", b"text", b"",
+];
+const BIT_OPERATIONS: [&[u8]; 9] = [
+    b"AND", b"AND", b"OR", b"OR", b"XOR", b"XOR", b"NOT", b"text", b"",
+];
+const BIT_CHANGES: [&[u8]; 6] = [b"1", b"-1", b"5", b"100", b"-100", b"255"];
 
 const LIST: Argument = One(&[LIST_KEY]);
 const LIST_KEY: &[u8] = b"#1";
@@ -1262,6 +1499,7 @@ const TEXTS: [&[u8]; 26] = [
 #[derive(Clone, Copy)]
 enum Argument {
     Any(&'static [&'static [u8]]),
+    BitFields,
     Change,
     CopyOptions,
     Count,
@@ -1821,6 +2059,8 @@ fn any_key(random: &mut Random, name: &[u8]) -> Vec<u8> {
         Some(b'L' | b'R') => &KEYS[2..4],
         Some(b'S') => &KEYS[4..6],
         Some(b'Z') => &KEYS[6..8],
+        Some(b'B') if name.starts_with(b"BL") || name.starts_with(b"BR") => &KEYS[2..4],
+        Some(b'B') if name.starts_with(b"BZ") => &KEYS[6..8],
         _ => &KEYS,
     };
     let keys = random.pick(&[usual, &KEYS]);
@@ -1842,9 +2082,57 @@ fn add_option(random: &mut Random, options: &[&[u8]], words: &mut Vec<Vec<u8>>) 
     words.push(random.pick(values).to_vec());
 }
 
+fn add_bit_fields(random: &mut Random, words: &mut Vec<Vec<u8>>) {
+    let mut has_limits = false;
+    for _ in 0..1 + random.below(4) {
+        let name = random.pick(&[b"GET".as_slice(), b"SET", b"INCRBY", b"OVERFLOW"]);
+        words.push(any_case(random, name));
+        if name == b"OVERFLOW" {
+            let kind = random.pick(&[
+                b"WRAP".as_slice(),
+                b"WRAP",
+                b"WRAP",
+                b"SAT",
+                b"SAT",
+                b"SAT",
+                b"FAIL",
+                b"FAIL",
+                b"FAIL",
+                b"text",
+            ]);
+            has_limits = kind == b"SAT";
+            words.push(any_case(random, kind));
+            continue;
+        }
+        words.push(random.pick(&BIT_KINDS).to_vec());
+        let places = random.pick(&[&BIT_PLACES[..], &COUNTED_BIT_PLACES]);
+        words.push(random.pick(places).to_vec());
+        if name != b"GET" {
+            let changes = random.pick(&[&BIT_CHANGES[..], &CHANGES]);
+            let change = random.pick(changes);
+            let is_left_out = name == b"SET" && has_limits && change.starts_with(b"-9223");
+            words.push(if is_left_out { b"-1" } else { change }.to_vec());
+        }
+    }
+}
+
 fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
-    let weighted = COMMANDS.iter().flat_map(|command| vec![command; command.0]);
-    let (_, name, arguments) = random.pick(&weighted.collect::<Vec<_>>());
+    any_words_of(random, &COMMANDS)
+}
+
+fn any_words_of(
+    random: &mut Random,
+    commands: &[(usize, &'static [u8], &[Argument])],
+) -> Vec<Vec<u8>> {
+    let mut place = random.below(commands.iter().map(|command| command.0).sum());
+    let mut commands = commands.iter();
+    let (name, arguments) = loop {
+        let (weight, name, arguments) = commands.next().expect("the place is below the sum");
+        if place < *weight {
+            break (name, arguments);
+        }
+        place -= weight;
+    };
     let mut words = vec![any_case(random, name)];
     for argument in *arguments {
         match argument {
@@ -1855,6 +2143,7 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
                     }
                 }
             }
+            BitFields => add_bit_fields(random, &mut words),
             Change => words.push(random.pick(&CHANGES).to_vec()),
             CopyOptions => {
                 if random.below(4) == 0 {
@@ -2068,10 +2357,14 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
         }
     }
     match random.below(16) {
+        _ if is_long_waiting(&words) => {}
         0 => words.truncate(1 + random.below(words.len())),
         1 => {
             for _ in 0..1 + random.below(2) {
                 words.push(random.pick(&TEXTS).to_vec());
+            }
+            if is_waiting(&words) {
+                words.push(b"0.01".to_vec());
             }
         }
         _ => {}
@@ -2094,6 +2387,27 @@ fn any_words(random: &mut Random) -> Vec<Vec<u8>> {
         words.truncate(2);
     }
     words
+}
+
+fn is_waiting(words: &[Vec<u8>]) -> bool {
+    let names = ["BLPOP", "BRPOP", "BLMOVE", "BRPOPLPUSH", "BLMPOP"];
+    is_one_of(words, &names) || is_one_of(words, &["BZPOPMIN", "BZPOPMAX", "BZMPOP"])
+}
+
+fn is_long_waiting(words: &[Vec<u8>]) -> bool {
+    is_waiting(words) && LONG_TIMEOUTS.iter().any(|time| has_word(words, time))
+}
+
+fn any_waking_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
+    let count = 1 + random.below(4);
+    let mut commands: VecDeque<_> = (0..count)
+        .map(|_| any_words_of(random, &WAKING_COMMANDS))
+        .collect();
+    if random.below(2) == 0 {
+        commands.push_front(vec![b"MULTI".to_vec()]);
+        commands.push_back(vec![b"EXEC".to_vec()]);
+    }
+    commands
 }
 
 fn any_hash_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
@@ -2146,7 +2460,7 @@ fn any_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
 
 fn any_steps(random: &mut Random) -> Vec<Step> {
     let mut steps = Vec::new();
-    for connection in 1..CONNECTIONS {
+    for connection in [1, 2, WAITER, SUBSCRIBER] {
         if random.below(2) == 0 {
             steps.push(Step {
                 connection,
@@ -2159,6 +2473,22 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
     let mut together = false;
     let mut connection = 0;
     for _ in 0..LENGTH {
+        let start = match random.below(40) {
+            0 => Some((WAITER, &WAITING_COMMANDS[..])),
+            1..4 => Some((SUBSCRIBER, &SUBSCRIBER_COMMANDS[..])),
+            _ => None,
+        };
+        if let Some((connection, commands)) = start {
+            steps.push(Step {
+                connection,
+                with_last: false,
+                words: any_words_of(random, commands),
+            });
+            let waking = random.below(CONNECTIONS);
+            if connection == WAITER && waiting[waking].is_empty() {
+                waiting[waking] = any_waking_commands(random);
+            }
+        }
         let with_last = together && !waiting[connection].is_empty() || random.below(5) == 0;
         if !with_last {
             connection = random.below(CONNECTIONS);
@@ -2192,7 +2522,7 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
             ]);
         }
         steps.extend(reads.into_iter().map(|words| Step {
-            connection: CONNECTIONS,
+            connection: READER,
             with_last: true,
             words: words.into_iter().map(<[u8]>::to_vec).collect(),
         }));
@@ -2255,6 +2585,65 @@ fn shown(result: &io::Result<()>, reply: &[u8]) -> String {
     }
 }
 
+fn read_until_last_ping(input: &mut impl BufRead, replies: &mut Vec<u8>) -> io::Result<()> {
+    loop {
+        let start = replies.len();
+        read_reply(input, replies)?;
+        if LAST_PONGS.contains(&&replies[start..]) {
+            replies.truncate(start);
+            return Ok(());
+        }
+    }
+}
+
+fn split_messages(words: &[Vec<u8>], mut replies: &[u8]) -> [Vec<Vec<u8>>; 3] {
+    let [mut ordered, mut unordered, mut counts] = [const { Vec::new() }; 3];
+    while !replies.is_empty() {
+        let mut reply = Vec::new();
+        if read_reply(&mut replies, &mut reply).is_err() {
+            ordered.push(reply);
+            break;
+        }
+        let starts_with = |kind: &[u8]| reply.get(4..).is_some_and(|rest| rest.starts_with(kind));
+        if starts_with(b"$8\r\npmessage") {
+            unordered.push(reply);
+        } else if words.len() == 1
+            && (starts_with(b"$11\r\nunsubscribe") || starts_with(b"$12\r\npunsubscribe"))
+        {
+            let end = reply.iter().rposition(|byte| *byte == b':').unwrap_or(0);
+            counts.push(reply.split_off(end));
+            unordered.push(reply);
+        } else {
+            ordered.push(reply);
+        }
+    }
+    unordered.sort();
+    [ordered, unordered, counts]
+}
+
+fn wake(
+    connections: &mut [Vec<BufReader<TcpStream>>],
+    words: &[Vec<u8>],
+) -> io::Result<[Vec<u8>; 2]> {
+    let is_pop = is_one_of(words, &["BLMPOP", "BZMPOP"]);
+    let key = &words[if is_pop { 3 } else { 1 }];
+    let add: &[&[u8]] = if words[0].to_ascii_uppercase().starts_with(b"BZ") {
+        &[b"ZADD", key, b"1", b"end"]
+    } else {
+        &[b"RPUSH", key, b"end"]
+    };
+    let mut replies = [const { Vec::new() }; 2];
+    for (server, reply) in connections.iter_mut().zip(&mut replies) {
+        for words in [&[b"DEL", &key[..]], add] {
+            let words: Vec<_> = words.iter().map(|word| word.to_vec()).collect();
+            server[READER].get_mut().write_all(&request(&words))?;
+            read_reply(&mut server[READER], &mut Vec::new())?;
+        }
+        read_reply(&mut server[WAITER], reply)?;
+    }
+    Ok(replies)
+}
+
 fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Difference>> {
     let mut connections = Vec::new();
     for server in servers {
@@ -2263,10 +2652,11 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
             .get_mut()
             .write_all(&request(&[b"FLUSHALL".to_vec()]))?;
         read_reply(&mut connection, &mut Vec::new())?;
-        let opened: io::Result<Vec<_>> = (0..=CONNECTIONS).map(|_| server.connect()).collect();
+        let opened: io::Result<Vec<_>> = (0..=SUBSCRIBER).map(|_| server.connect()).collect();
         connections.push(opened?);
     }
-    let mut queued = [const { Vec::new() }; CONNECTIONS + 1];
+    let mut queued = [const { Vec::new() }; SUBSCRIBER + 1];
+    let mut waiting: Option<&Step> = None;
     let mut position = 0;
     let groups = steps.chunk_by(|a, b| {
         b.with_last
@@ -2276,7 +2666,26 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
             && !is_choice(&a.words)
     });
     for group in groups {
-        let requests: Vec<u8> = group.iter().flat_map(|step| request(&step.words)).collect();
+        if [READER, WAITER].contains(&group[0].connection)
+            && let Some(step) = waiting.take()
+        {
+            let [valkey, hotkeep] = wake(&mut connections, &step.words)?;
+            if !is_same(&step.words, &valkey, &hotkeep) {
+                return Ok(Err(Difference {
+                    position,
+                    valkey: shown(&Ok(()), &valkey),
+                    hotkeep: shown(&Ok(()), &hotkeep),
+                }));
+            }
+        }
+        let mut requests: Vec<u8> = group.iter().flat_map(|step| request(&step.words)).collect();
+        if group[0].connection == SUBSCRIBER {
+            requests.extend(LAST_PING);
+        }
+        if group[0].connection == WAITER && is_waiting(&group[0].words) {
+            requests.splice(0..0, PING.iter().copied());
+            waiting = Some(&group[0]);
+        }
         for server in &mut connections {
             let _ = server[group[0].connection].get_mut().write_all(&requests);
         }
@@ -2285,7 +2694,11 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
             let [valkey, hotkeep] = [0, 1].map(|server| {
                 let mut reply = Vec::new();
                 let input = &mut connections[server][step.connection];
-                let mut result = read_reply(input, &mut reply);
+                let mut result = if step.connection == SUBSCRIBER {
+                    read_until_last_ping(input, &mut reply)
+                } else {
+                    read_reply(input, &mut reply)
+                };
                 if result.is_ok() && is_quit(step) {
                     result = input.read_to_end(&mut reply).map(drop);
                 }
@@ -2303,7 +2716,10 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
             let complete = valkey.0.is_ok() && hotkeep.0.is_ok();
             let queue = &mut queued[step.connection];
             let same = is_same(&step.words, &valkey.1, &hotkeep.1)
-                || is_exec(step) && is_same_exec(queue, &valkey.1, &hotkeep.1);
+                || is_exec(step) && is_same_exec(queue, &valkey.1, &hotkeep.1)
+                || step.connection == SUBSCRIBER
+                    && split_messages(&step.words, &valkey.1)
+                        == split_messages(&step.words, &hotkeep.1);
             if !complete || !same {
                 return Ok(Err(Difference {
                     position,
@@ -2333,6 +2749,9 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
         if other_sum {
             break;
         }
+    }
+    if let Some(step) = waiting {
+        wake(&mut connections, &step.words)?;
     }
     Ok(Ok(position))
 }
