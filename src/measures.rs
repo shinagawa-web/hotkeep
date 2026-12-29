@@ -336,6 +336,28 @@ pub fn find_size(request: &[Key]) -> usize {
     request.iter().map(|word| word.len() + LENGTH_LINE).sum()
 }
 
+fn is_quick_inside(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"DEL"
+            | b"GETDEL"
+            | b"HDEL"
+            | b"HEXISTS"
+            | b"HLEN"
+            | b"HMGET"
+            | b"LLEN"
+            | b"MGET"
+            | b"MSET"
+            | b"PEXPIRE"
+            | b"PTTL"
+            | b"SCARD"
+            | b"STRLEN"
+            | b"UNLINK"
+            | b"ZCARD"
+            | b"ZREM"
+    )
+}
+
 pub fn watch_inner(
     name: &[u8],
     request: &[Key],
@@ -343,7 +365,8 @@ pub fn watch_inner(
     client: &mut Client,
 ) -> Option<Inner> {
     let is_small = LARGE.load(Relaxed) as u64 >= size.max(BUFFER as usize) as u64;
-    if FLAGS.load(Relaxed) == 0 && is_small && is_quick(name) {
+    let is_quick = is_quick(name) || is_quick_inside(name);
+    if FLAGS.load(Relaxed) == 0 && is_small && is_quick {
         return None;
     }
     if is_monitored() {
