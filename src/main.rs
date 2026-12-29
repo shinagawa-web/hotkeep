@@ -53,6 +53,7 @@ mod hyperloglog;
 mod keys;
 mod lcs;
 mod lists;
+mod migrate;
 mod packed;
 mod places;
 mod scan;
@@ -64,6 +65,7 @@ mod sorted_set;
 mod sorted_set_algebra;
 mod strings;
 mod strings_with_options;
+mod values;
 mod watch;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -92,6 +94,7 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
 const NEVER: i64 = i64::MIN;
 const REMOVED_TOGETHER: usize = 16;
+const CLOCK_START: u32 = 1 << 31;
 const REMOVE_PAUSE: Duration = Duration::from_millis(100);
 
 const SAMPLES: usize = 8;
@@ -132,7 +135,7 @@ static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 static MEMORY_LIMIT: OnceLock<usize> = OnceLock::new();
 static PASSWORD: OnceLock<Vec<u8>> = OnceLock::new();
 static STORED: Stored = Stored(AtomicUsize::new(0));
-static CLOCK: AtomicU32 = AtomicU32::new(0);
+static CLOCK: AtomicU32 = AtomicU32::new(CLOCK_START);
 
 #[repr(align(128))]
 struct Stored(AtomicUsize);
@@ -175,7 +178,7 @@ struct Locks {
 
 struct Transaction {
     database: usize,
-    requests: Vec<Vec<Key>>,
+    requests: VecDeque<Vec<Key>>,
     shards: BTreeSet<usize>,
     slots: BTreeSet<usize>,
     memory_left: u64,
@@ -322,7 +325,7 @@ impl Transaction {
             .map(|part| part.len() as u64 + ARGUMENT_MEMORY)
             .sum::<u64>();
         self.memory_left = self.memory_left.checked_sub(memory + ARGUMENT_MEMORY)?;
-        self.requests.push(request);
+        self.requests.push_back(request);
         Some(())
     }
 
@@ -343,7 +346,7 @@ impl Transaction {
         self.shards
             .extend(keys.map(|key| held.database * SHARDS + find_shard(hash_key(key))));
         self.shards.extend(watching.shards());
-        keys::lock_tables(self.shards, &mut held)?;
+        keys::lock_tables(mem::take(&mut self.shards), &mut held)?;
         let mut is_stopped = watching.end(&mut held)?;
         if !is_stopped && !is_valid {
             replies.extend(
@@ -373,9 +376,25 @@ impl Transaction {
             return Some(());
         }
         replies.extend(format!("*{}\r\n", self.requests.len()).into_bytes());
-        for mut request in self.requests {
+        self.go_on(held, client, replies)
+    }
+
+    fn resume(mut self, client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
+        let mut held = Locks::new(client.database);
+        held.in_multi = true;
+        keys::lock_tables(mem::take(&mut self.shards), &mut held)?;
+        self.go_on(held, client, replies)
+    }
+
+    fn go_on(mut self, mut held: Locks, client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
+        while let Some(mut request) = self.requests.pop_front() {
             let name = mem::take(&mut request[0]);
             run(&name, &mut request, client, &mut held, replies)?;
+            if client.migration.is_some() {
+                self.shards = held.tables.into_keys().collect();
+                client.stopped = Some(self);
+                break;
+            }
         }
         Some(())
     }
@@ -1221,7 +1240,7 @@ fn remove_expired() {
     let start = Instant::now();
     loop {
         let time = start.elapsed().as_millis() / REMOVE_PAUSE.as_millis();
-        CLOCK.store(time as u32, Relaxed);
+        CLOCK.store(CLOCK_START.wrapping_add(time as u32), Relaxed);
         let now = now();
         let mut more = false;
         let opened = DATA.iter().filter_map(OnceLock::get);
@@ -1453,7 +1472,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             };
             read.map(|read| request = read)
         };
-        let answered = match read {
+        let mut answered = match read {
             Ok(()) if request.is_empty() => continue,
             Ok(()) => {
                 answer(
@@ -1475,6 +1494,13 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             }
         };
         blocking::serve_ready();
+        while let Some(migration) = client.migration.take() {
+            send(&mut output, &mut replies).await?;
+            Box::pin(migration.run(&mut replies)).await;
+            let stopped = client.stopped.take();
+            answered = stopped.map_or(Some(()), |rest| rest.resume(&mut client, &mut replies));
+            blocking::serve_ready();
+        }
         request.clear();
         request.shrink_to(KEPT_ARGUMENTS);
         make_room().await;
@@ -1779,7 +1805,7 @@ async fn answer(
     } else if name == b"MULTI" && request.len() == 1 {
         *transaction = Some(Transaction {
             database: client.database,
-            requests: Vec::new(),
+            requests: VecDeque::new(),
             shards: BTreeSet::new(),
             slots: BTreeSet::new(),
             memory_left: REQUEST_LIMIT,
@@ -1974,6 +2000,14 @@ fn run(
         (b"MOVE", [_, key, number, options @ ..]) => {
             keys::change_database(key, number, options, held, replies)?
         }
+        (b"DUMP", [_, key]) => migrate::dump(key, *protocol, held, replies)?,
+        (b"RESTORE", [_, key, time, bytes, options @ ..]) => {
+            migrate::restore(key, [time, bytes], options, held, replies)?
+        }
+        (b"MIGRATE", words) if words.len() > 5 => match migrate::read(words) {
+            Ok(options) => client.migration = Some(options.start(held.database)),
+            Err(error) => replies.extend(error.as_bytes()),
+        },
         (b"SWAPDB", [_, first, second]) => keys::swap(first, second, held, replies)?,
         (b"KEYS", [_, pattern]) => keys::find(pattern, held, replies)?,
         (b"SORT" | b"SORT_RO", [_, key, words @ ..]) => {

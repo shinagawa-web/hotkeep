@@ -221,15 +221,15 @@ fn describe_command(
         First | FirstAndStored | Sorted | TargetAndCounted => (1, 1, 1),
         Second => (2, 2, 1),
         FirstTwo => (1, 2, 1),
+        Migrated => (3, 3, 1),
         All | AllNotInMulti => (1, -1, 1),
         AllAfterFirst => (2, -1, 1),
         AllButLast => (1, -2, 1),
         EverySecond => (1, -1, 2),
     };
     let flags = match places {
-        Counted | CountedPairs | FirstAndStored | Sorted | TargetAndCounted | TimeoutAndCounted => {
-            "1\r\n+movablekeys"
-        }
+        Counted | CountedPairs | FirstAndStored | Migrated | Sorted | TargetAndCounted
+        | TimeoutAndCounted => "1\r\n+movablekeys",
         _ => "0",
     };
     replies.extend(b"*10\r\n");

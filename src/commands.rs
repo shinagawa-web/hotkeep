@@ -1,13 +1,13 @@
 use std::ops::RangeInclusive;
 
 use crate::{
-    COUNT_LIMIT, Key, Outcome, SYNTAX_ERROR, clients, find_shard, hash_key, parse_number, server,
-    shard_count, sort,
+    COUNT_LIMIT, Key, Outcome, SYNTAX_ERROR, clients, find_shard, hash_key, migrate, parse_number,
+    server, shard_count, sort,
 };
 use KeyPlaces::{
     All, AllAfterFirst, AllButLast, AllNotInMulti, AllShards, Counted, CountedPairs, EverySecond,
-    First, FirstAndStored, FirstTwo, NotInMulti, Nothing, Second, Sorted, TargetAndCounted,
-    TimeoutAndCounted,
+    First, FirstAndStored, FirstTwo, Migrated, NotInMulti, Nothing, Second, Sorted,
+    TargetAndCounted, TimeoutAndCounted,
 };
 use Kind::{
     Blocking, Connections, Hashes, Keys, Lists, Nearby, Places, Server, Sets, SortedSets, Strings,
@@ -52,6 +52,7 @@ pub enum KeyPlaces {
     TimeoutAndCounted,
     AllShards,
     Sorted,
+    Migrated,
     NotInMulti,
     AllNotInMulti,
 }
@@ -124,6 +125,7 @@ commands! {
         b"COPY" => (Keys, 3..=MANY, FirstTwo),
         b"DBSIZE" => (Keys, 1..=1, AllShards),
         b"DEL" => (Keys, 2..=MANY, All),
+        b"DUMP" => (Keys, 2..=2, First),
         b"EXISTS" => (Keys, 2..=MANY, All),
         b"EXPIRE" => (Keys, 3..=MANY, First),
         b"EXPIREAT" => (Keys, 3..=MANY, First),
@@ -131,6 +133,7 @@ commands! {
         b"FLUSHALL" => (Keys, 1..=MANY, AllShards),
         b"FLUSHDB" => (Keys, 1..=MANY, AllShards),
         b"KEYS" => (Keys, 2..=2, AllShards),
+        b"MIGRATE" => (Keys, 6..=MANY, Migrated),
         b"MOVE" => (Keys, 3..=MANY, First),
         b"PERSIST" => (Keys, 2..=2, First),
         b"PEXPIRE" => (Keys, 3..=MANY, First),
@@ -140,6 +143,7 @@ commands! {
         b"RANDOMKEY" => (Keys, 1..=1, AllShards),
         b"RENAME" => (Keys, 3..=3, FirstTwo),
         b"RENAMENX" => (Keys, 3..=3, FirstTwo),
+        b"RESTORE" => (Keys, 4..=MANY, First),
         b"SCAN" => (Keys, 2..=MANY, AllShards),
         b"SORT" => (Keys, 2..=MANY, Sorted),
         b"SORT_RO" => (Keys, 2..=MANY, Sorted),
@@ -418,6 +422,7 @@ fn find_keys<'a>(
         TimeoutAndCounted => (find_counted(&request[2..])?, &[][..], 1),
         CountedPairs => (&[][..], find_paired(&request[1..])?, 2),
         TargetAndCounted => (&request[1..2], find_counted(&request[2..])?, 1),
+        Migrated => (migrate::read(request).ok()?.keys, &[][..], 1),
         FirstAndStored | Sorted => (&request[1..2], find_stored(name, request), 1),
     };
     Some(first.iter().chain(rest.iter().step_by(step)))
