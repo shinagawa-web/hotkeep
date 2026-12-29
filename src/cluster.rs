@@ -59,6 +59,7 @@ const BAD_ACTION: &str = "-ERR Invalid CLUSTER SETSLOT action or number of argum
 static IS_ON: AtomicBool = AtomicBool::new(false);
 static IS_HOLDING: AtomicBool = AtomicBool::new(false);
 static CONTACT_UNTIL: AtomicU64 = AtomicU64::new(0);
+static TIMEOUT: AtomicU64 = AtomicU64::new(0);
 static OWNERS: [AtomicU8; SLOTS] = [const { AtomicU8::new(NOBODY) }; SLOTS];
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 
@@ -132,7 +133,7 @@ impl State {
         let mut states = OWNERS.iter().zip(&self.states);
         let is_changing =
             states.any(|(now, next)| now.load(Relaxed).min(HERE) != (*next).min(HERE));
-        !is_late() && self.cluster.is_ok() != is_changing
+        !is_late(0) && self.cluster.is_ok() != is_changing
     }
 
     fn deliver(&mut self, letters: Vec<Letter>) -> Option<()> {
@@ -235,6 +236,7 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
         slot.store(*state, Relaxed);
     }
     CONTACT_UNTIL.store(state.cluster.contact_until(), Relaxed);
+    TIMEOUT.store(settings.timeout, Relaxed);
     STATE.get_or_init(|| Mutex::new(state));
     IS_ON.store(true, Relaxed);
     let pause = Duration::from_millis((settings.timeout / 10).clamp(1, LONGEST_BEAT));
@@ -289,8 +291,8 @@ fn follow(is_replica: bool) -> Option<()> {
     Some(())
 }
 
-fn is_late() -> bool {
-    now() as u64 > CONTACT_UNTIL.load(Relaxed)
+fn is_late(rest: u64) -> bool {
+    now() as u64 > CONTACT_UNTIL.load(Relaxed).saturating_add(rest)
 }
 
 pub fn is_holding() -> bool {
@@ -392,7 +394,8 @@ pub fn check_keys(
     keys::lock([slot].into_iter(), held)?;
     let state = OWNERS[slot].load(Relaxed);
     let is_readable = is_reading && state == FOLLOWED || state == HELD;
-    if is_late() && state != NOBODY {
+    let rest = TIMEOUT.load(Relaxed) * u64::from(!changes_data);
+    if is_late(rest) && state != NOBODY {
         return Some(Err(DOWN.into()));
     }
     if state == HERE || is_readable && !changes_data {
