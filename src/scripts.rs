@@ -659,7 +659,7 @@ fn check_or_stop(lua: &Lua) -> mlua::Result<VmState> {
     };
     let every = HookTriggers::new().every_nth_instruction(1);
     let stop = |_: &Lua, _: &Debug| Err(mlua::Error::runtime(KILLED_REPLY));
-    lua.set_global_hook(every, stop)?;
+    lua.set_global_hook(every, |lua, _| check_or_stop(lua))?;
     let coroutines = lua.named_registry_value::<Table>(COROUTINES)?;
     for pair in coroutines.pairs::<Thread, bool>() {
         let (coroutine, _) = pair?;

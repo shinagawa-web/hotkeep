@@ -207,40 +207,30 @@ fn find_name(first: &[u8]) -> Name {
     (name, length)
 }
 
-fn hide_passwords(name: &[u8], mut request: Vec<Key>) -> Vec<Key> {
-    let is = |word: &Key, text: &str| word.eq_ignore_ascii_case(text.as_bytes());
-    let hidden = match name {
-        b"AUTH" => 1..request.len(),
-        b"HELLO" => {
-            let login = request.iter().position(|word| is(word, "AUTH"));
-            login.map_or(0..0, |place| place + 1..place + 3)
-        }
-        b"CONFIG" => {
-            let place = request.iter().position(|word| is(word, "requirepass"));
-            place.map_or(0..0, |place| place + 1..place + 2)
-        }
-        b"MIGRATE" => return hide_logins(request),
-        _ => 0..0,
-    };
-    let words = request.iter_mut().skip(hidden.start).take(hidden.len());
-    words.for_each(|word| *word = b"(redacted)".as_slice().into());
-    request
+fn count_hidden(name: &[u8], word: &[u8]) -> usize {
+    match (name, &*word.to_ascii_uppercase()) {
+        (b"CONFIG", b"REQUIREPASS" | b"MASTERAUTH" | b"PRIMARYAUTH") | (b"MIGRATE", b"AUTH") => 1,
+        (b"MIGRATE", b"AUTH2") | (b"HELLO", b"AUTH") => 2,
+        _ => 0,
+    }
 }
 
-fn hide_logins(mut request: Vec<Key>) -> Vec<Key> {
-    let mut hidden = 0;
-    for word in request.iter_mut().skip(6) {
+fn hide_passwords(name: &[u8], mut request: Vec<Key>) -> Vec<Key> {
+    if !matches!(name, b"AUTH" | b"CONFIG" | b"HELLO" | b"MIGRATE") {
+        return request;
+    }
+    let is_migrate = name == b"MIGRATE";
+    let mut hidden = request.len() * usize::from(name == b"AUTH");
+    let words = request.iter_mut().skip(1 + 5 * usize::from(is_migrate));
+    for word in words {
         if hidden > 0 {
             *word = b"(redacted)".as_slice().into();
             hidden -= 1;
-            continue;
+        } else if is_migrate && word.eq_ignore_ascii_case(b"KEYS") {
+            break;
+        } else {
+            hidden = count_hidden(name, word);
         }
-        hidden = match &*word.to_ascii_uppercase() {
-            b"KEYS" => break,
-            b"AUTH" => 1,
-            b"AUTH2" => 2,
-            _ => 0,
-        };
     }
     request
 }
