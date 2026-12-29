@@ -50,7 +50,8 @@ def later():
     job = queue.enqueue_in(timedelta(seconds=2), tasks.multiply, 5, 5)
     expect(ScheduledJobRegistry(queue=queue).count, 1)
     expect(finished(job), 25)
-    expect(time.time() - start >= 1.5, True)
+    # RQ counts in whole seconds, so this can be up to one second early.
+    expect(time.time() - start >= 0.9, True)
 
 
 worker = subprocess.Popen([sys.executable, '-c', WORK], stdout=sys.stderr, stderr=sys.stderr)
