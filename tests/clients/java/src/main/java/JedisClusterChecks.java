@@ -5,7 +5,7 @@ import java.util.Set;
 import redis.clients.jedis.CommandObjects;
 import redis.clients.jedis.DefaultJedisClientConfig;
 import redis.clients.jedis.HostAndPort;
-import redis.clients.jedis.JedisPooled;
+import redis.clients.jedis.RedisClient;
 import redis.clients.jedis.RedisClusterClient;
 import redis.clients.jedis.RedisProtocol;
 import redis.clients.jedis.Response;
@@ -75,7 +75,7 @@ class JedisClusterChecks extends ClusterChecks {
 
     @Override
     void startServerAgain() throws Exception {
-        try (var client = new JedisPooled("127.0.0.1", 6379)) {
+        try (var client = RedisClient.create("127.0.0.1", 6379)) {
             client.set("before", "1");
             shutDown(6379);
             until(() -> client.set("after", "2"));
