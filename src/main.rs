@@ -1337,6 +1337,7 @@ impl Table {
             return false;
         };
         let memory = item.memory();
+        item.mark_used();
         let before = mem::replace(&mut item.expiry, expiry);
         change_stored(memory, item.memory());
         change_expiry(&mut self.expiries, key, before, expiry);
@@ -2131,6 +2132,7 @@ async fn answer(
         watching.end(&mut Locks::default())?;
         client.subscriptions = None;
         client.is_reading = false;
+        client.leaves_idle_time = false;
         client.change(2, Some(Key::default()))?;
         client.select(0)?;
         replies.extend(b"+RESET\r\n");
@@ -2141,7 +2143,12 @@ async fn answer(
     {
         return replicas::accept(port, client, replies);
     }
-    if name == b"MGET" && request.len() > 1 && transaction.is_none() && !cluster::is_on() {
+    if name == b"MGET"
+        && request.len() > 1
+        && transaction.is_none()
+        && !cluster::is_on()
+        && !client.leaves_idle_time
+    {
         let mut is_sent = false;
         replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
         let mut keys = &request[1..];
@@ -2161,7 +2168,6 @@ async fn answer(
     let is_asking = transaction.as_ref().is_some_and(|open| open.is_asking);
     let is_asking = mem::replace(&mut client.is_asking, name == b"ASKING") || is_asking;
     let is_asking = is_asking || name == b"RESTORE-ASKING";
-    client.is_reading = (client.is_reading || name == b"READONLY") && name != b"READWRITE";
     let (error, mut held) = loop {
         cluster::wait_to_write(cluster::is_holding() && changes_data()).await;
         let mut held = Locks::new(client.database);
@@ -2228,6 +2234,19 @@ fn run(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
+    if client.leaves_idle_time && name != b"TOUCH" {
+        return keys::run_unnoticed(name, request, client, held, replies);
+    }
+    run_noted(name, request, client, held, replies)
+}
+
+fn run_noted(
+    name: &[u8],
+    request: &mut [Key],
+    client: &mut Client,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
     let addition = replicas::read_addition(name, request, held);
     let done = run_command(name, request, client, held, replies);
     addition.map(|words| replicas::note_addition(words, held));
@@ -2256,7 +2275,14 @@ fn run_command(
         Some(Places) => return geo::run(name, request, *protocol, held, replies),
         Some(Nearby) => return geo_search::run(name, request, *protocol, held, replies),
         Some(Operating) => return operating::run(name, request, client, held, replies),
-        Some(Server) => return server::run(name, request, *protocol, held, replies),
+        Some(Server) => {
+            client.is_reading = match name {
+                b"READONLY" => true,
+                b"READWRITE" => false,
+                _ => client.is_reading,
+            };
+            return server::run(name, request, *protocol, held, replies);
+        }
         Some(Scripts) => return scripts::run(name, request, client, held, replies),
         Some(Blocking) => return blocking::run(name, request, client, held, replies),
         _ => {}
@@ -2329,7 +2355,12 @@ fn run_command(
             let mut found = 0;
             for key in &request[1..] {
                 let hash = hash_key(key);
-                found += usize::from(lock_shard(hash, held)?.get(hash, key).is_some());
+                let shard = lock_shard(hash, held)?;
+                let item = shard.look_at(key);
+                found += usize::from(item.is_some());
+                if name == b"TOUCH" {
+                    item.map(Item::mark_used);
+                }
             }
             replies.extend(format!(":{found}\r\n").into_bytes());
         }
@@ -2351,11 +2382,8 @@ fn run_command(
             replies.extend(format!(":{deleted}\r\n").into_bytes());
         }
         (b"TYPE", [_, key]) => {
-            let hash = hash_key(key);
-            let shard = lock_shard(hash, held)?;
-            let kind = shard
-                .get(hash, key)
-                .map_or("none", |item| item.value.kind());
+            let shard = lock_shard(hash_key(key), held)?;
+            let kind = shard.look_at(key).map_or("none", |item| item.value.kind());
             write!(replies, "+{kind}\r\n").ok()?;
         }
         (b"PERSIST", [_, key]) => {
@@ -2383,9 +2411,8 @@ fn run_command(
             }
         }
         (b"TTL" | b"PTTL", [_, key]) => {
-            let hash = hash_key(key);
-            let left = match lock_shard(hash, held)?
-                .get(hash, key)
+            let left = match lock_shard(hash_key(key), held)?
+                .look_at(key)
                 .map(|item| item.expiry)
             {
                 Some(NEVER) => -1,

@@ -26,7 +26,7 @@ const OBJECT_HELP: &str = "*5\r\n\
     +REFCOUNT <key>: the number of references to the value\r\n";
 
 impl Table {
-    fn look_at(&self, key: &[u8]) -> Option<&Item> {
+    pub fn look_at(&self, key: &[u8]) -> Option<&Item> {
         let item = &self.rows.items[self.find(hash_key(key), key)?];
         item.is_present().then_some(item)
     }
