@@ -132,13 +132,13 @@ pub fn fields(
         }
     };
     let hash = hash_key(key);
-    let mut shard = lock_shard(hash, held)?;
+    let shard = lock_shard(hash, held)?;
     let kind = match name {
         b"HSCAN" => "hash",
         b"SSCAN" => "set",
         _ => "zset",
     };
-    let group = match shard.get_current(hash, key).map(|item| item.value.group()) {
+    let group = match shard.get(hash, key).map(|item| item.value.group()) {
         Some(Ok(group)) if group.kind() == kind => group,
         Some(_) => {
             replies.extend(WRONG_TYPE.as_bytes());

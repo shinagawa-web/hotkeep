@@ -831,7 +831,16 @@ impl Item {
     }
 
     fn is_present(&self) -> bool {
-        (self.expiry == NEVER || self.expiry > now()) && !self.value.has_ended()
+        self.is_unexpired() && !self.value.has_ended()
+    }
+
+    fn is_unexpired(&self) -> bool {
+        self.expiry == NEVER || self.expiry > now()
+    }
+
+    fn mark_used(&self) -> &Item {
+        self.used.store(CLOCK.load(Relaxed), Relaxed);
+        self
     }
 }
 
@@ -994,11 +1003,14 @@ impl Table {
         self.item_at(self.find(hash, key)?)
     }
 
+    fn get_with_ended(&self, hash: u64, key: &[u8]) -> Option<&Item> {
+        let item = &self.rows.items[self.find(hash, key)?];
+        item.is_unexpired().then(|| item.mark_used())
+    }
+
     fn item_at(&self, position: usize) -> Option<&Item> {
-        let item = Some(&self.rows.items[position]);
-        let item = item.filter(|item| item.is_present())?;
-        item.used.store(CLOCK.load(Relaxed), Relaxed);
-        Some(item)
+        let item = &self.rows.items[position];
+        item.is_present().then(|| item.mark_used())
     }
 
     fn insert(&mut self, hash: u64, key: Key, value: Value, expiry: i64) -> Option<Item> {
@@ -1897,8 +1909,8 @@ fn read_hash(
     replies: &mut Vec<u8>,
 ) -> Option<()> {
     let hash = hash_key(&request[1]);
-    let mut shard = lock_shard(hash, held)?;
-    let item = shard.get_current(hash, &request[1]);
+    let shard = lock_shard(hash, held)?;
+    let item = shard.get_with_ended(hash, &request[1]);
     let fields = match item.map(|item| item.value.group()) {
         Some(Ok(Group::Hash(hash))) => Some(hash),
         Some(_) => {

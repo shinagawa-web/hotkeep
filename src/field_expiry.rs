@@ -1,13 +1,12 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::mem;
-use std::sync::atomic::Ordering::Relaxed;
 
 use crate::hashes::{WRONG_COUNT, read_fields};
 use crate::{
-    CLOCK, Group, Hash, Item, Key, Locks, NEVER, Outcome, REMOVED_TOGETHER, SYNTAX_ERROR, Table,
-    Value, WRONG_TYPE, allocated, change_expiry, change_group, change_stored, hash_key, keys,
-    lists, now, read_expiry,
+    Group, Hash, Item, Key, Locks, NEVER, Outcome, REMOVED_TOGETHER, SYNTAX_ERROR, Table, Value,
+    WRONG_TYPE, allocated, change_expiry, change_group, change_stored, hash_key, keys, lists, now,
+    read_expiry,
 };
 
 type Show<'a> = dyn FnMut(&[u8], &[u8]) -> Option<()> + 'a;
@@ -274,8 +273,7 @@ impl Table {
         if first != NEVER {
             let now = now();
             if first > now && item.expiry == NEVER {
-                item.used.store(CLOCK.load(Relaxed), Relaxed);
-                return self.rows.items.get(position);
+                return self.rows.items.get(position).map(Item::mark_used);
             }
             if first <= now && item.is_present() {
                 self.remove_fields(position, now, REMOVED_TOGETHER);
