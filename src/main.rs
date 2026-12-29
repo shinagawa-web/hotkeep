@@ -181,6 +181,7 @@ struct Table {
     waiting: BTreeMap<Key, Vec<Arc<Waiter>>>,
     replaced: Vec<Item>,
     dirty: BTreeSet<Key>,
+    leaving: BTreeSet<Key>,
 }
 
 struct Locked(MutexGuard<'static, Table>);
@@ -202,7 +203,7 @@ struct Transaction {
     database: usize,
     requests: VecDeque<Vec<Key>>,
     shards: BTreeSet<usize>,
-    slots: BTreeSet<usize>,
+    is_asking: bool,
     memory_left: u64,
     failed: bool,
 }
@@ -403,7 +404,7 @@ impl Transaction {
             database,
             requests: VecDeque::new(),
             shards: BTreeSet::new(),
-            slots: BTreeSet::new(),
+            is_asking: false,
             memory_left: REQUEST_LIMIT,
             failed: false,
         }
@@ -452,7 +453,6 @@ impl Transaction {
         let mut names = conditions.iter().map(|[name, ..]| name);
         let is_valid = rest.is_empty() && names.all(|name| name.eq_ignore_ascii_case(b"IFEQ"));
         let keys = conditions.iter().map(|[_, key, _]| key);
-        self.slots.extend(keys.clone().map(|key| find_slot(key)));
         self.shards
             .extend(keys.map(|key| held.database * SHARDS + find_shard(hash_key(key))));
         self.shards.extend(watching.shards());
@@ -479,11 +479,18 @@ impl Transaction {
             replies.extend(reply.as_bytes());
             return Some(());
         }
-        if cluster::is_on()
-            && let Err(error) = cluster::check_slots(self.slots.iter().copied())
-        {
-            replies.extend(error.as_bytes());
-            return Some(());
+        if cluster::is_on() {
+            let requests = self.requests.iter();
+            let used = requests.filter_map(|words| commands::find_valid_keys(&words[0], words));
+            let used = conditions
+                .iter()
+                .map(|[_, key, _]| key)
+                .chain(used.flatten());
+            let used: Vec<_> = used.collect();
+            if let Err(error) = cluster::check_keys(b"EXEC", &used, self.is_asking, &mut held)? {
+                replies.extend(error.as_bytes());
+                return Some(());
+            }
         }
         replies.extend(format!("*{}\r\n", self.requests.len()).into_bytes());
         self.go_on(held, client, replies)
@@ -1940,40 +1947,7 @@ async fn answer(
         replies.extend(replicas::READ_ONLY.as_bytes());
         return Some(());
     }
-    let mut slot = None;
-    if cluster::is_on()
-        && let Some(keys) = commands::find_valid_keys(name, request)
-    {
-        match cluster::check_slots(keys.map(|key| find_slot(key))) {
-            Ok(found) => slot = found,
-            Err(error) => {
-                if let Some(open) = transaction {
-                    open.failed = true;
-                }
-                replies.extend(error.as_bytes());
-                return Some(());
-            }
-        }
-    }
-    if let Some(open) = transaction {
-        if let Some(shards) = commands::find_shards(name, request) {
-            open.slots.extend(slot);
-            open.add(name, request, shards)?;
-            replies.extend(b"+QUEUED\r\n");
-            return Some(());
-        }
-        open.failed = true;
-    } else if name == b"MULTI" && request.len() == 1 {
-        *transaction = Some(Transaction::new(client.database));
-        replies.extend(b"+OK\r\n");
-        return Some(());
-    } else if name == b"WATCH" && request.len() > 1 {
-        watching.add(client.database, &mut request[1..])?;
-        replies.extend(b"+OK\r\n");
-        return Some(());
-    } else if name == b"UNWATCH" && request.len() == 1 {
-        watching.end(&mut Locks::default())?;
-    } else if name == b"MGET" && request.len() > 1 {
+    if name == b"MGET" && request.len() > 1 && transaction.is_none() && !cluster::is_on() {
         replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
         let mut keys = &request[1..];
         while !keys.is_empty() {
@@ -1986,7 +1960,42 @@ async fn answer(
         }
         return Some(());
     }
+    let is_asking = transaction.as_ref().is_some_and(|open| open.is_asking);
+    let is_asking = mem::replace(&mut client.is_asking, name == b"ASKING") || is_asking;
     let mut held = Locks::new(client.database);
+    if cluster::is_on()
+        && let Some(keys) = commands::find_valid_keys(name, request)
+    {
+        let keys: Vec<_> = keys.collect();
+        if let Err(error) = cluster::check_keys(name, &keys, is_asking, &mut held)? {
+            if let Some(open) = transaction {
+                open.failed = true;
+            }
+            replies.extend(error.as_bytes());
+            return Some(());
+        }
+    }
+    if let Some(open) = transaction {
+        if let Some(shards) = commands::find_shards(name, request) {
+            open.add(name, request, shards)?;
+            replies.extend(b"+QUEUED\r\n");
+            return Some(());
+        }
+        open.failed = true;
+    } else if name == b"MULTI" && request.len() == 1 {
+        let mut open = Transaction::new(client.database);
+        open.is_asking = is_asking;
+        *transaction = Some(open);
+        replies.extend(b"+OK\r\n");
+        return Some(());
+    } else if name == b"WATCH" && request.len() > 1 {
+        drop(held);
+        watching.add(client.database, &mut request[1..])?;
+        replies.extend(b"+OK\r\n");
+        return Some(());
+    } else if name == b"UNWATCH" && request.len() == 1 {
+        watching.end(&mut Locks::default())?;
+    }
     if name.ends_with(b"UNSUBSCRIBE") {
         let mut confirmed = Vec::new();
         run(name, request, client, &mut held, &mut confirmed)?;
