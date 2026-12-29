@@ -99,11 +99,12 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
         | (b"OBJECT" | b"XGROUP" | b"XINFO", b"HELP")
         | (b"PUBSUB", b"NUMPAT") => 2..=2,
         (b"COMMAND", b"INFO")
+        | (b"FUNCTION", b"LIST")
         | (b"PUBSUB", b"CHANNELS" | b"NUMSUB" | b"SHARDCHANNELS" | b"SHARDNUMSUB") => 2..=MANY,
         (b"SCRIPT", b"KILL") | (b"FUNCTION", b"DUMP" | b"KILL" | b"STATS") => 2..=2,
-        (b"SCRIPT" | b"FUNCTION", b"FLUSH") => 2..=3,
-        (b"FUNCTION", b"LIST") => 2..=5,
-        (b"FUNCTION", b"LOAD" | b"RESTORE") => 3..=4,
+        (b"SCRIPT", b"FLUSH") => 2..=3,
+        (b"FUNCTION", b"FLUSH") => 2..=MANY,
+        (b"FUNCTION", b"LOAD" | b"RESTORE") => 3..=MANY,
         (b"SCRIPT", b"LOAD" | b"SHOW") | (b"FUNCTION", b"DELETE") => 3..=3,
         (b"SCRIPT", b"EXISTS") => 3..=MANY,
         (b"CONFIG", b"SET")
@@ -305,8 +306,8 @@ pub fn run(
         (b"CLUSTER", subcommand, [_, _, words @ ..]) => {
             cluster::run(subcommand, words, protocol, held, replies)?
         }
-        (b"FUNCTION", subcommand, [_, _, words @ ..]) => {
-            functions::manage(subcommand, words, protocol, replies)
+        (b"FUNCTION", subcommand, [_, _, ..]) => {
+            functions::manage(subcommand, request, protocol, replies)
         }
         (b"SCRIPT", subcommand, [_, _, words @ ..]) => scripts::manage(subcommand, words, replies)?,
         (b"CONFIG", b"SET", [_, _, setting, password])
