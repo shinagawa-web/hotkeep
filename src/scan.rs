@@ -2,18 +2,18 @@ use std::io::Write;
 
 use crate::field_expiry::is_past;
 use crate::{
-    ERROR_LIMIT, FREE, Group, Hash, Key, Locks, NOT_A_NUMBER, Row, Rows, SYNTAX_ERROR, Set,
+    ERROR_LIMIT, FREE, Group, Hash, Key, Locks, NOT_A_NUMBER, Outcome, Row, Rows, SYNTAX_ERROR, Set,
     WRONG_TYPE, bulk, hash_key, lock_shard, parse_number, shard_count, shorten,
 };
 
 const DEFAULT_COUNT: usize = 10;
 const MOST_IN_STEP: usize = 10_000;
-const MOST_IN_LOCK: usize = 1000;
+pub const MOST_IN_LOCK: usize = 1000;
 const SLOTS_LIKE_ITEM: usize = 16;
 
-const BAD_CURSOR: &str = "-ERR invalid cursor\r\n";
+pub const BAD_CURSOR: &str = "-ERR invalid cursor\r\n";
 const NO_VALUES: &str = "-ERR NOVALUES option can only be used in HSCAN\r\n";
-const KINDS: [&str; 5] = ["string", "hash", "list", "set", "zset"];
+const KINDS: [&str; 6] = ["string", "hash", "list", "set", "zset", "pathhash"];
 
 struct Options<'a> {
     pattern: Option<&'a [u8]>,
@@ -23,7 +23,7 @@ struct Options<'a> {
 }
 
 #[derive(Default)]
-struct Found {
+pub struct Found {
     count: usize,
     bulks: Vec<u8>,
 }
@@ -35,14 +35,14 @@ impl Options<'_> {
 }
 
 impl Found {
-    fn add(&mut self, bytes: &[u8]) -> Option<()> {
+    pub fn add(&mut self, bytes: &[u8]) -> Option<()> {
         self.count += 1;
         bulk(bytes, &mut self.bulks)
     }
 
-    fn write(&self, cursor: u64, replies: &mut Vec<u8>) -> Option<()> {
+    pub fn write(&self, cursor: &[u8], replies: &mut Vec<u8>) -> Option<()> {
         replies.extend(b"*2\r\n");
-        bulk(cursor.to_string().as_bytes(), replies)?;
+        bulk(cursor, replies)?;
         write!(replies, "*{}\r\n", self.count).ok()?;
         replies.extend(&self.bulks);
         Some(())
@@ -86,8 +86,33 @@ impl<T: Row> Rows<T> {
     }
 }
 
+impl Hash {
+    pub fn walk(
+        &self,
+        cursor: u64,
+        count: usize,
+        mut show: impl FnMut(&[u8], &[u8]) -> Option<()>,
+    ) -> Option<u64> {
+        let now = self.reading_time();
+        let Hash::Large(large) = self.plain() else {
+            self.visit(now, show)?;
+            return Some(0);
+        };
+        let from = cursor.min(u32::MAX.into()) as u32;
+        let walked = large.fields.walk(from, count, |position, field| {
+            if is_past(self.expiry(position), now) {
+                return Some(());
+            }
+            let (name, value) = field.pair();
+            show(name, value)
+        })?;
+        Some(walked.0 % (1 << 32))
+    }
+}
+
 pub fn keys(cursor: &[u8], options: &[Key], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
-    let read = read_cursor(cursor).and_then(|cursor| Ok((cursor, read_options(options, b"SCAN")?)));
+    let read = read_cursor(cursor).map_err(Vec::from);
+    let read = read.and_then(|cursor| Ok((cursor, read_options(options, b"SCAN")?)));
     let (mut cursor, options) = match read {
         Ok(read) => read,
         Err(error) => {
@@ -113,7 +138,8 @@ pub fn keys(cursor: &[u8], options: &[Key], held: &mut Locks, replies: &mut Vec<
         cursor = (cursor >> 32 << 32) + next;
         left = left.saturating_sub(looked);
     }
-    found.write(if cursor < end { cursor } else { 0 }, replies)
+    let next = if cursor < end { cursor } else { 0 };
+    found.write(next.to_string().as_bytes(), replies)
 }
 
 pub fn fields(
@@ -127,7 +153,7 @@ pub fn fields(
     let cursor = match read_cursor(cursor) {
         Ok(cursor) => cursor,
         Err(error) => {
-            replies.extend(error);
+            replies.extend(error.as_bytes());
             return Some(());
         }
     };
@@ -144,7 +170,7 @@ pub fn fields(
             replies.extend(WRONG_TYPE.as_bytes());
             return Some(());
         }
-        None => return Found::default().write(0, replies),
+        None => return Found::default().write(b"0", replies),
     };
     let options = match read_options(options, name) {
         Ok(options) => options,
@@ -176,31 +202,19 @@ pub fn fields(
         next = walked.0 % (1 << 32);
     } else if let Group::Set(Set::Small(packed)) = group {
         packed.entries(0).try_for_each(|name| show(name, b""))?;
-    } else if let Group::Hash(hash) = group
-        && let Hash::Large(large) = hash.plain()
-    {
-        let now = hash.reading_time();
-        let walked = large.fields.walk(from, count, |position, field| {
-            if is_past(hash.expiry(position), now) {
-                return Some(());
-            }
-            let (name, value) = field.pair();
-            show(name, value)
-        })?;
-        next = walked.0 % (1 << 32);
     } else if let Group::Hash(fields) = group {
-        fields.visit(fields.reading_time(), show)?;
+        next = fields.walk(cursor, count, show)?;
     }
-    found.write(next, replies)
+    found.write(next.to_string().as_bytes(), replies)
 }
 
-fn read_cursor(cursor: &[u8]) -> Result<u64, Vec<u8>> {
+pub fn read_cursor(cursor: &[u8]) -> Outcome<u64> {
     let cursor = str::from_utf8(cursor).ok().and_then(|cursor| {
         let number = cursor.split('\0').next()?;
         let number = number.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
         u64::try_from(number.parse::<i128>().ok()?).ok()
     });
-    cursor.ok_or_else(|| BAD_CURSOR.into())
+    cursor.ok_or(BAD_CURSOR)
 }
 
 fn read_options<'a>(words: &'a [Key], name: &[u8]) -> Result<Options<'a>, Vec<u8>> {

@@ -3,8 +3,8 @@ use std::mem;
 
 use crate::{
     Group, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, WRONG_TYPE, add_step, bulk,
-    change_group, change_hash, field_expiry, fields_with_options, lists, missing, parse_number,
-    read_hash, scan, wrong_number,
+    change_group, change_hash, commands, field_expiry, fields_with_options, lists, missing,
+    parse_number, path_hashes, read_hash, scan, wrong_number,
 };
 
 pub const WRONG_COUNT: &str =
@@ -66,6 +66,7 @@ pub fn run(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
+    let length = request.len();
     match (name, &mut *request) {
         (b"HGET" | b"HEXISTS", [_, _, _])
         | (b"HMGET", [_, _, _, ..])
@@ -144,6 +145,12 @@ pub fn run(
         (b"HSTRLEN", [_, key, field]) => lists::value_length(key, field, held, replies)?,
         (b"HRANDFIELD", [_, key, options @ ..]) => {
             lists::pick(key, options, protocol, held, replies)?
+        }
+        (_, [_, key, words @ ..])
+            if name.starts_with(b"PH")
+                && commands::find(name).is_some_and(|command| command.1.contains(&length)) =>
+        {
+            path_hashes::run(name, key, words, protocol, held, replies)?
         }
         _ => wrong_number(name, replies),
     }

@@ -1,3 +1,4 @@
+use crate::path_hashes::PathHash;
 use crate::sorted_set::SortedSet;
 use crate::{Group, Hash, Key, List, NEVER, Set, Value};
 
@@ -9,7 +10,15 @@ const LIST: u8 = 1;
 const SET: u8 = 2;
 const HASH: u8 = 3;
 const SORTED_SET: u8 = 4;
-const READERS: [Reader; 5] = [read_text, read_list, read_set, read_hash, read_sorted_set];
+const PATHS: u8 = 5;
+const READERS: [Reader; 6] = [
+    read_text,
+    read_list,
+    read_set,
+    read_hash,
+    read_sorted_set,
+    read_paths,
+];
 const SUM_START: u64 = 0xcbf29ce484222325;
 const SUM_FACTOR: u64 = 0x9e3779b97f4a7c15;
 
@@ -51,6 +60,7 @@ fn write_group(group: &Group, bytes: &mut Vec<u8>) {
         Group::Set(_) => SET,
         Group::Hash(_) => HASH,
         Group::SortedSet(_) => SORTED_SET,
+        Group::Paths(_) => PATHS,
     };
     bytes.push(kind);
     write_number(group.len() as u64, bytes);
@@ -79,6 +89,17 @@ fn write_group(group: &Group, bytes: &mut Vec<u8>) {
             for (name, score) in set.in_order() {
                 write_bytes(name, bytes);
                 bytes.extend(score.to_le_bytes());
+            }
+        }
+        Group::Paths(paths) => {
+            for (path, fields) in &paths.paths {
+                write_bytes(path, bytes);
+                write_number(fields.len() as u64, bytes);
+                fields.visit(NEVER, |field, value| {
+                    write_bytes(field, bytes);
+                    write_bytes(value, bytes);
+                    Some(())
+                });
             }
         }
     }
@@ -157,4 +178,14 @@ fn read_sorted_set(rest: &mut &[u8]) -> Option<Value> {
         set.put(&mut name, f64::from_le_bytes(*score))?;
     }
     Some(Value::Group(Box::new(Group::SortedSet(set))))
+}
+
+fn read_paths(rest: &mut &[u8]) -> Option<Value> {
+    let mut paths = PathHash::default();
+    for _ in 0..read_count(rest)? {
+        let mut path = read_bytes(rest)?;
+        let pairs = (0..read_count(rest)?).flat_map(|_| [read_bytes(rest), read_bytes(rest)]);
+        paths.set(&mut path, &mut pairs.collect::<Option<Vec<_>>>()?);
+    }
+    Some(Value::Group(Box::new(Group::Paths(Box::new(paths)))))
 }

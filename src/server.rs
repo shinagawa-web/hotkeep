@@ -42,6 +42,7 @@ impl Value {
             Group::List(list) => (matches!(list, List::Small(_)), "quicklist"),
             Group::Set(set) => (matches!(set, Set::Small(_)), "hashtable"),
             Group::SortedSet(set) => (matches!(set, SortedSet::Small(_)), "skiplist"),
+            Group::Paths(_) => (false, "pathhash"),
         };
         [large, "listpack"][usize::from(is_small)]
     }
