@@ -85,6 +85,7 @@ fn start_half_a_cluster() -> OwnServer {
     let mut arguments = vec!["--cluster-enabled", "yes", "--cluster-port", &bus_port];
     arguments.extend(["--cluster-config-file", "nodes.conf"]);
     arguments.extend(["--cluster-require-full-coverage", "no"]);
+    arguments.extend(["--cluster-node-timeout", "1000"]);
     let server = start_server_with(&arguments, &[]);
     let mut connection = server.connect("setup: ");
     run(&mut connection, "CLUSTER ADDSLOTSRANGE 0 8191", OK);

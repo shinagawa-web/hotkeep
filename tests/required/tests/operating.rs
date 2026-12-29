@@ -396,7 +396,7 @@ fn debug_commands_of_client_test_suites() {
     let server = start_server_with(DEBUG, &[]);
     let mut connection = server.connect("");
     run(&mut connection, "DEBUG SET-ACTIVE-EXPIRE 0", OK);
-    run(&mut connection, "SET key value PX 1", OK);
+    run(&mut connection, "SET key value PX 100", OK);
     sleep(Duration::from_millis(300));
     run(&mut connection, "DBSIZE", b":1\r\n");
     run(&mut connection, "GET key", b"$-1\r\n");
