@@ -3207,6 +3207,8 @@ fn main() -> io::Result<ExitCode> {
     let mut commands = 0;
     let first = number("FIRST_SEED", 0)?;
     let sequences = number("SEQUENCES", SEQUENCES)?;
+    let most_differences = number("MOST_DIFFERENCES", 1)?;
+    let mut differences = 0;
     for seed in first..first + sequences {
         let mut steps = any_steps(&mut Random::new(seed));
         match compare(&servers, &steps)? {
@@ -3214,9 +3216,15 @@ fn main() -> io::Result<ExitCode> {
             Err(difference) => {
                 let difference = shorten(&servers, &mut steps, difference)?;
                 report(seed, &steps, &difference);
-                return Ok(ExitCode::FAILURE);
+                differences += 1;
+                if differences == most_differences {
+                    break;
+                }
             }
         }
+    }
+    if differences > 0 {
+        return Ok(ExitCode::FAILURE);
     }
     for known in KNOWN_DIFFERENCES {
         println!("known difference in {}: {}", known.command, known.reason);
