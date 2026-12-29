@@ -197,6 +197,12 @@ fn cluster_reset_in_a_script() {
 }
 
 #[test]
+fn cluster_replicate_in_a_script() {
+    let call = "return redis.call('cluster', 'replicate', 'a')";
+    check_eval(call, NOT_ALLOWED);
+}
+
+#[test]
 fn function_load_with_too_many_words() {
     check_line(
         "FUNCTION LOAD REPLACE a b",
