@@ -8,7 +8,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use mlua::chunk::ChunkMode;
-use mlua::{Function, HookTriggers, IntoLua, Lua, LuaOptions, StdLib, Table, Value, VmState};
+use mlua::debug::Debug;
+use mlua::thread::ThreadStatus;
+use mlua::{
+    Function, HookTriggers, IntoLua, Lua, LuaOptions, StdLib, Table, Thread, Value, VmState,
+};
 use tokio::task::block_in_place;
 
 use crate::clients::Client;
@@ -45,6 +49,7 @@ const KEPT: usize = 1000;
 const HANDOVER: Duration = Duration::from_millis(1);
 const HANDOVER_PAUSE: Duration = Duration::from_millis(100);
 const INSTRUCTIONS: u32 = 10000;
+const COROUTINES: &str = "coroutines";
 
 const NEVER_REFUSED: &[&[u8]] = &[
     b"AUTH",
@@ -324,6 +329,13 @@ impl State {
         })?;
         lua.globals()
             .set("searchtext", lua.create_function(search_text)?)?;
+        let coroutines = lua.create_table()?;
+        let is_weak = wrap(&lua, "__mode", "k")?;
+        coroutines.set_metatable(is_weak.as_table().cloned())?;
+        lua.set_named_registry_value(COROUTINES, &coroutines)?;
+        lua.globals().set("coroutinesmade", coroutines)?;
+        let check = lua.create_function(|lua, ()| check_or_stop(lua).map(drop))?;
+        lua.globals().set("checkrun", check)?;
         lua.globals().set("sha1hex", hash)?;
         lua.globals().set("setresp", set_protocol)?;
         script_libraries::add(&lua)?;
@@ -632,14 +644,24 @@ fn watch(lua: &Lua, stage: Arc<AtomicU8>, function: Option<Call>) -> mlua::Resul
         stage,
     }));
     let every = HookTriggers::new().every_nth_instruction(INSTRUCTIONS);
-    lua.set_global_hook(every, |lua, _| {
-        if let Err(error) = check_run() {
-            let every = HookTriggers::new().every_nth_instruction(1);
-            lua.set_global_hook(every, |_, _| Err(mlua::Error::runtime(KILLED_REPLY)))?;
-            return Err(mlua::Error::runtime(error));
+    lua.set_global_hook(every, |lua, _| check_or_stop(lua))
+}
+
+fn check_or_stop(lua: &Lua) -> mlua::Result<VmState> {
+    let Err(error) = check_run() else {
+        return Ok(VmState::Continue);
+    };
+    let every = HookTriggers::new().every_nth_instruction(1);
+    let stop = |_: &Lua, _: &Debug| Err(mlua::Error::runtime(KILLED_REPLY));
+    lua.set_global_hook(every, stop)?;
+    let coroutines = lua.named_registry_value::<Table>(COROUTINES)?;
+    for pair in coroutines.pairs::<Thread, bool>() {
+        let (coroutine, _) = pair?;
+        if coroutine.status() == ThreadStatus::Normal {
+            coroutine.set_hook(every, stop)?;
         }
-        Ok(VmState::Continue)
-    })
+    }
+    Err(mlua::Error::runtime(error))
 }
 
 fn check_run() -> Outcome<()> {
