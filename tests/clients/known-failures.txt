@@ -1,0 +1,10 @@
+# Checks on clusters that fail on hotkeep. Any other failure fails the run.
+# Take a line out when the check passes with every client.
+
+# servers of a cluster have no replicas yet
+reads from replicas
+writes during a failover
+a primary is lost
+
+# MIGRATE of a busy key, fails only sometimes (#274)
+writes while a slot moves

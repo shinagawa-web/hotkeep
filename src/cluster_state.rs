@@ -771,12 +771,12 @@ impl Cluster {
         last.saturating_add(self.timeout)
     }
 
-    pub fn is_ok(&self, now: u64) -> bool {
+    pub fn is_ok(&self) -> bool {
         let primaries = self.primaries();
         let mut nodes = primaries.iter().filter_map(|id| self.nodes.get(id));
         let count: usize = self.slots.values().map(|slots| slots.count).sum();
         let is_covered = count == SLOTS && nodes.all(|n| !n.failed);
-        now <= self.contact_until() && (!self.needs_all_slots || is_covered)
+        !self.needs_all_slots || is_covered
     }
 
     pub fn show_nodes(&self) -> String {

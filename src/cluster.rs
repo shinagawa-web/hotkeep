@@ -99,7 +99,7 @@ struct State {
 impl State {
     fn save(&mut self) -> Option<()> {
         let bytes = self.cluster.save();
-        let (is_ok, is_holding) = (self.cluster.is_ok(now() as u64), self.cluster.is_holding());
+        let (is_ok, is_holding) = (self.cluster.is_ok(), self.cluster.is_holding());
         let health = Some((is_ok, is_holding));
         let is_changed = bytes != self.saved;
         if is_changed {
@@ -132,7 +132,7 @@ impl State {
         let mut states = OWNERS.iter().zip(&self.states);
         let is_changing =
             states.any(|(now, next)| now.load(Relaxed).min(HERE) != (*next).min(HERE));
-        self.cluster.is_ok(now() as u64) != is_changing
+        !is_late() && self.cluster.is_ok() != is_changing
     }
 
     fn deliver(&mut self, letters: Vec<Letter>) -> Option<()> {
@@ -263,6 +263,7 @@ fn change(held: &mut Locks, work: impl FnOnce(&mut Cluster) -> Option<Vec<Letter
     let changed = changed.map(|(slot, _)| slot);
     let (first, rest): (Vec<_>, Vec<_>) = changed.partition(|slot| held.tables.contains_key(slot));
     IS_HOLDING.fetch_or(state.cluster.is_holding(), Relaxed);
+    CONTACT_UNTIL.store(state.cluster.contact_until(), Relaxed);
     drop(state);
     follow(false)?;
     for slot in first {
@@ -276,7 +277,6 @@ fn change(held: &mut Locks, work: impl FnOnce(&mut Cluster) -> Option<Vec<Letter
     let mut state = STATE.get()?.lock().ok()?;
     state.applied = state.applied.max(version);
     IS_HOLDING.store(state.cluster.is_holding(), Relaxed);
-    CONTACT_UNTIL.store(state.cluster.contact_until(), Relaxed);
     state.deliver(letters)
 }
 
@@ -287,6 +287,10 @@ fn follow(is_replica: bool) -> Option<()> {
     let is_due = address.is_some() == is_replica;
     is_due.then(|| replicas::follow_in_cluster(address));
     Some(())
+}
+
+fn is_late() -> bool {
+    now() as u64 > CONTACT_UNTIL.load(Relaxed)
 }
 
 fn is_holding() -> bool {
@@ -388,8 +392,7 @@ pub fn check_keys(
     keys::lock([slot].into_iter(), held)?;
     let state = OWNERS[slot].load(Relaxed);
     let is_readable = is_reading && state == FOLLOWED || state == HELD;
-    let is_late = now() as u64 > CONTACT_UNTIL.load(Relaxed);
-    if is_late && [HERE, GIVING, TAKING].contains(&state) && changes_data() {
+    if is_late() && state != NOBODY {
         return Some(Err(DOWN.into()));
     }
     if state == HERE || is_readable && !changes_data() {
