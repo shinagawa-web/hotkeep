@@ -8,10 +8,10 @@ use crate::keys::NO_KEY;
 use crate::sets::{COUNT_OUT_OF_RANGE, check_length, choose_positions};
 use crate::sorted_set::{NOT_A_FLOAT, read_float};
 use crate::{
-    Group, Hash, Key, LargeList, List, Locks, NOT_A_COUNT, NOT_A_NUMBER, Outcome, SYNTAX_ERROR,
-    WRONG_TYPE, allocated, bulk, bulks, change_group, change_list, decimal, find_range, from_start,
-    hash_key, lock_all, lock_shard, missing, parse_number, push, random, read_list, read_positions,
-    take, trim, wrong_number,
+    Field, Group, Hash, Key, LargeList, List, Locks, NOT_A_COUNT, NOT_A_NUMBER, Outcome,
+    SYNTAX_ERROR, WRONG_TYPE, allocated, bulk, bulks, change_group, change_list, decimal,
+    find_range, from_start, hash_key, lock_all, lock_shard, missing, parse_number, push, random,
+    read_list, read_positions, take, trim, wrong_number,
 };
 
 const STEP_NOT_FINITE: &str = "-ERR value is NaN or Infinity\r\n";
@@ -38,10 +38,7 @@ impl Hash {
                 Some((packed.entry(place), packed.entry(place + 1)))
             }
             Hash::Small(_) | Hash::Timed(_) => None,
-            Hash::Large(large) => {
-                let field = large.fields.items.get(position)?;
-                Some((&field.name, &field.value))
-            }
+            Hash::Large(large) => large.fields.items.get(position).map(Field::pair),
             Hash::Expiring(expiring) => expiring.fields.pair(position),
         }
     }
