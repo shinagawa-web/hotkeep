@@ -1,23 +1,16 @@
 use std::fmt::Debug;
-use std::net::{Ipv4Addr, TcpListener};
-use std::process;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use support::{Connection, OwnServer, request, start_server_with};
+use support::{Connection, OwnServer, free_port, request, start_server_with};
 
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
 const PAUSE: Duration = Duration::from_millis(20);
 const NODE_TIMEOUT: &str = "1000";
-const FIRST_CLUSTER_PORT: u32 = 12_000;
-const CLUSTER_PORTS: u32 = 20_000;
 const FOO: &str = "12182";
 const NOT_SERVED: &str = "-CLUSTERDOWN Hash slot not served";
 const THIRDS: [&str; 3] = ["0-5460", "5461-10922", "10923-16383"];
 const WITHOUT_FOO: &str = "10923-12181 12183-16383";
 const TIME_TO_RELEASE: Duration = Duration::from_millis(1600);
-
-static CLUSTER_PORT_NUMBER: AtomicU32 = AtomicU32::new(0);
 
 struct Member {
     server: OwnServer,
@@ -25,19 +18,8 @@ struct Member {
     id: String,
 }
 
-fn free_cluster_port() -> u16 {
-    loop {
-        let number = CLUSTER_PORT_NUMBER.fetch_add(1, Ordering::Relaxed);
-        let place = process::id().wrapping_mul(101).wrapping_add(number);
-        let port = (FIRST_CLUSTER_PORT + place % CLUSTER_PORTS) as u16;
-        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
-            return port;
-        }
-    }
-}
-
 fn start_member() -> Member {
-    let cluster_port = free_cluster_port();
+    let cluster_port = free_port().unwrap();
     let arguments = [
         "--cluster-enabled",
         "yes",
