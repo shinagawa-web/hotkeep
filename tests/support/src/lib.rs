@@ -12,7 +12,7 @@ pub use connection::{
 };
 pub use many::{count_present, key, set_many, set_many_within};
 pub use server::{
-    OwnServer, Start, cpu_time, limit_memory, limit_open_files, require_password, server_memory,
-    server_reserved_memory, shared, start_cluster, start_server, start_server_with,
-    start_with_memory_limit,
+    OwnServer, Start, cpu_time, free_port, launch_server, limit_memory, limit_open_files,
+    require_password, server_memory, server_reserved_memory, shared, start_cluster, start_server,
+    start_server_with, start_with_memory_limit,
 };

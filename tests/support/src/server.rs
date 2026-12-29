@@ -1,7 +1,7 @@
 use crate::{Connection, OK, commands, connection, request};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::ptr::null_mut;
@@ -131,28 +131,31 @@ pub fn start_server() -> OwnServer {
 }
 
 pub fn start_server_with(arguments: &[&str], variables: &[(&str, &str)]) -> OwnServer {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let own = launch_server(free_port().unwrap(), arguments, variables);
+        if own.comes_up(0, deadline) {
+            return own;
+        }
+    }
+}
+
+pub fn launch_server(port: u16, arguments: &[&str], variables: &[(&str, &str)]) -> OwnServer {
     let arguments: Vec<_> = arguments.iter().map(|text| text.to_string()).collect();
     let variables: Vec<_> = variables
         .iter()
         .map(|(name, value)| (name.to_string(), value.to_string()))
         .collect();
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        let dir = create_directory().unwrap();
-        let port = free_port().unwrap();
-        let child = spawn_own(&arguments, &variables, port, &dir);
-        let own = OwnServer {
-            server: Arc::new(Server {
-                child: Mutex::new(child),
-                port,
-                dir,
-            }),
-            arguments: arguments.clone(),
-            variables: variables.clone(),
-        };
-        if own.comes_up(0, deadline) {
-            return own;
-        }
+    let dir = create_directory().unwrap();
+    let child = spawn_own(&arguments, &variables, port, &dir);
+    OwnServer {
+        server: Arc::new(Server {
+            child: Mutex::new(child),
+            port,
+            dir,
+        }),
+        arguments,
+        variables,
     }
 }
 
@@ -270,7 +273,7 @@ fn create_directory() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn free_port() -> io::Result<u16> {
+pub fn free_port() -> io::Result<u16> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     Ok(listener.local_addr()?.port())
 }
@@ -361,7 +364,11 @@ extern "C" fn stop_cluster_servers() {
 
 impl Server {
     pub fn connect(&self) -> io::Result<TcpStream> {
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
+        self.connect_at(Ipv4Addr::LOCALHOST.into())
+    }
+
+    pub fn connect_at(&self, address: IpAddr) -> io::Result<TcpStream> {
+        let address = SocketAddr::from((address, self.port));
         let stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
         stream.set_read_timeout(Some(TIMEOUT))?;
         stream.set_write_timeout(Some(TIMEOUT))?;
@@ -388,8 +395,9 @@ impl Server {
     fn listens(&self) -> bool {
         let id = self.child.lock().unwrap().id();
         let address = format!(":{:04X}", self.port);
-        let table = fs::read_to_string("/proc/net/tcp").unwrap();
-        let sockets: Vec<_> = table
+        let mut tables = fs::read_to_string("/proc/net/tcp").unwrap();
+        tables.push_str(&fs::read_to_string("/proc/net/tcp6").unwrap_or_default());
+        let sockets: Vec<_> = tables
             .lines()
             .map(|line| line.split_whitespace().collect::<Vec<_>>())
             .filter(|fields| fields[1].ends_with(&address) && fields[3] == "0A")
@@ -472,8 +480,17 @@ impl OwnServer {
         connection::connect_to(&self.server, name)
     }
 
+    pub fn connect_at(&self, address: &str) -> io::Result<Connection> {
+        let stream = self.server.connect_at(address.parse().unwrap())?;
+        Ok(connection::over(&self.server, stream, address))
+    }
+
     pub fn port(&self) -> u16 {
         self.server.port
+    }
+
+    pub fn ended(&self) -> Option<ExitStatus> {
+        self.server.child.lock().unwrap().try_wait().unwrap()
     }
 
     pub fn kill(&self) {

@@ -81,12 +81,16 @@ pub fn connect(name: &str) -> Connection {
 
 pub fn connect_to(server: &Arc<Server>, name: &str) -> Connection {
     match server.connect() {
-        Ok(stream) => Connection {
-            name: name.into(),
-            server: server.clone(),
-            stream,
-        },
+        Ok(stream) => over(server, stream, name),
         Err(error) => panic!("{name}cannot connect: {error}; {}", server.condition()),
+    }
+}
+
+pub fn over(server: &Arc<Server>, stream: TcpStream, name: &str) -> Connection {
+    Connection {
+        name: name.into(),
+        server: server.clone(),
+        stream,
     }
 }
 
