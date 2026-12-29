@@ -1,4 +1,6 @@
-use support::{exchange, expect_fields, key, limit_memory, on_connection, request, server_memory};
+use support::{
+    exchange, expect_fields, key, limit_memory, on_connection, padded, request, server_memory,
+};
 
 const LIMIT: usize = 20 * 1024 * 1024;
 const BOUND: usize = LIMIT * 5 / 2;
@@ -11,8 +13,8 @@ const BATCHES_IN_A_STEP: usize = 128;
 fn fields(hash: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
     (0..FIELDS)
         .map(|field| {
-            let value = format!("{:0SIZE$}", hash * FIELDS + field);
-            (key("field", field), value.into_bytes())
+            let value = padded(hash * FIELDS + field, SIZE);
+            (key("field", field), value)
         })
         .collect()
 }
@@ -22,6 +24,7 @@ fn hashes_of_10_fields() {
     limit_memory("20mb");
     let hashes: Vec<_> = (0..HASHES).collect();
     on_connection(|connection| {
+        connection.read_ahead();
         for step in hashes.chunks(BATCH * BATCHES_IN_A_STEP) {
             for batch in step.chunks(BATCH) {
                 let mut requests = Vec::new();

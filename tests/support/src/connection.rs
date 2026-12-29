@@ -1,5 +1,5 @@
 use crate::server::{PING, PONG, Server, TIMEOUT, shared};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
 use std::thread::scope;
@@ -8,13 +8,14 @@ use std::time::{Duration, Instant};
 const SILENCE: Duration = Duration::from_millis(100);
 const BLOCKED: Duration = Duration::from_millis(500);
 const RECEIVE_LIMIT: usize = 1024 * 1024;
+const READ_AHEAD: usize = 64 * 1024;
 const SHORT: usize = 1024;
 const AROUND: usize = 16;
 
 pub struct Connection {
     name: String,
     server: Arc<Server>,
-    stream: TcpStream,
+    stream: BufReader<TcpStream>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -90,20 +91,28 @@ pub fn over(server: &Arc<Server>, stream: TcpStream, name: &str) -> Connection {
     Connection {
         name: name.into(),
         server: server.clone(),
-        stream,
+        stream: BufReader::with_capacity(0, stream),
     }
 }
 
 impl Connection {
+    pub fn read_ahead(&mut self) {
+        let stream = self.stream.get_ref().try_clone().unwrap();
+        self.stream = BufReader::with_capacity(READ_AHEAD, stream);
+    }
+
     pub fn send(&mut self, bytes: &[u8]) {
-        if let Err(error) = self.stream.write_all(bytes) {
+        if let Err(error) = self.stream.get_mut().write_all(bytes) {
             self.fail(&format!("cannot send: {error}"));
         }
     }
 
     pub fn send_if_taken(&mut self, bytes: &[u8]) -> bool {
-        self.stream.set_write_timeout(Some(BLOCKED)).unwrap();
-        match self.stream.write_all(bytes) {
+        self.stream
+            .get_ref()
+            .set_write_timeout(Some(BLOCKED))
+            .unwrap();
+        match self.stream.get_mut().write_all(bytes) {
             Ok(()) => true,
             Err(error) => match error.kind() {
                 ErrorKind::WouldBlock
@@ -123,7 +132,7 @@ impl Connection {
         let mut sender = Connection {
             name: self.name.clone(),
             server: self.server.clone(),
-            stream: self.stream.try_clone().unwrap(),
+            stream: BufReader::with_capacity(0, self.stream.get_ref().try_clone().unwrap()),
         };
         scope(|scope| {
             scope.spawn(move || sender.send(bytes));
@@ -132,7 +141,7 @@ impl Connection {
     }
 
     pub fn finish_sending(&mut self) {
-        if let Err(error) = self.stream.shutdown(Shutdown::Write) {
+        if let Err(error) = self.stream.get_ref().shutdown(Shutdown::Write) {
             self.fail(&format!("cannot finish sending: {error}"));
         }
     }
@@ -163,7 +172,7 @@ impl Connection {
 
     fn leave_a_reply_unread(&mut self) {
         self.send(PING);
-        match self.stream.peek(&mut [0]) {
+        match self.stream.get_ref().peek(&mut [0]) {
             Ok(1) => {}
             other => self.fail(&format!("no reply to leave unread: {other:?}")),
         }
@@ -201,7 +210,9 @@ impl Connection {
             if left.is_zero() {
                 break End::TimedOut;
             }
-            self.stream.set_read_timeout(Some(left)).unwrap();
+            if self.stream.buffer().is_empty() {
+                self.stream.get_ref().set_read_timeout(Some(left)).unwrap();
+            }
             match self.stream.read(&mut received[length..]) {
                 Ok(0) => break End::Closed,
                 Ok(count) => length += count,
