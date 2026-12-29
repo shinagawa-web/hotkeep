@@ -16,11 +16,12 @@ use crate::clients::Client;
 use crate::commands::find_shards;
 use crate::sorted_set::read_float;
 use crate::{
-    Key, Locks, Outcome, Table, hash_key, keys, lists, lock_shard, now, sorted_set_algebra,
-    wrong_number,
+    Key, Locks, Outcome, Table, hash_key, keys, lists, lock_shard, now, parse_number,
+    sorted_set_algebra, streams, wrong_number,
 };
 
 const NOT_A_TIMEOUT: &str = "-ERR timeout is not a float or out of range\r\n";
+const NOT_MILLISECONDS: &str = "-ERR timeout is not an integer or out of range\r\n";
 const TOO_LONG: &str = "-ERR timeout is out of range\r\n";
 const NEGATIVE: &str = "-ERR timeout is negative\r\n";
 const NOTHING: [&[u8]; 3] = [b"$-1\r\n", b"*-1\r\n", b"_\r\n"];
@@ -55,14 +56,15 @@ impl Table {
         }
     }
 
-    fn has_kind(&self, key: &[u8], kind: &str) -> bool {
+    fn is_ready(&self, key: &[u8], waiter: &Waiter) -> bool {
         let item = self.get(hash_key(key), key);
-        item.is_some_and(|item| item.value.kind() == kind)
+        item.is_some_and(|item| item.value.kind() == waiter.kind)
+            && (waiter.kind != "stream" || self.has_new_entries(key, &waiter.request))
     }
 
     fn first_waiter(&self, key: &[u8]) -> Option<Arc<Waiter>> {
         let mut waiters = self.waiting.get(key)?.iter();
-        let first = waiters.find(|waiter| self.has_kind(key, waiter.kind))?;
+        let first = waiters.find(|waiter| self.is_ready(key, waiter))?;
         Some(first.clone())
     }
 }
@@ -152,7 +154,7 @@ fn serve_first(database: usize, key: &[u8]) -> Option<()> {
     let waiter = lock_shard(hash, &mut held)?.first_waiter(key)?;
     let shards = find_shards(&waiter.name, &waiter.request)?;
     keys::lock(shards.list().into_iter(), &mut held)?;
-    let is_ready = lock_shard(hash, &mut held)?.has_kind(key, waiter.kind);
+    let is_ready = lock_shard(hash, &mut held)?.is_ready(key, &waiter);
     let sender = is_ready.then(|| waiter.leave(&mut held)).flatten();
     if let Some(sender) = sender {
         let mut reply = Vec::new();
@@ -186,6 +188,7 @@ fn try_now(
             lists::move_value([&request[1], &request[2]], ends, protocol, held, replies)?
         }
         b"BLMPOP" => lists::pop_first(&request[2], &request[3..], protocol, held, replies)?,
+        b"XREAD" => streams::read_new(&request[1..], protocol, held, replies)?,
         b"BZMPOP" => sorted_set_algebra::pop_first(&request[2..], protocol, held, replies)?,
         _ => {
             let (keys, reversed) = (&request[1..last], name == b"BZPOPMAX");
@@ -195,9 +198,16 @@ fn try_now(
     Some(!NOTHING.contains(&&replies[start..]))
 }
 
-fn read<'a>(name: &[u8], request: &'a [Key]) -> Outcome<(&'a [Key], &'static str, Duration)> {
+fn read<'a>(
+    name: &[u8],
+    request: &'a [Key],
+) -> Outcome<(&'a [Key], &'static str, Option<Duration>)> {
     let last = request.len() - 1;
     let (keys, kind, timeout) = match name {
+        b"XREAD" => {
+            let read = streams::read_streams(&request[1..])?;
+            return Ok((read.keys, "stream", read.timeout));
+        }
         b"BLPOP" | b"BRPOP" => (&request[1..last], "list", last),
         b"BLMOVE" => {
             lists::read_ends([&request[3], &request[4]])?;
@@ -208,11 +218,19 @@ fn read<'a>(name: &[u8], request: &'a [Key]) -> Outcome<(&'a [Key], &'static str
         b"BZMPOP" => (sorted_set_algebra::read_pop(&request[2..])?.0, "zset", 1),
         _ => (&request[1..last], "zset", last),
     };
-    Ok((keys, kind, read_timeout(&request[timeout])?))
+    Ok((keys, kind, Some(read_timeout(&request[timeout])?)))
 }
 
 fn read_timeout(text: &[u8]) -> Outcome<Duration> {
-    let time = (read_float(text).ok_or(NOT_A_TIMEOUT)? * 1000.0).ceil();
+    check_timeout((read_float(text).ok_or(NOT_A_TIMEOUT)? * 1000.0).ceil())
+}
+
+pub fn read_milliseconds(text: &[u8]) -> Outcome<Duration> {
+    let time = parse_number(text, i64::MIN..=i64::MAX).ok_or(NOT_MILLISECONDS)?;
+    check_timeout(time as f64)
+}
+
+fn check_timeout(time: f64) -> Outcome<Duration> {
     if time < 0.0 {
         Err(NEGATIVE)
     } else if time >= (i64::MAX - now()) as f64 {
@@ -247,11 +265,18 @@ pub fn run(
     if try_now(name, request, client.protocol, held, replies)? || held.in_multi {
         return Some(());
     }
+    let Some(timeout) = timeout else {
+        return Some(());
+    };
+    let keys = keys.to_vec();
     replies.truncate(start);
+    if name == b"XREAD" {
+        streams::set_ends(request, keys.len(), held)?;
+    }
     let (sender, receiver) = oneshot::channel();
     let waiter = Arc::new(Waiter {
         name: name.into(),
-        keys: keys.to_vec(),
+        keys,
         request: request.iter_mut().map(mem::take).collect(),
         kind,
         protocol: client.protocol,

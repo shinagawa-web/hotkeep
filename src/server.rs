@@ -44,6 +44,7 @@ impl Value {
             Group::Set(set) => (matches!(set, Set::Small(_)), "hashtable"),
             Group::SortedSet(set) => (matches!(set, SortedSet::Small(_)), "skiplist"),
             Group::Paths(_) => (false, "pathhash"),
+            Group::Stream(_) => (false, "stream"),
         };
         [large, "listpack"][usize::from(is_small)]
     }
@@ -103,7 +104,7 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
         {
             4..=4
         }
-        (b"CONFIG", b"GET") | (b"MEMORY", b"USAGE") => 3..=MANY,
+        (b"CONFIG", b"GET") | (b"MEMORY", b"USAGE") | (b"XINFO", b"STREAM") => 3..=MANY,
         (b"OBJECT", b"ENCODING" | b"FREQ" | b"IDLETIME" | b"REFCOUNT") => 3..=3,
         _ => {
             let shown = shorten(subcommand, ERROR_LIMIT);
@@ -225,7 +226,8 @@ fn describe_command(
         least
     };
     let (first, last, step) = match places {
-        Nothing | AllShards | NotInMulti | Counted | CountedPairs | TimeoutAndCounted => (0, 0, 0),
+        Nothing | AllShards | NotInMulti | Counted | CountedPairs | TimeoutAndCounted
+        | AfterStreams | OfSubcommand => (0, 0, 0),
         First | FirstAndStored | Sorted | TargetAndCounted => (1, 1, 1),
         Second => (2, 2, 1),
         FirstTwo => (1, 2, 1),
@@ -236,8 +238,8 @@ fn describe_command(
         EverySecond => (1, -1, 2),
     };
     let flags = match places {
-        Counted | CountedPairs | FirstAndStored | Migrated | Sorted | TargetAndCounted
-        | TimeoutAndCounted => "1\r\n+movablekeys",
+        AfterStreams | Counted | CountedPairs | FirstAndStored | Migrated | Sorted
+        | TargetAndCounted | TimeoutAndCounted => "1\r\n+movablekeys",
         _ => "0",
     };
     replies.extend(b"*10\r\n");
@@ -256,7 +258,7 @@ fn describe_commands(
     write!(replies, "*{}\r\n", names.len()).ok()?;
     for name in names {
         let name = name.as_ref().to_ascii_uppercase();
-        match commands::find(&name) {
+        match commands::find_with_subcommand(&name) {
             Some(command) => describe_command(&name, command, protocol, replies)?,
             None => missing(protocol, replies),
         }

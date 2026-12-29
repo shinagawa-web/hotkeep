@@ -28,7 +28,9 @@ use tokio::time::{sleep, timeout};
 
 use blocking::Waiter;
 use clients::Client;
-use commands::Kind::{Blocking, Hashes, Lists, Nearby, Places, Server, Sets, SortedSets, Strings};
+use commands::Kind::{
+    Blocking, Hashes, Lists, Nearby, Places, Server, Sets, SortedSets, Streams, Strings,
+};
 use commands::Shards;
 use field_expiry::ExpiringHash;
 use packed::Packed;
@@ -36,6 +38,7 @@ use path_hashes::PathHash;
 use replicas::Changes;
 use slots::{SLOTS, find_slot};
 use sorted_set::SortedSet;
+use stream::Stream;
 use watch::{Mark, Watching};
 
 mod bit_fields;
@@ -69,6 +72,8 @@ mod slots;
 mod sort;
 mod sorted_set;
 mod sorted_set_algebra;
+mod stream;
+mod streams;
 mod strings;
 mod strings_with_options;
 mod values;
@@ -259,6 +264,7 @@ enum Group {
     Set(Set),
     SortedSet(SortedSet),
     Paths(Box<PathHash>),
+    Stream(Box<Stream>),
 }
 
 #[derive(Clone)]
@@ -919,6 +925,7 @@ impl Group {
                 Group::Set(set) => set.memory(),
                 Group::SortedSet(set) => set.memory(),
                 Group::Paths(paths) => paths.memory(),
+                Group::Stream(stream) => stream.memory(),
             }
     }
 
@@ -929,6 +936,7 @@ impl Group {
             Group::Set(set) => set.len(),
             Group::SortedSet(set) => set.len(),
             Group::Paths(paths) => paths.len(),
+            Group::Stream(stream) => stream.length + 1,
         }
     }
 
@@ -939,6 +947,7 @@ impl Group {
             Group::Set(_) => "set",
             Group::SortedSet(_) => "zset",
             Group::Paths(_) => "pathhash",
+            Group::Stream(_) => "stream",
         }
     }
 }
@@ -2004,6 +2013,7 @@ fn run(
         Some(Lists) => return lists::run(name, request, *protocol, held, replies),
         Some(Sets) => return sets::run(name, request, *protocol, held, replies),
         Some(SortedSets) => return sorted_set::run(name, request, *protocol, held, replies),
+        Some(Streams) => return streams::run(name, request, *protocol, held, replies),
         Some(Places) => return geo::run(name, request, *protocol, held, replies),
         Some(Nearby) => return geo_search::run(name, request, *protocol, held, replies),
         Some(Server) => return server::run(name, request, *protocol, held, replies),
@@ -2384,6 +2394,7 @@ fn change_group<T>(
         removed = Some(shard.remove_at(position));
     } else if before != after || matches!(changed, Ok((_, true))) {
         shard.mark_changed(key);
+        shard.note_ready(key);
     }
     drop(shard);
     drop(removed);
