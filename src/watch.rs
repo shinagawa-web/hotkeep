@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::{
-    CHANGES, Key, Locks, REQUEST_LIMIT, SHARDS, Table, find_shard, find_table, hash_key,
+    CHANGES, Key, Locks, NEVER, REQUEST_LIMIT, SHARDS, Table, find_shard, find_table, hash_key,
     lock_table, now, replicas, scripts, wait_for,
 };
 
@@ -60,8 +60,14 @@ impl Watching {
             let hash = hash_key(&key);
             let mut table = lock_table(number, held)?;
             table.end_fields(hash, &key);
-            expired |= table.find_expired(hash, &key).is_some();
+            let position = table.find_expired(hash, &key);
+            let expiry = position.map(|position| table.rows.items[position].expiry);
             if let Some(marks) = table.watched.get_mut(&key) {
+                let mut own = marks
+                    .iter()
+                    .filter(|(mark, _)| Arc::ptr_eq(mark, &self.changed));
+                let is_new = |start| expiry.is_some_and(|expiry| expiry == NEVER || expiry > start);
+                expired |= own.any(|(_, start)| is_new(*start));
                 marks.retain(|(mark, _)| !Arc::ptr_eq(mark, &self.changed));
                 if marks.is_empty() {
                     table.watched.remove(&key);

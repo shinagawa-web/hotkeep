@@ -8,8 +8,8 @@ use crate::clients::Client;
 use crate::{
     DATA, Item, Key, Locks, MEMORY_LIMIT, NEVER, NO_DATABASE, NOT_A_NUMBER, Outcome, Row, Rows,
     SHARDS, STORED, SYNTAX_ERROR, Table, bulk, change_stored, cluster, database_count, find_shard,
-    find_table, hash_key, lock_shard, lock_table, missing, parse_number, random, run_noted, scan,
-    select, shard_count, shorten, wait_for,
+    find_table, hash_key, lock_shard, lock_table, missing, now, parse_number, random, run_noted,
+    scan, select, shard_count, shorten, wait_for,
 };
 use crate::{commands, operating};
 
@@ -32,11 +32,17 @@ impl Table {
         mem::swap(&mut self.field_expiries, &mut contents.2);
         self.note_filled();
         self.mark_all_changed();
+        let now = now();
+        let marks = self.watched.values_mut().flatten();
+        marks.for_each(|(_, start)| *start = now);
     }
 
     fn mark_all_changed(&mut self) {
         let keys = self.watched.keys().chain(self.waiting.keys());
-        let changed = keys.filter(|key| self.find(hash_key(key), key).is_some());
+        let changed = keys.filter(|key| {
+            let position = self.find(hash_key(key), key);
+            position.is_some_and(|position| self.rows.items[position].is_unexpired())
+        });
         for key in changed.cloned().collect::<Vec<_>>() {
             self.mark_changed(&key);
             let item = self.find(hash_key(&key), &key);
