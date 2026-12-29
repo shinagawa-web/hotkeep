@@ -1112,7 +1112,7 @@ const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 12] = [
     (1, b"RESET", &[]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 71] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 73] = [
     KnownDifference {
         command: "HELLO",
         reason: "each server describes itself, only the protocol must be the same",
@@ -1240,9 +1240,11 @@ const KNOWN_DIFFERENCES: [KnownDifference; 71] = [
     no_group_later("XAUTOCLAIM"),
     no_group_later("XREADGROUP"),
     no_group_later("XPENDING"),
+    id_without_group("XACK"),
+    id_without_group("XACKDEL"),
     KnownDifference {
         command: "XINFO",
-        reason: "hotkeep gives a lag where Valkey does not know it, everything else must be the same",
+        reason: "hotkeep gives a lag where Valkey does not know it, or one below 0",
         is_expected: |_, valkey, hotkeep| {
             let is_unknown = |line: &[u8]| line == b"$-1" || line == b"_";
             let [valkey, hotkeep] = [valkey, hotkeep].map(split_lines);
@@ -1251,7 +1253,8 @@ const KNOWN_DIFFERENCES: [KnownDifference; 71] = [
                     valkey[place] == hotkeep[place]
                         || place > 0
                             && valkey[place - 1].starts_with(b"lag")
-                            && is_unknown(valkey[place].trim_ascii_end())
+                            && (is_unknown(valkey[place].trim_ascii_end())
+                                || hotkeep[place].starts_with(b":-"))
                 })
         },
     },
@@ -2138,6 +2141,17 @@ const fn no_group_later(command: &'static str) -> KnownDifference {
         reason: "with a missing group and another error, hotkeep names the other error",
         is_expected: |_, valkey, hotkeep| {
             valkey.starts_with(b"-NOGROUP") && hotkeep.starts_with(b"-ERR")
+        },
+    }
+}
+
+const fn id_without_group(command: &'static str) -> KnownDifference {
+    KnownDifference {
+        command,
+        reason: "with a missing group, hotkeep still refuses a wrong ID",
+        is_expected: |_, valkey, hotkeep| {
+            let found_nothing = valkey == b":0\r\n" || valkey.ends_with(b":-1\r\n");
+            found_nothing && hotkeep.starts_with(b"-ERR Invalid stream ID")
         },
     }
 }

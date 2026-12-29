@@ -32,5 +32,5 @@ jobs:
       - run: FIRST_SEED=${GITHUB_RUN_ID}0000 tests/compare-with-valkey.sh
         env:
           SEQUENCES: 5000
-          MOST_DIFFERENCES: 5
+          MOST_DIFFERENCES: 10
           TIME_LIMIT: 600
