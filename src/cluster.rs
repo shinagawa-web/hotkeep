@@ -485,7 +485,7 @@ fn show_slots(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Option
     Some(())
 }
 
-fn map(protocol: i64, count: usize) -> String {
+pub fn map(protocol: i64, count: usize) -> String {
     let starts = [format!("*{}\r\n", count * 2), format!("%{count}\r\n")];
     starts[usize::from(protocol == 3)].clone()
 }

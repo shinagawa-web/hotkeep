@@ -1,8 +1,8 @@
 use std::ops::RangeInclusive;
 
 use crate::{
-    COUNT_LIMIT, Key, Outcome, SYNTAX_ERROR, clients, find_shard, hash_key, migrate, operating,
-    parse_number, server, shard_count, sort, streams,
+    COUNT_LIMIT, Key, Outcome, SYNTAX_ERROR, clients, find_shard, functions, hash_key, migrate,
+    operating, parse_number, server, shard_count, sort, streams,
 };
 use KeyPlaces::{
     AfterStreams, All, AllAfterFirst, AllButLast, AllNotInMulti, AllShards, Counted, CountedPairs,
@@ -385,6 +385,8 @@ commands! {
         b"EVALSHA" => (Scripts, 3..=MANY, TimeoutAndCounted),
         b"EVALSHA_RO" => (Scripts, 3..=MANY, TimeoutAndCounted),
         b"EVAL_RO" => (Scripts, 3..=MANY, TimeoutAndCounted),
+        b"FCALL" => (Scripts, 3..=MANY, TimeoutAndCounted),
+        b"FCALL_RO" => (Scripts, 3..=MANY, TimeoutAndCounted),
 }
 
 pub fn find_with_subcommand(name: &[u8]) -> Option<Command> {
@@ -573,7 +575,7 @@ pub fn is_write(name: &[u8]) -> bool {
 }
 
 pub fn is_valid_write(name: &[u8], request: &[Key]) -> bool {
-    is_write(name) && find_valid(name, request).is_some()
+    (is_write(name) || functions::is_change(name, request)) && find_valid(name, request).is_some()
 }
 
 pub fn is_refused_to_listeners(name: &[u8], request: &[Key]) -> bool {
@@ -651,7 +653,7 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Shards> {
     Some(match places {
         NotInMulti | AllNotInMulti => return None,
         AllShards => Shards::All,
-        TimeoutAndCounted if name.starts_with(b"EVAL") => Shards::All,
+        TimeoutAndCounted if name.starts_with(b"EVAL") || name.starts_with(b"FCALL") => Shards::All,
         Sorted if sort::reads_other_keys(name, &request[2..]) => Shards::All,
         _ => find_keys(name, request, &places).map_or(Shards::Nowhere, Shards::of),
     })

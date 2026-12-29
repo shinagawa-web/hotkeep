@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::error::Error;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -17,17 +18,21 @@ use crate::measures::{self, SETTINGS};
 use crate::slots::find_slot;
 use crate::{
     ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome, SHARDS, STORED, bulk, cluster,
-    find_shard, hash_key, keys, missing, parse_number, replicas, script_libraries, select, shorten,
+    find_shard, functions, hash_key, keys, missing, parse_number, replicas, script_libraries,
+    select, shorten,
 };
 
-pub const BUSY: &str =
+const BUSY: &str =
     "-BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.\r\n";
+const BUSY_FUNCTION: &str = "-BUSY Valkey is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.\r\n";
 const NO_SCRIPT: &str = "-NOSCRIPT No matching script.\r\n";
 const NOT_BUSY: &str = "-NOTBUSY No scripts in execution right now.\r\n";
 const UNKILLABLE: &str = "-UNKILLABLE Sorry the script already executed write commands against \
     the dataset. You can either wait the script termination or kill the server in a hard way using \
     the SHUTDOWN NOSAVE command.\r\n";
 const KILLED_REPLY: &str = "-ERR Script killed by user with SCRIPT KILL.\r\n";
+const KILLED_FUNCTION: &str = "-ERR Script killed by user with FUNCTION KILL.\r\n";
+const BAD_COUNT: &str = "-ERR Bad number of keys provided\r\n";
 const LOCK_MISSED: &str = "ERR Script used a key it did not declare while that key was busy";
 const NO_CLUSTER: &str = "-ERR Can not run script on cluster, 'no-cluster' flag is set.\r\n";
 const NOT_LOCAL: &str = "ERR Attempted to access a non local key in a cluster node";
@@ -141,7 +146,8 @@ const KILLED: u8 = 2;
 
 pub static WERE_RUN: AtomicBool = AtomicBool::new(false);
 static LONG: AtomicUsize = AtomicUsize::new(0);
-static LONG_RUNS: Mutex<Vec<Arc<AtomicU8>>> = Mutex::new(Vec::new());
+static LONG_FUNCTION: AtomicBool = AtomicBool::new(false);
+static LONG_RUNS: Mutex<Vec<Long>> = Mutex::new(Vec::new());
 static SCRIPTS: LazyLock<Mutex<BTreeMap<String, Arc<Script>>>> = LazyLock::new(Mutex::default);
 
 thread_local! {
@@ -151,23 +157,33 @@ thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
-struct Script {
+pub struct Script {
     text: Key,
-    reads_only: bool,
+    pub reads_only: bool,
     in_one_slot: bool,
     not_in_cluster: bool,
     habit: AtomicU8,
 }
 
+type Call = (String, Vec<Key>);
+
+struct Long {
+    start: Instant,
+    stage: Arc<AtomicU8>,
+    function: Option<Call>,
+}
+
 struct Watch {
     start: Instant,
+    function: Option<Call>,
     handovers: u32,
     stage: Arc<AtomicU8>,
 }
 
-struct State {
+pub struct State {
     lua: Lua,
     start: Function,
+    load: Function,
     compiled: HashMap<String, Function>,
     protocol: Arc<AtomicU8>,
 }
@@ -184,18 +200,48 @@ struct Run<'a> {
     protocol: Arc<AtomicU8>,
 }
 
-type Found = (String, Arc<Script>);
+pub type Found = (String, Arc<Script>);
+pub type Loaded<T> = Result<T, Box<dyn Error>>;
 
 struct LongRun(Arc<AtomicU8>);
+
+impl Script {
+    pub fn new(text: &[u8], has_flags: bool, has: impl Fn(&str) -> bool) -> Script {
+        Script {
+            text: text.into(),
+            reads_only: has("no-writes"),
+            in_one_slot: has_flags && !has("allow-cross-slot-keys"),
+            not_in_cluster: has("no-cluster"),
+            habit: AtomicU8::new(UNKNOWN),
+        }
+    }
+}
 
 impl Drop for LongRun {
     fn drop(&mut self) {
         TIME.set(None);
         if let Ok(mut runs) = LONG_RUNS.lock() {
-            runs.retain(|run| !Arc::ptr_eq(run, &self.0));
-            LONG.store(runs.len(), Relaxed);
+            runs.retain(|run| !Arc::ptr_eq(&run.stage, &self.0));
+            note_long(&runs);
         }
     }
+}
+
+fn note_long(runs: &[Long]) {
+    LONG.store(runs.len(), Relaxed);
+    LONG_FUNCTION.store(runs.iter().any(|run| run.function.is_some()), Relaxed);
+}
+
+pub fn busy_reply() -> &'static str {
+    [BUSY, BUSY_FUNCTION][usize::from(LONG_FUNCTION.load(Relaxed))]
+}
+
+pub fn find_long_function() -> Option<(String, Vec<Key>, Duration)> {
+    let runs = LONG_RUNS.lock().ok()?;
+    runs.iter().find_map(|run| {
+        let (name, command) = run.function.clone()?;
+        Some((name, command, run.start.elapsed()))
+    })
 }
 
 pub fn is_busy() -> bool {
@@ -203,18 +249,21 @@ pub fn is_busy() -> bool {
 }
 
 pub fn is_refused(name: &[u8], request: &[Key]) -> bool {
-    let is_kill = name == b"SCRIPT"
-        && request[1..]
-            .iter()
-            .any(|word| word.eq_ignore_ascii_case(b"KILL"));
-    is_busy() && !is_kill && !NEVER_REFUSED.contains(&name) && commands::is_valid(name, request)
+    let has = |wanted: &[u8]| {
+        let mut words = request[1..].iter();
+        words.any(|word| word.eq_ignore_ascii_case(wanted))
+    };
+    let is_function = LONG_FUNCTION.load(Relaxed);
+    let stopping = [b"SCRIPT", &b"FUNCTION"[..]][usize::from(is_function)];
+    let is_allowed = name == stopping && has(b"KILL") || name == b"FUNCTION" && has(b"STATS");
+    is_busy() && !is_allowed && !NEVER_REFUSED.contains(&name) && commands::is_valid(name, request)
 }
 
 pub fn frozen_time() -> Option<Duration> {
     TIME.get()
 }
 
-fn sha1(text: &[u8]) -> String {
+pub fn sha1(text: &[u8]) -> String {
     let mut state = [
         0x67452301u32,
         0xefcdab89,
@@ -278,10 +327,11 @@ impl State {
         lua.globals().set("sha1hex", hash)?;
         lua.globals().set("setresp", set_protocol)?;
         script_libraries::add(&lua)?;
-        let start = lua.load(include_str!("scripts.lua")).eval()?;
+        let (start, load) = lua.load(include_str!("scripts.lua")).eval()?;
         Ok(State {
             lua,
             start,
+            load,
             compiled: HashMap::new(),
             protocol,
         })
@@ -291,13 +341,14 @@ impl State {
         if let Some(script) = self.compiled.get(hash) {
             return Ok(script.clone());
         }
-        let start = if text.starts_with(b"#!") {
-            let end = text.iter().position(|byte| *byte == b'\n');
-            end.unwrap_or(text.len())
-        } else {
-            0
-        };
-        let chunk = self.lua.load(&text[start..]).set_name("@user_script");
+        if let Some((library, name)) = hash.split_once(':') {
+            self.compile_library(library, name, text).or(Err(""))?;
+            return Ok(self.compiled.get(hash).cloned().ok_or("")?);
+        }
+        let chunk = self
+            .lua
+            .load(skip_first_line(text))
+            .set_name("@user_script");
         let script = chunk.set_mode(ChunkMode::Text).into_function();
         let script = script.map_err(|error| {
             let shown = shorten(error.to_string().as_bytes(), usize::MAX);
@@ -313,9 +364,51 @@ impl State {
         self.compiled.insert(hash.into(), script.clone());
         Ok(script)
     }
+
+    fn compile_library(&mut self, hash: &str, name: &str, text: &[u8]) -> Loaded<()> {
+        let tables = self.load_library(name, text)?;
+        let has_room = tables.len() + self.compiled.len() <= KEPT;
+        self.compiled.retain(|_, _| has_room);
+        for table in tables {
+            let name = table.raw_get::<String>("name")?;
+            let callback = table.raw_get("callback")?;
+            self.compiled.insert(format!("{hash}:{name}"), callback);
+        }
+        Ok(())
+    }
+
+    pub fn load_library(&self, name: &str, text: &[u8]) -> Loaded<Vec<Table>> {
+        let chunk = self
+            .lua
+            .load(skip_first_line(text))
+            .set_name("@user_function");
+        let library = chunk.set_mode(ChunkMode::Text).into_function();
+        let library = library.map_err(|error| format!("Error compiling function: {error}"))?;
+        let stage = Arc::new(AtomicU8::new(RUNS));
+        let _long = LongRun(stage.clone());
+        let command = [&b"FUNCTION"[..], b"LOAD"].map(Key::from).to_vec();
+        watch(&self.lua, stage.clone(), Some((name.into(), command)))?;
+        let load = &self.load;
+        let result = load.call::<(Option<Vec<Table>>, Option<mlua::LuaString>)>(library);
+        let is_killed = stage.load(Relaxed) == KILLED;
+        let killed = KILLED_FUNCTION.trim_start_matches("-ERR ").trim_end();
+        (!is_killed).then_some(()).ok_or(killed)?;
+        let (tables, error) = result?;
+        let error = error.map(|error| error.to_string_lossy());
+        let error = error.unwrap_or_default();
+        Ok(tables.ok_or(format!("Error registering functions: {error}"))?)
+    }
 }
 
-fn use_state<T>(action: impl FnOnce(&mut State) -> T) -> Option<T> {
+fn skip_first_line(text: &[u8]) -> &[u8] {
+    if !text.starts_with(b"#!") {
+        return text;
+    }
+    let end = text.iter().position(|byte| *byte == b'\n');
+    &text[end.unwrap_or(text.len())..]
+}
+
+pub fn use_state<T>(action: impl FnOnce(&mut State) -> T) -> Option<T> {
     STATE.with_borrow_mut(|state| {
         if state.is_none() {
             *state = State::new().ok();
@@ -335,13 +428,8 @@ fn load(text: &[u8]) -> Option<Result<Found, Vec<u8>>> {
     let line = text.split(|byte| *byte == b'\n').next()?;
     let line = String::from_utf8_lossy(line);
     let has_flags = line.starts_with("#!");
-    let script = Arc::new(Script {
-        text: text.into(),
-        reads_only: has_flags && line.contains("no-writes"),
-        in_one_slot: has_flags && !line.contains("allow-cross-slot-keys"),
-        not_in_cluster: has_flags && line.contains("no-cluster"),
-        habit: AtomicU8::new(UNKNOWN),
-    });
+    let script = Script::new(text, has_flags, |flag| has_flags && line.contains(flag));
+    let script = Arc::new(script);
     let mut scripts = SCRIPTS.lock().ok()?;
     scripts.insert(hash.clone(), script.clone());
     Some(Ok((hash, script)))
@@ -378,26 +466,31 @@ pub fn manage(subcommand: &[u8], words: &[Key], replies: &mut Vec<u8>) -> Option
             SCRIPTS.lock().ok()?.clear();
             replies.extend(b"+OK\r\n");
         }
-        _ => {
-            let runs = LONG_RUNS.lock().ok()?;
-            let stop = |run: &Arc<AtomicU8>| {
-                let before = run.compare_exchange(RUNS, KILLED, Relaxed, Relaxed);
-                before != Err(WROTE)
-            };
-            let stopped: Vec<_> = runs.iter().map(stop).collect();
-            let reply = match stopped.contains(&false) {
-                true => UNKILLABLE,
-                false if stopped.is_empty() => NOT_BUSY,
-                false => "+OK\r\n",
-            };
-            replies.extend(reply.as_bytes());
-        }
+        _ => replies.extend(kill(false)?.as_bytes()),
     }
     Some(())
 }
 
-fn read_count(count: &[u8], rest: usize) -> Outcome<usize> {
-    let count = parse_number(count, i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER)?;
+pub fn kill(is_function: bool) -> Option<&'static str> {
+    let runs = LONG_RUNS.lock().ok()?;
+    let runs = runs
+        .iter()
+        .filter(|run| run.function.is_some() == is_function);
+    let stop = |run: &Long| {
+        let before = run.stage.compare_exchange(RUNS, KILLED, Relaxed, Relaxed);
+        before != Err(WROTE)
+    };
+    let stopped: Vec<_> = runs.map(stop).collect();
+    Some(match stopped.contains(&false) {
+        true => UNKILLABLE,
+        false if stopped.is_empty() => NOT_BUSY,
+        false => "+OK\r\n",
+    })
+}
+
+fn read_count(count: &[u8], rest: usize, is_function: bool) -> Outcome<usize> {
+    let error = [NOT_A_NUMBER, BAD_COUNT][usize::from(is_function)];
+    let count = parse_number(count, i64::MIN..=i64::MAX).ok_or(error)?;
     let count = usize::try_from(count).or(Err("-ERR Number of keys can't be negative\r\n"))?;
     let error = "-ERR Number of keys can't be greater than number of args\r\n";
     (count <= rest).then_some(count).ok_or(error)
@@ -410,18 +503,21 @@ pub fn run(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let [_, text, count, words @ ..] = request else {
+    let is_function = name.starts_with(b"FCALL");
+    let [_, text, count, words @ ..] = &*request else {
         crate::wrong_number(name, replies);
         return Some(());
     };
-    let count = match read_count(count, words.len()) {
+    let count = match read_count(count, words.len(), is_function) {
         Ok(count) => count,
         Err(error) => {
             replies.extend(error.as_bytes());
             return Some(());
         }
     };
-    let found = if name.starts_with(b"EVALSHA") {
+    let found = if is_function {
+        functions::find(text, name.ends_with(b"_RO"))?
+    } else if name.starts_with(b"EVALSHA") {
         find(text)?.ok_or(NO_SCRIPT.into())
     } else {
         load(text)?
@@ -465,7 +561,10 @@ pub fn run(
             stage: stage.clone(),
             protocol: Arc::default(),
         };
-        let reply = use_state(|state| start(state, &hash, &script, names, values, &mut run));
+        let function =
+            is_function.then(|| (String::from_utf8_lossy(text).into(), request.to_vec()));
+        let reply =
+            use_state(|state| start(state, &hash, &script, names, values, function, &mut run));
         let strays = run.strays;
         let missed = held.missed;
         client.protocol = protocol;
@@ -491,6 +590,7 @@ fn start(
     script: &Script,
     names: &[Key],
     values: &[Key],
+    function: Option<Call>,
     run: &mut Run,
 ) -> Option<Vec<u8>> {
     let script = state.compile(hash, &script.text).ok()?;
@@ -499,7 +599,8 @@ fn start(
     let stage = run.stage.clone();
     TIME.set(SystemTime::UNIX_EPOCH.elapsed().ok());
     let long = LongRun(stage.clone());
-    watch(&state.lua, stage.clone()).ok()?;
+    let killed = [KILLED_REPLY, KILLED_FUNCTION][usize::from(function.is_some())];
+    watch(&state.lua, stage.clone(), function).ok()?;
     let protocol = run.client.protocol;
     let result = state.lua.scope(|scope| {
         let call = scope.create_function_mut(|lua, words: Vec<mlua::LuaString>| {
@@ -518,14 +619,15 @@ fn start(
     });
     drop(long);
     if stage.load(Relaxed) == KILLED {
-        return Some(KILLED_REPLY.into());
+        return Some(killed.into());
     }
     Some(result.unwrap_or(TOO_DEEP.into()))
 }
 
-fn watch(lua: &Lua, stage: Arc<AtomicU8>) -> mlua::Result<()> {
+fn watch(lua: &Lua, stage: Arc<AtomicU8>, function: Option<Call>) -> mlua::Result<()> {
     WATCH.set(Some(Watch {
         start: Instant::now(),
+        function,
         handovers: 0,
         stage,
     }));
@@ -549,8 +651,12 @@ fn check_run() -> Outcome<()> {
             if watch.handovers == 0
                 && let Ok(mut runs) = LONG_RUNS.lock()
             {
-                runs.push(watch.stage.clone());
-                LONG.store(runs.len(), Relaxed);
+                runs.push(Long {
+                    start: watch.start,
+                    stage: watch.stage.clone(),
+                    function: watch.function.take(),
+                });
+                note_long(&runs);
             }
             watch.handovers += 1;
             block_in_place(|| thread::sleep(HANDOVER));

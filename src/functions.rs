@@ -1,0 +1,341 @@
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+
+use mlua::Table;
+
+use crate::cluster::map;
+use crate::replicas::Changes;
+use crate::scan::matches;
+use crate::scripts::{self, Found, Loaded, Script};
+use crate::{ERROR_LIMIT, Key, bulk, bulks, missing, set_kind, shorten, values};
+
+const NOT_FOUND: &str = "-ERR Function not found\r\n";
+const NOT_READ_ONLY: &str = "-ERR Can not execute a script with write flag using *_ro command.\r\n";
+const BAD_NAME: &str = "Library names can only contain letters, numbers, or underscores(_) \
+    and must be at least one character long";
+const BAD_POLICY: &str =
+    "Wrong restore policy given, value should be either FLUSH, APPEND or REPLACE.";
+const DAMAGED: &str = "DUMP payload version or checksum are wrong";
+const NO_LIBRARIES: &str = "The libraries cannot be read";
+const NO_STATE: &str = "Lua cannot be started";
+const CHANGES: [&[u8]; 4] = [b"DELETE", b"FLUSH", b"LOAD", b"RESTORE"];
+const DUMP_START: &[u8] = b"functions\x01";
+
+static LIBRARIES: Mutex<Libraries> = Mutex::new(Libraries::new());
+
+type Libraries = BTreeMap<String, Arc<Library>>;
+
+struct Library {
+    text: Key,
+    functions: BTreeMap<String, Function>,
+}
+
+struct Function {
+    description: Option<Key>,
+    flags: Vec<String>,
+    script: Found,
+}
+
+fn read_name(text: &[u8]) -> Loaded<String> {
+    let line = text.split(|byte| *byte == b'\n').next().unwrap_or_default();
+    let line = String::from_utf8_lossy(line);
+    let line = line.strip_prefix("#!").ok_or("Missing library metadata")?;
+    let mut words = line.split_whitespace();
+    let engine = words.next().unwrap_or_default();
+    let is_lua = engine.eq_ignore_ascii_case("lua");
+    is_lua
+        .then_some(())
+        .ok_or(format!("Engine '{engine}' not found"))?;
+    let mut name = None;
+    for word in words {
+        let value = word.strip_prefix("name=");
+        let value = value.ok_or(format!("Invalid metadata value given: {word}"))?;
+        let is_first = name.replace(value).is_none();
+        is_first
+            .then_some(())
+            .ok_or("Invalid metadata value, name argument was given multiple times")?;
+    }
+    let name = name.ok_or("Library name was not given")?;
+    let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let is_good = !name.is_empty() && name.bytes().all(is_plain);
+    is_good.then_some(()).ok_or(BAD_NAME)?;
+    Ok(name.into())
+}
+
+fn read_function(table: &Table, hash: &str, text: &[u8]) -> Loaded<(String, Function)> {
+    let name = table.raw_get::<String>("name")?;
+    let flags = table.raw_get::<Vec<String>>("flags")?;
+    let description = table.raw_get::<Option<mlua::LuaString>>("description")?;
+    let script = Script::new(text, true, |wanted| flags.iter().any(|flag| flag == wanted));
+    let function = Function {
+        description: description.map(|text| (*text.as_bytes()).into()),
+        flags,
+        script: (format!("{hash}:{name}"), Arc::new(script)),
+    };
+    Ok((name, function))
+}
+
+fn read_library(text: &[u8]) -> Loaded<(String, Library)> {
+    let (name, hash) = (read_name(text)?, scripts::sha1(text));
+    let functions = scripts::use_state(|state| {
+        let tables = state.load_library(&name, text)?;
+        let functions = tables.iter().map(|table| read_function(table, &hash, text));
+        functions.collect::<Loaded<BTreeMap<_, _>>>()
+    });
+    let functions = functions.ok_or(NO_STATE)??;
+    (!functions.is_empty())
+        .then_some(())
+        .ok_or("No functions registered")?;
+    Ok((
+        name,
+        Library {
+            text: text.into(),
+            functions,
+        },
+    ))
+}
+
+fn add(
+    libraries: &mut Libraries,
+    (name, library): (String, Library),
+    replaces: bool,
+    quote: &str,
+) -> Loaded<()> {
+    let is_new = libraries.remove(&name).is_none();
+    (is_new || replaces)
+        .then_some(())
+        .ok_or(format!("Library {quote}{name}{quote} already exists"))?;
+    for function in library.functions.keys() {
+        let mut others = libraries.values();
+        let is_free = others.all(|other| !other.functions.contains_key(function));
+        is_free
+            .then_some(())
+            .ok_or(format!("Function {function} already exists"))?;
+    }
+    libraries.insert(name, Arc::new(library));
+    Ok(())
+}
+
+fn change(update: impl FnOnce(&mut Libraries) -> Loaded<()>) -> Loaded<()> {
+    let mut libraries = LIBRARIES.lock().ok().ok_or(NO_LIBRARIES)?;
+    let mut next = libraries.clone();
+    update(&mut next)?;
+    *libraries = next;
+    let mut changes = Changes::default();
+    changes.add(&[b"FUNCTION", b"RESTORE", &to_bytes(&libraries), b"FLUSH"]);
+    changes.send();
+    Ok(())
+}
+
+pub fn dump() -> Option<Vec<u8>> {
+    Some(to_bytes(&*LIBRARIES.lock().ok()?))
+}
+
+fn to_bytes(libraries: &Libraries) -> Vec<u8> {
+    let mut bytes = DUMP_START.to_vec();
+    for library in libraries.values() {
+        values::write_bytes(&library.text, &mut bytes);
+    }
+    let sum = values::add_up(&bytes);
+    bytes.extend(sum.to_le_bytes());
+    bytes
+}
+
+fn from_bytes(bytes: &[u8]) -> Option<Vec<Key>> {
+    let (content, sum) = bytes.split_last_chunk()?;
+    let is_whole = values::add_up(content) == u64::from_le_bytes(*sum);
+    let mut rest = is_whole.then_some(content)?.strip_prefix(DUMP_START)?;
+    let mut texts = Vec::new();
+    while !rest.is_empty() {
+        texts.push(values::read_bytes(&mut rest)?);
+    }
+    Some(texts)
+}
+
+fn load(options: &[Key], text: &[u8], replies: &mut Vec<u8>) -> Loaded<()> {
+    for option in options {
+        let shown = String::from_utf8_lossy(option);
+        option
+            .eq_ignore_ascii_case(b"REPLACE")
+            .then_some(())
+            .ok_or(format!("Unknown option given: {shown}"))?;
+    }
+    let library = read_library(text)?;
+    let name = library.0.clone();
+    change(|libraries| add(libraries, library, !options.is_empty(), "'"))?;
+    bulk(name.as_bytes(), replies);
+    Ok(())
+}
+
+pub fn restore(bytes: &[u8], policy: Option<&Key>) -> Loaded<()> {
+    let policy = policy.map_or(b"APPEND".to_vec(), |policy| policy.to_ascii_uppercase());
+    let is_known = [&b"APPEND"[..], b"REPLACE", b"FLUSH"].contains(&&*policy);
+    is_known.then_some(()).ok_or(BAD_POLICY)?;
+    let texts = from_bytes(bytes).ok_or(DAMAGED)?;
+    let read = texts.iter().map(|text| read_library(text));
+    let read = read.collect::<Loaded<Vec<_>>>()?;
+    change(|libraries| {
+        libraries.retain(|_, _| policy != b"FLUSH");
+        let replaces = policy == b"REPLACE";
+        read.into_iter()
+            .try_for_each(|library| add(libraries, library, replaces, ""))
+    })
+}
+
+fn describe(
+    function: (&String, &Function),
+    protocol: i64,
+    replies: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let (name, function) = function;
+    write!(replies, "{}$4\r\nname\r\n", map(protocol, 3))?;
+    bulk(name.as_bytes(), replies);
+    replies.extend(b"$11\r\ndescription\r\n");
+    let mut description = Vec::new();
+    missing(protocol, &mut description);
+    if let Some(text) = &function.description {
+        description.clear();
+        bulk(text, &mut description);
+    }
+    replies.extend(description);
+    let (kind, count) = (set_kind(protocol), function.flags.len());
+    write!(replies, "$5\r\nflags\r\n{kind}{count}\r\n")?;
+    for flag in &function.flags {
+        write!(replies, "+{flag}\r\n")?;
+    }
+    Ok(())
+}
+
+fn list(mut options: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Loaded<()> {
+    let (mut pattern, mut with_code) = (&b"*"[..], false);
+    while let [option, rest @ ..] = options {
+        options = match (&*option.to_ascii_uppercase(), rest) {
+            (b"WITHCODE", _) => {
+                with_code = true;
+                rest
+            }
+            (b"LIBRARYNAME", [name, rest @ ..]) => {
+                pattern = name;
+                rest
+            }
+            _ => {
+                let shown = String::from_utf8_lossy(option);
+                return Err(format!("Unknown argument {shown}").into());
+            }
+        };
+    }
+    let libraries = LIBRARIES.lock().ok().ok_or(NO_LIBRARIES)?;
+    let found = libraries
+        .iter()
+        .filter(|(name, _)| matches(pattern, name.as_bytes()));
+    let found = found.collect::<Vec<_>>();
+    write!(replies, "*{}\r\n", found.len())?;
+    for (name, library) in found {
+        let fields = map(protocol, 3 + usize::from(with_code));
+        write!(replies, "{fields}$12\r\nlibrary_name\r\n")?;
+        bulk(name.as_bytes(), replies);
+        let count = library.functions.len();
+        write!(
+            replies,
+            "$6\r\nengine\r\n$3\r\nLUA\r\n$9\r\nfunctions\r\n*{count}\r\n"
+        )?;
+        for function in &library.functions {
+            describe(function, protocol, replies)?;
+        }
+        if with_code {
+            replies.extend(b"$12\r\nlibrary_code\r\n");
+            bulk(&library.text, replies);
+        }
+    }
+    Ok(())
+}
+
+fn describe_run(protocol: i64, replies: &mut Vec<u8>) -> Loaded<()> {
+    write!(replies, "{}$14\r\nrunning_script\r\n", map(protocol, 2))?;
+    match scripts::find_long_function() {
+        Some((name, command, time)) => {
+            write!(replies, "{}$4\r\nname\r\n", map(protocol, 3))?;
+            bulk(name.as_bytes(), replies);
+            replies.extend(b"$7\r\ncommand\r\n");
+            bulks('*', command.len(), command.iter(), replies);
+            write!(replies, "$11\r\nduration_ms\r\n:{}\r\n", time.as_millis())?;
+        }
+        None => missing(protocol, replies),
+    }
+    let libraries = LIBRARIES.lock().ok().ok_or(NO_LIBRARIES)?;
+    let functions = libraries.values().map(|library| library.functions.len());
+    let (one, two) = (map(protocol, 1), map(protocol, 2));
+    let (count, functions) = (libraries.len(), functions.sum::<usize>());
+    write!(
+        replies,
+        "$7\r\nengines\r\n{one}$3\r\nLUA\r\n{two}$15\r\nlibraries_count\r\n:{count}\r\n\
+        $15\r\nfunctions_count\r\n:{functions}\r\n"
+    )?;
+    Ok(())
+}
+
+fn answer(subcommand: &[u8], words: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Loaded<()> {
+    match (subcommand, words) {
+        (b"LOAD", [options @ .., text]) => return load(options, text, replies),
+        (b"LIST", options) => return list(options, protocol, replies),
+        (b"STATS", _) => return describe_run(protocol, replies),
+        (b"DUMP", _) => {
+            let bytes = dump().ok_or(NO_LIBRARIES)?;
+            bulk(&bytes, replies);
+            return Ok(());
+        }
+        (b"RESTORE", [bytes, policy @ ..]) => restore(bytes, policy.first())?,
+        (b"DELETE", [name]) => change(|libraries| {
+            let name = String::from_utf8_lossy(name);
+            let removed = libraries.remove(&*name).map(drop);
+            Ok(removed.ok_or("Library not found")?)
+        })?,
+        (b"FLUSH", modes) => {
+            let is_mode = |mode: &Key| {
+                mode.eq_ignore_ascii_case(b"SYNC") || mode.eq_ignore_ascii_case(b"ASYNC")
+            };
+            let are_modes = modes.iter().all(is_mode);
+            are_modes
+                .then_some(())
+                .ok_or("FUNCTION FLUSH only supports SYNC|ASYNC option")?;
+            change(|libraries| {
+                libraries.clear();
+                Ok(())
+            })?;
+        }
+        _ => {
+            replies.extend(scripts::kill(true).ok_or(NO_LIBRARIES)?.as_bytes());
+            return Ok(());
+        }
+    }
+    replies.extend(b"+OK\r\n");
+    Ok(())
+}
+
+pub fn manage(subcommand: &[u8], words: &[Key], protocol: i64, replies: &mut Vec<u8>) {
+    if let Err(error) = answer(subcommand, words, protocol, replies) {
+        let shown = shorten(error.to_string().as_bytes(), ERROR_LIMIT * 8);
+        replies.extend([b"-ERR ", &*shown, b"\r\n"].concat());
+    }
+}
+
+pub fn find(name: &[u8], only_reads: bool) -> Option<Result<Found, Vec<u8>>> {
+    let name = String::from_utf8_lossy(name);
+    let libraries = LIBRARIES.lock().ok()?;
+    let mut functions = libraries.values().map(|library| &library.functions);
+    let function = functions.find_map(|functions| functions.get(&*name));
+    let found = function.ok_or(NOT_FOUND).and_then(|function| {
+        let is_allowed = !only_reads || function.script.1.reads_only;
+        is_allowed.then_some(&function.script).ok_or(NOT_READ_ONLY)
+    });
+    Some(found.cloned().map_err(Into::into))
+}
+
+pub fn is_change(name: &[u8], request: &[Key]) -> bool {
+    let is_one = |word: &Key| {
+        let mut changes = CHANGES.iter();
+        changes.any(|change| word.eq_ignore_ascii_case(change))
+    };
+    (name == b"FUNCTION") & request.get(1).is_some_and(is_one)
+}

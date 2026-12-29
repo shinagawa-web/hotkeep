@@ -19,8 +19,8 @@ use crate::clients::Client;
 use crate::{
     Item, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, blocking, bulk, bulks, cluster, commands, database_count, failover, find_shard,
-    hash_key, keys, operating, parse_number, random, read_buffered, read_line, read_request, send,
-    shard_count, streams, values,
+    functions, hash_key, keys, operating, parse_number, random, read_buffered, read_line,
+    read_request, send, shard_count, streams, values,
 };
 
 pub const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
@@ -237,6 +237,8 @@ impl Feed {
     async fn write(mut self, output: &mut WriteHalf<'_>) -> io::Result<()> {
         let mut bytes = Vec::new();
         write_request(&[b"FLUSHALL"], &mut bytes);
+        let dump = functions::dump().ok_or(ErrorKind::Other)?;
+        write_request(&[b"FUNCTION", b"RESTORE", &dump, b"FLUSH"], &mut bytes);
         for shard in 0..shard_count() {
             bytes.extend(self.copy(shard).ok_or(ErrorKind::Other)?);
             send(output, &mut bytes).await?;

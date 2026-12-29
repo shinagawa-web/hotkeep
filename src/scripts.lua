@@ -152,6 +152,56 @@ server.sha1hex = sha1hex
 server.setresp = setresp
 server.replicate_commands = function() return true end
 server.log = function() end
+
+local registered
+local known_flags = {
+    ['no-writes'] = true, ['allow-oom'] = true, ['allow-stale'] = true,
+    ['no-cluster'] = true, ['allow-cross-slot-keys'] = true,
+}
+local known_fields = { function_name = true, callback = true, description = true, flags = true }
+
+server.register_function = function(...)
+    if not registered then error('register_function can only be called on FUNCTION LOAD command', 2) end
+    local given, callback = ...
+    if select('#', ...) == 2 then
+        given = { function_name = given, callback = callback }
+    elseif select('#', ...) ~= 1 or type(given) ~= 'table' then
+        error('wrong number of arguments to register_function', 2)
+    end
+    for field in pairs(given) do
+        if not known_fields[field] then error('unknown argument given to register_function', 2) end
+    end
+    local name, description, flags = given.function_name, given.description, {}
+    callback = given.callback
+    if type(name) ~= 'string' then error('function_name argument given to register_function must be a string', 2) end
+    if name == '' or find(name, '[^%w_]') then
+        error('Function names can only contain letters, numbers, or underscores(_) and must be at least one character long', 2)
+    end
+    if type(callback) ~= 'function' then error('callback argument given to register_function must be a function', 2) end
+    if description ~= nil and type(description) ~= 'string' then
+        error('description argument given to register_function must be a string', 2)
+    end
+    if given.flags ~= nil and type(given.flags) ~= 'table' then
+        error('flags argument to register_function must be a table representing function flags', 2)
+    end
+    for position, flag in ipairs(given.flags or {}) do
+        if not known_flags[flag] then error('unknown flag given', 2) end
+        flags[position] = flag
+    end
+    for _, other in ipairs(registered) do
+        if other.name == name then error('Function already exists in the library', 2) end
+    end
+    registered[#registered + 1] = {
+        name = name,
+        description = description,
+        flags = flags,
+        callback = function()
+            local keys, values = inner.KEYS, inner.ARGV
+            inner.KEYS, inner.ARGV = nil, nil
+            return callback(keys, values)
+        end,
+    }
+end
 server.LOG_DEBUG, server.LOG_VERBOSE, server.LOG_NOTICE, server.LOG_WARNING = 0, 1, 2, 3
 
 for _, name in ipairs({ 'assert', 'error', 'getmetatable', 'ipairs', 'next', 'pairs', 'pcall',
@@ -193,9 +243,23 @@ setmetatable(globals, {
     __metatable = false,
 })
 
-return function(script, keys, values, run)
+local function start(script, keys, values, run)
+    registered = nil
     inner.KEYS, inner.ARGV, runner = keys, values, run
     local succeeded, result = pcall(script)
     if succeeded or type(result) == 'table' then return result end
     return { err = 'ERR ' .. tostring(result) }
 end
+
+local function load(library)
+    inner.KEYS, inner.ARGV, registered = nil, nil, {}
+    runner = function() error('commands can only be called inside a function', 0) end
+    local succeeded, problem = pcall(library)
+    local found = registered
+    registered = nil
+    if succeeded then return found end
+    if type(problem) == 'table' then problem = problem.err end
+    return nil, tostring(problem)
+end
+
+return start, load
