@@ -1,11 +1,2 @@
 # Cases and methods whose replies differ from Valkey, one per line as in the report. Any other difference fails the check.
 # Take a line out when hotkeep gives the same replies.
-
-# scripts are not supported yet
-EVAL return(1) 0
-SET K v | EVAL return(redis.call('GET',KEYS[1])) 1 K
-SET K v | EVAL_RO return(redis.call('GET',KEYS[1])) 1 K
-SCRIPT LOAD return(1) | EVALSHA 930269f31393d0be681588b6ab08dccee7d6bb67 0 | SCRIPT EXISTS 930269f31393d0be681588b6ab08dccee7d6bb67
-FUNCTION LIST
-method: EVAL
-method: EVALSHA
