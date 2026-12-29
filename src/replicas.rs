@@ -19,7 +19,7 @@ use crate::clients::Client;
 use crate::{
     Item, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, blocking, bulk, bulks, cluster, commands, database_count, failover, find_shard,
-    functions, hash_key, keys, operating, parse_number, random, read_buffered, read_line,
+    functions, hash_key, hold, keys, operating, parse_number, random, read_buffered, read_line,
     read_request, send, shard_count, streams, values,
 };
 
@@ -78,6 +78,7 @@ struct Primary {
     name: String,
     position: u64,
     is_linked: bool,
+    is_whole: bool,
     task: AbortHandle,
 }
 
@@ -488,11 +489,29 @@ pub fn change_primary(address: Option<Address>, hands_over: bool) -> Option<()> 
         name: NAME.clone(),
         position: 0,
         is_linked: false,
+        is_whole: false,
     });
     if round > 0 {
         blocking::note_changed_role();
     }
     Some(())
+}
+
+pub fn follow_in_cluster(address: Option<(String, u16)>) -> Option<()> {
+    let show = |primary: &Primary| (primary.host.clone(), primary.port);
+    let followed = PRIMARY.lock().ok()?.as_ref().map(show);
+    (followed == address)
+        .then_some(())
+        .or_else(|| change_primary(address, false))
+}
+
+pub fn find_offset() -> u64 {
+    let primary = PRIMARY.lock();
+    let offset = primary.map_or(None, |primary| {
+        let primary = primary.as_ref()?;
+        Some((primary.position + 1) * u64::from(primary.is_whole))
+    });
+    offset.unwrap_or(POSITION.load(Relaxed) + 1)
 }
 
 pub fn follow_from_start(host: &str, port: &str) -> Outcome<()> {
@@ -526,6 +545,9 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     stream.set_nodelay(true)?;
     let address = stream.peer_addr()?;
     let password = PASSWORD.lock().map_or(None, |password| password.clone());
+    let own = Some(hold(&crate::PASSWORD).clone());
+    let own = own.filter(|own| cluster::is_on() && !own.is_empty());
+    let password = password.or(own.as_deref().map(Key::from));
     let mut greeting = Vec::new();
     if let Some(password) = &password {
         write_request(&[b"AUTH", password], &mut greeting);
@@ -542,6 +564,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
         let line = timeout(LINK_LIMIT, read_line(&mut input, "")).await??;
         line.starts_with(b"+").then_some(()).ok_or("refused")?;
     }
+    update_primary(round, |primary| primary.is_whole = false);
     if mem::take(hands_over) {
         failover::note_taken();
     }
@@ -560,6 +583,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
                 let position = parse_number(position, 0..=i64::MAX).ok_or("no position")?;
                 update_primary(round, |primary| {
                     primary.is_linked = true;
+                    primary.is_whole = true;
                     primary.position = position as u64;
                     primary.name = String::from_utf8_lossy(primary_name).into();
                 });
