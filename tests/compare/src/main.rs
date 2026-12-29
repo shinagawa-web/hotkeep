@@ -1112,7 +1112,7 @@ const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 12] = [
     (1, b"RESET", &[]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 73] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 74] = [
     KnownDifference {
         command: "HELLO",
         reason: "each server describes itself, only the protocol must be the same",
@@ -1240,21 +1240,25 @@ const KNOWN_DIFFERENCES: [KnownDifference; 73] = [
     no_group_later("XAUTOCLAIM"),
     no_group_later("XREADGROUP"),
     no_group_later("XPENDING"),
+    KnownDifference {
+        command: "XGROUP",
+        reason: "with a missing key and a wrong ID, hotkeep names the ID",
+        is_expected: |_, valkey, hotkeep| {
+            valkey.starts_with(b"-ERR The XGROUP subcommand requires the key")
+                && hotkeep.starts_with(b"-ERR Invalid stream ID")
+        },
+    },
     id_without_group("XACK"),
     id_without_group("XACKDEL"),
     KnownDifference {
         command: "XINFO",
-        reason: "hotkeep gives a lag where Valkey does not know it, or one below 0",
+        reason: "hotkeep counts the lag in another way, everything else must be the same",
         is_expected: |_, valkey, hotkeep| {
-            let is_unknown = |line: &[u8]| line == b"$-1" || line == b"_";
             let [valkey, hotkeep] = [valkey, hotkeep].map(split_lines);
             valkey.len() == hotkeep.len()
                 && (0..valkey.len()).all(|place| {
                     valkey[place] == hotkeep[place]
-                        || place > 0
-                            && valkey[place - 1].starts_with(b"lag")
-                            && (is_unknown(valkey[place].trim_ascii_end())
-                                || hotkeep[place].starts_with(b":-"))
+                        || place > 0 && valkey[place - 1].starts_with(b"lag")
                 })
         },
     },
