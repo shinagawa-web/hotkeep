@@ -941,7 +941,11 @@ const STREAM_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
         b"XREAD",
         &[ReadCount, One(&[b"STREAMS"]), STREAM, One(&IDS)],
     ),
-    (8, b"XGROUP", &[One(&[b"CREATE"]), STREAM, GROUP, One(&START_IDS)]),
+    (
+        8,
+        b"XGROUP",
+        &[One(&[b"CREATE"]), STREAM, GROUP, One(&START_IDS)],
+    ),
     (
         4,
         b"XGROUP",
@@ -955,7 +959,11 @@ const STREAM_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
             One(&NUMBERS),
         ],
     ),
-    (4, b"XGROUP", &[One(&[b"SETID"]), STREAM, GROUP, One(&START_IDS)]),
+    (
+        4,
+        b"XGROUP",
+        &[One(&[b"SETID"]), STREAM, GROUP, One(&START_IDS)],
+    ),
     (2, b"XGROUP", &[One(&[b"DESTROY"]), STREAM, GROUP]),
     (
         6,
@@ -1084,11 +1092,7 @@ const PATH_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
     (
         8,
         b"PHPREFIXES",
-        &[
-            PATHS,
-            One(&PATH_NAMES),
-            Any(&[b"EXCLUDESELF", b"LENGTHS"]),
-        ],
+        &[PATHS, One(&PATH_NAMES), Any(&[b"EXCLUDESELF", b"LENGTHS"])],
     ),
     (2, b"HGETALL", &[PATHS]),
     (2, b"TYPE", &[PATHS]),
@@ -3037,7 +3041,11 @@ fn any_words_of(
         1 => {
             for _ in 0..1 + random.below(2) {
                 let is_stream = name.starts_with(b"X");
-                let texts = if is_stream { &[b"text".as_slice()] } else { &TEXTS[..] };
+                let texts = if is_stream {
+                    &[b"text".as_slice()]
+                } else {
+                    &TEXTS[..]
+                };
                 words.push(random.pick(texts).to_vec());
             }
             if is_waiting(&words) {
