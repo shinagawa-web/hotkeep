@@ -21,7 +21,7 @@ use crate::measures::hold;
 use crate::slots::{SLOTS, find_slot};
 use crate::{
     Key, Locks, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, blocking, bulk, bulks, channels,
-    hash_key, keys, lock_shard, now, parse_number, random, replicas, show_text,
+    hash_key, keys, lock_shard, migrate, now, parse_number, random, replicas, show_text,
 };
 
 pub const MESSAGE: &[u8] = b"HOTKEEPMESSAGE";
@@ -296,7 +296,7 @@ fn is_late(rest: u64) -> bool {
 }
 
 pub fn is_holding() -> bool {
-    IS_HOLDING.load(Relaxed)
+    IS_HOLDING.load(Relaxed) || migrate::is_holding()
 }
 
 pub async fn wait_to_write(changes_data: bool) {

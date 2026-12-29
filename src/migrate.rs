@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -29,6 +29,8 @@ const TARGET_ERROR: &[u8] = b"-ERR Target instance replied with error: ";
 const DEFAULT_TIMEOUT: i64 = 1000;
 const TRIES: usize = 5;
 
+static HOLDING: AtomicUsize = AtomicUsize::new(0);
+
 #[derive(Default)]
 struct RestoreOptions {
     replaces: bool,
@@ -56,6 +58,7 @@ pub struct Migration {
     copies: bool,
     replaces: bool,
     greeting: Vec<Vec<Key>>,
+    is_holding: bool,
 }
 
 struct Sent {
@@ -67,6 +70,10 @@ struct Sent {
 struct Target {
     stream: BufReader<TcpStream>,
     limit: Duration,
+}
+
+pub fn is_holding() -> bool {
+    HOLDING.load(Relaxed) > 0
 }
 
 pub fn dump(key: &[u8], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
@@ -213,6 +220,7 @@ impl MigrateOptions<'_> {
             copies: self.copies,
             replaces: self.replaces,
             greeting,
+            is_holding: false,
         }
     }
 }
@@ -267,6 +275,8 @@ impl Migration {
             && let Some((key, tries)) = self.keys.pop_front()
         {
             (tries < TRIES).then_some(()).ok_or(STILL_CHANGING)?;
+            HOLDING.fetch_add(usize::from(tries > 0 && !self.is_holding), Relaxed);
+            self.is_holding |= tries > 0;
             let mut watching = Watching::default();
             let gone = (values::to_bytes(&Value::Text(Key::default())), 1);
             let found = read_key(self.from, &key, &mut watching);
@@ -291,6 +301,7 @@ impl Migration {
 
 impl Drop for Migration {
     fn drop(&mut self) {
+        HOLDING.fetch_sub(usize::from(self.is_holding), Relaxed);
         for key in &self.names {
             let mut held = Locks::new(self.from);
             let table = lock_shard(hash_key(key), &mut held);
