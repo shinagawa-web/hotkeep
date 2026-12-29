@@ -293,12 +293,12 @@ fn is_late() -> bool {
     now() as u64 > CONTACT_UNTIL.load(Relaxed)
 }
 
-fn is_holding() -> bool {
+pub fn is_holding() -> bool {
     IS_HOLDING.load(Relaxed)
 }
 
-pub async fn wait_to_write(changes_data: impl Fn() -> bool) {
-    while is_holding() && changes_data() {
+pub async fn wait_to_write(changes_data: bool) {
+    while changes_data && is_holding() {
         sleep(HOLD_PAUSE).await;
     }
 }
@@ -379,7 +379,7 @@ pub fn check_keys(
     keys: &[&Key],
     is_asking: bool,
     is_reading: bool,
-    changes_data: impl Fn() -> bool,
+    changes_data: bool,
     held: &mut Locks,
 ) -> Option<Result<(), String>> {
     let mut slots = keys.iter().map(|key| find_slot(key));
@@ -395,7 +395,7 @@ pub fn check_keys(
     if is_late() && state != NOBODY {
         return Some(Err(DOWN.into()));
     }
-    if state == HERE || is_readable && !changes_data() {
+    if state == HERE || is_readable && !changes_data {
         return Some(Ok(()));
     }
     let table = lock_shard((slot as u64) << 32, held)?;

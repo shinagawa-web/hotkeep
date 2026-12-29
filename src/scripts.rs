@@ -727,7 +727,7 @@ impl Run<'_> {
             && let Some(keys) = commands::find_valid_keys(name, &request)
         {
             let keys: Vec<_> = keys.collect();
-            let changes_data = || commands::is_write(name);
+            let changes_data = commands::is_write(name);
             let is_reading = self.client.is_reading;
             let checked =
                 cluster::check_keys(name, &keys, true, is_reading, changes_data, self.held);

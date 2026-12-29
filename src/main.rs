@@ -483,7 +483,7 @@ impl Transaction {
             &used,
             self.is_asking,
             client.is_reading,
-            || self.changes_data(),
+            self.changes_data(),
             held,
         );
         Some(checked?.err())
@@ -501,7 +501,7 @@ impl Transaction {
             .extend(keys.map(|key| client.database * SHARDS + find_shard(hash_key(key))));
         self.shards.extend(watching.shards());
         let (error, held) = loop {
-            cluster::wait_to_write(|| self.changes_data()).await;
+            cluster::wait_to_write(self.changes_data()).await;
             let mut held = Locks::new(client.database);
             held.in_multi = true;
             keys::lock_tables(self.shards.clone(), &mut held)?;
@@ -2052,7 +2052,7 @@ fn check_request(
         &keys.collect::<Vec<_>>(),
         is_asking,
         client.is_reading,
-        || commands::is_valid_write(name, request),
+        commands::is_write(name),
         held,
     );
     Some(checked?.err())
@@ -2086,7 +2086,7 @@ async fn answer(
     }
     let runs_others = [&b"EXEC"[..], b"EVAL", b"EVALSHA"].contains(&name);
     let changes_data = || commands::is_valid_write(name, request) | runs_others;
-    cluster::wait_to_write(changes_data).await;
+    cluster::wait_to_write(cluster::is_holding() && changes_data()).await;
     if name == b"EXEC" && scripts::is_busy() && transaction.take().is_some() {
         watching.end(&mut Locks::default());
         scripts::REFUSED.set(false);
@@ -2156,7 +2156,7 @@ async fn answer(
     let is_asking = is_asking || name == b"RESTORE-ASKING";
     client.is_reading = (client.is_reading || name == b"READONLY") && name != b"READWRITE";
     let (error, mut held) = loop {
-        cluster::wait_to_write(changes_data).await;
+        cluster::wait_to_write(cluster::is_holding() && changes_data()).await;
         let mut held = Locks::new(client.database);
         let error = check_request(name, request, is_asking, client, &mut held)?;
         if error.as_deref() != Some(cluster::HELD_BACK) {
