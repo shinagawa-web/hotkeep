@@ -370,7 +370,7 @@ impl Transaction {
             return Some(());
         }
         if cluster::is_on()
-            && let Err(error) = cluster::check_slots(self.slots.into_iter())
+            && let Err(error) = cluster::check_slots(self.slots.iter().copied())
         {
             replies.extend(error.as_bytes());
             return Some(());
