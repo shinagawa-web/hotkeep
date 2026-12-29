@@ -1066,10 +1066,16 @@ fn read_limits<'a>(least: &[u8], most: &[u8]) -> Outcome<Limits<'a>> {
     limits.ok_or(NOT_A_LIMIT)
 }
 
+pub fn skip_spaces(text: &[u8]) -> &[u8] {
+    let is_space = |byte: &u8| byte.is_ascii_whitespace() || *byte == 11;
+    let start = text.iter().position(|byte| !is_space(byte));
+    &text[start.unwrap_or(text.len())..]
+}
+
 fn read_limit<'a>(text: &[u8]) -> Option<Limit<'a>> {
     let score = text.strip_prefix(b"(");
     let is_open = score.is_some();
-    let score = score.unwrap_or(text).trim_ascii_start();
+    let score = skip_spaces(score.unwrap_or(text));
     Some(Limit::Score(read_float(score)?, is_open))
 }
 

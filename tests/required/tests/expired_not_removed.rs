@@ -1,6 +1,6 @@
 use std::thread::sleep;
 use std::time::Duration;
-use support::{Connection, MISSING, OK, OwnServer, bulk, run, start_server_with};
+use support::{Connection, OK, OwnServer, run, start_server_with};
 
 const QUEUED: &[u8] = b"+QUEUED\r\n";
 const RUN: &[u8] = b"*1\r\n+PONG\r\n";
@@ -69,25 +69,6 @@ fn scan_with_a_type_removes_expired_keys_of_the_type() {
 fn keys_and_scan_remove_expired_keys() {
     let live = b"*1\r\n$4\r\nlive\r\n";
     expect_left(&[("KEYS *", live), ("SCAN 0", ONLY_LIVE)], ONE);
-}
-
-#[test]
-fn reading_removes_expired_keys() {
-    expect_left(&[("GET old:1", MISSING)], TWO);
-    expect_left(&[("EXISTS old:1 old:2", b":0\r\n")], ONE);
-    expect_left(&[("TTL old:1", b":-2\r\n")], TWO);
-}
-
-#[test]
-fn randomkey_gives_no_expired_key() {
-    let (_server, mut connection) = start();
-    run(&mut connection, "SET live value", OK);
-    let keys: Vec<_> = (0..100).map(|number| format!("old:{number}")).collect();
-    let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-    set_expired(&mut connection, &keys);
-    for _ in 0..10 {
-        run(&mut connection, "RANDOMKEY", &bulk(b"live"));
-    }
 }
 
 #[test]

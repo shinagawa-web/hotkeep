@@ -300,7 +300,10 @@ local function register(...)
     end
     local fields = {}
     for field, value in pairs(given) do
-        field = type(field) == 'string' and lower(field)
+        if not is_text(field) then
+            refuse('named argument key given to server.register_function is not a string')
+        end
+        field = lower(field)
         if not known_fields[field] then refuse('unknown argument given to server.register_function') end
         fields[field] = value
     end

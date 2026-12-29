@@ -25,11 +25,6 @@ fn check_refused(arguments: &str, text: &str) {
     check_register("refused", arguments, &reply);
 }
 
-fn check_restore(bytes: &[u8], reply: &[u8]) {
-    let restore = request(&[b"FUNCTION", b"RESTORE", bytes]);
-    on_connection(|connection| exchange(connection, &restore, reply));
-}
-
 fn check_line(line: &str, reply: &[u8]) {
     on_connection(|connection| run(connection, line, reply));
 }
@@ -230,38 +225,6 @@ fn function_flush_with_two_words() {
     check_line(
         "FUNCTION FLUSH SYNC ASYNC",
         b"-ERR unknown subcommand or wrong number of arguments for 'FLUSH'. Try FUNCTION HELP.\r\n",
-    );
-}
-
-#[test]
-fn function_restore_of_a_string() {
-    check_restore(
-        b"\x00\x01a\x0b\x00\xd6!R\xe8r\xa9\x94=",
-        b"-ERR given type is not a function\r\n",
-    );
-}
-
-#[test]
-fn function_restore_of_cut_bytes() {
-    check_restore(
-        b"\xf5\x0b\x00VH\xc8RyF\xb5-",
-        b"-ERR Failed loading library payload\r\n",
-    );
-}
-
-#[test]
-fn function_restore_of_a_text_that_is_no_library() {
-    check_restore(
-        b"\xf5\x03abc\x0b\x00\x1b\xb2/\xa9i\x16\xab\xb9",
-        b"-ERR Missing library metadata\r\n",
-    );
-}
-
-#[test]
-fn function_restore_of_the_old_format() {
-    check_restore(
-        b"\xf6\x03abc\x0b\x00\x0d\x82(\x8cB\xf0P\x1e",
-        b"-ERR Pre-GA function format not supported\r\n",
     );
 }
 

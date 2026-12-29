@@ -107,6 +107,7 @@ struct Watched {
     name: Name,
     size: usize,
     arguments: Vec<Key>,
+    is_valid: bool,
     was_open: bool,
 }
 
@@ -533,6 +534,7 @@ impl Meter {
             name: found,
             size: find_size(request),
             arguments: trim(name, request),
+            is_valid: commands::find(name).is_some_and(|found| found.1.contains(&request.len())),
             was_open,
         };
         self.limit = 0;
@@ -596,7 +598,8 @@ impl Meter {
         let size = watched.as_ref().map_or(0, |watched| watched.size);
         let values = [spent.as_micros() as u64, size as u64, reply as u64];
         let mut limits = values.iter().zip(&SETTINGS);
-        if !is_queued && limits.any(|(value, setting)| *value >= setting.get() as u64) {
+        let is_shown = !is_queued && watched.as_ref().is_none_or(|watched| watched.is_valid);
+        if is_shown && limits.any(|(value, setting)| *value >= setting.get() as u64) {
             let (name, arguments) = watched.map_or_else(
                 || {
                     let name = self.quick[self.place].name;

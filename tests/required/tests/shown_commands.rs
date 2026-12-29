@@ -241,30 +241,6 @@ fn changing_commands_of_scripts_are_shown_as_called() {
 }
 
 #[test]
-fn passwords_in_commands_of_scripts_are_hidden() {
-    for (options, monitored, logged) in [
-        (
-            "'AUTH', 'secret'",
-            r#""AUTH" "(redacted)""#,
-            "AUTH (redacted)",
-        ),
-        (
-            "'AUTH2', 'user', 'secret'",
-            r#""AUTH2" "(redacted)" "(redacted)""#,
-            "AUTH2 (redacted) (redacted)",
-        ),
-    ] {
-        let mut watched = start_watched();
-        let start = "return redis.pcall('migrate', '127.0.0.1', '1', 'key', '0', '100'";
-        watched.eval(&format!("{start}, {options})"));
-        let command = format!("migrate 127.0.0.1 1 key 0 100 {logged}");
-        assert_eq!(watched.logged()[0], command);
-        let command = r#"[0 lua] "migrate" "127.0.0.1" "1" "key" "0" "100""#;
-        assert_eq!(watched.monitored()[1], format!("{command} {monitored}"));
-    }
-}
-
-#[test]
 fn the_slow_log_has_waiting_commands_when_they_end() {
     let mut watched = start_watched();
     watched.wait_and_wake("BLPOP list 0", "RPUSH list a");

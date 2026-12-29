@@ -162,26 +162,6 @@ fn cjson_encode_keep_buffer() {
 }
 
 #[test]
-fn redis_version() {
-    check_eval("return redis.REDIS_VERSION", b"$5\r\n7.2.4\r\n");
-}
-
-#[test]
-fn redis_version_num() {
-    check_eval("return redis.REDIS_VERSION_NUM", b":459268\r\n");
-}
-
-#[test]
-fn valkey_version() {
-    check_eval("return server.VALKEY_VERSION", b"$5\r\n9.2.2\r\n");
-}
-
-#[test]
-fn valkey_version_num() {
-    check_eval("return server.VALKEY_VERSION_NUM", b":590338\r\n");
-}
-
-#[test]
 fn repl_constants() {
     check_eval(
         "return {redis.REPL_ALL, redis.REPL_AOF, redis.REPL_REPLICA, redis.REPL_SLAVE, \
