@@ -347,6 +347,12 @@ impl State {
         lua.globals().set("coroutinesmade", coroutines)?;
         let check = lua.create_function(|lua, ()| check_or_stop(lua).map(drop))?;
         lua.globals().set("checkrun", check)?;
+        let is_known = lua.create_function(|_, words: Vec<mlua::LuaString>| {
+            let words: Vec<_> = words.iter().map(|word| (*word.as_bytes()).into()).collect();
+            Ok(commands::is_known(&words))
+        })?;
+        lua.globals().set("isknown", is_known)?;
+        lua.globals().set("ownversion", env!("CARGO_PKG_VERSION"))?;
         lua.globals().set("sha1hex", hash)?;
         lua.globals().set("setresp", set_protocol)?;
         script_libraries::add(&lua)?;

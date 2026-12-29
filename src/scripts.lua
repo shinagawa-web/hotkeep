@@ -2,16 +2,22 @@ local pcall, error, type, tostring, select = pcall, error, type, tostring, selec
 local pairs, setmetatable, getmetatable, rawset, loadstring, ipairs = pairs, setmetatable, getmetatable, rawset, loadstring, ipairs
 local unpack, format, concat = unpack, string.format, table.concat
 local find, gsub, rep, sub, tonumber = string.find, string.gsub, string.rep, string.sub, tonumber
-local lower = string.lower
+local lower, find_version, next = string.lower, string.match, next
 local globals, inner, server, runner = _G, {}, {}, nil
 
+local contents = { [globals] = inner }
+
 local function locked(values)
-    return setmetatable({}, {
+    local table = setmetatable({}, {
         __index = values,
         __newindex = function() error('Attempt to modify a readonly table', 2) end,
         __metatable = false,
     })
+    contents[table] = values
+    return table
 end
+
+local function refuse(text) error({ err = 'ERR ' .. text }, 0) end
 
 local function checked_text(value, name)
     if type(value) == 'number' then return tostring(value) end
@@ -127,6 +133,17 @@ inner.load = function(read, name)
     return inner.loadstring(concat(parts), name or '=(load)')
 end
 
+inner.pairs = function(...)
+    local values = ...
+    if type(values) ~= 'table' then
+        local found = select('#', ...) == 0 and 'no value' or type(values)
+        error("bad argument #1 to 'pairs' (table expected, got " .. found .. ')', 2)
+    end
+    local source = contents[values]
+    if not source then return next, values end
+    return function(_, key) return next(source, key) end, values
+end
+
 local function pass(...)
     local words = { ... }
     for position = 1, select('#', ...) do
@@ -154,6 +171,36 @@ server.sha1hex = sha1hex
 server.setresp = setresp
 server.replicate_commands = function() return true end
 server.log = function() end
+server.breakpoint = function() return false end
+server.debug = function() end
+server.REPL_NONE, server.REPL_AOF, server.REPL_REPLICA, server.REPL_SLAVE, server.REPL_ALL = 0, 1, 2, 2, 3
+server.set_repl = function(...)
+    if select('#', ...) ~= 1 then refuse('server.set_repl() requires one argument.') end
+    local places = tonumber((...)) or 0
+    if places <= -1 or places >= 4 then
+        refuse('Invalid replication flags. Use REPL_AOF, REPL_REPLICA, REPL_ALL or REPL_NONE.')
+    end
+end
+
+local is_known = isknown
+server.acl_check_cmd = function(...)
+    local words = { ... }
+    if select('#', ...) == 0 then refuse('Please specify at least one argument for this call') end
+    for position = 1, select('#', ...) do
+        local kind = type(words[position])
+        if kind ~= 'string' and kind ~= 'number' then
+            refuse('Command arguments must be strings or integers')
+        end
+    end
+    if not is_known(words) then refuse('Invalid command passed to server.acl_check_cmd()') end
+    return true
+end
+
+local major, minor, patch = find_version(ownversion, '(%d+)%.(%d+)%.(%d+)')
+server.SERVER_NAME = 'hotkeep'
+server.REDIS_VERSION, server.VALKEY_VERSION = ownversion, ownversion
+server.REDIS_VERSION_NUM = major * 65536 + minor * 256 + patch
+server.VALKEY_VERSION_NUM = server.REDIS_VERSION_NUM
 
 local create, wrap, running, check_run = coroutine.create, coroutine.wrap, coroutine.running, checkrun
 local threads = coroutinesmade
@@ -239,10 +286,27 @@ server.register_function = function(...)
 end
 server.LOG_DEBUG, server.LOG_VERBOSE, server.LOG_NOTICE, server.LOG_WARNING = 0, 1, 2, 3
 
-for _, name in ipairs({ 'assert', 'error', 'getmetatable', 'ipairs', 'next', 'pairs', 'pcall',
+for _, name in ipairs({ 'assert', 'error', 'getmetatable', 'ipairs', 'next', 'pcall',
     'rawequal', 'rawget', 'select', 'setmetatable', 'tonumber', 'tostring', 'type', 'xpcall',
     '_VERSION' }) do
     inner[name] = globals[name]
+end
+local keeps_buffer = true
+cjson.encode_keep_buffer = function(...)
+    local value = ...
+    local start = "bad argument #1 to 'encode_keep_buffer' ("
+    if select('#', ...) > 1 then
+        return false, "bad argument #2 to 'encode_keep_buffer' (found too many arguments)"
+    elseif type(value) == 'boolean' then
+        keeps_buffer = value
+    elseif value == 'on' or value == 'off' then
+        keeps_buffer = value == 'on'
+    elseif type(value) == 'string' or type(value) == 'number' then
+        return false, start .. "invalid option '" .. value .. "')"
+    elseif value ~= nil then
+        return false, start .. 'string expected, got ' .. type(value) .. ')'
+    end
+    return true, keeps_buffer
 end
 local function finish(succeeded, ...)
     if succeeded then return ... end
@@ -263,8 +327,8 @@ inner.redis = locked(server)
 inner.server = inner.redis
 inner._G = globals
 for name in pairs(inner) do globals[name] = nil end
-for _, name in ipairs({ 'collectgarbage', 'dofile', 'gcinfo', 'getfenv', 'loadfile', 'module',
-    'newproxy', 'print', 'require', 'setfenv', 'searchtext', 'checkrun', 'coroutinesmade', 'sha1hex', 'setresp', 'package', 'io', 'debug' }) do
+for _, name in ipairs({ 'collectgarbage', 'dofile', 'gcinfo', 'getfenv', 'loadfile', 'module', 'pairs',
+    'newproxy', 'print', 'require', 'setfenv', 'searchtext', 'isknown', 'ownversion', 'checkrun', 'coroutinesmade', 'sha1hex', 'setresp', 'package', 'io', 'debug' }) do
     globals[name] = nil
 end
 setmetatable(inner, {
