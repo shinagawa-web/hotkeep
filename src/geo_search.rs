@@ -249,7 +249,7 @@ impl<'a> Search<'a> {
         let south = (south - MARGIN).max(-LATITUDE_LIMIT);
         let north = (north + MARGIN).min(LATITUDE_LIMIT);
         let part = ((east - west) / 360.0).max((north - south) / (2.0 * LATITUDE_LIMIT));
-        let shift = 2 * (part * HALF_WORLD).log2().ceil().max(0.0) as u32;
+        let shift = 2 * (part * HALF_WORLD).log2().ceil().max(1.0) as u32;
         let columns = [west, (west + east) / 2.0, east];
         let rows = [south, (south + north) / 2.0, north];
         let columns = columns.map(|column| (column + 540.0).rem_euclid(360.0) - 180.0);
