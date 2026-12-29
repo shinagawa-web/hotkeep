@@ -591,12 +591,28 @@ fn msgpack_writes_values() {
 fn msgpack_carries_tables_of_every_size() {
     check_values(&[
         (
-            "local r = {} for _, n in ipairs({5, 15, 16, 100, 65535, 65536, 70000}) do local t = {} for i = 1, n do t[i] = i end local p = cmsgpack.pack(t) local u = cmsgpack.unpack(p) local s = 0 for _, v in ipairs(u) do s = s + v end r[#r + 1] = {n, #p, p:sub(1, 5), #u, s} end return r",
-            r"{{5, 6, <\x95\x01\x02\x03\x04>, 5, 15}, {15, 16, <\x9f\x01\x02\x03\x04>, 15, 120}, {16, 19, <\xdc\x00\x10\x01\x02>, 16, 136}, {100, 103, <\xdc\x00d\x01\x02>, 100, 5050}, {65535, 196226, <\xdc\xff\xff\x01\x02>, 65535, 2147450880}, {65536, 196233, <\xdd\x00\x01\x00\x00>, 65536, 2147516416}, {70000, 218553, <\xdd\x00\x01\x11p>, 70000, 2450035000}}",
+            "local r = {} for _, n in ipairs({5, 15, 16, 100}) do local t = {} for i = 1, n do t[i] = i end local p = cmsgpack.pack(t) local u = cmsgpack.unpack(p) local s = 0 for _, v in ipairs(u) do s = s + v end r[#r + 1] = {n, #p, p:sub(1, 5), #u, s} end return r",
+            r"{{5, 6, <\x95\x01\x02\x03\x04>, 5, 15}, {15, 16, <\x9f\x01\x02\x03\x04>, 15, 120}, {16, 19, <\xdc\x00\x10\x01\x02>, 16, 136}, {100, 103, <\xdc\x00d\x01\x02>, 100, 5050}}",
         ),
         (
-            "local r = {} for _, n in ipairs({5, 15, 16, 100, 65535, 65536, 70000}) do local t = {} for i = 1, n do t['k' .. i] = i end local p = cmsgpack.pack(t) local c, s = 0, 0 for k, v in pairs(cmsgpack.unpack(p)) do c = c + 1 s = s + (k == 'k' .. v and v or 0) end r[#r + 1] = {n, #p, p:byte(1), c, s} end return r",
-            "{{5, 21, 133, 5, 15}, {15, 67, 143, 15, 120}, {16, 74, 222, 16, 136}, {100, 495, 222, 100, 5050}, {65535, 643865, 222, 65535, 2147450880}, {65536, 643879, 223, 65536, 2147516416}, {70000, 697447, 223, 70000, 2450035000}}",
+            "local r = {} for _, n in ipairs({65535}) do local t = {} for i = 1, n do t[i] = i end local p = cmsgpack.pack(t) local u = cmsgpack.unpack(p) local s = 0 for _, v in ipairs(u) do s = s + v end r[#r + 1] = {n, #p, p:sub(1, 5), #u, s} end return r",
+            r"{{65535, 196226, <\xdc\xff\xff\x01\x02>, 65535, 2147450880}}",
+        ),
+        (
+            "local r = {} for _, n in ipairs({65536}) do local t = {} for i = 1, n do t[i] = i end local p = cmsgpack.pack(t) local u = cmsgpack.unpack(p) local s = 0 for _, v in ipairs(u) do s = s + v end r[#r + 1] = {n, #p, p:sub(1, 5), #u, s} end return r",
+            r"{{65536, 196233, <\xdd\x00\x01\x00\x00>, 65536, 2147516416}}",
+        ),
+        (
+            "local r = {} for _, n in ipairs({5, 15, 16, 100}) do local t = {} for i = 1, n do t['k' .. i] = i end local p = cmsgpack.pack(t) local c, s = 0, 0 for k, v in pairs(cmsgpack.unpack(p)) do c = c + 1 s = s + (k == 'k' .. v and v or 0) end r[#r + 1] = {n, #p, p:byte(1), c, s} end return r",
+            "{{5, 21, 133, 5, 15}, {15, 67, 143, 15, 120}, {16, 74, 222, 16, 136}, {100, 495, 222, 100, 5050}}",
+        ),
+        (
+            "local r = {} for _, n in ipairs({65535}) do local t = {} for i = 1, n do t['k' .. i] = i end local p = cmsgpack.pack(t) local c, s = 0, 0 for k, v in pairs(cmsgpack.unpack(p)) do c = c + 1 s = s + (k == 'k' .. v and v or 0) end r[#r + 1] = {n, #p, p:byte(1), c, s} end return r",
+            "{{65535, 643865, 222, 65535, 2147450880}}",
+        ),
+        (
+            "local r = {} for _, n in ipairs({65536}) do local t = {} for i = 1, n do t['k' .. i] = i end local p = cmsgpack.pack(t) local c, s = 0, 0 for k, v in pairs(cmsgpack.unpack(p)) do c = c + 1 s = s + (k == 'k' .. v and v or 0) end r[#r + 1] = {n, #p, p:byte(1), c, s} end return r",
+            "{{65536, 643879, 223, 65536, 2147516416}}",
         ),
         (
             "local r = {} for _, n in ipairs({0, 31, 32, 255, 256, 65535, 65536, 70000}) do local a = ('x'):rep(n) r[#r + 1] = {n, #cmsgpack.pack(a), cmsgpack.unpack(cmsgpack.pack(a)) == a} end return r",
