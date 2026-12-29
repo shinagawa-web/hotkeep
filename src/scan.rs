@@ -13,7 +13,9 @@ const SLOTS_LIKE_ITEM: usize = 16;
 
 pub const BAD_CURSOR: &str = "-ERR invalid cursor\r\n";
 const NO_VALUES: &str = "-ERR NOVALUES option can only be used in HSCAN\r\n";
-const KINDS: [&str; 6] = ["string", "hash", "list", "set", "zset", "pathhash"];
+const KINDS: [&str; 7] = [
+    "string", "hash", "list", "set", "zset", "pathhash", "stream",
+];
 
 struct Options<'a> {
     pattern: Option<&'a [u8]>,

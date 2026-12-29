@@ -2,15 +2,16 @@ use std::ops::RangeInclusive;
 
 use crate::{
     COUNT_LIMIT, Key, Outcome, SYNTAX_ERROR, clients, find_shard, hash_key, migrate, parse_number,
-    server, shard_count, sort,
+    server, shard_count, sort, streams,
 };
 use KeyPlaces::{
-    All, AllAfterFirst, AllButLast, AllNotInMulti, AllShards, Counted, CountedPairs, EverySecond,
-    First, FirstAndStored, FirstTwo, Migrated, NotInMulti, Nothing, Second, Sorted,
-    TargetAndCounted, TimeoutAndCounted,
+    AfterStreams, All, AllAfterFirst, AllButLast, AllNotInMulti, AllShards, Counted, CountedPairs,
+    EverySecond, First, FirstAndStored, FirstTwo, Migrated, NotInMulti, Nothing, OfSubcommand,
+    Second, Sorted, TargetAndCounted, TimeoutAndCounted,
 };
 use Kind::{
-    Blocking, Connections, Hashes, Keys, Lists, Nearby, Places, Server, Sets, SortedSets, Strings,
+    Blocking, Connections, Hashes, Keys, Lists, Nearby, Places, Server, Sets, SortedSets, Streams,
+    Strings,
 };
 
 const MANY: usize = usize::MAX;
@@ -30,6 +31,7 @@ pub enum Kind {
     Lists,
     Sets,
     SortedSets,
+    Streams,
     Places,
     Nearby,
     Server,
@@ -55,6 +57,8 @@ pub enum KeyPlaces {
     Migrated,
     NotInMulti,
     AllNotInMulti,
+    AfterStreams,
+    OfSubcommand,
 }
 
 pub enum Shards {
@@ -304,6 +308,15 @@ commands! {
         b"ZUNION" => (SortedSets, 3..=MANY, Counted),
         b"ZUNIONSTORE" => (SortedSets, 4..=MANY, TargetAndCounted),
 
+        b"XADD" => (Streams, 5..=MANY, First),
+        b"XDEL" => (Streams, 3..=MANY, First),
+        b"XINFO" => (Streams, 2..=MANY, OfSubcommand),
+        b"XLEN" => (Streams, 2..=2, First),
+        b"XRANGE" => (Streams, 4..=MANY, First),
+        b"XREVRANGE" => (Streams, 4..=MANY, First),
+        b"XSETID" => (Streams, 3..=MANY, First),
+        b"XTRIM" => (Streams, 4..=MANY, First),
+
         b"GEOADD" => (Places, 5..=MANY, First),
         b"GEODIST" => (Places, 4..=MANY, First),
         b"GEOHASH" => (Places, 2..=MANY, First),
@@ -337,6 +350,14 @@ commands! {
         b"BZMPOP" => (Blocking, 5..=MANY, TimeoutAndCounted),
         b"BZPOPMAX" => (Blocking, 3..=MANY, AllButLast),
         b"BZPOPMIN" => (Blocking, 3..=MANY, AllButLast),
+        b"XREAD" => (Blocking, 4..=MANY, AfterStreams),
+}
+
+pub fn find_with_subcommand(name: &[u8]) -> Option<Command> {
+    match name {
+        b"XINFO|STREAM" => Some((Streams, 3..=MANY, Second)),
+        _ => find(name),
+    }
 }
 
 pub fn split_keys<'a>(
@@ -367,7 +388,7 @@ pub fn count_pair_words(count: &[u8], words: &[Key]) -> Outcome<usize> {
 
 fn check_subcommand(kind: &Kind, name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
     match (kind, request) {
-        (Server, _) => server::check(name, request),
+        _ if matches!(kind, Server) || name == b"XINFO" => server::check(name, request),
         (_, [_, subcommand, ..]) if name == b"CLIENT" => {
             clients::check(subcommand, request.len()).map(drop)
         }
@@ -539,7 +560,7 @@ fn find_keys<'a>(
     let (first, rest, step) = match places {
         Nothing | AllShards | NotInMulti => (&[][..], &[][..], 1),
         First => (&request[1..2], &[][..], 1),
-        Second => (request.get(2..3).unwrap_or_default(), &[][..], 1),
+        Second | OfSubcommand => (request.get(2..3).unwrap_or_default(), &[][..], 1),
         FirstTwo => (&request[1..3], &[][..], 1),
         All | AllNotInMulti => (&request[1..], &[][..], 1),
         AllAfterFirst => (&request[2..], &[][..], 1),
@@ -547,6 +568,7 @@ fn find_keys<'a>(
         EverySecond => (&[][..], &request[1..], 2),
         Counted => (find_counted(&request[1..])?, &[][..], 1),
         TimeoutAndCounted => (find_counted(&request[2..])?, &[][..], 1),
+        AfterStreams => (streams::read_streams(&request[1..]).ok()?.keys, &[][..], 1),
         CountedPairs => (&[][..], find_paired(&request[1..])?, 2),
         TargetAndCounted => (&request[1..2], find_counted(&request[2..])?, 1),
         Migrated => (migrate::read(request).ok()?.keys, &[][..], 1),
@@ -584,7 +606,7 @@ pub fn list_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
     }
     let has_keys = match places {
         Nothing | AllShards | NotInMulti => false,
-        Second => request
+        Second | OfSubcommand => request
             .get(1)
             .is_some_and(|word| !word.eq_ignore_ascii_case(b"HELP")),
         _ => true,
