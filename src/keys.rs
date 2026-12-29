@@ -25,6 +25,7 @@ impl Table {
         mem::swap(&mut self.rows, &mut contents.0);
         mem::swap(&mut self.expiries, &mut contents.1);
         mem::swap(&mut self.field_expiries, &mut contents.2);
+        self.note_filled();
         self.mark_all_changed();
     }
 
