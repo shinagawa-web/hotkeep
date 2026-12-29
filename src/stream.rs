@@ -1,7 +1,8 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::NumBuffer;
 use std::ops::Range;
 
+use crate::stream_groups::Readers;
 use crate::{Key, Outcome, allocated, bulk};
 
 const ENTRY_LIMIT: usize = 100;
@@ -46,6 +47,7 @@ pub struct Stream {
     pub last: Id,
     pub deleted: Id,
     pub added: u64,
+    pub groups: BTreeMap<Key, Readers>,
     memory: usize,
 }
 
@@ -201,7 +203,9 @@ impl Block {
 
 impl Stream {
     pub fn memory(&self) -> usize {
-        size_of::<Stream>() + self.memory
+        let groups = self.groups.iter();
+        let groups = groups.map(|(name, readers)| allocated(name.len()) + readers.memory());
+        size_of::<Stream>() + self.memory + groups.sum::<usize>()
     }
 
     pub fn next_id(&self, wanted: &NewId) -> Outcome<Id> {
@@ -317,6 +321,10 @@ impl Stream {
             .take_while(|entry| entry.id >= start)
             .take(count)
             .collect()
+    }
+
+    pub fn find(&self, id: Id) -> Option<Entry<'_>> {
+        self.range(id, id, 1).pop()
     }
 
     pub fn first_entry(&self) -> Option<Entry<'_>> {

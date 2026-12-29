@@ -105,6 +105,10 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
             4..=4
         }
         (b"CONFIG", b"GET") | (b"MEMORY", b"USAGE") | (b"XINFO", b"STREAM") => 3..=MANY,
+        (b"XGROUP", b"CREATE" | b"SETID") => 5..=MANY,
+        (b"XGROUP", b"CREATECONSUMER" | b"DELCONSUMER") => 5..=5,
+        (b"XGROUP", b"DESTROY") | (b"XINFO", b"CONSUMERS") => 4..=4,
+        (b"XINFO", b"GROUPS") => 3..=3,
         (b"OBJECT", b"ENCODING" | b"FREQ" | b"IDLETIME" | b"REFCOUNT") => 3..=3,
         _ => {
             let shown = shorten(subcommand, ERROR_LIMIT);
