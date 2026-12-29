@@ -571,7 +571,8 @@ fn reset(cluster: &mut Cluster, words: &[Key], count: usize) -> Result<(), Strin
         (Some(b"HARD"), 1) => Some(new_id()),
         _ => return Err(SYNTAX_ERROR.into()),
     };
-    (count == 0).then_some(()).ok_or(HAS_KEYS)?;
+    let is_free = cluster.my_primary().is_some() || count == 0;
+    is_free.then_some(()).ok_or(HAS_KEYS)?;
     cluster.reset(new, new_id());
     Ok(())
 }
@@ -696,6 +697,10 @@ fn show(subcommand: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
             replies,
         ),
         b"MYID" => bulk(cluster.me.to_string().as_bytes(), replies),
+        b"MYSHARDID" => {
+            let me = cluster.nodes.get(&cluster.me)?;
+            bulk(me.shard.to_string().as_bytes(), replies)
+        }
         b"NODES" => show_text(&cluster.show_nodes(), protocol, replies),
         b"SLOTS" => show_slots(cluster, protocol, replies),
         _ => show_shards(cluster, protocol, replies),
@@ -758,9 +763,12 @@ pub fn run(
                 reply = done.err().unwrap_or(mem::take(&mut reply));
                 Some(cluster.tell_all())
             })?;
+            if subcommand == b"RESET" && reply == "+OK\r\n" {
+                keys::remove_all(b"FLUSHALL", &[], held, &mut Vec::new())?;
+            }
             replies.extend(reply.into_bytes());
         }
-        (b"INFO" | b"MYID" | b"NODES" | b"SHARDS" | b"SLOTS", _, true) => {
+        (b"INFO" | b"MYID" | b"MYSHARDID" | b"NODES" | b"SHARDS" | b"SLOTS", _, true) => {
             show(subcommand, protocol, replies)?
         }
         (b"REPLICAS" | b"SLAVES", [name], true) => show_replicas(name, replies)?,
