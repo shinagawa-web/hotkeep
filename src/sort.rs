@@ -120,7 +120,7 @@ impl Options<'_> {
             Group::List(List::Large(large)) => large.values.iter().map(|value| &**value).collect(),
             Group::Set(set) => set.names().collect(),
             Group::SortedSet(set) => set.in_order().map(|(name, _)| name).collect(),
-            Group::Hash(_) => return Err(WRONG_TYPE),
+            Group::Hash(_) | Group::Paths(_) => return Err(WRONG_TYPE),
         };
         let has_order = !self.keeps_order || !matches!(group, Group::Set(_));
         if !has_order && self.target.is_some() {

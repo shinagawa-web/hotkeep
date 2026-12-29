@@ -31,6 +31,7 @@ use clients::Client;
 use commands::Kind::{Blocking, Hashes, Lists, Nearby, Places, Server, Sets, SortedSets, Strings};
 use field_expiry::ExpiringHash;
 use packed::Packed;
+use path_hashes::PathHash;
 use slots::{SLOTS, find_slot};
 use sorted_set::SortedSet;
 use watch::{Mark, Watching};
@@ -55,6 +56,7 @@ mod lcs;
 mod lists;
 mod migrate;
 mod packed;
+mod path_hashes;
 mod places;
 mod scan;
 mod server;
@@ -246,6 +248,7 @@ enum Group {
     List(List),
     Set(Set),
     SortedSet(SortedSet),
+    Paths(Box<PathHash>),
 }
 
 #[derive(Clone)]
@@ -819,6 +822,7 @@ impl Group {
                 Group::List(list) => list.memory(),
                 Group::Set(set) => set.memory(),
                 Group::SortedSet(set) => set.memory(),
+                Group::Paths(paths) => paths.memory(),
             }
     }
 
@@ -828,6 +832,7 @@ impl Group {
             Group::List(list) => list.len(),
             Group::Set(set) => set.len(),
             Group::SortedSet(set) => set.len(),
+            Group::Paths(paths) => paths.len(),
         }
     }
 
@@ -837,6 +842,7 @@ impl Group {
             Group::List(_) => "list",
             Group::Set(_) => "set",
             Group::SortedSet(_) => "zset",
+            Group::Paths(_) => "pathhash",
         }
     }
 }
