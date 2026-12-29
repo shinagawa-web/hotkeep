@@ -38,7 +38,8 @@ nothing_to_run() {
 
 build_server() {
   run_offline --user "$(id -u):$(id -g)" --volume "$work/server:/server" \
-    --env CARGO_TARGET_DIR=/server "$@" \
+    --env CARGO_TARGET_DIR=/server --env CARGO_PROFILE_DEV_OPT_LEVEL=1 \
+    --env CARGO_PROFILE_DEV_DEBUG=0 "$@" \
     hotkeep-tests timeout -k 5 300 cargo build --locked --bin hotkeep
 }
 
