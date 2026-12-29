@@ -369,6 +369,9 @@ impl Locks {
     }
 
     fn finish(&mut self) {
+        if self.tables.is_empty() && self.changes.is_empty() {
+            return;
+        }
         self.collect();
         mem::take(&mut self.changes).send();
         self.tables.clear();
@@ -2251,7 +2254,7 @@ fn get(
 
 fn get_together(keys: &[Key], client: &Client, replies: &mut Vec<u8>) -> Option<usize> {
     let mut held = Locks::new(client.database);
-    if keys.len() > 1 {
+    if keys.len() > 1 && replicas::is_following() {
         lock_all(keys.iter(), &mut held)?;
     }
     let mut count = 0;

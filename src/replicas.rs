@@ -90,6 +90,10 @@ pub struct Changes {
 }
 
 impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
     pub fn select(&mut self, database: usize) {
         write_request(
             &[b"SELECT", database.to_string().as_bytes()],
