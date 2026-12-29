@@ -1,5 +1,2 @@
 # Checks on clusters that fail on hotkeep. Any other failure fails the run.
 # Take a line out when the check passes with every client.
-
-# MIGRATE of a busy key, fails only sometimes (#274)
-writes while a slot moves
