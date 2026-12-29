@@ -73,7 +73,9 @@ pub fn start_with_memory_limit(limit: &str) -> Start {
             break Some(Start::Ends(status));
         }
         if server.check().is_ok() {
-            break Some(Start::Answers);
+            sleep(Duration::from_millis(100));
+            let status = server.child.lock().unwrap().try_wait().unwrap();
+            break Some(status.map_or(Start::Answers, Start::Ends));
         }
         if Instant::now() > deadline {
             break None;
