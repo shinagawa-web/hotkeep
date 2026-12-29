@@ -74,7 +74,7 @@ EOF
 in_client redis-py "$python" pip install --quiet --no-cache-dir --target packages redis==8.2.1
 in_client node "$node" npm install --no-audit --no-fund --ignore-scripts
 in_client redis-rb --env GEM_HOME=/clients/redis-rb/gems "$ruby" gem install --no-document redis:6.1.1
-in_client php "$composer" composer require --quiet predis/predis:3.8.2
+in_client php "$composer" composer require --quiet predis/predis:3.9.0
 in_client go-redis "$go" sh -c 'go mod init client && go get github.com/redis/go-redis/v9@v9.24.1 && go build -o client .'
 in_client redis-rs --env CARGO_HOME=/tmp/cargo "$rust" cargo build --quiet
 in_client java "$maven" mvn --quiet -Dmaven.repo.local=/tmp/maven compile dependency:copy-dependencies
