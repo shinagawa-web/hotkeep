@@ -18,13 +18,14 @@ use tokio::time::{sleep, timeout};
 use crate::clients::Client;
 use crate::{
     Item, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
-    Transaction, blocking, bulk, bulks, cluster, commands, database_count, find_shard, hash_key,
-    keys, operating, parse_number, random, read_buffered, read_line, read_request, send,
+    Transaction, blocking, bulk, bulks, cluster, commands, database_count, failover, find_shard,
+    hash_key, keys, operating, parse_number, random, read_buffered, read_line, read_request, send,
     shard_count, streams, values,
 };
 
 pub const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
 const NOT_IN_CLUSTER: &str = "-ERR REPLICAOF not allowed in cluster mode.\r\n";
+const FAILING_OVER: &str = "-ERR REPLICAOF not allowed while failing over.\r\n";
 const NO_LINK: &str = "-NOMASTERLINK This replica has no whole copy yet.\r\n";
 const BAD_PORT: &str = "-ERR Invalid master port\r\n";
 const NO_WAIT: &str = "-ERR WAIT cannot be used with replica instances. \
@@ -39,6 +40,7 @@ pub static PORT: AtomicU16 = AtomicU16::new(0);
 static NAME: LazyLock<String> =
     LazyLock::new(|| format!("{:016x}{:016x}{:08x}", random(), random(), random() as u32));
 static ARE_THERE: AtomicBool = AtomicBool::new(false);
+static WERE_THERE: AtomicBool = AtomicBool::new(false);
 static POSITION: AtomicU64 = AtomicU64::new(0);
 static REPLICAS: Mutex<BTreeMap<u64, Replica>> = Mutex::new(BTreeMap::new());
 static CONFIRMED: Notify = Notify::const_new();
@@ -48,6 +50,7 @@ static PRIMARY: Mutex<Option<Primary>> = Mutex::new(None);
 static PASSWORD: Mutex<Option<Key>> = Mutex::new(None);
 
 type Message = (u64, Arc<Vec<u8>>);
+pub type Address = (String, u16);
 
 struct Replica {
     host: String,
@@ -144,6 +147,16 @@ impl Changes {
     }
 }
 
+impl Replica {
+    fn has_all(&self, position: u64) -> bool {
+        self.is_copied.load(Relaxed) && self.confirmed.load(Relaxed) >= position
+    }
+
+    fn address(&self) -> Address {
+        (self.host.clone(), self.port.parse().unwrap_or_default())
+    }
+}
+
 impl Drop for Replica {
     fn drop(&mut self) {
         self.task.get().inspect(|task| task.abort());
@@ -188,6 +201,7 @@ impl Feed {
             is_copied: feed.is_copied.clone(),
             task,
         };
+        WERE_THERE.store(true, Relaxed);
         change_replicas(|replicas| {
             feed.position = POSITION.load(Relaxed);
             replicas.insert(id, replica)
@@ -296,6 +310,14 @@ pub fn note_addition(mut words: Vec<Key>, held: &mut Locks) -> Option<()> {
     Some(())
 }
 
+pub fn were_there() -> bool {
+    WERE_THERE.load(Relaxed)
+}
+
+pub fn position() -> u64 {
+    POSITION.load(Relaxed)
+}
+
 pub fn is_following() -> bool {
     ROUND.load(Relaxed) != 0
 }
@@ -308,7 +330,7 @@ pub fn publish(name: &[u8], channel: &[u8], text: &[u8]) {
     }
 }
 
-async fn first_of<T>(one: impl Future<Output = T>, other: impl Future<Output = T>) -> T {
+pub async fn first_of<T>(one: impl Future<Output = T>, other: impl Future<Output = T>) -> T {
     let (mut one, mut other) = (pin!(one), pin!(other));
     poll_fn(|context| match one.as_mut().poll(context) {
         Poll::Pending => other.as_mut().poll(context),
@@ -349,10 +371,29 @@ pub async fn feed(
 
 fn count_confirmed(position: u64) -> Option<usize> {
     let replicas = REPLICAS.lock().ok()?;
-    let has_all = |replica: &&Replica| {
-        replica.is_copied.load(Relaxed) && replica.confirmed.load(Relaxed) >= position
-    };
-    Some(replicas.values().filter(has_all).count())
+    let same = replicas
+        .values()
+        .filter(|replica| replica.has_all(position));
+    Some(same.count())
+}
+
+pub fn find_same(target: &Option<Address>, position: u64) -> Option<Address> {
+    let replicas = REPLICAS.lock().ok()?;
+    let same = replicas
+        .values()
+        .filter(|replica| replica.has_all(position));
+    let mut addresses = same.map(Replica::address);
+    addresses.find(|address| target.as_ref().is_none_or(|target| target == address))
+}
+
+pub async fn wait_until_same(target: &Option<Address>, position: u64) -> Address {
+    loop {
+        let confirmed = CONFIRMED.notified();
+        if let Some(address) = find_same(target, position) {
+            return address;
+        }
+        confirmed.await;
+    }
 }
 
 impl Wait {
@@ -419,8 +460,11 @@ pub fn set_password(password: &Key, replies: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-fn read_primary(host: &[u8], port: &[u8]) -> Outcome<Option<(String, u16)>> {
+fn read_primary(host: &[u8], port: &[u8]) -> Outcome<Option<Address>> {
     (!cluster::is_on()).then_some(()).ok_or(NOT_IN_CLUSTER)?;
+    (!failover::is_running())
+        .then_some(())
+        .ok_or(FAILING_OVER)?;
     if host.eq_ignore_ascii_case(b"NO") && port.eq_ignore_ascii_case(b"ONE") {
         return Ok(None);
     }
@@ -428,14 +472,14 @@ fn read_primary(host: &[u8], port: &[u8]) -> Outcome<Option<(String, u16)>> {
     Ok(Some((String::from_utf8_lossy(host).into(), port as u16)))
 }
 
-fn change_primary(address: Option<(String, u16)>) -> Option<()> {
+pub fn change_primary(address: Option<Address>, hands_over: bool) -> Option<()> {
     let mut primary = PRIMARY.lock().ok()?;
     let round = address
         .as_ref()
         .map_or(0, |_| LAST_ROUND.fetch_add(1, Relaxed) + 1);
     ROUND.store(round, Relaxed);
     *primary = address.map(|(host, port)| Primary {
-        task: tokio::spawn(keep_following(format!("{host}:{port}"), round)).abort_handle(),
+        task: tokio::spawn(keep_following((host.clone(), port), round, hands_over)).abort_handle(),
         host,
         port,
         round,
@@ -443,11 +487,14 @@ fn change_primary(address: Option<(String, u16)>) -> Option<()> {
         position: 0,
         is_linked: false,
     });
+    if round > 0 {
+        blocking::note_changed_role();
+    }
     Some(())
 }
 
 pub fn follow(host: &[u8], port: &[u8], replies: &mut Vec<u8>) {
-    let changed = read_primary(host, port).map(change_primary);
+    let changed = read_primary(host, port).map(|address| change_primary(address, false));
     replies.extend(changed.map_or_else(|error| error, |_| "+OK\r\n").as_bytes());
 }
 
@@ -459,16 +506,16 @@ fn update_primary(round: u64, update: impl FnOnce(&mut Primary)) -> Option<()> {
         .map(update)
 }
 
-async fn keep_following(address: String, round: u64) {
+async fn keep_following(address: Address, round: u64, mut hands_over: bool) {
     loop {
-        let _ = follow_once(&address, round).await;
+        let _ = follow_once(&address, round, &mut hands_over).await;
         update_primary(round, |primary| primary.is_linked = false);
         sleep(RETRY_PAUSE).await;
     }
 }
 
-async fn follow_once(address: &str, round: u64) -> Result<()> {
-    let mut stream = timeout(LINK_LIMIT, TcpStream::connect(address)).await??;
+async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) -> Result<()> {
+    let mut stream = timeout(LINK_LIMIT, TcpStream::connect((&**host, *port))).await??;
     stream.set_nodelay(true)?;
     let address = stream.peer_addr()?;
     let password = PASSWORD.lock().map_or(None, |password| password.clone());
@@ -476,14 +523,20 @@ async fn follow_once(address: &str, round: u64) -> Result<()> {
     if let Some(password) = &password {
         write_request(&[b"AUTH", password], &mut greeting);
     }
+    if *hands_over {
+        write_request(&[b"REPLICAOF", b"NO", b"ONE"], &mut greeting);
+    }
     let port = PORT.load(Relaxed).to_string();
     write_request(&[b"HOTKEEP.FOLLOW", port.as_bytes()], &mut greeting);
     let (input, mut output) = stream.split();
     output.write_all(&greeting).await?;
     let mut input = BufReader::with_capacity(PIECE, input);
-    for _ in 0..1 + usize::from(password.is_some()) {
+    for _ in 0..1 + usize::from(password.is_some()) + usize::from(*hands_over) {
         let line = timeout(LINK_LIMIT, read_line(&mut input, "")).await??;
         line.starts_with(b"+").then_some(()).ok_or("refused")?;
+    }
+    if mem::take(hands_over) {
+        failover::note_taken();
     }
     let mut client = Client::new(address);
     let mut transaction = None;
@@ -569,7 +622,8 @@ pub fn describe() -> Option<String> {
         ));
     }
     lines.push(format!("master_replid:{name}"));
-    lines.push(format!("master_repl_offset:{}", POSITION.load(Relaxed)));
+    lines.push(format!("master_repl_offset:{}", position()));
+    lines.push(format!("master_failover_state:{}", failover::state()));
     Some(lines.join("\r\n") + "\r\n")
 }
 

@@ -52,6 +52,7 @@ mod cluster;
 mod cluster_state;
 mod commands;
 mod decimal;
+mod failover;
 mod field_expiry;
 mod fields_with_options;
 mod geo;
@@ -1644,12 +1645,14 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             };
             read.map(|read| request = read)
         };
+        let mut writing = None;
         let mut answered = match read {
             Ok(()) if request.is_empty() => continue,
             Ok(()) if logged_in && cluster::is_on() && *request[0] == *cluster::MESSAGE => {
                 cluster::receive(&request[1..], input.get_ref().as_ref())
             }
             Ok(()) => {
+                writing = failover::start_write(&request, transaction.as_ref()).await;
                 let before = replies.len();
                 let is_refused = !meter.is_quick(&request)
                     && meter.watch(&request, transaction.is_some(), &client, &mut replies);
@@ -1689,6 +1692,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             answered = stopped.map_or(Some(()), |rest| rest.resume(&mut client, &mut replies));
             blocking::serve_ready();
         }
+        drop(writing);
         if let Some(port) = client.follower.take() {
             send(&mut output, &mut replies).await?;
             return Box::pin(replicas::feed(&port, &client, &mut input, &mut output)).await;
@@ -2113,6 +2117,7 @@ fn run_command(
         (b"PING" | b"ECHO", [_, message]) => bulk(message, replies)?,
         (b"INFO", [_, sections @ ..]) => info(sections, *protocol, replies)?,
         (b"REPLICAOF" | b"SLAVEOF", [_, host, port]) => replicas::follow(host, port, replies),
+        (b"FAILOVER", [_, words @ ..]) => failover::run(words, replies),
         (b"ROLE", [_]) => replicas::describe_role(replies)?,
         (b"WAIT", [_, count, time]) => replicas::wait(count, time, client, held, replies)?,
         (b"QUIT", _) => {
@@ -2264,6 +2269,10 @@ fn info(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     if shows(b"server") {
         let mode = mode();
         shown.push(format!("# Server\r\nserver_mode:{mode}\r\n"));
+    }
+    if shows(b"clients") {
+        let blocked = blocking::count();
+        shown.push(format!("# Clients\r\nblocked_clients:{blocked}\r\n"));
     }
     if shows(b"memory") {
         epoch::advance().ok()?;
