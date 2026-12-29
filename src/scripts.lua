@@ -2,6 +2,7 @@ local pcall, error, type, tostring, select = pcall, error, type, tostring, selec
 local pairs, setmetatable, getmetatable, rawset, loadstring, ipairs = pairs, setmetatable, getmetatable, rawset, loadstring, ipairs
 local unpack, format, concat = unpack, string.format, table.concat
 local find, gsub, rep, sub, tonumber = string.find, string.gsub, string.rep, string.sub, tonumber
+local lower = string.lower
 local globals, inner, server, runner = _G, {}, {}, nil
 
 local function locked(values)
@@ -104,8 +105,9 @@ string.dump = nil
 getmetatable('').__metatable = false
 
 inner.unpack = function(values, first, last)
+    local room = 8000 - (last and 3 or first and 2 or 1)
     first, last = first or 1, last or #values
-    if not (last - first < 7000) then error('too many results to unpack', 2) end
+    if not (last - first < room) then error('too many results to unpack', 2) end
     return unpack(values, first, last)
 end
 inner.rawset = function(values, key, value)
@@ -222,7 +224,7 @@ server.register_function = function(...)
         flags[position] = flag
     end
     for _, other in ipairs(registered) do
-        if other.name == name then error('Function already exists in the library', 2) end
+        if lower(other.name) == lower(name) then error('Function already exists in the library', 2) end
     end
     registered[#registered + 1] = {
         name = name,

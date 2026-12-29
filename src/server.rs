@@ -99,10 +99,10 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
         | (b"OBJECT" | b"XGROUP" | b"XINFO", b"HELP")
         | (b"PUBSUB", b"NUMPAT") => 2..=2,
         (b"COMMAND", b"INFO")
+        | (b"FUNCTION", b"LIST")
         | (b"PUBSUB", b"CHANNELS" | b"NUMSUB" | b"SHARDCHANNELS" | b"SHARDNUMSUB") => 2..=MANY,
         (b"SCRIPT", b"KILL") | (b"FUNCTION", b"DUMP" | b"KILL" | b"STATS") => 2..=2,
         (b"SCRIPT" | b"FUNCTION", b"FLUSH") => 2..=3,
-        (b"FUNCTION", b"LIST") => 2..=5,
         (b"FUNCTION", b"LOAD" | b"RESTORE") => 3..=4,
         (b"SCRIPT", b"LOAD" | b"SHOW") | (b"FUNCTION", b"DELETE") => 3..=3,
         (b"SCRIPT", b"EXISTS") => 3..=MANY,

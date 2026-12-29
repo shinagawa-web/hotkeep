@@ -53,6 +53,14 @@ const LOAD_LIMIT: Duration = Duration::from_millis(500);
 const LOADS_TOO_LONG: &str = "Error registering functions: ERR FUNCTION LOAD timeout";
 const COROUTINES: &str = "coroutines";
 
+const FLAGS: [&str; 5] = [
+    "allow-cross-slot-keys",
+    "allow-oom",
+    "allow-stale",
+    "no-cluster",
+    "no-writes",
+];
+
 const NEVER_REFUSED: &[&[u8]] = &[
     b"AUTH",
     b"DISCARD",
@@ -429,18 +437,47 @@ pub fn use_state<T>(action: impl FnOnce(&mut State) -> T) -> Option<T> {
     })
 }
 
+fn read_flags(text: &[u8]) -> Result<Vec<String>, String> {
+    let end = text.iter().position(|byte| *byte == b'\n');
+    let end = end.ok_or("Invalid script shebang")?;
+    let line = String::from_utf8_lossy(&text[2..end]);
+    let mut words = line.split(char::is_whitespace);
+    let engine = words.next().unwrap_or_default();
+    let mut flags = Vec::new();
+    for word in words.filter(|word| !word.is_empty()) {
+        let given = word.strip_prefix("flags=");
+        let given = given.ok_or(format!("Unknown lua shebang option: {word}"))?;
+        for flag in given.split(',').filter(|_| !given.is_empty()) {
+            let is_known = FLAGS.contains(&flag);
+            is_known
+                .then_some(())
+                .ok_or(format!("Unexpected flag in script shebang: {flag}"))?;
+            flags.push(flag.into());
+        }
+    }
+    let is_lua = engine.eq_ignore_ascii_case("lua");
+    is_lua
+        .then_some(flags)
+        .ok_or(format!("Could not find scripting engine '{engine}'"))
+}
+
 fn load(text: &[u8]) -> Option<Result<Found, Vec<u8>>> {
     let hash = sha1(text);
     if let Some(script) = SCRIPTS.lock().ok()?.get(&hash) {
         return Some(Ok((hash, script.clone())));
     }
+    let has_flags = text.starts_with(b"#!");
+    let flags = has_flags.then(|| read_flags(text)).transpose();
+    let flags = match flags {
+        Ok(flags) => flags.unwrap_or_default(),
+        Err(error) => return Some(Err(format!("-ERR {error}\r\n").into())),
+    };
     if let Err(error) = use_state(|state| state.compile(&hash, text).map(drop))? {
         return Some(Err(error));
     }
-    let line = text.split(|byte| *byte == b'\n').next()?;
-    let line = String::from_utf8_lossy(line);
-    let has_flags = line.starts_with("#!");
-    let script = Script::new(text, has_flags, |flag| has_flags && line.contains(flag));
+    let script = Script::new(text, has_flags, |wanted| {
+        flags.iter().any(|flag| flag == wanted)
+    });
     let script = Arc::new(script);
     let mut scripts = SCRIPTS.lock().ok()?;
     scripts.insert(hash.clone(), script.clone());
