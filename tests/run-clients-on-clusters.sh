@@ -67,8 +67,8 @@ in_client java "$maven" mvn --quiet -Dmaven.repo.local=/tmp/maven compile depend
 try redis-py redis-py --env PYTHONPATH=packages "$python" timeout 200 python cluster.py
 try ioredis node "$node" timeout 200 node cluster.mjs
 try go-redis go-redis "$go" timeout 200 cluster/client
-try jedis java "$maven" timeout 200 java -cp 'target/classes:target/dependency/*' JedisClusterChecks
-try lettuce java "$maven" timeout 200 java -cp 'target/classes:target/dependency/*' LettuceClusterChecks
+try jedis java --entrypoint timeout "$maven" 200 java -cp 'target/classes:target/dependency/*' JedisClusterChecks
+try lettuce java --entrypoint timeout "$maven" 200 java -cp 'target/classes:target/dependency/*' LettuceClusterChecks
 
 while read -r name; do
   grep -qxF "$name" "$work/failed-on-hotkeep" ||
