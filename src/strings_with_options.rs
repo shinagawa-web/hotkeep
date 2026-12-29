@@ -278,7 +278,6 @@ pub fn set_all(
 }
 
 fn set_pairs(pairs: &mut [[Key; 2]], options: &SetOptions, held: &mut Locks) -> Option<bool> {
-    let is_alone = held.is_empty();
     lock_all(pairs.iter().map(|[key, _]| key), held)?;
     if let Some(wanted) = options.condition {
         for [key, _] in pairs.iter() {
@@ -299,9 +298,7 @@ fn set_pairs(pairs: &mut [[Key; 2]], options: &SetOptions, held: &mut Locks) -> 
         let value = Value::Text(mem::take(value));
         replaced.extend(shard.insert(hash, mem::take(key), value, expiry.unwrap_or(NEVER)));
     }
-    if is_alone {
-        held.clear();
-    }
+    held.let_go();
     drop(replaced);
     Some(true)
 }

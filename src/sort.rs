@@ -1,10 +1,11 @@
 use std::io::Write;
 
+use crate::commands::Shards;
 use crate::sets::check_length;
 use crate::sorted_set::read_score;
 use crate::{
-    Group, Key, List, Locks, NEVER, NOT_A_NUMBER, Outcome, SHARDS, SYNTAX_ERROR, Value, WRONG_TYPE,
-    bulk, find_shard, hash_key, keys, lock_shard, missing, parse_number,
+    Group, Key, List, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Value, WRONG_TYPE, bulk,
+    find_shard, hash_key, keys, lock_shard, missing, parse_number,
 };
 
 const NOT_A_SCORE: &str = "-ERR One or more scores can't be converted into double\r\n";
@@ -72,20 +73,19 @@ fn read_options<'a>(command: &[u8], words: &'a [Key]) -> Outcome<Options<'a>> {
     Ok(options)
 }
 
-pub fn find_shards(command: &[u8], key: &[u8], words: &[Key]) -> Vec<usize> {
-    read_options(command, words).map_or(Vec::new(), |options| options.shards(key))
+pub fn find_shards(command: &[u8], key: &[u8], words: &[Key]) -> Shards {
+    read_options(command, words).map_or(Shards::Nowhere, |options| options.shards(key))
 }
 
 impl Options<'_> {
-    fn shards(&self, key: &[u8]) -> Vec<usize> {
+    fn shards(&self, key: &[u8]) -> Shards {
         let by = self.by.map(|pattern| &**pattern);
         let mut patterns = self.patterns.iter().copied().chain(by);
         if patterns.any(|pattern| pattern.contains(&b'*')) {
-            return (0..SHARDS).collect();
+            return Shards::All;
         }
         let target = self.target.map(|target| &**target);
-        let keys = [key].into_iter().chain(target);
-        keys.map(|key| find_shard(hash_key(key))).collect()
+        Shards::of([key].into_iter().chain(target))
     }
 
     fn select<'a>(&self, key: &[u8], held: &'a Locks) -> Outcome<Vec<&'a [u8]>> {
@@ -173,8 +173,7 @@ pub fn run(
             return Some(());
         }
     };
-    let is_alone = held.is_empty();
-    keys::lock(options.shards(key).into_iter(), held)?;
+    keys::lock(options.shards(key).list().into_iter(), held)?;
     let elements = match options.select(key, held) {
         Ok(elements) => elements,
         Err(error) => {
@@ -218,9 +217,7 @@ pub fn run(
         table.insert(hash, target.clone(), value, NEVER)
     };
     drop(table);
-    if is_alone {
-        held.clear();
-    }
+    held.let_go();
     drop(replaced);
     write!(replies, ":{count}\r\n").ok()
 }

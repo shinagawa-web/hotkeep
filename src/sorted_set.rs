@@ -905,7 +905,6 @@ fn store(
             return Some(());
         }
     };
-    let is_alone = held.is_empty();
     lock_all([&**target, source].into_iter(), held)?;
     let mut copy = None;
     read(source, held, replies, |set, _| {
@@ -915,16 +914,10 @@ fn store(
     let Some(set) = copy else {
         return Some(());
     };
-    put(mem::take(target), set, is_alone, held, replies)
+    put(mem::take(target), set, held, replies)
 }
 
-pub fn put(
-    target: Key,
-    set: SortedSet,
-    is_alone: bool,
-    held: &mut Locks,
-    replies: &mut Vec<u8>,
-) -> Option<()> {
+pub fn put(target: Key, set: SortedSet, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let count = set.len();
     let hash = hash_key(&target);
     let mut table = lock_shard(hash, held)?;
@@ -935,9 +928,7 @@ pub fn put(
         table.insert(hash, target, value, NEVER)
     };
     drop(table);
-    if is_alone {
-        held.clear();
-    }
+    held.let_go();
     drop(replaced);
     write!(replies, ":{count}\r\n").ok()
 }

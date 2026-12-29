@@ -147,7 +147,7 @@ fn serve_first(database: usize, key: &[u8]) -> Option<()> {
     let mut held = Locks::new(database);
     let waiter = lock_shard(hash, &mut held)?.first_waiter(key)?;
     let shards = find_shards(&waiter.name, &waiter.request)?;
-    keys::lock(shards.into_iter(), &mut held)?;
+    keys::lock(shards.list().into_iter(), &mut held)?;
     let is_ready = lock_shard(hash, &mut held)?.has_kind(key, waiter.kind);
     let sender = is_ready.then(|| waiter.leave(&mut held)).flatten();
     if let Some(sender) = sender {
@@ -238,10 +238,9 @@ pub fn run(
             return Some(());
         }
     };
-    let is_alone = held.is_empty();
-    keys::lock(shards.into_iter(), held)?;
+    keys::lock(shards.list().into_iter(), held)?;
     let start = replies.len();
-    if try_now(name, request, client.protocol, held, replies)? || !is_alone {
+    if try_now(name, request, client.protocol, held, replies)? || held.in_multi {
         return Some(());
     }
     replies.truncate(start);
