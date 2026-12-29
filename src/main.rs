@@ -197,8 +197,8 @@ struct LargeList {
 
 #[derive(Clone)]
 struct Field {
-    name: Key,
-    value: Key,
+    texts: Box<[u8]>,
+    name_length: u32,
     hash: u32,
 }
 
@@ -407,7 +407,7 @@ impl Hash {
     fn value(&self, position: usize) -> &[u8] {
         match self {
             Hash::Small(packed) | Hash::Timed(packed) => packed.entry(position * 2 + 1),
-            Hash::Large(large) => &large.fields.items[position].value,
+            Hash::Large(large) => large.fields.items[position].pair().1,
             Hash::Expiring(expiring) => expiring.fields.value(position),
         }
     }
@@ -440,7 +440,8 @@ impl Hash {
             }
             Hash::Large(large) => {
                 for field in &large.fields.items {
-                    show(&field.name, &field.value)?;
+                    let (name, value) = field.pair();
+                    show(name, value)?;
                 }
             }
             Hash::Expiring(expiring) => return expiring.visit(now, &mut show),
@@ -457,7 +458,7 @@ impl Hash {
     fn enlarge(&mut self) {
         let mut large = LargeHash::default();
         self.visit(NEVER, |field, value| {
-            large.insert(field.into(), value.into());
+            large.insert(field, value);
             Some(())
         });
         *self = Hash::Large(Box::new(large));
@@ -487,10 +488,7 @@ impl Hash {
                 packed.replace(place + 1..place + 2, &pair[1..]);
                 (place / 2, Some(Key::default()))
             }
-            Hash::Large(large) => {
-                let [field, value] = pair;
-                large.insert(mem::take(field), mem::take(value))
-            }
+            Hash::Large(large) => large.insert(&pair[0], &pair[1]),
             Hash::Expiring(expiring) => expiring.insert(pair),
         }
     }
@@ -519,25 +517,41 @@ impl Hash {
     }
 }
 
+impl Field {
+    fn pair(&self) -> (&[u8], &[u8]) {
+        self.texts.split_at(self.name_length as usize)
+    }
+}
+
 impl LargeHash {
-    fn insert(&mut self, name: Key, value: Key) -> (usize, Option<Key>) {
-        let hash = hash_key(&name) as u32;
-        self.memory += allocated(value.len());
-        if let Some(position) = self.fields.find(hash, &name) {
-            let replaced = mem::replace(&mut self.fields.items[position].value, value);
-            self.memory -= allocated(replaced.len());
+    fn insert(&mut self, name: &[u8], value: &[u8]) -> (usize, Option<Key>) {
+        let hash = hash_key(name) as u32;
+        let length = name.len() + value.len();
+        if let Some(position) = self.fields.find(hash, name) {
+            let texts = &mut self.fields.items[position].texts;
+            if texts.len() == length {
+                texts[name.len()..].copy_from_slice(value);
+                return (position, Some(Key::default()));
+            }
+            self.memory += allocated(length);
+            self.memory -= allocated(texts.len());
+            let replaced = mem::replace(texts, [name, value].concat().into());
             return (position, Some(replaced));
         }
-        self.memory += allocated(name.len());
-        self.fields.push(Field { name, value, hash });
+        self.memory += allocated(length);
+        self.fields.push(Field {
+            texts: [name, value].concat().into(),
+            name_length: name.len() as u32,
+            hash,
+        });
         (self.fields.items.len() - 1, None)
     }
 
     fn remove_at(&mut self, position: usize) -> Key {
         let field = self.fields.remove_at(position);
         self.fields.shrink();
-        self.memory -= allocated(field.name.len()) + allocated(field.value.len());
-        field.value
+        self.memory -= allocated(field.texts.len());
+        field.texts
     }
 }
 
@@ -833,7 +847,7 @@ impl Row for Item {
 
 impl Row for Field {
     fn key(&self) -> &[u8] {
-        &self.name
+        self.pair().0
     }
 
     fn hash(&self) -> u32 {

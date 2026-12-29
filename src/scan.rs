@@ -184,7 +184,8 @@ pub fn fields(
             if is_past(hash.expiry(position), now) {
                 return Some(());
             }
-            show(&field.name, &field.value)
+            let (name, value) = field.pair();
+            show(name, value)
         })?;
         next = walked.0 % (1 << 32);
     } else if let Group::Hash(fields) = group {
