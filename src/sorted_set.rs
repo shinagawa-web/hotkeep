@@ -176,6 +176,14 @@ impl SortedSet {
         }
     }
 
+    pub fn with_scores(&self, scores: Range<f64>) -> Box<dyn Iterator<Item = (&[u8], f64)> + '_> {
+        let range = self.rank_of_score(scores.start, false)..self.rank_of_score(scores.end, false);
+        match self {
+            SortedSet::Small(packed) => Box::new(pairs(packed).skip(range.start).take(range.len())),
+            SortedSet::Large(large) => Box::new(large.in_order(range)),
+        }
+    }
+
     pub fn from_sorted(members: &[(&[u8], f64)]) -> SortedSet {
         let scores: Vec<_> = members
             .iter()
@@ -907,14 +915,24 @@ fn store(
     let Some(set) = copy else {
         return Some(());
     };
+    put(mem::take(target), set, is_alone, held, replies)
+}
+
+pub fn put(
+    target: Key,
+    set: SortedSet,
+    is_alone: bool,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
     let count = set.len();
-    let hash = hash_key(target);
+    let hash = hash_key(&target);
     let mut table = lock_shard(hash, held)?;
     let replaced = if count == 0 {
-        table.remove(hash, target)
+        table.remove(hash, &target)
     } else {
         let value = Value::Group(Box::new(Group::SortedSet(set)));
-        table.insert(hash, mem::take(target), value, NEVER)
+        table.insert(hash, target, value, NEVER)
     };
     drop(table);
     if is_alone {

@@ -3,7 +3,7 @@ use std::f64::consts::PI;
 use crate::sorted_set::{NOT_A_FLOAT, read_score};
 
 const LONGITUDE_LIMIT: f64 = 180.0;
-const LATITUDE_LIMIT: f64 = 85.05112878;
+pub const LATITUDE_LIMIT: f64 = 85.05112878;
 const CELLS: f64 = (1u64 << 26) as f64;
 const EARTH_RADIUS: f64 = 6372797.560856;
 const EVERY_SECOND_BIT: u64 = 0x5555555555555555;

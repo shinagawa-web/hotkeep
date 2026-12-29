@@ -6,9 +6,12 @@ use crate::{
 };
 use KeyPlaces::{
     All, AllAfterFirst, AllButLast, AllNotInMulti, AllShards, Counted, CountedPairs, EverySecond,
-    First, FirstTwo, NotInMulti, Nothing, Second, Sorted, TargetAndCounted, TimeoutAndCounted,
+    First, FirstAndStored, FirstTwo, NotInMulti, Nothing, Second, Sorted, TargetAndCounted,
+    TimeoutAndCounted,
 };
-use Kind::{Blocking, Connections, Hashes, Keys, Lists, Places, Server, Sets, SortedSets, Strings};
+use Kind::{
+    Blocking, Connections, Hashes, Keys, Lists, Nearby, Places, Server, Sets, SortedSets, Strings,
+};
 
 const MANY: usize = usize::MAX;
 const NO_KEYS: &str = "-ERR numkeys should be greater than 0\r\n";
@@ -23,6 +26,7 @@ pub enum Kind {
     Sets,
     SortedSets,
     Places,
+    Nearby,
     Server,
     Blocking,
 }
@@ -30,6 +34,7 @@ pub enum Kind {
 pub enum KeyPlaces {
     Nothing,
     First,
+    FirstAndStored,
     Second,
     FirstTwo,
     All,
@@ -247,6 +252,13 @@ commands! {
         b"GEOHASH" => (Places, 2..=MANY, First),
         b"GEOPOS" => (Places, 2..=MANY, First),
 
+        b"GEORADIUS" => (Nearby, 6..=MANY, FirstAndStored),
+        b"GEORADIUSBYMEMBER" => (Nearby, 5..=MANY, FirstAndStored),
+        b"GEORADIUSBYMEMBER_RO" => (Nearby, 5..=MANY, First),
+        b"GEORADIUS_RO" => (Nearby, 6..=MANY, First),
+        b"GEOSEARCH" => (Nearby, 7..=MANY, First),
+        b"GEOSEARCHSTORE" => (Nearby, 8..=MANY, FirstTwo),
+
         b"ACL" => (Server, 2..=MANY, Nothing),
         b"COMMAND" => (Server, 1..=MANY, Nothing),
         b"CONFIG" => (Server, 2..=MANY, Nothing),
@@ -329,6 +341,13 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
         TargetAndCounted => {
             let keys = find_counted(&request[2..]);
             let keys = request[1..2].iter().take(keys.len()).chain(keys);
+            return Some(keys.map(|key| find_shard(hash_key(key))).collect());
+        }
+        FirstAndStored => {
+            let options = request.windows(2).filter(|pair| {
+                pair[0].eq_ignore_ascii_case(b"STORE") || pair[0].eq_ignore_ascii_case(b"STOREDIST")
+            });
+            let keys = request[1..2].iter().chain(options.map(|pair| &pair[1]));
             return Some(keys.map(|key| find_shard(hash_key(key))).collect());
         }
         AllShards => return Some((0..SHARDS).collect()),

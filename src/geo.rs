@@ -5,7 +5,7 @@ use crate::places::{cell, center, distance, read_place, read_unit};
 use crate::sorted_set::{self, SortedSet, read, write_score};
 use crate::{Key, Locks, SYNTAX_ERROR, bulk, missing, wrong_number};
 
-const NOT_A_UNIT: &str = "-ERR unsupported unit provided. please use M, KM, FT, MI\r\n";
+pub const NOT_A_UNIT: &str = "-ERR unsupported unit provided. please use M, KM, FT, MI\r\n";
 const LETTERS: &[u8; 32] = b"0123456789bcdefghjkmnpqrstuvwxyz";
 
 fn find(set: &SortedSet, name: &[u8]) -> Option<(f64, f64)> {
@@ -46,7 +46,16 @@ fn add(
     Some(())
 }
 
-fn write_place(place: Option<(f64, f64)>, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+pub fn show_distance(distance: f64) -> String {
+    let rounded = (distance * 10000.0).round_ties_even() / 10000.0;
+    format!("{rounded:.4}")
+}
+
+pub fn write_place(
+    place: Option<(f64, f64)>,
+    protocol: i64,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
     let Some((longitude, latitude)) = place else {
         let reply: &[u8] = if protocol == 3 { b"_\r\n" } else { b"*-1\r\n" };
         replies.extend(reply);
@@ -85,8 +94,7 @@ fn write_distance(
             missing(protocol, replies);
             return Some(());
         };
-        let rounded = (distance(from, to) / unit * 10000.0).round_ties_even() / 10000.0;
-        bulk(format!("{rounded:.4}").as_bytes(), replies)
+        bulk(show_distance(distance(from, to) / unit).as_bytes(), replies)
     })
 }
 
