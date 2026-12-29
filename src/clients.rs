@@ -45,6 +45,7 @@ pub struct Client {
     pub database: usize,
     pub is_asking: bool,
     pub is_reading: bool,
+    pub leaves_idle_time: bool,
     pub waiting: Option<Waiting>,
     pub migration: Option<Migration>,
     pub stopped: Option<Transaction>,
@@ -66,6 +67,7 @@ impl Client {
             database: 0,
             is_asking: false,
             is_reading: false,
+            leaves_idle_time: false,
             waiting: None,
             migration: None,
             stopped: None,
@@ -164,6 +166,8 @@ pub fn run(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Optio
             _ => Err(SYNTAX_ERROR.into()),
         },
         Ok("unpause") => Ok(()),
+        Ok("no-touch") => check_switch(&request[2])
+            .map(|()| client.leaves_idle_time = request[2].eq_ignore_ascii_case(b"ON")),
         Ok(_) => check_switch(&request[2]),
         Err(error) => Err(error),
     };

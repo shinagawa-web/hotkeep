@@ -5,6 +5,8 @@ use crate::strings::NOT_FINITE;
 
 const PLACES: i64 = 18;
 const ONE: u128 = 10u128.pow(17);
+const SCALE: u128 = 10u128.pow(PLACES as u32);
+const MANTISSA_BITS: u32 = 64;
 const LARGEST_EXPONENT: i64 = 38;
 
 pub fn add(before: &[u8], step: &[u8], near: f64) -> Outcome<String> {
@@ -15,11 +17,36 @@ pub fn add(before: &[u8], step: &[u8], near: f64) -> Outcome<String> {
 }
 
 fn add_exactly(before: &[u8], step: &[u8]) -> Option<String> {
-    let sum = read(before)?.checked_add(read(step)?)?;
-    let rounded = (sum.unsigned_abs() + 5) / 10;
+    let (before, step) = (read(before)?, read(step)?);
+    let sum = before.checked_add(step)?;
+    let mut rounded = (sum.unsigned_abs() + 5) / 10;
+    if sum % 10 == 5 || sum % 10 == -5 {
+        rounded -= u128::from(is_stored_below(before, step, sum));
+    }
     let sign = if sum < 0 && rounded > 0 { "-" } else { "" };
     let text = format!("{sign}{}.{:017}", rounded / ONE, rounded % ONE);
     Some(text.trim_end_matches('0').trim_end_matches('.').into())
+}
+
+fn is_stored_below(before: i128, step: i128, sum: i128) -> bool {
+    let (rest, unit) = place(sum);
+    let moved = [before, step]
+        .map(place)
+        .map(|(rest, unit)| (rest.round() - rest) * unit);
+    let stored = rest + (moved[0] + moved[1]) / unit;
+    (stored.round() - rest) * (sum.signum() as f64) < 0.0
+}
+
+fn place(number: i128) -> (f64, f64) {
+    let least = SCALE << (MANTISSA_BITS - 1);
+    let mut size = number.unsigned_abs();
+    let mut unit = 1.0;
+    while size > 0 && size < least {
+        size *= 2;
+        unit /= 2.0;
+    }
+    let rest = (size % SCALE) as f64 / SCALE as f64;
+    (rest * number.signum() as f64, unit)
 }
 
 fn read(text: &[u8]) -> Option<i128> {

@@ -3,7 +3,7 @@ use std::io::Write;
 use crate::commands::Shards;
 use crate::sets::check_length;
 use crate::slots::may_leave_slot;
-use crate::sorted_set::read_score;
+use crate::sorted_set::{read_score, skip_spaces};
 use crate::{
     Group, Key, List, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Value, WRONG_TYPE, bulk,
     cluster, find_shard, hash_key, keys, lock_shard, missing, parse_number,
@@ -147,7 +147,7 @@ impl Options<'_> {
         }
         let scored = elements.iter().map(|element| {
             let text = find_value(pattern, element, held).unwrap_or(b"0");
-            let score = read_score(text.trim_ascii_start()).ok_or(NOT_A_SCORE)?;
+            let score = read_score(skip_spaces(text)).ok_or(NOT_A_SCORE)?;
             Ok((score + 0.0, *element))
         });
         let mut scored = scored.collect::<Outcome<Vec<_>>>()?;
