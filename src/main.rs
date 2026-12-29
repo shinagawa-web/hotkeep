@@ -28,7 +28,7 @@ use tokio::time::{sleep, timeout};
 
 use blocking::Waiter;
 use clients::Client;
-use commands::Kind::{Blocking, Hashes, Lists, Places, Server, Sets, SortedSets, Strings};
+use commands::Kind::{Blocking, Hashes, Lists, Nearby, Places, Server, Sets, SortedSets, Strings};
 use field_expiry::ExpiringHash;
 use packed::Packed;
 use sorted_set::SortedSet;
@@ -45,6 +45,7 @@ mod decimal;
 mod field_expiry;
 mod fields_with_options;
 mod geo;
+mod geo_search;
 mod hashes;
 mod hyperloglog;
 mod keys;
@@ -72,7 +73,7 @@ const COUNT_LIMIT_BEFORE_LOGIN: i64 = 10;
 const LENGTH_LIMIT_BEFORE_LOGIN: i64 = 16384;
 const PIECE: usize = 65536;
 const LIST_PIECE: usize = 4096;
-const NAME_LIMIT: usize = 17;
+const NAME_LIMIT: usize = 21;
 const KEPT_ARGUMENTS: usize = 16;
 const LINE_LIMIT: u64 = 65536;
 const COUNT_LIMIT: i64 = 2147483647;
@@ -1725,6 +1726,7 @@ fn run(
         Some(Sets) => return sets::run(name, request, *protocol, held, replies),
         Some(SortedSets) => return sorted_set::run(name, request, *protocol, held, replies),
         Some(Places) => return geo::run(name, request, *protocol, held, replies),
+        Some(Nearby) => return geo_search::run(name, request, *protocol, held, replies),
         Some(Server) => return server::run(name, request, *protocol, held, replies),
         Some(Blocking) => return blocking::run(name, request, client, held, replies),
         _ => {}

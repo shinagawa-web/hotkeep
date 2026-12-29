@@ -181,7 +181,7 @@ fn describe_command(
     };
     let (first, last, step) = match places {
         Nothing | AllShards | NotInMulti | Counted | CountedPairs | TimeoutAndCounted => (0, 0, 0),
-        First | Sorted | TargetAndCounted => (1, 1, 1),
+        First | FirstAndStored | Sorted | TargetAndCounted => (1, 1, 1),
         Second => (2, 2, 1),
         FirstTwo => (1, 2, 1),
         All | AllNotInMulti => (1, -1, 1),
@@ -190,7 +190,7 @@ fn describe_command(
         EverySecond => (1, -1, 2),
     };
     let flags = match places {
-        Counted | CountedPairs | Sorted | TargetAndCounted | TimeoutAndCounted => {
+        Counted | CountedPairs | FirstAndStored | Sorted | TargetAndCounted | TimeoutAndCounted => {
             "1\r\n+movablekeys"
         }
         _ => "0",
