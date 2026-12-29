@@ -305,7 +305,7 @@ struct SetOptions<'a> {
     expiry: Option<i64>,
     keeps_expiry: bool,
     condition: Option<bool>,
-    equal: Option<&'a Key>,
+    compared: Option<(&'a Key, bool)>,
     reply: SetReply,
 }
 
@@ -2789,7 +2789,7 @@ fn set(
             let hash = hash_key(key);
             let mut shard = lock_shard(hash, held)?;
             let shows_before = options.reply == SetReply::Before;
-            let needs_text = shows_before || options.equal.is_some();
+            let needs_text = shows_before || options.compared.is_some();
             let reads = options.keeps_expiry || options.condition.is_some() || needs_text;
             let before = if reads { shard.get(hash, key) } else { None };
             if needs_text {
@@ -2804,9 +2804,11 @@ fn set(
                 }
             }
             let is_present = before.is_some();
-            let is_equal = |wanted: &Key| matches!(before.map(|item| &item.value), Some(Value::Text(text)) if text == wanted);
+            let found = before.map(|item| &item.value);
+            let is_equal = |other: &Key| matches!(found, Some(Value::Text(text)) if text == other);
+            let agrees = |(other, wanted)| is_equal(other) == wanted;
             let is_set = options.condition.is_none_or(|wanted| wanted == is_present)
-                && options.equal.is_none_or(is_equal);
+                && options.compared.is_none_or(agrees);
             if is_set {
                 let kept = before.filter(|_| options.keeps_expiry);
                 let expiry = options.expiry.or(kept.map(|item| item.expiry));
@@ -2873,7 +2875,7 @@ fn get_and_remove(
 fn read_options(options: &[Key]) -> std::result::Result<SetOptions<'_>, String> {
     let mut time = None;
     let mut condition = None;
-    let mut equal = None;
+    let mut compared = None;
     let mut keeps_expiry = false;
     let mut reply = SetReply::Status;
     let mut rest = options.iter();
@@ -2886,9 +2888,9 @@ fn read_options(options: &[Key]) -> std::result::Result<SetOptions<'_>, String> 
                     .replace(present)
                     .is_none_or(|before| before == present)
             }
-            b"IFEQ" if equal.is_none() => {
-                equal = rest.next();
-                equal.is_some()
+            b"IFEQ" | b"IFNE" if compared.is_none() => {
+                compared = rest.next().map(|other| (other, option == b"IFEQ"));
+                compared.is_some()
             }
             b"EX" | b"PX" | b"EXAT" | b"PXAT" => {
                 let unit = if option.starts_with(b"EX") { 1000 } else { 1 };
@@ -2909,7 +2911,7 @@ fn read_options(options: &[Key]) -> std::result::Result<SetOptions<'_>, String> 
         if !agrees
             || matches!(time, Some((None, _)))
             || keeps_expiry && time.is_some()
-            || equal.is_some() && condition.is_some()
+            || compared.is_some() && condition.is_some()
         {
             return Err(SYNTAX_ERROR.into());
         }
@@ -2925,7 +2927,7 @@ fn read_options(options: &[Key]) -> std::result::Result<SetOptions<'_>, String> 
         expiry,
         keeps_expiry,
         condition,
-        equal,
+        compared,
         reply,
     })
 }
