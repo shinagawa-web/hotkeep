@@ -9,8 +9,8 @@ use crate::sorted_set::SortedSet;
 use crate::{
     CLOCK, ERROR_LIMIT, Group, Hash, Item, Key, List, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome,
     REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk, bulks, channels, cluster, database_count,
-    functions, hash_key, lock_shard, measures, missing, operating, parse_number, replicas, saving,
-    scan, scripts, set_kind, shorten, wrong_number,
+    descriptions, functions, hash_key, lock_shard, measures, missing, operating, parse_number,
+    replicas, saving, scan, scripts, shorten, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
@@ -262,17 +262,8 @@ fn describe_command(
         AllButLast => (1, -2, 1),
         EverySecond => (1, -1, 2),
     };
-    let flags = match places {
-        AfterStreams | Counted | CountedPairs | FirstAndStored | Migrated | Sorted
-        | TargetAndCounted | TimeoutAndCounted => "1\r\n+movablekeys",
-        _ => "0",
-    };
-    replies.extend(b"*10\r\n");
-    bulk(&name.to_ascii_lowercase(), replies)?;
-    write!(replies, ":{length}\r\n{}{flags}\r\n", set_kind(protocol)).ok()?;
-    write!(replies, ":{first}\r\n:{last}\r\n:{step}\r\n").ok()?;
-    replies.extend(b"*0\r\n".repeat(4));
-    Some(())
+    let name = String::from_utf8_lossy(name).to_ascii_lowercase();
+    descriptions::write(&name, [length, first, last, step], protocol, replies)
 }
 
 fn describe_commands(

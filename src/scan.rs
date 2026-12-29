@@ -353,13 +353,22 @@ fn read_options<'a>(words: &'a [Key], name: &[u8]) -> Result<Options<'a>, Vec<u8
     Ok(options)
 }
 
+const MOST_STARS: usize = 1000;
+
 pub fn matches(mut pattern: &[u8], mut text: &[u8]) -> bool {
     if text.is_empty() && pattern.starts_with(b"**") {
         return false;
     }
     let mut retry = None;
+    let mut stars = 0;
     loop {
         if let Some(rest) = pattern.strip_prefix(b"*") {
+            if !rest.is_empty() && !rest.starts_with(b"*") {
+                stars += 1;
+            }
+            if stars > MOST_STARS {
+                return false;
+            }
             pattern = rest;
             retry = Some((rest, text));
             continue;

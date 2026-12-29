@@ -53,6 +53,7 @@ mod cluster;
 mod cluster_state;
 mod commands;
 mod decimal;
+mod descriptions;
 mod failover;
 mod field_expiry;
 mod fields_with_options;

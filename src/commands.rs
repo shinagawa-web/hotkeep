@@ -109,7 +109,7 @@ commands! {
         b"CLIENT" => (Connections, 2..=MANY, Nothing),
         b"DISCARD" => (Connections, 1..=1, NotInMulti),
         b"ECHO" => (Connections, 2..=2, Nothing),
-        b"EXEC" => (Connections, 1..=1, NotInMulti),
+        b"EXEC" => (Connections, 1..=MANY, NotInMulti),
         b"FAILOVER" => (Connections, 1..=MANY, Nothing),
         b"HELLO" => (Connections, 1..=MANY, Nothing),
         b"INFO" => (Connections, 1..=MANY, Nothing),
@@ -348,8 +348,8 @@ commands! {
         b"CONFIG" => (Server, 2..=MANY, Nothing),
         b"FUNCTION" => (Server, 2..=MANY, Nothing),
         b"LASTSAVE" => (Server, 1..=1, Nothing),
-        b"MEMORY" => (Server, 2..=MANY, Second),
-        b"OBJECT" => (Server, 2..=MANY, Second),
+        b"MEMORY" => (Server, 2..=MANY, OfSubcommand),
+        b"OBJECT" => (Server, 2..=MANY, OfSubcommand),
         b"PUBSUB" => (Server, 2..=MANY, Nothing),
         b"READONLY" => (Server, 1..=1, Nothing),
         b"READWRITE" => (Server, 1..=1, Nothing),
@@ -669,6 +669,7 @@ pub fn list_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
     {
         return Err(UNKNOWN);
     }
+    let is_script = matches!(kind, Scripts);
     let has_keys = match places {
         Nothing | AllShards | NotInMulti => false,
         Second | OfSubcommand => request
@@ -682,7 +683,9 @@ pub fn list_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
     if refused.is_some() || !lengths.contains(&request.len()) {
         return Err(WRONG_LENGTH);
     }
-    Ok(find_keys(&name, request, &places)
-        .ok_or(WRONG_COUNT)?
-        .collect())
+    match find_keys(&name, request, &places) {
+        Some(keys) => Ok(keys.collect()),
+        None if is_script => Ok(Vec::new()),
+        None => Err(WRONG_COUNT),
+    }
 }
