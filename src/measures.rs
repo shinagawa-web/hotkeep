@@ -219,6 +219,7 @@ fn hide_passwords(name: &[u8], mut request: Vec<Key>) -> Vec<Key> {
             let place = request.iter().position(|word| is(word, "requirepass"));
             place.map_or(0..0, |place| place + 1..place + 2)
         }
+        b"MIGRATE" => return hide_logins(request),
         _ => 0..0,
     };
     let words = request.iter_mut().skip(hidden.start).take(hidden.len());
@@ -226,7 +227,25 @@ fn hide_passwords(name: &[u8], mut request: Vec<Key>) -> Vec<Key> {
     request
 }
 
-fn trim(request: &[Key]) -> Vec<Key> {
+fn hide_logins(mut request: Vec<Key>) -> Vec<Key> {
+    let mut hidden = 0;
+    for word in request.iter_mut().skip(6) {
+        if hidden > 0 {
+            *word = b"(redacted)".as_slice().into();
+            hidden -= 1;
+            continue;
+        }
+        hidden = match &*word.to_ascii_uppercase() {
+            b"KEYS" => break,
+            b"AUTH" => 1,
+            b"AUTH2" => 2,
+            _ => 0,
+        };
+    }
+    request
+}
+
+fn trim(name: &[u8], request: &[Key]) -> Vec<Key> {
     let is_long = request.len() > SHOWN_ARGUMENTS;
     let count = SHOWN_ARGUMENTS - usize::from(is_long);
     let left = request.len().saturating_sub(count);
@@ -239,7 +258,8 @@ fn trim(request: &[Key]) -> Vec<Key> {
         [start, end.as_bytes()].concat().into()
     });
     let end = is_long.then_some(format!("... ({left} more arguments)"));
-    words
+    hide_passwords(name, words.collect())
+        .into_iter()
         .chain(end.map(|end| end.into_bytes().into()))
         .collect()
 }
@@ -453,7 +473,7 @@ impl Meter {
         let mut watched = Watched {
             name: found,
             size: request.iter().map(|word| word.len() + LENGTH_LINE).sum(),
-            arguments: hide_passwords(name, trim(request)),
+            arguments: trim(name, request),
             line: String::new(),
             was_open,
         };
@@ -514,7 +534,10 @@ impl Meter {
         let mut limits = values.iter().zip(&SETTINGS);
         if limits.any(|(value, setting)| *value >= setting.get() as u64) {
             let (name, arguments) = watched.map_or_else(
-                || (self.quick[self.place].name, trim(request)),
+                || {
+                    let name = self.quick[self.place].name;
+                    (name, trim(&name.0[..name.1], request))
+                },
                 |watched| (watched.name, watched.arguments),
             );
             log(client, &name.0[..name.1], values, &arguments);
