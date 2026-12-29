@@ -916,19 +916,31 @@ const WAKING_COMMANDS: [(usize, &[u8], &[Argument]); 20] = [
 // No command here answers with a time or with a number that the server chooses.
 const STREAM_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
     (24, b"XADD", &[STREAM, One(&NEW_IDS), Pairs]),
-    (4, b"XADD", &[STREAM, One(&[b"NOMKSTREAM"]), One(&NEW_IDS), Pairs]),
+    (
+        4,
+        b"XADD",
+        &[STREAM, One(&[b"NOMKSTREAM"]), One(&NEW_IDS), Pairs],
+    ),
     (6, b"XADD", &[STREAM, Trim, One(&NEW_IDS), Pairs]),
     (2, b"XADD", &[Key, One(&NEW_IDS), Pairs]),
     (3, b"XLEN", &[STREAM]),
     (6, b"XRANGE", &[STREAM, One(&IDS), One(&IDS)]),
-    (4, b"XRANGE", &[STREAM, One(&[b"-"]), One(&[b"+"]), ReadCount]),
+    (
+        4,
+        b"XRANGE",
+        &[STREAM, One(&[b"-"]), One(&[b"+"]), ReadCount],
+    ),
     (4, b"XREVRANGE", &[STREAM, One(&IDS), One(&IDS), ReadCount]),
     (8, b"XDEL", &[STREAM, SomeIds]),
     (4, b"XDELEX", &[STREAM, One(&REFERENCES), CountedIds]),
     (4, b"XDELEX", &[STREAM, CountedIds]),
     (6, b"XTRIM", &[STREAM, Trim]),
     (4, b"XSETID", &[STREAM, One(&IDS)]),
-    (6, b"XREAD", &[ReadCount, One(&[b"STREAMS"]), STREAM, One(&IDS)]),
+    (
+        6,
+        b"XREAD",
+        &[ReadCount, One(&[b"STREAMS"]), STREAM, One(&IDS)],
+    ),
     (8, b"XGROUP", &[One(&[b"CREATE"]), STREAM, GROUP, One(&IDS)]),
     (
         4,
@@ -970,7 +982,11 @@ const STREAM_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
         ],
     ),
     (12, b"XACK", &[STREAM, GROUP, SomeIds]),
-    (4, b"XACKDEL", &[STREAM, GROUP, One(&REFERENCES), CountedIds]),
+    (
+        4,
+        b"XACKDEL",
+        &[STREAM, GROUP, One(&REFERENCES), CountedIds],
+    ),
     (4, b"XACKDEL", &[STREAM, GROUP, CountedIds]),
     (8, b"XPENDING", &[STREAM, GROUP]),
     (8, b"XINFO", &[One(&[b"GROUPS"]), STREAM]),
@@ -1014,7 +1030,12 @@ const PATH_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
     (
         24,
         b"PHSET",
-        &[PATHS, One(&PATH_NAMES), One(&[b"FIELDS"]), CountedFieldPairs],
+        &[
+            PATHS,
+            One(&PATH_NAMES),
+            One(&[b"FIELDS"]),
+            CountedFieldPairs,
+        ],
     ),
     (
         6,
@@ -1091,7 +1112,7 @@ const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 12] = [
     (1, b"RESET", &[]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 66] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 71] = [
     KnownDifference {
         command: "HELLO",
         reason: "each server describes itself, only the protocol must be the same",
@@ -1215,6 +1236,25 @@ const KNOWN_DIFFERENCES: [KnownDifference; 66] = [
     },
     other_order("SCAN"),
     other_order("HSCAN"),
+    no_group_later("XCLAIM"),
+    no_group_later("XAUTOCLAIM"),
+    no_group_later("XREADGROUP"),
+    no_group_later("XPENDING"),
+    KnownDifference {
+        command: "XINFO",
+        reason: "hotkeep gives a lag where Valkey does not know it, everything else must be the same",
+        is_expected: |_, valkey, hotkeep| {
+            let is_unknown = |line: &[u8]| line == b"$-1" || line == b"_";
+            let [valkey, hotkeep] = [valkey, hotkeep].map(split_lines);
+            valkey.len() == hotkeep.len()
+                && (0..valkey.len()).all(|place| {
+                    valkey[place] == hotkeep[place]
+                        || place > 0
+                            && valkey[place - 1].starts_with(b"lag")
+                            && is_unknown(valkey[place].trim_ascii_end())
+                })
+        },
+    },
     KnownDifference {
         command: "PHGETALL",
         reason: "the order of the fields is not fixed, everything else must be the same",
@@ -1369,8 +1409,7 @@ const NEW_IDS: [&[u8]; 14] = [
     b"0-0", b"text",
 ];
 const IDS: [&[u8]; 14] = [
-    b"-", b"+", b"$", b"0", b"1", b"1-1", b"1-2", b"2", b"2-1", b"3", b"(1-1", b"(2", b"9",
-    b"text",
+    b"-", b"+", b"$", b"0", b"1", b"1-1", b"1-2", b"2", b"2-1", b"3", b"(1-1", b"(2", b"9", b"text",
 ];
 const EXACT_IDS: [&[u8]; 9] = [
     b"1-0", b"1-1", b"1-2", b"2-0", b"2-1", b"3-0", b"3-1", b"77", b"text",
@@ -2087,6 +2126,20 @@ fn sort_fields(reply: &[u8], parts: usize) -> Option<(&[u8], Vec<Vec<u8>>)> {
 fn is_same_sorted(valkey: &[u8], hotkeep: &[u8], parts: usize) -> bool {
     let sorted = sort_fields(valkey, parts);
     sorted.is_some() && sorted == sort_fields(hotkeep, parts)
+}
+
+fn split_lines(reply: &[u8]) -> Vec<&[u8]> {
+    reply.split(|byte| *byte == b'\n').collect()
+}
+
+const fn no_group_later(command: &'static str) -> KnownDifference {
+    KnownDifference {
+        command,
+        reason: "with a missing group and another error, hotkeep names the other error",
+        is_expected: |_, valkey, hotkeep| {
+            valkey.starts_with(b"-NOGROUP") && hotkeep.starts_with(b"-ERR")
+        },
+    }
 }
 
 const fn other_digits(command: &'static str) -> KnownDifference {
@@ -3040,7 +3093,15 @@ fn any_stream_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
         &[b"XADD", STREAM_KEY, b"1-*", b"a", b"1"],
         &[b"XADD", STREAM_KEY, b"2-*", b"a", b"2", b"b", b""],
         &[b"XGROUP", b"CREATE", STREAM_KEY, b"1", b"0"],
-        &[b"XREADGROUP", b"GROUP", b"1", b"2", b"STREAMS", STREAM_KEY, b">"],
+        &[
+            b"XREADGROUP",
+            b"GROUP",
+            b"1",
+            b"2",
+            b"STREAMS",
+            STREAM_KEY,
+            b">",
+        ],
     ];
     let start = start.map(|words| words.iter().map(|word| word.to_vec()).collect());
     let mut commands = VecDeque::from(start);
@@ -3049,7 +3110,9 @@ fn any_stream_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
 }
 
 fn any_path_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
-    let commands = (0..8).map(|_| any_words_of(random, PATH_COMMANDS)).collect();
+    let commands = (0..8)
+        .map(|_| any_words_of(random, PATH_COMMANDS))
+        .collect();
     maybe_in_multi(random, commands)
 }
 
