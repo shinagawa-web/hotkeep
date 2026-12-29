@@ -3,10 +3,11 @@ use std::net::{Ipv4Addr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::thread::{scope, sleep};
 use std::time::Duration;
-use support::{OwnServer, TIMEOUT, start_server};
+use support::{OwnServer, start_server};
 
 const WRITERS: usize = 4;
 const ROUNDS: usize = 10;
+const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn connect(server: &OwnServer) -> BufReader<TcpStream> {
     let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port())).unwrap();
