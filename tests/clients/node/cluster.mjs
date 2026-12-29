@@ -107,6 +107,7 @@ await check('transaction', async () => {
   expect(await cluster.multi().set('{t}:a', 1).incr('{t}:a').exec(), [[null, 'OK'], [null, 2]]);
 });
 await check('reads from replicas', async () => {
+  if (!(await findServers(0)).replica) throw new Error('there is no replica');
   const reader = connect({scaleReads: 'slave'});
   for (const number of numbers(300)) {
     await until(async () => expect(await reader.get(`key:${number}`), String(number)), 5);

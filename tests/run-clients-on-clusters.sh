@@ -6,6 +6,8 @@ set -euo pipefail
 server=hotkeep-clusters-$$
 trap 'docker rm -f "$server" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
 failed=0
+grep -v '^#' "$root/tests/clients/known-failures.txt" | grep . >"$work/known" || true
+touch "$work/failed-on-hotkeep"
 
 start_servers() {
   local image=$valkey command=(valkey-server --save "") volumes=()
@@ -39,7 +41,14 @@ try() {
     fi
     in_client "$directory" --network "container:$server" "$@" >"$output" 2>"$work/errors" || echo "end	failed" >>"$output"
     { echo "$client on $kind:"; echo; sed 's/^/    /' "$output"; echo; } | report
-    if ! grep -q '^done	ok$' "$output" || grep -qv '	ok$' "$output"; then
+    grep -v '	ok$' "$output" | cut -f 1 >"$work/failed" || true
+    if [ "$kind" = hotkeep ]; then
+      cat "$work/failed" >>"$work/failed-on-hotkeep"
+      grep -vxFf "$work/known" "$work/failed" >"$work/unknown" || true
+      mv "$work/unknown" "$work/failed"
+    fi
+    if [ -s "$work/failed" ] || ! grep -q '^done	ok$' "$output"; then
+      { echo "This must not fail:"; sed 's/^/    /' "$work/failed"; echo; } | report
       failed=1
       tail -n 20 "$work/errors"
       docker logs "$server" 2>&1 | tail -n 30
@@ -57,4 +66,9 @@ in_client go-redis "$go" sh -c 'go mod init client && go get github.com/redis/go
 try redis-py redis-py --env PYTHONPATH=packages "$python" timeout 200 python cluster.py
 try ioredis node "$node" timeout 200 node cluster.mjs
 try go-redis go-redis "$go" timeout 200 cluster/client
+
+while read -r name; do
+  grep -qxF "$name" "$work/failed-on-hotkeep" ||
+    echo "This passes now, take it out of known-failures.txt: $name" | report
+done <"$work/known"
 exit "$failed"

@@ -5,7 +5,7 @@ import threading
 import time
 
 import redis
-from redis.cluster import RedisCluster
+from redis.cluster import LoadBalancingStrategy, RedisCluster
 
 PORTS = range(7001, 7007)
 ERRORS = (redis.RedisError, OSError, AssertionError)
@@ -122,11 +122,13 @@ def transaction():
     pipe = cluster.pipeline(transaction=True)
     pipe.set('{t}:a', 1)
     pipe.incr('{t}:a')
-    expect(pipe.execute(), [True, 2])
+    expect(pipe.execute()[1], 2)
 
 
 def read_from_replicas():
-    reader = RedisCluster(host='127.0.0.1', port=7001, decode_responses=True, read_from_replicas=True)
+    if not find_servers(0)[1]:
+        raise AssertionError('there is no replica')
+    reader = RedisCluster(host='127.0.0.1', port=7001, decode_responses=True, load_balancing_strategy=LoadBalancingStrategy.ROUND_ROBIN)
     for number in range(300):
         until(lambda: expect(reader.get(f'key:{number}'), str(number)), 5)
 

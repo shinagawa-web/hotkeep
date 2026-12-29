@@ -351,7 +351,13 @@ func main() {
 		})
 		return first(e, expect(last.Val(), int64(2)))
 	})
-	check("reads from replicas", func() error { return read(reader, "key:", 300) })
+	check("reads from replicas", func() error {
+		_, replica, _, e := findServers(0)
+		if e == nil && replica.port == 0 {
+			e = fmt.Errorf("there is no replica")
+		}
+		return first(e, read(reader, "key:", 300))
+	})
 	check("writes while a slot moves", func() error { return moveSlot(cluster) })
 	check("writes during a failover", func() error { return failOver(cluster) })
 	check("a primary is lost", func() error { return losePrimary(cluster) })
