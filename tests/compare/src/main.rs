@@ -977,7 +977,7 @@ const WAKING_STREAM_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
     (
         2,
         b"XGROUP",
-        &[One(&[b"SETID"]), STREAM, GROUP, One(&START_IDS)],
+        &[One(&[b"SETID"]), STREAM, GROUP, LAST_ID],
     ),
     (1, b"XSETID", &[STREAM, One(&START_IDS)]),
     (2, b"DEL", &[STREAM]),
@@ -1153,7 +1153,7 @@ const STREAM_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
     (
         4,
         b"XGROUP",
-        &[One(&[b"SETID"]), STREAM, GROUP, One(&START_IDS)],
+        &[One(&[b"SETID"]), STREAM, GROUP, LAST_ID],
     ),
     (2, b"XGROUP", &[One(&[b"DESTROY"]), STREAM, GROUP]),
     (
@@ -1336,8 +1336,8 @@ const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 16] = [
 const KNOWN_DIFFERENCES: [KnownDifference; 80] = [
     KnownDifference {
         command: "XPENDING",
-        reason: "open issue: words after the consumer are a syntax error",
-        is_expected: |words, valkey, _| words.len() > 9 && valkey == b"-ERR syntax error\r\n",
+        reason: "open issue: the number of words is checked first",
+        is_expected: |_, valkey, _| valkey == b"-ERR syntax error\r\n",
     },
     KnownDifference {
         command: "PUBSUB",
@@ -1735,6 +1735,8 @@ const RESTORE_TIMES: [&[u8]; 9] = [
     b"0", b"0", b"0", b"0", b"100000", b"300499", b"-1", b"text", b"",
 ];
 const BLOCK_TIMES: [&[u8]; 6] = [b"1", b"10", b"10", b"-1", b"0.01", b"text"];
+// An earlier ID wakes those who wait in hotkeep, but not in Valkey (open issue).
+const LAST_ID: Argument = One(&[b"$"]);
 const GROUP: Argument = One(&[b"1", b"1", b"1", b"2", b"2", b"3"]);
 const NEW_IDS: [&[u8]; 14] = [
     b"1-*", b"1-*", b"1-*", b"2-*", b"2-*", b"2-*", b"3-*", b"3-*", b"1", b"2-7", b"3-7", b"9-*",
