@@ -1,6 +1,7 @@
 use crate::server::{PING, PONG, Server, TIMEOUT, shared};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::Arc;
 use std::thread::scope;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ const AROUND: usize = 16;
 
 pub struct Connection {
     name: String,
-    server: &'static Server,
+    server: Arc<Server>,
     stream: TcpStream,
 }
 
@@ -75,11 +76,14 @@ pub fn shown(bytes: &[u8], position: usize) -> String {
 }
 
 pub fn connect(name: &str) -> Connection {
-    let server = shared();
+    connect_to(shared(), name)
+}
+
+pub fn connect_to(server: &Arc<Server>, name: &str) -> Connection {
     match server.connect() {
         Ok(stream) => Connection {
             name: name.into(),
-            server,
+            server: server.clone(),
             stream,
         },
         Err(error) => panic!("{name}cannot connect: {error}; {}", server.condition()),
@@ -114,7 +118,7 @@ impl Connection {
     pub fn while_sending(&mut self, bytes: &[u8], exchanges: impl FnOnce(&mut Connection)) {
         let mut sender = Connection {
             name: self.name.clone(),
-            server: self.server,
+            server: self.server.clone(),
             stream: self.stream.try_clone().unwrap(),
         };
         scope(|scope| {
