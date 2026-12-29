@@ -19,6 +19,7 @@ const READY: u8 = 8;
 const LEAST_GOSSIP: usize = 3;
 const MEETING_TIME: u64 = 10_000;
 const FORGET_TIME: u64 = 60_000;
+const LEFT_TIME: u64 = 2000;
 const RELEASE_TIME: u64 = 1000;
 const TAKEN_TIME: u64 = 10_000;
 const BY_HAND_TIME: u64 = 5000;
@@ -119,6 +120,7 @@ pub struct Cluster {
     needs_all_slots: bool,
     meeting: BTreeMap<Place, u64>,
     forgotten: BTreeMap<Id, u64>,
+    left: BTreeMap<Id, u64>,
     turn: usize,
     ticked: u64,
 }
@@ -295,6 +297,7 @@ impl Cluster {
             needs_all_slots,
             meeting: BTreeMap::new(),
             forgotten: BTreeMap::new(),
+            left: BTreeMap::new(),
             turn: 0,
             ticked: now,
         };
@@ -527,8 +530,10 @@ impl Cluster {
         self.forgotten.insert(id, now + FORGET_TIME);
     }
 
-    pub fn reset(&mut self, new: Option<Id>, shard: Id) -> Option<()> {
+    pub fn reset(&mut self, new: Option<Id>, shard: Id, now: u64) -> Option<()> {
         let mut me = self.nodes.remove(&self.me)?;
+        let others = self.nodes.keys();
+        self.left = others.map(|id| (*id, now + LEFT_TIME)).collect();
         let keeps = u64::from(new.is_none());
         me.id = new.unwrap_or(self.me);
         me.primary = None;
@@ -702,7 +707,8 @@ impl Cluster {
         let count = self.meeting.len();
         self.meeting
             .retain(|met, _| (met.address, met.port) != (place.address, place.port));
-        let is_met = self.meeting.len() < count || message.kind == MEET;
+        let has_left = self.left.get(&from) > Some(&now);
+        let is_met = self.meeting.len() < count || message.kind == MEET && !has_left;
         (is_met || self.nodes.contains_key(&from)).then_some(())?;
         let newer = self.find_newer(&message);
         let newer = newer.iter().filter_map(|id| self.nodes.get(id));

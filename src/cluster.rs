@@ -579,7 +579,7 @@ fn reset(cluster: &mut Cluster, words: &[Key], count: usize) -> Result<(), Strin
     };
     let is_free = cluster.my_primary().is_some() || count == 0;
     is_free.then_some(()).ok_or(HAS_KEYS)?;
-    cluster.reset(new, new_id());
+    cluster.reset(new, new_id(), now() as u64);
     Ok(())
 }
 
