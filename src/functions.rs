@@ -275,8 +275,15 @@ fn describe_run(protocol: i64, replies: &mut Vec<u8>) -> Loaded<()> {
     Ok(())
 }
 
-fn answer(subcommand: &[u8], words: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Loaded<()> {
-    match (subcommand, words) {
+fn answer(name: &[u8], request: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Loaded<()> {
+    match (name, &request[2..]) {
+        (b"FLUSH", [_, _, ..]) | (b"RESTORE", [_, _, _, ..]) => {
+            let shown = String::from_utf8_lossy(&request[1]);
+            return Err(format!(
+                "unknown subcommand or wrong number of arguments for '{shown}'. Try FUNCTION HELP."
+            )
+            .into());
+        }
         (b"LOAD", [options @ .., text]) => return load(options, text, replies),
         (b"LIST", options) => return list(options, protocol, replies),
         (b"STATS", _) => return describe_run(protocol, replies),
@@ -313,8 +320,8 @@ fn answer(subcommand: &[u8], words: &[Key], protocol: i64, replies: &mut Vec<u8>
     Ok(())
 }
 
-pub fn manage(subcommand: &[u8], words: &[Key], protocol: i64, replies: &mut Vec<u8>) {
-    if let Err(error) = answer(subcommand, words, protocol, replies) {
+pub fn manage(name: &[u8], request: &[Key], protocol: i64, replies: &mut Vec<u8>) {
+    if let Err(error) = answer(name, request, protocol, replies) {
         let shown = shorten(error.to_string().as_bytes(), ERROR_LIMIT * 8);
         replies.extend([b"-ERR ", &*shown, b"\r\n"].concat());
     }
