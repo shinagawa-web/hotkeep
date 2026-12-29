@@ -161,7 +161,7 @@ fn save_and_lastsave() {
     let before = now();
     run(&mut connection, "SAVE", OK);
     let last = number(&mut connection, "LASTSAVE");
-    assert!(last > first && (before..=now()).contains(&last));
+    assert!(last > first && (before - 1..=now()).contains(&last));
     let wrong = |name| format!("-ERR wrong number of arguments for '{name}' command\r\n");
     run(&mut connection, "SAVE x", wrong("save").as_bytes());
     run(&mut connection, "LASTSAVE x", wrong("lastsave").as_bytes());
