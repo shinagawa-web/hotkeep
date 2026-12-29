@@ -637,7 +637,7 @@ pub fn run(
     let mut result = None;
     while result.is_none() {
         let habit = script.habit.load(Relaxed);
-        if !in_multi && habit == KEEPS {
+        if !in_multi && habit == KEEPS && !measures::is_monitored() {
             keys::lock_tables(declared.clone(), held)?;
         } else if !in_multi {
             keys::lock_everything(held)?;
@@ -870,6 +870,8 @@ impl Run<'_> {
         }
         self.note_shards(name, &request);
         let mut reply = Vec::new();
+        measures::show_line(self.client, self.client.database, self.client.address);
+        let inner = measures::watch_inner(name, &request, 0, self.client);
         self.client.protocol = self.protocol.load(Relaxed).into();
         let answered = if name == b"SELECT" {
             let selected = select(&request[1]).map(|database| self.held.database = database);
@@ -878,6 +880,10 @@ impl Run<'_> {
         } else {
             crate::run(name, &mut request, self.client, self.held, &mut reply)
         };
+        if let Some(inner) = inner.filter(|_| answered.is_some()) {
+            measures::show_line(self.client, self.held.database, "lua");
+            inner.note(name, &request, self.client, reply.len());
+        }
         answered.map(|()| reply).ok_or(LOCK_MISSED.into())
     }
 
