@@ -141,7 +141,8 @@ pub fn restore(
     let is_taken = !options.replaces && shard.get(hash, key).is_some();
     match if is_taken { Err(BUSY) } else { read } {
         Ok((value, expiry)) => {
-            let replaced = shard.insert_unless_past(hash, key.clone(), value, expiry);
+            let replaced = shard.remove(hash, key);
+            shard.insert_unless_past(hash, key.clone(), value, expiry);
             if let Some(idle) = options.idle
                 && let Some(item) = shard.get(hash, key)
             {

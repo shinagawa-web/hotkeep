@@ -38,7 +38,9 @@ impl Table {
         let changed = keys.filter(|key| self.find(hash_key(key), key).is_some());
         for key in changed.cloned().collect::<Vec<_>>() {
             self.mark_changed(&key);
-            self.note_ready(&key);
+            let item = self.find(hash_key(&key), &key);
+            let kind = item.map(|position| self.rows.items[position].value.kind());
+            self.note_ready(&key, kind.unwrap_or_default());
         }
     }
 }
@@ -316,7 +318,10 @@ fn put(
     } else {
         item.value.clone()
     };
-    let replaced = lock_table(target, held)?.insert(new, mem::take(to), value, expiry);
+    let mut table = lock_table(target, held)?;
+    let replaced = table.remove(new, to);
+    table.insert(new, mem::take(to), value, expiry);
+    drop(table);
     held.let_go();
     drop(replaced);
     Some(Ok(true))
