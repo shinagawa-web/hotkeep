@@ -79,7 +79,7 @@ fn read_function(table: &Table, hash: &str, text: &[u8]) -> Loaded<(String, Func
 fn read_library(text: &[u8]) -> Loaded<(String, Library)> {
     let (name, hash) = (read_name(text)?, scripts::sha1(text));
     let functions = scripts::use_state(|state| {
-        let tables = state.load_library(&name, text)?;
+        let tables = state.load_library(text)?;
         let functions = tables.iter().map(|table| read_function(table, &hash, text));
         functions.collect::<Loaded<BTreeMap<_, _>>>()
     });

@@ -153,6 +153,39 @@ server.setresp = setresp
 server.replicate_commands = function() return true end
 server.log = function() end
 
+local create, wrap, running, check_run = coroutine.create, coroutine.wrap, coroutine.running, checkrun
+local threads = coroutinesmade
+
+local function make(name, run)
+    check_run()
+    local succeeded, made = pcall(create, run)
+    if not succeeded then error((gsub(made, "'%?'", "'" .. name .. "'")), 3) end
+    return made
+end
+
+coroutine.create = function(run)
+    local thread = make('create', run)
+    threads[thread] = true
+    return thread
+end
+coroutine.wrap = function(run)
+    make('wrap', run)
+    return wrap(function(...)
+        threads[running()] = true
+        return run(...)
+    end)
+end
+
+local run_guarded = xpcall
+xpcall = function(run, ...)
+    if select('#', ...) == 0 then error("bad argument #2 to 'xpcall' (value expected)", 2) end
+    local handler = ...
+    return run_guarded(run, function(problem)
+        check_run()
+        return handler(problem)
+    end)
+end
+
 local registered
 local known_flags = {
     ['no-writes'] = true, ['allow-oom'] = true, ['allow-stale'] = true,
@@ -229,7 +262,7 @@ inner.server = inner.redis
 inner._G = globals
 for name in pairs(inner) do globals[name] = nil end
 for _, name in ipairs({ 'collectgarbage', 'dofile', 'gcinfo', 'getfenv', 'loadfile', 'module',
-    'newproxy', 'print', 'require', 'setfenv', 'searchtext', 'sha1hex', 'setresp', 'package', 'io', 'debug' }) do
+    'newproxy', 'print', 'require', 'setfenv', 'searchtext', 'checkrun', 'coroutinesmade', 'sha1hex', 'setresp', 'package', 'io', 'debug' }) do
     globals[name] = nil
 end
 setmetatable(inner, {
