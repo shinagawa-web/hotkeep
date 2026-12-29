@@ -10,7 +10,7 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
@@ -65,6 +65,7 @@ mod watch;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Key = Box<[u8]>;
+type Filled = [AtomicU64; SHARDS / 64];
 type Outcome<T> = std::result::Result<T, &'static str>;
 
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
@@ -121,6 +122,8 @@ const NO_INDEX_LIMIT: usize = 16;
 static ALLOCATOR: Jemalloc = Jemalloc;
 
 static DATA: [OnceLock<Box<[Shard; SHARDS]>>; DATABASES] = [const { OnceLock::new() }; DATABASES];
+static FILLED: [Filled; DATABASES] =
+    [const { [const { AtomicU64::new(0) }; SHARDS / 64] }; DATABASES];
 static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 static MEMORY_LIMIT: OnceLock<usize> = OnceLock::new();
 static PASSWORD: OnceLock<Vec<u8>> = OnceLock::new();
@@ -130,7 +133,6 @@ static CLOCK: AtomicU32 = AtomicU32::new(0);
 #[repr(align(128))]
 struct Stored(AtomicUsize);
 
-#[derive(Default)]
 #[repr(align(128))]
 struct Shard(Mutex<Table>);
 
@@ -146,6 +148,7 @@ struct Rows<T> {
 
 #[derive(Default)]
 struct Table {
+    number: usize,
     rows: Rows<Item>,
     expiries: BTreeSet<(i64, Key)>,
     field_expiries: BTreeSet<(i64, Key)>,
@@ -1043,7 +1046,22 @@ impl Table {
         }
         change_stored(0, memory);
         self.rows.push(item);
+        if self.rows.items.len() == 1 {
+            self.note_filled();
+        }
         None
+    }
+
+    fn note_filled(&self) {
+        if MEMORY_LIMIT.get().is_some() {
+            let shard = self.number % SHARDS;
+            let word = &FILLED[self.number / SHARDS][shard / 64];
+            if self.rows.items.is_empty() {
+                word.fetch_and(!(1 << (shard % 64)), Relaxed);
+            } else {
+                word.fetch_or(1 << (shard % 64), Relaxed);
+            }
+        }
     }
 
     fn insert_unless_past(
@@ -1066,6 +1084,9 @@ impl Table {
 
     fn remove_at(&mut self, position: usize) -> Item {
         let item = self.rows.remove_at(position);
+        if self.rows.items.is_empty() {
+            self.note_filled();
+        }
         change_expiry(&mut self.expiries, &item.key, item.expiry, NEVER);
         let first = item.value.first_expiry();
         change_expiry(&mut self.field_expiries, &item.key, first, NEVER);
@@ -1208,10 +1229,11 @@ async fn make_room() {
 }
 
 fn remove_unused() {
-    let opened = DATA.iter().filter_map(OnceLock::get);
-    let samples = opened.flat_map(|shards| [shards; SAMPLES]);
-    let samples = samples.filter_map(|shards| {
-        let shard = &shards[random() % SHARDS];
+    let databases = DATA.iter().zip(&FILLED);
+    let opened = databases.filter_map(|(shards, filled)| Some((shards.get()?, filled)));
+    let samples = opened.flat_map(|database| [database; SAMPLES]);
+    let samples = samples.filter_map(|(shards, filled)| {
+        let shard = &shards[choose_filled(filled)?];
         let (used, position) = shard.0.lock().ok()?.sample()?;
         Some((used, position, shard))
     });
@@ -1220,6 +1242,25 @@ fn remove_unused() {
         let removed = table.map(|mut table| table.remove_sample(used, position));
         drop(removed);
     }
+}
+
+fn choose_filled(filled: &Filled) -> Option<usize> {
+    let shard = random() % SHARDS;
+    if filled[shard / 64].load(Relaxed) >> (shard % 64) & 1 == 1 {
+        return Some(shard);
+    }
+    let words = filled.iter().map(|word| word.load(Relaxed));
+    let count = words.clone().map(u64::count_ones).sum::<u32>() as usize;
+    let mut left = random() % count.max(1);
+    words.enumerate().find_map(|(number, word)| {
+        let ones = word.count_ones() as usize;
+        if left >= ones {
+            left -= ones;
+            return None;
+        }
+        let mut bits = (0..64).filter(|bit| word >> bit & 1 == 1);
+        bits.nth(left).map(|bit| number * 64 + bit)
+    })
 }
 
 fn random() -> usize {
@@ -1278,7 +1319,15 @@ fn find_table(number: usize) -> Option<&'static Mutex<Table>> {
 fn open(database: usize) {
     if DATA[database].get().is_none() {
         let first = find_table(0).map(Mutex::lock);
-        DATA[database].get_or_init(|| Box::new(array::from_fn(|_| Shard::default())));
+        DATA[database].get_or_init(|| {
+            Box::new(array::from_fn(|shard| {
+                let number = database * SHARDS + shard;
+                Shard(Mutex::new(Table {
+                    number,
+                    ..Table::default()
+                }))
+            }))
+        });
         drop(first);
     }
 }
