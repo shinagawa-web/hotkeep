@@ -12,6 +12,7 @@ use crate::{
 const INFINITE_STEP: &str = "-ERR BYFLOAT increment cannot be Infinity\r\n";
 const INFINITE_VALUE: &str = "-ERR value cannot be Infinity\r\n";
 const BAD_BOUNDS: &str = "-ERR LBOUND can't be greater than UBOUND\r\n";
+const STEP_TOO_LARGE: &str = "-ERR applied increment would overflow\r\n";
 const NO_TIME: &str = "-ERR ENX flag requires an expiration\r\n";
 
 pub const CONDITIONS: &[&[u8]] = &[b"NX", b"XX"];
@@ -142,9 +143,10 @@ fn add_whole(
     let nearest = before.saturating_add(step).clamp(lower, upper);
     let is_set = allowed && (saturates || before.checked_add(step) == Some(nearest));
     let after = if is_set { nearest } else { before };
+    let change = after.checked_sub(before).ok_or(STEP_TOO_LARGE)?;
     Ok(Sum {
         value: after.to_string(),
-        change: after.saturating_sub(before).to_string(),
+        change: change.to_string(),
         is_set,
     })
 }
