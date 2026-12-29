@@ -34,11 +34,11 @@ def read_results(directory, file):
         if status == "ok":
             text = re.sub(r" \(\d+ ms\)$", "", text)
         elif status == "err":
-            text = text.split(f" in tests/unit/type/{file}.tcl")[0]
+            text = text.split(f" in tests/unit/{file}.tcl")[0]
         uses[text] += 1
         number = f" #{uses[text]}" if uses[text] > 1 else ""
         results[f"{file}: {text}{number}"] = status
-    return results, f"done]: unit/type/{file} " in output
+    return results, f"done]: unit/{file} " in output
 
 
 def report(directory):

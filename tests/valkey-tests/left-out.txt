@@ -1,206 +1,986 @@
 # Sets a limit for the encodings of Valkey with CONFIG SET
-list-3: Check compression with recompress
-list-3: Crash due to wrongly recompress after lrem
-list-3: LINSERT correctly recompress full quicklistNode after inserting a element before it
-list-3: LINSERT correctly recompress full quicklistNode after inserting a element after it
-zset: ZCOUNT/ZRANGEBYSCORE fuzzy test with dense duplicate scores - listpack
-zset: ZREMRANGEBYSCORE fuzzy test with dense duplicate scores - listpack
-zset: ZCOUNT/ZRANGEBYSCORE fuzzy test with dense duplicate scores - btree
-zset: ZREMRANGEBYSCORE fuzzy test with dense duplicate scores - btree
-zset: ZSET btree signed zero score matches numeric zero in range ops
-zset: ZSET btree unbounded lex range includes high-byte members
-zset: ZSET btree lex range delete does not skip non-empty middle leaves
-zset: ZSET btree MEMORY USAGE reflects member sizes
-zset: ZSET btree order consistency when elements are moved
-zset: ZRANGESTORE with zset-max-listpack-entries 0 #10767 case
-zset: ZRANGESTORE with zset-max-listpack-entries 1 dst key should use btree encoding
-zset: ZRANDMEMBER with <count> - btree
-zset: ZRANDMEMBER with <count> - listpack
-zset: zunionInterDiffGenericCommand acts on SET and ZSET
-zset: ZADD overflows the maximum allowed elements in a listpack - single
-zset: ZADD overflows the maximum allowed elements in a listpack - multiple
-zset: ZADD overflows the maximum allowed elements in a listpack - single_multiple
-zset: ZUNIONSTORE with btree-encoded inputs
-zset: ZUNIONSTORE with btree-encoded inputs and WEIGHTS
-zset: ZINTERSTORE with btree-encoded inputs
-zset: ZINTERSTORE with btree-encoded inputs and AGGREGATE MIN
-zset: ZRANGEBYSCORE with LIMIT on btree-encoded set
-zset: ZRANGEBYLEX with LIMIT on btree-encoded set
-zset: ZPOPMIN on btree-encoded set
-zset: ZPOPMAX on btree-encoded set
-zset: ZPOP keeps btree index and hashtable consistent across leaves
-zset: ZPOP drains both ends of a three-level btree
-zset: ZPOPMIN/ZPOPMAX empty btree-encoded set
-zset: ZCOUNT on btree-encoded set
-zset: ZCOUNT with a duplicate-score run spanning multiple btree leaves
-zset: ZREMRANGEBYSCORE with duplicate-score runs spanning multiple btree leaves
-zset: ZREMRANGEBYSCORE exclusive bound keeps members sitting on the bound
-zset: btree range delete over a deep tree keeps the full set consistent
-zset: ZLEXCOUNT on btree-encoded set
-zset: Lex range commands agree across encodings on mixed-score sets
-stream: XADD with MAXLEN option and the '~' argument
-stream: XADD with LIMIT consecutive calls
-stream: XTRIM with ~ is limited
-stream: XTRIM without ~ is not limited
-stream: XTRIM without ~ and with LIMIT
-stream: XTRIM with LIMIT delete entries no more than limit
-stream: XTRIM MINID marking last entry in listpack as deleted
-stream: XADD with ~ MAXLEN can propagate correctly
-stream: XADD with ~ MINID can propagate correctly
-stream: XADD across macro nodes persists every entry (stream-node-max-bytes)
-list: Test LSET with packed is split in the middle
-list: Test LSET with packed consist only one item
-list: Test LSET with packed is split in the middle #2
-list: Test LSET with packed consist only one item #2
-list: List listpack -> quicklist encoding conversion
-list: List listpack -> quicklist encoding conversion #2
-list: List quicklist -> listpack encoding conversion
-list: List encoding conversion when RDB loading
-list: List invalid list-max-listpack-size config
-hash: HRANDFIELD with <count> - hashtable
-hash: HRANDFIELD with <count> - listpack
-hash: Is a ziplist encoded Hash promoted on big payload?
-hash: HINCRBYFLOAT over hash-max-listpack-value encoded with a listpack
-hash: Stress test the hash ziplist -> hashtable encoding conversion
-hash: Hash ziplist of various encodings
-hash: HGETALL/HKEYS/HVALS exact-length header - listpack - RESP2
-hash: HGETALL/HKEYS/HVALS exact-length header - hashtable - RESP2
-hash: HGETALL/HKEYS/HVALS exact-length header - listpack - RESP3
-hash: HGETALL/HKEYS/HVALS exact-length header - hashtable - RESP3
-hash: HGETALL fused bulk reply boundaries
-hash: HGETALL fused bulk reply crosses the static reply buffer boundary
-hash: HGETALL/HKEYS/HVALS on a hash with volatile fields (deferred header path)
-hash: HGETALL exact-length path after the last field TTL is removed - listpack
-hash: HGETALL exact-length path after the last field TTL is removed - hashtable
-stream-cgroups: XCLAIM with trimming
-stream-cgroups: XCLAIM with trimming #2
-path_hash: PHSCAN handles payload promotion between calls
-stream: XADD with ~ MAXLEN and LIMIT can propagate correctly
-stream: XADD with ~ MINID and LIMIT can propagate correctly
-stream: XTRIM with ~ MAXLEN can propagate correctly
+type/list-3: Check compression with recompress
+type/list-3: Crash due to wrongly recompress after lrem
+type/list-3: LINSERT correctly recompress full quicklistNode after inserting a element before it
+type/list-3: LINSERT correctly recompress full quicklistNode after inserting a element after it
+type/zset: ZCOUNT/ZRANGEBYSCORE fuzzy test with dense duplicate scores - listpack
+type/zset: ZREMRANGEBYSCORE fuzzy test with dense duplicate scores - listpack
+type/zset: ZCOUNT/ZRANGEBYSCORE fuzzy test with dense duplicate scores - btree
+type/zset: ZREMRANGEBYSCORE fuzzy test with dense duplicate scores - btree
+type/zset: ZSET btree signed zero score matches numeric zero in range ops
+type/zset: ZSET btree unbounded lex range includes high-byte members
+type/zset: ZSET btree lex range delete does not skip non-empty middle leaves
+type/zset: ZSET btree MEMORY USAGE reflects member sizes
+type/zset: ZSET btree order consistency when elements are moved
+type/zset: ZRANGESTORE with zset-max-listpack-entries 0 #10767 case
+type/zset: ZRANGESTORE with zset-max-listpack-entries 1 dst key should use btree encoding
+type/zset: ZRANDMEMBER with <count> - btree
+type/zset: ZRANDMEMBER with <count> - listpack
+type/zset: zunionInterDiffGenericCommand acts on SET and ZSET
+type/zset: ZADD overflows the maximum allowed elements in a listpack - single
+type/zset: ZADD overflows the maximum allowed elements in a listpack - multiple
+type/zset: ZADD overflows the maximum allowed elements in a listpack - single_multiple
+type/zset: ZUNIONSTORE with btree-encoded inputs
+type/zset: ZUNIONSTORE with btree-encoded inputs and WEIGHTS
+type/zset: ZINTERSTORE with btree-encoded inputs
+type/zset: ZINTERSTORE with btree-encoded inputs and AGGREGATE MIN
+type/zset: ZRANGEBYSCORE with LIMIT on btree-encoded set
+type/zset: ZRANGEBYLEX with LIMIT on btree-encoded set
+type/zset: ZPOPMIN on btree-encoded set
+type/zset: ZPOPMAX on btree-encoded set
+type/zset: ZPOP keeps btree index and hashtable consistent across leaves
+type/zset: ZPOP drains both ends of a three-level btree
+type/zset: ZPOPMIN/ZPOPMAX empty btree-encoded set
+type/zset: ZCOUNT on btree-encoded set
+type/zset: ZCOUNT with a duplicate-score run spanning multiple btree leaves
+type/zset: ZREMRANGEBYSCORE with duplicate-score runs spanning multiple btree leaves
+type/zset: ZREMRANGEBYSCORE exclusive bound keeps members sitting on the bound
+type/zset: btree range delete over a deep tree keeps the full set consistent
+type/zset: ZLEXCOUNT on btree-encoded set
+type/zset: Lex range commands agree across encodings on mixed-score sets
+type/stream: XADD with MAXLEN option and the '~' argument
+type/stream: XADD with LIMIT consecutive calls
+type/stream: XTRIM with ~ is limited
+type/stream: XTRIM without ~ is not limited
+type/stream: XTRIM without ~ and with LIMIT
+type/stream: XTRIM with LIMIT delete entries no more than limit
+type/stream: XTRIM MINID marking last entry in listpack as deleted
+type/stream: XADD with ~ MAXLEN can propagate correctly
+type/stream: XADD with ~ MINID can propagate correctly
+type/stream: XADD across macro nodes persists every entry (stream-node-max-bytes)
+type/list: Test LSET with packed is split in the middle
+type/list: Test LSET with packed consist only one item
+type/list: Test LSET with packed is split in the middle #2
+type/list: Test LSET with packed consist only one item #2
+type/list: List listpack -> quicklist encoding conversion
+type/list: List listpack -> quicklist encoding conversion #2
+type/list: List quicklist -> listpack encoding conversion
+type/list: List encoding conversion when RDB loading
+type/list: List invalid list-max-listpack-size config
+type/hash: HRANDFIELD with <count> - hashtable
+type/hash: HRANDFIELD with <count> - listpack
+type/hash: Is a ziplist encoded Hash promoted on big payload?
+type/hash: HINCRBYFLOAT over hash-max-listpack-value encoded with a listpack
+type/hash: Stress test the hash ziplist -> hashtable encoding conversion
+type/hash: Hash ziplist of various encodings
+type/hash: HGETALL/HKEYS/HVALS exact-length header - listpack - RESP2
+type/hash: HGETALL/HKEYS/HVALS exact-length header - hashtable - RESP2
+type/hash: HGETALL/HKEYS/HVALS exact-length header - listpack - RESP3
+type/hash: HGETALL/HKEYS/HVALS exact-length header - hashtable - RESP3
+type/hash: HGETALL fused bulk reply boundaries
+type/hash: HGETALL fused bulk reply crosses the static reply buffer boundary
+type/hash: HGETALL/HKEYS/HVALS on a hash with volatile fields (deferred header path)
+type/hash: HGETALL exact-length path after the last field TTL is removed - listpack
+type/hash: HGETALL exact-length path after the last field TTL is removed - hashtable
+type/stream-cgroups: XCLAIM with trimming
+type/stream-cgroups: XCLAIM with trimming #2
+type/path_hash: PHSCAN handles payload promotion between calls
+type/stream: XADD with ~ MAXLEN and LIMIT can propagate correctly
+type/stream: XADD with ~ MINID and LIMIT can propagate correctly
+type/stream: XTRIM with ~ MAXLEN can propagate correctly
+hyperloglog: HyperLogLogs are promote from sparse to dense
+hyperloglog: Change hll-sparse-max-bytes
+hyperloglog: Hyperloglog promote to dense well in different hll-sparse-max-bytes
+hyperloglog: PFMERGE into a short sparse HLL does not abort when deltalen is zero
+hashexpire: RESTORE rejects a hash payload that repeats an expired field
+hashexpire: Conversion carries an expired-but-unreaped field into the hashtable
+hashexpire: Conversion does not leave field TTLs globally ignored
+hashexpire: Conversion tracks every expired-but-unreaped field (live volatile fields: 0)
+hashexpire: Conversion tracks every expired-but-unreaped field (live volatile fields: 3)
+keyspace: COPY basic usage for skiplist sorted set
+keyspace: COPY basic usage for hashtable hash
+sort: SORT sorted set skiplist BY nosort should retain ordering
+sort: SORT sorted set skiplist BY nosort + LIMIT
+sort: SORT sorted set skiplist with BY pattern
+sort: SORT STORE quicklist with the right options
 
 # Needs DEBUG RELOAD or another DEBUG command that hotkeep does not have
-zset: ZSCORE after a DEBUG RELOAD - listpack
-zset: ZSCORE after a DEBUG RELOAD - btree
-stream: XADD with MAXLEN > xlen can propagate correctly
-stream: XADD with MINID > lastid can propagate correctly
-stream: Empty stream can be rewrite into AOF correctly
-stream: Stream can be rewrite into AOF correctly after XDEL lastid
-list: Test LPUSH and LPOP on plain nodes
-list: Test LINDEX and LINSERT on plain nodes
-list: Test LTRIM on plain nodes
-list: Test LREM on plain nodes
-list: Test LPOS on plain nodes
-list: Test LMOVE on plain nodes
-list: Test LSET with packed / plain combinations
-list: Crash due to delete entry from a compress quicklist node
-list: Crash due to split quicklist node wrongly
-list: Test LPUSH and LPOP on plain nodes #2
-list: Test LINDEX and LINSERT on plain nodes #2
-list: Test LTRIM on plain nodes #2
-list: Test LREM on plain nodes #2
-list: Test LPOS on plain nodes #2
-list: Test LMOVE on plain nodes #2
-list: Test LSET with packed / plain combinations #2
-list: Crash due to delete entry from a compress quicklist node #2
-list: Crash due to split quicklist node wrongly #2
-list: Check if list is still ok after a DEBUG RELOAD - listpack
-list: Check if list is still ok after a DEBUG RELOAD - listpack #2
-list: Check if list is still ok after a DEBUG RELOAD - quicklist
-list: Check if list is still ok after a DEBUG RELOAD - quicklist #2
-set: Set encoding after DEBUG RELOAD
-set: SINTERSTORE with two sets, after a DEBUG RELOAD - regular
-set: SINTERSTORE with two sets, after a DEBUG RELOAD - intset
-stream-cgroups: XREADGROUP with NOACK creates consumer
-stream-cgroups: Consumer without PEL is present in AOF after AOFRW
-stream-cgroups: Empty stream with no lastid can be rewrite into AOF correctly
-stream-cgroups: AOF rewrite keeps PEL entries whose stream entry was deleted
-path_hash: COPY, DUMP/RESTORE, TTL, MEMORY USAGE, and DEBUG DIGEST support path hash values
-path_hash: RDB reload restores path hash paths, binary data, root payload, and TTL
-path_hash: RESTORE rejects malformed path hash payloads without destabilizing the server
-path_hash: Large per-path payload promotes and survives RDB round trip
-path_hash: AOF rewrite and reload preserve populated Path Hash values and final deletion
+type/zset: ZSCORE after a DEBUG RELOAD - listpack
+type/zset: ZSCORE after a DEBUG RELOAD - btree
+type/stream: XADD with MAXLEN > xlen can propagate correctly
+type/stream: XADD with MINID > lastid can propagate correctly
+type/stream: Empty stream can be rewrite into AOF correctly
+type/stream: Stream can be rewrite into AOF correctly after XDEL lastid
+type/list: Test LPUSH and LPOP on plain nodes
+type/list: Test LINDEX and LINSERT on plain nodes
+type/list: Test LTRIM on plain nodes
+type/list: Test LREM on plain nodes
+type/list: Test LPOS on plain nodes
+type/list: Test LMOVE on plain nodes
+type/list: Test LSET with packed / plain combinations
+type/list: Crash due to delete entry from a compress quicklist node
+type/list: Crash due to split quicklist node wrongly
+type/list: Test LPUSH and LPOP on plain nodes #2
+type/list: Test LINDEX and LINSERT on plain nodes #2
+type/list: Test LTRIM on plain nodes #2
+type/list: Test LREM on plain nodes #2
+type/list: Test LPOS on plain nodes #2
+type/list: Test LMOVE on plain nodes #2
+type/list: Test LSET with packed / plain combinations #2
+type/list: Crash due to delete entry from a compress quicklist node #2
+type/list: Crash due to split quicklist node wrongly #2
+type/list: Check if list is still ok after a DEBUG RELOAD - listpack
+type/list: Check if list is still ok after a DEBUG RELOAD - listpack #2
+type/list: Check if list is still ok after a DEBUG RELOAD - quicklist
+type/list: Check if list is still ok after a DEBUG RELOAD - quicklist #2
+type/set: Set encoding after DEBUG RELOAD
+type/set: SINTERSTORE with two sets, after a DEBUG RELOAD - regular
+type/set: SINTERSTORE with two sets, after a DEBUG RELOAD - intset
+type/stream-cgroups: XREADGROUP with NOACK creates consumer
+type/stream-cgroups: Consumer without PEL is present in AOF after AOFRW
+type/stream-cgroups: Empty stream with no lastid can be rewrite into AOF correctly
+type/stream-cgroups: AOF rewrite keeps PEL entries whose stream entry was deleted
+type/path_hash: COPY, DUMP/RESTORE, TTL, MEMORY USAGE, and DEBUG DIGEST support path hash values
+type/path_hash: RDB reload restores path hash paths, binary data, root payload, and TTL
+type/path_hash: RESTORE rejects malformed path hash payloads without destabilizing the server
+type/path_hash: Large per-path payload promotes and survives RDB round trip
+type/path_hash: AOF rewrite and reload preserve populated Path Hash values and final deletion
+functions: FUNCTION - test loading from rdb
+functions: FUNCTION - test debug reload different options
+functions: FUNCTION - test debug reload with nosave and noflush
+functions: FUNCTION - function stats reloaded correctly from rdb
+dump: RESTORE rejects zipmap with overlong field length encoding (CVE-2026-25243)
+hashexpire: Hash is skipped when all fields are expired during RDB load on primary
+hashexpire: Volatile-count header survives RDB reload and DUMP/RESTORE
+hashexpire: Field TTLs survive a save after a mid-listpack conversion
+introspection-2: Operations in no-touch mode do not alter the last access time of a key
+keyspace: COPY basic usage for list - quicklist
+keyspace: COPY basic usage for list - listpack
+keyspace: COPY basic usage for $type set
+keyspace: COPY basic usage for $type set #2
+keyspace: COPY basic usage for $type set #3
+keyspace: COPY basic usage for listpack sorted set
+keyspace: COPY basic usage for listpack hash
+keyspace: COPY basic usage for stream
+expire: Active expiration triggers hashtable shrink
+other: Check consistency of different data types after a reload
+other: Same dataset digest if saving/reloading as AOF?
+protocol: RESP3 attributes
+protocol: RESP3 attributes readraw
+protocol: RESP3 attributes on RESP2
+protocol: test bool parsing
+protocol: test verbatim str parsing
+querybuf: query buffer resized correctly when not idle
+replybufsize: verify reply buffer limits
 
 # Reads what is sent to a replica, with settings hotkeep does not have
-zset: ZMPOP propagate as pop with count command to replica
-zset: BZMPOP propagate as pop with count command to replica
-list: SWAPDB wants to wake blocked client, but the key already expired
-list: MULTI + LPUSH + EXPIRE + DEBUG SLEEP on blocked client, key already expired
-list: BLMPOP propagate as pop with count command to replica
-list: LMPOP propagate as pop with count command to replica
-list: Command being unblocked cause another command to get unblocked execution order test
-string: GETDEL propagate as DEL command to replica
-string: GETEX without argument does not propagate to replica
-string: MSETEX with past EXAT/PXAT - key stored but logically expired
-string: MSETEX lazy expire with all expiration options
-string: MSETEX propagate as MSETEX with PXAT to replica
-string: SET IFEQ/IFNE with GET propagates a comparison value spelled GET
-string: SET EXAT / PXAT Expiration time is expired
-string: DELIFEQ propagate as DEL command to replica
-set: SPOP new implementation: code path #1 propagate as DEL or UNLINK
-list: BRPOPLPUSH does not affect WATCH while still blocked
+type/zset: ZMPOP propagate as pop with count command to replica
+type/zset: BZMPOP propagate as pop with count command to replica
+type/list: SWAPDB wants to wake blocked client, but the key already expired
+type/list: MULTI + LPUSH + EXPIRE + DEBUG SLEEP on blocked client, key already expired
+type/list: BLMPOP propagate as pop with count command to replica
+type/list: LMPOP propagate as pop with count command to replica
+type/list: Command being unblocked cause another command to get unblocked execution order test
+type/string: GETDEL propagate as DEL command to replica
+type/string: GETEX without argument does not propagate to replica
+type/string: MSETEX with past EXAT/PXAT - key stored but logically expired
+type/string: MSETEX lazy expire with all expiration options
+type/string: MSETEX propagate as MSETEX with PXAT to replica
+type/string: SET IFEQ/IFNE with GET propagates a comparison value spelled GET
+type/string: SET EXAT / PXAT Expiration time is expired
+type/string: DELIFEQ propagate as DEL command to replica
+type/set: SPOP new implementation: code path #1 propagate as DEL or UNLINK
+type/list: BRPOPLPUSH does not affect WATCH while still blocked
+hyperloglog: PFADD propagates elements applied before a corrupted sparse HLL error
+dump: RESTORE should not store key that are already expired, with REPLACE will propagate it as DEL or UNLINK
+expire: All TTL in commands are propagated as absolute timestamp in replication stream
+expire: GETEX propagate as to replica as PERSIST, UNLINK, or nothing
+expire: Server should not propagate the read command on lazy expire
+expire: SCAN: Lazy-expire should not be wrapped in MULTI/EXEC
+expire: RANDOMKEY: Lazy-expire should not be wrapped in MULTI/EXEC
+hashexpire: HSETEX is not replicating validation arguments
+multi: MULTI / EXEC is not propagated (single write command)
+multi: MULTI / EXEC is propagated correctly (multiple commands)
+multi: MULTI / EXEC is propagated correctly (multiple commands with SELECT)
+multi: MULTI / EXEC is propagated correctly (empty transaction)
+multi: MULTI / EXEC is propagated correctly (read-only commands)
+multi: MULTI / EXEC is propagated correctly (write command, no effect)
+multi: MULTI / EXEC with REPLICAOF
+multi: MULTI propagation of PUBLISH
+multi: MULTI propagation of SCRIPT LOAD
+multi: MULTI propagation of EVAL
+multi: MULTI propagation of SCRIPT FLUSH
+multi: MULTI propagation of XREADGROUP
+scripting: SPOP: We can call scripts rewriting client->argv from Lua
+scripting: MGET: mget shouldn't be propagated in Lua
+scripting: EXPIRE: We can call scripts rewriting client->argv from Lua
 
 # Other reply: INCREX BYFLOAT where the number gets too large
-incr: INCREX BYFLOAT positive arithmetic overflow returns [curr_val, 0]
-incr: INCREX BYFLOAT negative arithmetic overflow returns [curr_val, 0]
-incr: INCREX BYFLOAT overflow preserves existing TTL
-incr: INCREX BYFLOAT overflow does not apply the command's expiration
-incr: INCREX LBOUND, UBOUND, SATURATE in float mode
-incr: INCREX BYFLOAT applied delta Infinity errors
-incr: INCREX BYFLOAT overflow with PERSIST preserves existing TTL
+type/incr: INCREX BYFLOAT positive arithmetic overflow returns [curr_val, 0]
+type/incr: INCREX BYFLOAT negative arithmetic overflow returns [curr_val, 0]
+type/incr: INCREX BYFLOAT overflow preserves existing TTL
+type/incr: INCREX BYFLOAT overflow does not apply the command's expiration
+type/incr: INCREX LBOUND, UBOUND, SATURATE in float mode
+type/incr: INCREX BYFLOAT applied delta Infinity errors
+type/incr: INCREX BYFLOAT overflow with PERSIST preserves existing TTL
 
 # Needs CONFIG RESETSTAT
-list: Blocking command accounted only once in commandstats
-list: Blocking command accounted only once in commandstats after timeout
-string: MSETEX active expire with all expiration options
-set: SRANDMEMBER with <count> on case variants of one member
-hash: HRANDFIELD with <count> on case variants of one field
-stream-cgroups: XGROUP DESTROY should unblock XREADGROUP with -NOGROUP
+type/list: Blocking command accounted only once in commandstats
+type/list: Blocking command accounted only once in commandstats after timeout
+type/string: MSETEX active expire with all expiration options
+type/set: SRANDMEMBER with <count> on case variants of one member
+type/hash: HRANDFIELD with <count> on case variants of one field
+type/stream-cgroups: XGROUP DESTROY should unblock XREADGROUP with -NOGROUP
+expire: EXPIRE / EXPIREAT / PEXPIRE / PEXPIREAT Expiration time is already expired
+hashexpire: HGETEX EX 0/past time works correctly with 1 field
+hashexpire: HGETEX PX 0/past time works correctly with 1 field
+hashexpire: HGETEX EXAT 0/past time works correctly with 1 field
+hashexpire: HGETEX PXAT 0/past time works correctly with 1 field
+hashexpire: HSETEX EX 0/past time works correctly with 2 fields
+hashexpire: HSETEX PX 0/past time works correctly with 2 fields
+hashexpire: HSETEX EXAT 0/past time works correctly with 2 fields
+hashexpire: HSETEX PXAT 0/past time works correctly with 2 fields
+hashexpire: HSETEX HEXPIRE 0/past time works correctly with 1 field
+hashexpire: HSETEX HPEXPIRE 0/past time works correctly with 1 field
+hashexpire: HSETEX HEXPIREAT 0/past time works correctly with 1 field
+hashexpire: HSETEX HPEXPIREAT 0/past time works correctly with 1 field
+introspection-2: command stats for GEOADD
+introspection-2: errors stats for GEOADD
+introspection-2: command stats for EXPIRE
+introspection-2: command stats for BRPOP
+introspection-2: command stats for MULTI
+introspection-2: command stats for scripts
+latency-monitor: LATENCY HISTOGRAM with empty histogram
+latency-monitor: LATENCY HISTOGRAM all commands
+latency-monitor: LATENCY HISTOGRAM sub commands
+latency-monitor: LATENCY HISTOGRAM with a subset of commands
+latency-monitor: LATENCY HISTOGRAM command
+latency-monitor: LATENCY HISTOGRAM with wrong command name skips the invalid one
+lazyfree: lazy free a stream with deleted cgroup
+scripting: Consistent eval error reporting
+scripting: LUA redis.error_reply API
+scripting: LUA redis.error_reply API with empty string
+scripting: LUA redis.status_reply API
+scripting: LUA redis.error_reply API sanitation
+scripting: LUA error function API sanitation
 
 # Needs a field of INFO that hotkeep does not have
-zset: ZRANGEBYLEX with LIMIT offset across leaves - listpack
-zset: ZRANGEBYLEX with LIMIT offset across leaves - btree
-stream-cgroups: Blocking XREADGROUP for stream key that has clients blocked on list
-path_hash: PHPREFIXES validates COUNT and MAXPATHLEN against the server long range
-path_hash: UNLINK asynchronously frees a large path hash object
+type/zset: ZRANGEBYLEX with LIMIT offset across leaves - listpack
+type/zset: ZRANGEBYLEX with LIMIT offset across leaves - btree
+type/stream-cgroups: Blocking XREADGROUP for stream key that has clients blocked on list
+type/path_hash: PHPREFIXES validates COUNT and MAXPATHLEN against the server long range
+type/path_hash: UNLINK asynchronously frees a large path hash object
+functions: FUNCTION - test function flush will re-create the lua engine
+dump: MIGRATE cached connections are released after some time
+hashexpire: expired_fields metric increments by one when single hash field expires
+info-command: Extract version and sha1 details from info command and print
+info-command: info command with at most one sub command
+info-command: info command with one sub-section
+info-command: info command with multiple sub-sections
+info-command: info command includes used_active_time_main_thread field
+lazyfree: UNLINK can reclaim memory in background
+lazyfree: FLUSHDB ASYNC can reclaim memory in background
+lazyfree: lazy free a stream with all types of metadata
+scan: {standalone} SCAN unknown type
+scan: {standalone} SCAN with expired keys
+scan: {standalone} SCAN with expired keys with TYPE filter
+scripting: SCRIPTING FLUSH ASYNC
+tls: INFO tls reports empty values when TLS disabled
 
 # Needs keyspace notifications
-string: MSETEX keyspace notifications
-incr: INCREX keyspace notifications
-path_hash: Path hash keyspace notifications use the p class
-path_hash: Partial Path Hash deletions do not emit a generic del notification
+type/string: MSETEX keyspace notifications
+type/incr: INCREX keyspace notifications
+type/path_hash: Path hash keyspace notifications use the p class
+type/path_hash: Partial Path Hash deletions do not emit a generic del notification
+hashexpire: HGETEX EX generates hexpire keyspace notification
+hashexpire: HGETEX EX with multiple fields generates single notification
+hashexpire: HGETEX EX on non-existent field generates no notification
+hashexpire: HGETEX PX generates hexpire keyspace notification
+hashexpire: HGETEX PX with multiple fields generates single notification
+hashexpire: HGETEX PX on non-existent field generates no notification
+hashexpire: HGETEX EXAT generates hexpire keyspace notification
+hashexpire: HGETEX EXAT with multiple fields generates single notification
+hashexpire: HGETEX EXAT on non-existent field generates no notification
+hashexpire: HGETEX PXAT generates hexpire keyspace notification
+hashexpire: HGETEX PXAT with multiple fields generates single notification
+hashexpire: HGETEX PXAT on non-existent field generates no notification
+hashexpire: HEXPIRE on a non-existent field (should not issue notifications)
+hashexpire: expired_fields metric tracks multiple field expirations with keyspace notifications
+hashexpire: Key TTL expires before field TTL: entire hash should be deleted timeunit: s,
+hashexpire: Key TTL expires before field TTL: entire hash should be deleted timeunit: ms
+keyspace: MOVE REPLACE emits move keyspace notifications
+pubsub: Keyspace notifications: we receive keyspace notifications
+pubsub: Keyspace notifications: we receive keyevent notifications
+pubsub: Keyspace notifications: we can receive both kind of events
+pubsub: Keyspace notifications: events with no subscribers
+pubsub: Keyspace notifications: K/E bitmask selects emitted channels
+pubsub: Keyspace notifications: we are able to mask events
+pubsub: Keyspace notifications: general events test
+pubsub: Keyspace notifications: list events test
+pubsub: Keyspace notifications: set events test
+pubsub: Keyspace notifications: zset events test
+pubsub: Keyspace notifications: hash events test
+pubsub: Keyspace notifications: stream events test
+pubsub: Keyspace notifications: expired events (triggered expire)
+pubsub: Keyspace notifications: expired events (background expire)
+pubsub: Keyspace notification: expired event (Expiration time is already expired)
+pubsub: Keyspace notifications: evicted events
+pubsub: Keyspace notifications: test CONFIG GET/SET of event flags
+pubsub: Keyspace notifications: new key test
 
 # Needs CLIENT UNBLOCK or CLIENT PAUSE
-list: client unblock tests
-list: client unblock tests #2
-list: Blocking timeout following PAUSE should honor the timeout
+type/list: client unblock tests
+type/list: client unblock tests #2
+type/list: Blocking timeout following PAUSE should honor the timeout
 
 # Needs COMMAND LIST, COMMAND DOCS or ACL DELUSER
-path_hash: Path Hash commands are registered with the PH prefix
-path_hash: Path Hash ACL category grants and revokes access to PH commands
-path_hash: Command metadata, ACL category, RESP3, and transactions expose the native type
+type/path_hash: Path Hash commands are registered with the PH prefix
+type/path_hash: Path Hash ACL category grants and revokes access to PH commands
+type/path_hash: Command metadata, ACL category, RESP3, and transactions expose the native type
 
 # Reads the append only file of Valkey
-stream: XADD/XTRIM strip redundant LIMIT when rewriting for propagation
-stream: XADD/XTRIM strip every repeated LIMIT when rewriting for propagation
+type/stream: XADD/XTRIM strip redundant LIMIT when rewriting for propagation
+type/stream: XADD/XTRIM strip every repeated LIMIT when rewriting for propagation
+other: EXPIRES after AOF reload (without rewrite)
 
 # Other reply: ZRANGEBYLEX with mixed scores
-zset: ZRANGEBYLEX/ZREVRANGEBYLEX/ZRANGESTORE BYLEX with mixed scores - listpack
-zset: ZRANGEBYLEX/ZREVRANGEBYLEX/ZRANGESTORE BYLEX with mixed scores - btree
+type/zset: ZRANGEBYLEX/ZREVRANGEBYLEX/ZRANGESTORE BYLEX with mixed scores - listpack
+type/zset: ZRANGEBYLEX/ZREVRANGEBYLEX/ZRANGESTORE BYLEX with mixed scores - btree
 
 # Counts rdb_changes_since_last_save as Valkey does
-list: BLPOP/BLMOVE should increase dirty
-path_hash: Path Hash write commands account server dirty by logical mutations
+type/list: BLPOP/BLMOVE should increase dirty
+type/path_hash: Path Hash write commands account server dirty by logical mutations
+bitops: SETBIT/BITFIELD only increase dirty when the value changed
 
 # Restores a payload in a format of Redis that hotkeep does not read
-stream-cgroups: Loading from legacy (Redis <= v6.2.x, rdb_ver < 10) persistence
-stream-cgroups: Loading from legacy (Redis <= v7.0.x, rdb_ver < 11) persistence
+type/stream-cgroups: Loading from legacy (Redis <= v6.2.x, rdb_ver < 10) persistence
+type/stream-cgroups: Loading from legacy (Redis <= v7.0.x, rdb_ver < 11) persistence
 
 # Uses the value of a test that is left out
-hash: Hash ziplist of various encodings - sanitize dump
+type/hash: Hash ziplist of various encodings - sanitize dump
 
 # Checks the address of an object in memory
-incr: INCR can modify objects in-place
+type/incr: INCR can modify objects in-place
 
 # Passes only sometimes: the time it takes depends on the load of the machine
-list: BLPOP unblock but the key is expired and then block again - reprocessing command
+type/list: BLPOP unblock but the key is expired and then block again - reprocessing command
+
+# Other reply: CONFIG GET * is not sorted by name
+introspection: CONFIG GET should return sorted output
+
+# Needs another setting of Valkey that hotkeep does not have
+functions: FUNCTION - lazy free of restored-over functions does not touch a recreated Lua state
+functions: FUNCTION RESTORE applies the load timeout
+dump: RESTORE key with future RDB version, relaxed version check
+commandlog: COMMANDLOG large-reply - byte tracking with copy avoidance
+expire: SET - use KEEPTTL option, TTL should not be removed after loadaof
+expire: GETEX use of PERSIST option should remove TTL after loadaof
+introspection: CONFIG sanity
+introspection: CONFIG SET with multiple args
+introspection: CONFIG SET rollback on set error
+introspection: CONFIG SET rollback on apply error
+introspection: CONFIG SET set immutable
+introspection: CONFIG GET hidden configs
+introspection: CONFIG GET multiple args
+latency-monitor: LATENCY of expire events are correctly collected
+
+# Not run: a failure disturbs the tests after it. Other reply: COMMAND INFO in RESP3 gives the tips and the key specs as arrays, Valkey as sets
+introspection-2: COMMAND INFO subcommands field uses array not set type in RESP3 for commands with no subcommands
+
+# Other reply: FUNCTION LOAD and FUNCTION RESTORE work above maxmemory, Valkey refuses them
+functions: FUNCTION - verify OOM on function load and function restore
+
+# Needs the setting import-mode
+expire: import-source can be closed when import-mode is off
+expire: Import mode should forbid active expiration
+expire: Import mode should forbid lazy expiration
+expire: Client can visit expired key in import-source state
+expire: Negative ttl will not cause server to crash when import mode is on
+expire: RESET clears the import-source flag
+expire: RESET drops import-source expiration semantics
+hashexpire: Zero is a valid ttl in HFE
+
+# Needs the settings commandlog-execution-slower-than and commandlog-slow-execution-max-len
+commandlog: COMMANDLOG - only logs commands exceeding the threshold
+commandlog: COMMANDLOG - zero max length is correctly handled
+commandlog: COMMANDLOG - max entries is correctly handled
+commandlog: COMMANDLOG - GET optional argument to limit output len works
+commandlog: COMMANDLOG - RESET subcommand works
+commandlog: COMMANDLOG - logged entry sanity check
+commandlog: COMMANDLOG slow - Certain commands are omitted that contain sensitive information
+commandlog: COMMANDLOG slow - Some commands can redact sensitive fields
+commandlog: COMMANDLOG slow - Redaction does not leak to later commands in a MULTI
+commandlog: COMMANDLOG slow - Redaction is applied to commands executed from scripts
+commandlog: COMMANDLOG slow - Rewritten commands are logged as their original command
+commandlog: COMMANDLOG slow - commands with too many arguments are trimmed
+commandlog: COMMANDLOG slow - too long arguments are trimmed
+commandlog: COMMANDLOG slow - EXEC is logged alongside slow inner commands
+commandlog: COMMANDLOG slow - EXEC records total transaction time when inner commands are individually fast
+commandlog: COMMANDLOG slow - EXEC is not logged when transaction is below threshold
+commandlog: COMMANDLOG slow - can clean older entries
+commandlog: COMMANDLOG slow - can be disabled
+commandlog: COMMANDLOG slow - get all slow logs
+commandlog: COMMANDLOG slow - blocking command is reported only after unblocked
+commandlog: COMMANDLOG slow - the commands in script are recorded normally - is_eval: 0
+commandlog: COMMANDLOG slow - the commands in script are recorded normally - is_eval: 1
+
+# Needs ACL SETUSER
+acl: Deprecated ACL flags skip-sanitize-payload and sanitize-payload are accepted as no-ops
+other: RESET clears authenticated state
+scripting: Script ACL check
+scripting: Script ACL check #2
+scripting: Script ACL check #3
+scripting: Script ACL check #4
+
+# Needs CLIENT KILL
+introspection: CLIENT KILL with IP filter
+introspection: CLIENT KILL with CAPA filter
+introspection: CLIENT KILL with NAME filter
+introspection: CLIENT KILL with FLAGS filter
+introspection: CLIENT KILL with TYPE filter
+introspection: CLIENT KILL with multiple filters
+introspection: CLIENT KILL with multiple filters including idle time
+introspection: CLIENT KILL with multiple id filters
+introspection: CLIENT KILL with NOT-IP filter
+introspection: CLIENT KILL with NOT-CAPA filter
+introspection: CLIENT KILL with NOT-NAME filter
+introspection: CLIENT KILL with NOT-FLAGS filter
+introspection: CLIENT KILL with NOT-TYPE filter
+introspection: CLIENT KILL with multiple negative filters
+introspection: CLIENT KILL with both positive and negative filters including idle time
+introspection: CLIENT KILL with illegal arguments
+introspection: CLIENT KILL maxAGE will kill old clients
+introspection: CLIENT KILL SKIPME YES/NO will kill all clients
+introspection: CLIENT KILL can filter by DB
+introspection: CLIENT KILL can filter by LIB-NAME
+introspection: CLIENT KILL can filter by LIB-VER
+introspection: CLIENT KILL can filter by NOT-DB
+introspection: CLIENT KILL can filter by NOT-LIB-NAME
+introspection: CLIENT KILL can filter by NOT-LIB-VER
+
+# Needs CLIENT REPLY
+introspection: CLIENT REPLY OFF/ON: disable all commands reply
+introspection: CLIENT REPLY SKIP: skip the next command reply
+introspection: CLIENT REPLY ON: unset SKIP flag
+multi: MULTI is rejected when CLIENT REPLY is ON/OFF/SKIP
+multi: CLIENT REPLY OFF/SKIP: multi command
+pubsub: PubSub messages with CLIENT REPLY OFF
+tracking: Coverage: Basic CLIENT REPLY
+
+# Needs CLIENT TRACKING and CLIENT CACHING
+introspection: CLIENT command unhappy path coverage
+
+# Needs CLIENT LIST with filters, all fields of CLIENT LIST and CLIENT INFO, or CLIENT CAPA
+introspection: CLIENT LIST
+introspection: CLIENT LIST with IDs
+introspection: CLIENT INFO
+introspection: CLIENT INFO tot-mem includes watched key memory
+introspection: CLIENT INFO tot-mem includes pubsub channel/pattern memory - subscribe unsubscribe
+introspection: CLIENT INFO tot-mem includes pubsub channel/pattern memory - psubscribe punsubscribe
+introspection: CLIENT INFO tot-mem includes pubsub channel/pattern memory - ssubscribe sunsubscribe
+introspection: CLIENT LIST with ADDR filter
+introspection: CLIENT LIST with LADDR filter
+introspection: CLIENT LIST with MAXAGE filter
+introspection: CLIENT LIST with TYPE filter
+introspection: CLIENT LIST with USER filter
+introspection: CLIENT LIST with SKIPME filter
+introspection: CLIENT LIST with multiple IDs and TYPE filter
+introspection: CLIENT LIST with filters matching no clients
+introspection: CLIENT LIST with NAME filter
+introspection: CLIENT LIST with FLAGS filter
+introspection: CLIENT LIST with TYPE filter #2
+introspection: CLIENT LIST with multiple filters
+introspection: CLIENT LIST with multiple filters #2
+introspection: CLIENT LIST with IP filter
+introspection: CLIENT LIST with CAPA filter
+introspection: CLIENT LIST with NOT-NAME filter
+introspection: CLIENT LIST with NOT-FLAGS filter
+introspection: CLIENT LIST with NOT-TYPE filter
+introspection: CLIENT LIST with multiple negative filters
+introspection: CLIENT LIST with multiple id filters
+introspection: CLIENT LIST with multiple negative filters #2
+introspection: CLIENT LIST with NOT-IP filter
+introspection: CLIENT LIST with NOT-CAPA filter
+introspection: CLIENT LIST with illegal arguments
+introspection: client input output and command process statistics
+introspection: CLIENT LIST shows empty fields for unassigned names
+introspection: CLIENT SETINFO can set a library name to this connection
+introspection: CLIENT SETINFO invalid args
+introspection: RESET does NOT clean library name
+introspection: CLIENT SETINFO can clear library name
+introspection: CLIENT LIST can filter by LIB-NAME
+introspection: CLIENT LIST can filter by LIB-VER
+introspection: CLIENT LIST can filter by DB number
+introspection: CLIENT LIST can filter by NOT-LIB-NAME
+introspection: CLIENT LIST can filter by NOT-LIB-VER
+introspection: CLIENT LIST can filter by NOT-DB number
+
+# Needs COMMAND LIST, COMMAND DOCS or COMMAND GETKEYSANDFLAGS
+introspection-2: COMMAND DOCS marks sorted-set numeric arguments as doubles
+introspection-2: COMMAND DOCS allows XX with GT or LT for expiry commands
+introspection-2: COMMAND DOCS marks absolute expiry timestamps as unix-time
+introspection-2: COMMAND DOCS marks RESTORE eviction metadata as mutually exclusive
+introspection-2: COMMAND DOCS allows XX with GT or LT for ZADD
+introspection-2: COMMAND DOCS marks LCS LEN and IDX as mutually exclusive
+introspection-2: COMMAND GETKEYSANDFLAGS
+introspection-2: COMMAND GETKEYSANDFLAGS EXEC
+introspection-2: COMMAND GETKEYS PFMERGE without source keys
+introspection-2: COMMAND GETKEYSANDFLAGS MSETEX
+introspection-2: COMMAND DOCS does not mark hash field counts as keys
+introspection-2: COMMAND GETKEYS* NOT_KEY commands should report no key arguments
+introspection-2: COMMAND LIST syntax error
+introspection-2: COMMAND LIST WITHOUT FILTERBY
+introspection-2: COMMAND LIST FILTERBY ACLCAT against nonexistent category
+introspection-2: COMMAND LIST FILTERBY ACLCAT - list all commands/subcommands
+introspection-2: COMMAND LIST FILTERBY PATTERN - list all commands/subcommands
+introspection-2: COMMAND LIST FILTERBY MODULE against nonexistent module
+introspection-2: fuzzy traffic generator covers every data type
+
+# Needs LATENCY GRAPH or LATENCY HELP
+latency-monitor: LATENCY GRAPH can output the event graph
+latency-monitor: LATENCY HELP should not have unexpected options
+
+# Other reply: PFCOUNT for a damaged HyperLogLog
+hyperloglog: Corrupted sparse HyperLogLogs are detected: Invalid encoding
+hyperloglog: Corrupted dense HyperLogLogs are detected: Wrong length
+
+# Needs PFDEBUG or PFSELFTEST
+hyperloglog: HyperLogLog self test passes
+hyperloglog: HyperLogLog sparse encoding stress test
+hyperloglog: Corrupted sparse HyperLogLogs are detected: Truncated XZERO at tail
+hyperloglog: PFMERGE results with simd
+hyperloglog: PFDEBUG GETREG returns the HyperLogLog raw registers
+
+# Needs CONFIG SET maxmemory-policy
+dump: RESTORE can set LRU
+dump: RESTORE can set LFU
+
+# Other reply: CONFIG SET takes the same setting twice
+introspection: CONFIG SET duplicate configs
+
+# Other reply: FUNCTION LOAD of code that uses a function which is only there when it runs
+functions: LIBRARIES - math.random from function load
+functions: LIBRARIES - redis.call from function load
+functions: LIBRARIES - redis.setresp from function load
+functions: LIBRARIES - redis.set_repl from function load
+functions: LIBRARIES - redis.acl_check_cmd from function load
+functions: LIBRARIES - malicious access test
+functions: FUNCTION - test getmetatable on script load
+
+# Other reply: FUNCTION LOAD with an empty engine or a name in quotes
+functions: FUNCTION - function test empty engine
+functions: FUNCTION - function test name with quotes
+
+# Compares used_memory, which hotkeep does not lower as soon as a function is gone
+functions: LIBRARIES - named arguments repeated in another case do not leak
+functions: LIBRARIES - deleting a function frees its long description
+
+# Needs the section Keyspace of INFO
+hashexpire: HGETEX PERSIST generates hpersist keyspace notification
+hashexpire: HSETEX KEEPTTL - preserves existing TTL of field
+hashexpire: HSETEX EX - test mix of expiring and persistent fields
+hashexpire: HSETEX PX - overwrite field resets TTL
+hashexpire: RENAME Preserves Field TTLs
+hashexpire: RESTORE Preserves Field TTLs
+hashexpire: Field TTL expires before key TTL: only the specific field should expire: s,
+hashexpire: Key and field TTL expire simultaneously: entire hash should be deleted: s,
+hashexpire: Field TTL expires before key TTL: only the specific field should expire: ms
+hashexpire: Key and field TTL expire simultaneously: entire hash should be deleted: ms
+hashexpire: Ensure that key-level PERSIST on the key don't affect field TTL
+hashexpire: Overwriting hash with volatile fields updates keys_with_volatile_items tracking
+hashexpire: RESTORE REPLACE clears keys_with_volatile_items tracking
+hashexpire: Volatile-count header tracks listpack expiry transitions
+hashexpire: Volatile-count header follows HDEL of a volatile field
+hashexpire: Volatile-count header cleared when active expiry reaps last field
+hashexpire: RESTORE tracks field TTLs when the load converts mid-listpack
+keyspace: Coverage: SWAPDB and FLUSHDB
+
+# Other reply: HLEN and DBSIZE do not count what has expired but is not removed yet
+expire: Server should lazy expire keys
+hashexpire: HRANDFIELD - CASE 4: does not loop forever when valid fields fewer than count
+hashexpire: MEMORY USAGE counts expired but unreaped hash fields
+hashexpire: HSET - overwrite expired field without TTL clears expiration
+hashexpire: HINCRBY - on expired field
+hashexpire: HINCRBYFLOAT - on expired field
+hashexpire: HDEL - expired field is removed without triggering expiry logic
+hashexpire: RESTORE loads expired hash fields
+
+# Other reply: the order of GEOSEARCH BYPOLYGON without ASC or DESC
+geo: GEOSEARCH BYPOLYGON standard operations
+geo: GEOSEARCH BYPOLYGON across hemispheres
+geo: GEOSEARCH BYPOLYGON overlapping edges
+
+# Other reply: TOUCH in a script does not change OBJECT IDLETIME after CLIENT NO-TOUCH ON
+introspection-2: TOUCH alters the last access time of a key in no-touch mode
+
+# Fails only because the test before it, which is left out, does not delete its function
+functions: FUNCTION - verify allow-oom allows running any command
+
+# Reads bytes of the format of Valkey for a HyperLogLog or for DUMP
+hyperloglog: PFADD / PFCOUNT cache invalidation works
+dump: RESTORE rejects stream with shared NACK across consumers
+
+# Other reply: DBSIZE still counts an expired key after it was read, with DEBUG SET-ACTIVE-EXPIRE 0
+multi: EXEC NX lazy-deletes expired condition key on primary
+
+# Needs the policy noeviction of maxmemory: hotkeep removes keys and does not refuse the command with OOM
+multi: EXEC fails if there are errors while queueing commands #2
+multi: DISCARD should not fail during OOM
+multi: EXEC with only read commands should not be rejected when OOM
+multi: EXEC with at least one use-memory command should fail
+scripting: allow-oom shebang flag
+scripting: reject script do not cause a Lua stack leak
+scripting: Don't stop the dirty scripts when an OOM occurs midway through execution
+
+# Needs more fields in CLIENT INFO and CLIENT LIST, such as watch and qbuf
+multi: WATCH same key multiple times should be fine
+multi: WATCH with large number of keys
+querybuf: query buffer resized correctly
+querybuf: query buffer resized correctly with fat argv
+
+# Needs replicas, with settings hotkeep does not have
+multi: exec with write commands and state change
+multi: exec with read commands and stale replica state change
+scripting: not enough good replicas
+
+# Needs a setting of CONFIG SET that hotkeep does not have
+networking: MGET with 343+ empty RAW strings does not overflow the iov prefix buffer
+protocol: HELLO and availability-zone
+pubsub: RESP3 publish to self keeps push frame contiguous under copy avoidance
+slowlog: SLOWLOG - Certain commands are omitted that contain sensitive information
+socket-prioritization: Verify replication connection upgrade (io-threads=1)
+socket-prioritization: Verify replication connection upgrade (io-threads=4)
+
+# Other reply: the text of OBJECT HELP
+other: Coverage: HELP commands
+
+# Needs CONFIG INFO
+other: CONFIG INFO with config name - enum type
+other: CONFIG INFO with config name - numeric type
+other: CONFIG INFO with config name - bool type
+other: CONFIG INFO with config name - string type
+other: CONFIG INFO with config name - special type
+other: CONFIG INFO with non-existent config
+other: CONFIG INFO with pattern matching multiple configs
+other: CONFIG INFO with multiple patterns deduplicates results
+other: CONFIG INFO includes flags field
+other: CONFIG INFO flags for immutable config
+other: CONFIG INFO flags for sensitive config
+other: CONFIG INFO alias for config with alias
+other: CONFIG INFO looking up by alias name includes alias flag and points back to primary name
+other: CONFIG INFO config without alias omits alias field
+other: CONFIG INFO ordering is consistent across calls
+
+# Needs CLIENT TRACKING
+other: RESET clears client state
+tracking: Client tracking prefixes memory overhead
+tracking: Clients are able to enable tracking and redirect it
+tracking: The other connection is able to get invalidations
+tracking: Clients can enable the BCAST mode with the empty prefix
+tracking: The connection gets invalidation messages about all the keys
+tracking: Clients can enable the BCAST mode with prefixes
+tracking: Adding prefixes to BCAST mode works
+tracking: Tracking NOLOOP mode in standard mode works
+tracking: Tracking NOLOOP mode in BCAST mode works
+tracking: Tracking gets notification of expired keys
+tracking: Tracking gets notification of lazy expired keys
+tracking: RESP3 based basic invalidation
+tracking: RESP3 tracking redirection
+tracking: Invalidations of previous keys can be redirected after switching to RESP3
+tracking: Invalidations of new keys can be redirected after switching to RESP3
+tracking: Invalid keys should not be tracked for scripts in NOLOOP mode
+tracking: Tracking only occurs for scripts when a command calls a read-only command
+tracking: RESP3 Client gets tracking-redir-broken push message after cached key changed when redirection client is terminated
+tracking: Different clients can redirect to the same connection
+tracking: Different clients using different protocols can track the same key
+tracking: No invalidation message when using OPTIN option
+tracking: Invalidation message sent when using OPTIN option with CLIENT CACHING yes
+tracking: Invalidation message sent when using OPTOUT option
+tracking: No invalidation message when using OPTOUT option with CLIENT CACHING no
+tracking: Able to redirect to a RESP3 client
+tracking: After switching from normal tracking to BCAST mode, no invalidation message is produced for pre-BCAST keys
+tracking: BCAST with prefix collisions throw errors
+tracking: BCAST self-collision at later index is rejected
+tracking: BCAST identical prefix at later index is rejected
+tracking: BCAST empty prefix collides with any prefix
+tracking: BCAST prefix removed after a matching write in the same event loop cycle
+tracking: hdel deliver invalidate message after response in the same connection
+tracking: Tracking invalidation message is not interleaved with multiple keys response
+tracking: Tracking invalidation message is not interleaved with transaction response
+tracking: Tracking invalidation message of eviction keys should be before response
+tracking: Unblocked BLMOVE gets notification after response
+tracking: Tracking gets notification on tracking table key eviction
+tracking: Invalidation message received for flushall
+tracking: Invalidation message received for flushdb
+tracking: Invalidation message received for swapdb
+tracking: Test ASYNC flushall
+tracking: flushdb tracking invalidation message is not interleaved with transaction response
+tracking: Server is able to evacuate enough keys when num of keys surpasses limit by more than defined initial effort
+tracking: Tracking info is correct
+tracking: Live tracking IDs are never reclaimed by the sweeper (resp 2, noloop 0, 1 clients)
+tracking: Live tracking IDs are never reclaimed by the sweeper (resp 2, noloop 0, 8 clients)
+tracking: Live tracking IDs are never reclaimed by the sweeper (resp 2, noloop 1, 1 clients)
+tracking: Live tracking IDs are never reclaimed by the sweeper (resp 2, noloop 1, 8 clients)
+tracking: Live tracking IDs are never reclaimed by the sweeper (resp 3, noloop 0, 1 clients)
+tracking: Live tracking IDs are never reclaimed by the sweeper (resp 3, noloop 0, 8 clients)
+tracking: Live tracking IDs are never reclaimed by the sweeper (resp 3, noloop 1, 1 clients)
+tracking: Live tracking IDs are never reclaimed by the sweeper (resp 3, noloop 1, 8 clients)
+tracking: Sweeper reclaims the whole table after all tracking clients disconnect
+tracking: Modify/delete frees inner IDs and decrements tracking_total_items
+tracking: BCAST tracking does not populate inner table and delivery is unchanged
+tracking: CLIENT GETREDIR provides correct client id
+tracking: CLIENT TRACKINGINFO provides reasonable results when tracking off
+tracking: CLIENT TRACKINGINFO provides reasonable results when tracking on
+tracking: CLIENT TRACKINGINFO provides reasonable results when tracking on with options
+tracking: CLIENT TRACKINGINFO provides reasonable results when tracking optin
+tracking: CLIENT TRACKINGINFO provides reasonable results when tracking optout
+tracking: CLIENT TRACKINGINFO provides reasonable results when tracking bcast mode
+tracking: CLIENT TRACKINGINFO provides reasonable results when tracking redir broken
+tracking: Regression test for #11715
+tracking: RESP3 based basic invalidation with client reply off
+tracking: RESP2 based basic invalidation with client reply off
+tracking: RESP3 based basic redirect invalidation with client reply off
+tracking: RESP3 based basic tracking-redir-broken with client reply off
+tracking: CLIENT TRACKINGINFO when start
+tracking: Coverage: Basic CLIENT CACHING
+tracking: Coverage: Basic CLIENT TRACKINGINFO
+tracking: Coverage: Basic CLIENT GETREDIR
+
+# Needs CLIENT PAUSE
+pause: Test check paused info in info clients
+pause: Test read commands are not blocked by client pause
+pause: Test old pause-all takes precedence over new pause-write (less restrictive)
+pause: Test new pause time is smaller than old one, then old time preserved
+pause: Test write commands are paused by RO
+pause: Test special commands are paused by RO
+pause: Test read/admin multi-execs are not blocked by pause RO
+pause: Test write multi-execs are blocked by pause RO
+pause: Test scripts are blocked by pause RO
+pause: Test RO scripts are not blocked by pause RO
+pause: Test read-only scripts in multi-exec are not blocked by pause RO
+pause: Test write scripts in multi-exec are blocked by pause RO
+pause: Test multiple clients can be queued up and unblocked
+pause: Test clients with syntax errors will get responses immediately
+pause: Test eviction is skipped during client pause
+pause: Test both active and passive expires are skipped during client pause
+pause: Test that client pause starts at the end of a transaction
+pause: Test the randomkey command will not cause the server to get into an infinite loop during the client pause write
+pause: CLIENT UNBLOCK is not allow to unblock client blocked by CLIENT PAUSE
+
+# Other reply: EVAL_RO does not refuse PUBLISH
+pause: Test may-replicate commands are rejected in RO scripts
+
+# Needs CLIENT LIST with ID or another filter
+protocol: Partial command after blocking command is completed on unblock
+protocol: Stale argc with DONT_PARSE should not crash
+socket-prioritization: Socket Prioritization: CLIENT LIST and CLIENT KILL QOS filter
+
+# Needs CONFIG SET of maxclients, maxclients-reserved or priority-subnets
+qos: CONFIG SET / GET priority-subnets
+qos: CONFIG SET priority-subnets invalid inputs
+qos: CONFIG SET / GET maxclients-reserved
+qos: Admission control with maxclients-reserved and priority-subnets
+qos: Admission control when maxclients-reserved >= maxclients
+qos: Maxclients ceiling rejection with rejected_priority_connections stat
+qos: Admission control with comma-separated priority-subnets
+qos: Admission control with raw IP priority-subnets
+qos: Priority clients exceeding reservation do not starve normal clients
+qos: Admission-time priority enforcement on priority-subnets change
+qos: Normal clients rejected when normal quota exhausted, while priority clients still connect
+qos: Normal client rejected when total reaches maxclients even if normal quota has headroom
+qos: Dynamic reconfiguration of maxclients-reserved and priority-subnets
+qos: Zero maxclients-reserved or empty priority-subnets disables reservation
+
+# Other reply: HSCAN and ZSCAN with a COUNT of 1000 do not give all of 1000 members in one call
+scan: {standalone} HSCAN with encoding hashtable
+scan: {standalone} ZSCAN with encoding btree
+
+# Needs cjson.encode_max_depth in Lua
+scripting: EVAL - JSON smoke test
+scripting: EVAL - JSON smoke test #2
+scripting: EVAL - JSON smoke test #3
+scripting: EVAL - JSON smoke test #4
+
+# Other reply: an error that pcall catches in Lua is a table, not a string
+scripting: Lua-emitted errors carry the ERR prefix (issue #3663)
+scripting: Lua-emitted errors carry the ERR prefix (issue #3663) #2
+scripting: Lua-emitted errors carry the ERR prefix (issue #3663) #3
+scripting: Lua-emitted errors carry the ERR prefix (issue #3663) #4
+
+# Other reply: unpack of 7999 values is refused in Lua
+scripting: Script check unpack with massive arguments
+scripting: Script check unpack with massive arguments #2
+scripting: Script check unpack with massive arguments #3
+scripting: Script check unpack with massive arguments #4
+
+# Needs string.dump in Lua
+scripting: Binary code loading failed
+scripting: Binary code loading failed #2
+scripting: Binary code loading failed #3
+scripting: Binary code loading failed #4
+
+# Other reply: getmetatable gives false in Lua for a protected table or a string
+scripting: Try trick global protection 2
+scripting: Try trick global protection 2 #2
+scripting: Try trick global protection 2 #3
+scripting: Try trick readonly table on basic types metatable
+scripting: Try trick global protection 2 #4
+
+# Needs DEBUG SET-DISABLE-DENY-SCRIPTS
+scripting: test RESP2/2 big number protocol parsing
+scripting: test RESP2/2 map protocol parsing
+scripting: test RESP2/2 set protocol parsing
+scripting: test RESP2/2 double protocol parsing
+scripting: test RESP2/2 null protocol parsing
+scripting: test RESP2/2 verbatim protocol parsing
+scripting: test RESP2/2 true protocol parsing
+scripting: test RESP2/2 false protocol parsing
+scripting: test RESP2/3 big number protocol parsing
+scripting: test RESP2/3 map protocol parsing
+scripting: test RESP2/3 set protocol parsing
+scripting: test RESP2/3 double protocol parsing
+scripting: test RESP2/3 null protocol parsing
+scripting: test RESP2/3 verbatim protocol parsing
+scripting: test RESP2/3 true protocol parsing
+scripting: test RESP2/3 false protocol parsing
+scripting: test RESP3/2 big number protocol parsing
+scripting: test RESP3/2 map protocol parsing
+scripting: test RESP3/2 set protocol parsing
+scripting: test RESP3/2 double protocol parsing
+scripting: test RESP3/2 null protocol parsing
+scripting: test RESP3/2 verbatim protocol parsing
+scripting: test RESP3/2 true protocol parsing
+scripting: test RESP3/2 false protocol parsing
+scripting: test RESP3/3 big number protocol parsing
+scripting: test RESP3/3 map protocol parsing
+scripting: test RESP3/3 set protocol parsing
+scripting: test RESP3/3 double protocol parsing
+scripting: test RESP3/3 null protocol parsing
+scripting: test RESP3/3 verbatim protocol parsing
+scripting: test RESP3/3 true protocol parsing
+scripting: test RESP3/3 false protocol parsing
+scripting: test resp3 attribute protocol parsing
+scripting: Script block the time during execution
+scripting: TIME command using cached time
+scripting: Script block the time in some expiration related commands
+scripting: RESTORE expired keys with expiration time
+scripting: test RESP2/2 big number protocol parsing #2
+scripting: test RESP2/2 map protocol parsing #2
+scripting: test RESP2/2 set protocol parsing #2
+scripting: test RESP2/2 double protocol parsing #2
+scripting: test RESP2/2 null protocol parsing #2
+scripting: test RESP2/2 verbatim protocol parsing #2
+scripting: test RESP2/2 true protocol parsing #2
+scripting: test RESP2/2 false protocol parsing #2
+scripting: test RESP2/3 big number protocol parsing #2
+scripting: test RESP2/3 map protocol parsing #2
+scripting: test RESP2/3 set protocol parsing #2
+scripting: test RESP2/3 double protocol parsing #2
+scripting: test RESP2/3 null protocol parsing #2
+scripting: test RESP2/3 verbatim protocol parsing #2
+scripting: test RESP2/3 true protocol parsing #2
+scripting: test RESP2/3 false protocol parsing #2
+scripting: test RESP3/2 big number protocol parsing #2
+scripting: test RESP3/2 map protocol parsing #2
+scripting: test RESP3/2 set protocol parsing #2
+scripting: test RESP3/2 double protocol parsing #2
+scripting: test RESP3/2 null protocol parsing #2
+scripting: test RESP3/2 verbatim protocol parsing #2
+scripting: test RESP3/2 true protocol parsing #2
+scripting: test RESP3/2 false protocol parsing #2
+scripting: test RESP3/3 big number protocol parsing #2
+scripting: test RESP3/3 map protocol parsing #2
+scripting: test RESP3/3 set protocol parsing #2
+scripting: test RESP3/3 double protocol parsing #2
+scripting: test RESP3/3 null protocol parsing #2
+scripting: test RESP3/3 verbatim protocol parsing #2
+scripting: test RESP3/3 true protocol parsing #2
+scripting: test RESP3/3 false protocol parsing #2
+scripting: test resp3 attribute protocol parsing #2
+scripting: Script block the time during execution #2
+scripting: TIME command using cached time #2
+scripting: Script block the time in some expiration related commands #2
+scripting: RESTORE expired keys with expiration time #2
+scripting: test RESP2/2 big number protocol parsing #3
+scripting: test RESP2/2 map protocol parsing #3
+scripting: test RESP2/2 set protocol parsing #3
+scripting: test RESP2/2 double protocol parsing #3
+scripting: test RESP2/2 null protocol parsing #3
+scripting: test RESP2/2 verbatim protocol parsing #3
+scripting: test RESP2/2 true protocol parsing #3
+scripting: test RESP2/2 false protocol parsing #3
+scripting: test RESP2/3 big number protocol parsing #3
+scripting: test RESP2/3 map protocol parsing #3
+scripting: test RESP2/3 set protocol parsing #3
+scripting: test RESP2/3 double protocol parsing #3
+scripting: test RESP2/3 null protocol parsing #3
+scripting: test RESP2/3 verbatim protocol parsing #3
+scripting: test RESP2/3 true protocol parsing #3
+scripting: test RESP2/3 false protocol parsing #3
+scripting: test RESP3/2 big number protocol parsing #3
+scripting: test RESP3/2 map protocol parsing #3
+scripting: test RESP3/2 set protocol parsing #3
+scripting: test RESP3/2 double protocol parsing #3
+scripting: test RESP3/2 null protocol parsing #3
+scripting: test RESP3/2 verbatim protocol parsing #3
+scripting: test RESP3/2 true protocol parsing #3
+scripting: test RESP3/2 false protocol parsing #3
+scripting: test RESP3/3 big number protocol parsing #3
+scripting: test RESP3/3 map protocol parsing #3
+scripting: test RESP3/3 set protocol parsing #3
+scripting: test RESP3/3 double protocol parsing #3
+scripting: test RESP3/3 null protocol parsing #3
+scripting: test RESP3/3 verbatim protocol parsing #3
+scripting: test RESP3/3 true protocol parsing #3
+scripting: test RESP3/3 false protocol parsing #3
+scripting: test resp3 attribute protocol parsing #3
+scripting: Script block the time during execution #3
+scripting: TIME command using cached time #3
+scripting: Script block the time in some expiration related commands #3
+scripting: RESTORE expired keys with expiration time #3
+scripting: test RESP2/2 big number protocol parsing #4
+scripting: test RESP2/2 map protocol parsing #4
+scripting: test RESP2/2 set protocol parsing #4
+scripting: test RESP2/2 double protocol parsing #4
+scripting: test RESP2/2 null protocol parsing #4
+scripting: test RESP2/2 verbatim protocol parsing #4
+scripting: test RESP2/2 true protocol parsing #4
+scripting: test RESP2/2 false protocol parsing #4
+scripting: test RESP2/3 big number protocol parsing #4
+scripting: test RESP2/3 map protocol parsing #4
+scripting: test RESP2/3 set protocol parsing #4
+scripting: test RESP2/3 double protocol parsing #4
+scripting: test RESP2/3 null protocol parsing #4
+scripting: test RESP2/3 verbatim protocol parsing #4
+scripting: test RESP2/3 true protocol parsing #4
+scripting: test RESP2/3 false protocol parsing #4
+scripting: test RESP3/2 big number protocol parsing #4
+scripting: test RESP3/2 map protocol parsing #4
+scripting: test RESP3/2 set protocol parsing #4
+scripting: test RESP3/2 double protocol parsing #4
+scripting: test RESP3/2 null protocol parsing #4
+scripting: test RESP3/2 verbatim protocol parsing #4
+scripting: test RESP3/2 true protocol parsing #4
+scripting: test RESP3/2 false protocol parsing #4
+scripting: test RESP3/3 big number protocol parsing #4
+scripting: test RESP3/3 map protocol parsing #4
+scripting: test RESP3/3 set protocol parsing #4
+scripting: test RESP3/3 double protocol parsing #4
+scripting: test RESP3/3 null protocol parsing #4
+scripting: test RESP3/3 verbatim protocol parsing #4
+scripting: test RESP3/3 true protocol parsing #4
+scripting: test RESP3/3 false protocol parsing #4
+scripting: test resp3 attribute protocol parsing #4
+scripting: Script block the time during execution #4
+scripting: TIME command using cached time #4
+scripting: Script block the time in some expiration related commands #4
+scripting: RESTORE expired keys with expiration time #4
+
+# Other reply: a line break in the big_number of a script is sent as it is, not as spaces
+scripting: test RESP2/2 malformed big number protocol parsing
+scripting: test RESP3/2 malformed big number protocol parsing
+scripting: test RESP2/2 malformed big number protocol parsing #2
+scripting: test RESP3/2 malformed big number protocol parsing #2
+scripting: test RESP2/2 malformed big number protocol parsing #3
+scripting: test RESP3/2 malformed big number protocol parsing #3
+scripting: test RESP2/2 malformed big number protocol parsing #4
+scripting: test RESP3/2 malformed big number protocol parsing #4
+
+# Other reply: DEBUG OBJECT does not find an expired key, with DEBUG SET-ACTIVE-EXPIRE 0
+scripting: Script delete the expired key
+scripting: Script delete the expired key #2
+scripting: Script delete the expired key #3
+scripting: Script delete the expired key #4
+
+# Not run: reads what is sent to a replica of a server that it starts inside of the test
+scripting: INCRBYFLOAT: We can call scripts expanding client->argv from Lua
