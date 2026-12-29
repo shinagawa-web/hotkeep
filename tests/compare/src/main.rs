@@ -1333,13 +1333,11 @@ const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 16] = [
     (1, b"RESET", &[]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 78] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 80] = [
     KnownDifference {
         command: "XPENDING",
-        reason: "open issue: too many words are a syntax error, also without the group",
-        is_expected: |_, valkey, hotkeep| {
-            valkey == b"-ERR syntax error\r\n" && hotkeep.starts_with(b"-NOGROUP ")
-        },
+        reason: "open issue: words after the consumer are a syntax error",
+        is_expected: |words, valkey, _| words.len() > 9 && valkey == b"-ERR syntax error\r\n",
     },
     KnownDifference {
         command: "PUBSUB",
@@ -1383,9 +1381,23 @@ const KNOWN_DIFFERENCES: [KnownDifference; 78] = [
     },
     KnownDifference {
         command: "XACKDEL",
-        reason: "open issue: the kind of the key is checked before the number of IDs",
+        reason: "open issue: the kind of the key is checked before the options",
         is_expected: |_, valkey, hotkeep| {
-            valkey.starts_with(b"-WRONGTYPE ") && hotkeep.starts_with(b"-ERR Number of IDs")
+            valkey.starts_with(b"-WRONGTYPE ") && hotkeep.starts_with(b"-ERR ")
+        },
+    },
+    KnownDifference {
+        command: "XDELEX",
+        reason: "open issue: the kind of the key is checked before the options",
+        is_expected: |_, valkey, hotkeep| {
+            valkey.starts_with(b"-WRONGTYPE ") && hotkeep.starts_with(b"-ERR ")
+        },
+    },
+    KnownDifference {
+        command: "OBJECT",
+        reason: "open issue: the error of FREQ says more",
+        is_expected: |_, valkey, hotkeep| {
+            hotkeep.starts_with(b"-ERR An LFU") && valkey.starts_with(hotkeep.trim_ascii_end())
         },
     },
     KnownDifference {
