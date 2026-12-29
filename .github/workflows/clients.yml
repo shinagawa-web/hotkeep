@@ -11,6 +11,7 @@ on:
       - tests/common.sh
       - tests/run-clients-on-clusters.sh
       - tests/run-clients.sh
+      - tests/run-libraries.sh
       - tests/run-on-valkey.sh
 
 permissions:
@@ -40,3 +41,17 @@ jobs:
         with:
           persist-credentials: false
       - run: tests/run-clients-on-clusters.sh
+
+  libraries:
+    name: Use libraries in ${{ matrix.language }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [node, python, ruby, go]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: tests/run-libraries.sh ${{ matrix.language }}

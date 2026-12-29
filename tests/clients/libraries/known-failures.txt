@@ -1,0 +1,6 @@
+# Libraries that do not work on hotkeep yet. Any other failure fails the run.
+# Take a line out when the library passes.
+
+# Their workers do not start (#313)
+rq
+sidekiq

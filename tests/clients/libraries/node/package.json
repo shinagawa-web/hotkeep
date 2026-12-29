@@ -1,0 +1,12 @@
+{
+  "private": true,
+  "dependencies": {
+    "bullmq": "6.9.4",
+    "connect-redis": "11.0.0",
+    "express-session": "1.19.0",
+    "ioredis": "6.2.0",
+    "rate-limiter-flexible": "11.10.0",
+    "redis": "6.4.0",
+    "redlock": "5.0.0-beta.2"
+  }
+}
