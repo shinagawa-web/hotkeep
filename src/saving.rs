@@ -10,7 +10,7 @@ use tokio::task::spawn_blocking;
 
 use crate::{
     CHANGES, DATA, Key, Outcome, Result, SHARDS, SYNTAX_ERROR, database_count, find_shard,
-    find_table, hash_key, now, open, values,
+    find_table, functions, hash_key, now, open, values,
 };
 
 const FILE: &str = "hotkeep.data";
@@ -24,6 +24,8 @@ const ONLY_CANCEL: &str = "-ERR Cancel cannot be combined with other options\r\n
 const STARTED: &[u8] = b"+Background saving started\r\n";
 const CANCELLED: &[u8] = b"+Background saving cancelled\r\n";
 const REPLIES: [&[u8]; 2] = [b"-ERR The data could not be saved\r\n", b"+OK\r\n"];
+
+const FUNCTIONS: u8 = 255;
 
 const IDLE: u8 = 0;
 const WRITING: u8 = 1;
@@ -85,6 +87,9 @@ impl Saving {
     }
 
     fn copy(mut self) -> Option<Saving> {
+        let mut piece = vec![FUNCTIONS];
+        write_bytes(&functions::dump()?, &mut piece);
+        self.pieces.push(piece);
         for (database, shards) in DATA.iter().enumerate() {
             for shard in shards.get().into_iter().flatten() {
                 let mut piece = Vec::new();
@@ -93,8 +98,7 @@ impl Saving {
                     piece.push(database as u8);
                     piece.extend(item.expiry.to_le_bytes());
                     for bytes in [&*item.key, &value] {
-                        piece.extend((bytes.len() as u64).to_le_bytes());
-                        piece.extend(bytes);
+                        write_bytes(bytes, &mut piece);
                     }
                 }
                 self.pieces.push(piece);
@@ -238,6 +242,10 @@ fn read(mut input: impl Read, length: u64) -> Option<()> {
 
 fn load_key(rest: &mut &[u8]) -> Option<()> {
     let (database, after) = rest.split_first()?;
+    if *database == FUNCTIONS {
+        *rest = after;
+        return functions::restore(read_bytes(rest)?, None).ok();
+    }
     let (expiry, after) = after.split_first_chunk()?;
     *rest = after;
     let database = usize::from(*database);
@@ -250,6 +258,11 @@ fn load_key(rest: &mut &[u8]) -> Option<()> {
     let mut table = find_table(database * SHARDS + find_shard(hash))?.lock()?;
     table.insert_unless_past(hash, key.into(), value, expiry);
     Some(())
+}
+
+fn write_bytes(bytes: &[u8], piece: &mut Vec<u8>) {
+    piece.extend((bytes.len() as u64).to_le_bytes());
+    piece.extend(bytes);
 }
 
 fn read_bytes<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {

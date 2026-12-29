@@ -56,6 +56,7 @@ mod decimal;
 mod failover;
 mod field_expiry;
 mod fields_with_options;
+mod functions;
 mod geo;
 mod geo_search;
 mod hashes;
@@ -1745,8 +1746,8 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                 };
                 let is_refused = scripts::REFUSED.take();
                 replies.truncate([replies.len(), before][usize::from(is_refused)]);
-                let length = scripts::BUSY.len() * usize::from(is_refused);
-                replies.extend(&scripts::BUSY.as_bytes()[..length]);
+                let busy = scripts::busy_reply().as_bytes();
+                replies.extend(&busy[..busy.len() * usize::from(is_refused)]);
                 let answered = answered.or(is_refused.then_some(()));
                 let added = replies.len().saturating_sub(before);
                 if meter.is_noted(added) {
@@ -2030,14 +2031,14 @@ async fn answer(
         watching.end(&mut Locks::default());
         scripts::REFUSED.set(false);
         replies.extend(b"-EXECABORT Transaction discarded because of: ");
-        replies.extend(&scripts::BUSY.as_bytes()[1..]);
+        replies.extend(&scripts::busy_reply().as_bytes()[1..]);
         return Some(());
     }
     if scripts::is_refused(name, request) {
         if let Some(open) = transaction {
             open.failed = true;
         }
-        replies.extend(scripts::BUSY.as_bytes());
+        replies.extend(scripts::busy_reply().as_bytes());
         return Some(());
     }
     if name == b"EXEC" {
