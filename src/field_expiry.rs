@@ -220,7 +220,7 @@ impl Hash {
         last
     }
 
-    fn has_ended(&self) -> bool {
+    pub fn has_ended(&self) -> bool {
         match self {
             Hash::Timed(packed) => {
                 let now = now();
