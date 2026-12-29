@@ -36,7 +36,7 @@ const LAST_PONGS: [&[u8]; 2] = [
     b"*2\r\n$4\r\npong\r\n$9\r\nlast ping\r\n",
 ];
 
-const COMMANDS: [(usize, &[u8], &[Argument]); 355] = [
+const COMMANDS: [(usize, &[u8], &[Argument]); 360] = [
     (2, b"PING", &[]),
     (1, b"PING", &[Text]),
     (6, b"GET", &[Key]),
@@ -682,7 +682,9 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 355] = [
         &[One(&[b"NO-EVICT", b"NO-TOUCH"]), One(&SWITCHES)],
     ),
     (6, b"OBJECT", &[One(&[b"REFCOUNT"]), Key]),
+    (6, b"OBJECT", &[One(&[b"IDLETIME", b"FREQ"]), Key]),
     (2, b"OBJECT", &[Subcommand]),
+    (2, b"TIME", &[]),
     (2, b"LASTSAVE", &[]),
     (2, b"ACL", &[One(&[b"WHOAMI"])]),
     (2, b"ACL", &[Subcommand]),
@@ -760,7 +762,14 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 355] = [
         ],
     ),
     (64, b"PUBLISH", &[One(&CHANNELS), Text]),
+    (24, b"SPUBLISH", &[One(&CHANNELS), Text]),
     (12, b"PUBSUB", &[One(&[b"NUMSUB"]), Fields]),
+    (6, b"PUBSUB", &[One(&[b"SHARDNUMSUB"]), Fields]),
+    (
+        6,
+        b"PUBSUB",
+        &[One(&[b"CHANNELS", b"SHARDCHANNELS"]), Pattern],
+    ),
     (4, b"PUBSUB", &[One(&[b"NUMPAT"])]),
     (1, b"PUBSUB", &[Subcommand]),
     (16, b"PFADD", &[UNIQUE, Texts]),
@@ -964,7 +973,145 @@ const WAKING_COMMANDS: [(usize, &[u8], &[Argument]); 20] = [
     (1, b"FLUSHALL", &[]),
 ];
 
-// No command here answers with a time or with a number that the server chooses.
+const WAITING_STREAM_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
+    (
+        2,
+        b"XREAD",
+        &[
+            ReadCount,
+            One(&[b"BLOCK"]),
+            One(&[b"0"]),
+            One(&[b"STREAMS"]),
+            STREAM,
+            One(&[b"$", b"$", b"3"]),
+        ],
+    ),
+    (
+        1,
+        b"XREAD",
+        &[
+            One(&[b"BLOCK"]),
+            One(&[b"0"]),
+            One(&[b"STREAMS"]),
+            STREAM,
+            Key,
+            One(&[b"$"]),
+            One(&[b"$"]),
+        ],
+    ),
+    (
+        3,
+        b"XREADGROUP",
+        &[
+            One(&[b"GROUP"]),
+            One(&[b"1"]),
+            GROUP,
+            ReadCount,
+            One(&[b"BLOCK"]),
+            One(&[b"0"]),
+            Any(&[b"NOACK"]),
+            One(&[b"STREAMS"]),
+            STREAM,
+            One(&[b">"]),
+        ],
+    ),
+];
+
+const WAKING_STREAM_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
+    (12, b"XADD", &[STREAM, One(&NEW_IDS), Pairs]),
+    (2, b"XADD", &[STREAM, Trim, One(&NEW_IDS), Pairs]),
+    (2, b"XDEL", &[STREAM, SomeIds]),
+    (2, b"XTRIM", &[STREAM, Trim]),
+    (2, b"XGROUP", &[One(&[b"DESTROY"]), STREAM, GROUP]),
+    (2, b"XGROUP", &[One(&[b"SETID"]), STREAM, GROUP, LAST_ID]),
+    (1, b"XSETID", &[STREAM, One(&START_IDS)]),
+    (2, b"DEL", &[STREAM]),
+    (1, b"RENAME", &[STREAM, Key]),
+    (1, b"RENAME", &[Key, STREAM]),
+    (1, b"SET", &[STREAM, Text]),
+    (1, b"SWAPDB", &[USED_DATABASE, USED_DATABASE]),
+    (1, b"FLUSHALL", &[]),
+];
+
+// "dump" stands for the last value that the same server dumped, "broken" for one with a wrong end.
+// The other server cannot read it before #336.
+const DUMP_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
+    (12, b"DUMP", &[Key]),
+    (24, b"DUMP", &[One(&DUMPED_KEYS)]),
+    (4, b"DUMP", &[SAME_SCORE]),
+];
+const DUMPED_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
+    (2, b"SET", &[Key, Text]),
+    (2, b"RPUSH", &[Key, Texts]),
+    (2, b"SADD", &[Key, Texts]),
+    (2, b"ZADD", &[Key, ScoredFields]),
+    (2, b"HSET", &[Key, Pairs]),
+    (2, b"HINCRBY", &[HASH, Field, Change]),
+    (4, b"XADD", &[STREAM, One(&NEW_IDS), Pairs]),
+    (
+        4,
+        b"PHSET",
+        &[
+            PATHS,
+            One(&PATH_NAMES),
+            One(&[b"FIELDS"]),
+            CountedFieldPairs,
+        ],
+    ),
+];
+const RESTORE_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
+    (12, b"RESTORE", &[Key, One(&RESTORE_TIMES), DUMP]),
+    (
+        24,
+        b"RESTORE",
+        &[Key, One(&RESTORE_TIMES), DUMP, One(&[b"REPLACE"])],
+    ),
+    (
+        12,
+        b"RESTORE",
+        &[
+            One(&RESTORED_KEYS),
+            One(&RESTORE_TIMES),
+            DUMP,
+            One(&[b"REPLACE"]),
+        ],
+    ),
+    (
+        12,
+        b"RESTORE",
+        &[
+            Key,
+            One(&END_TIMES),
+            DUMP,
+            One(&[b"ABSTTL"]),
+            Any(&[b"REPLACE"]),
+        ],
+    ),
+    (
+        4,
+        b"RESTORE",
+        &[
+            Key,
+            One(&RESTORE_TIMES),
+            DUMP,
+            One(&[b"REPLACE", b"text"]),
+            One(&[b"IDLETIME", b"FREQ"]),
+            One(&NUMBERS),
+        ],
+    ),
+    (
+        4,
+        b"RESTORE",
+        &[
+            Key,
+            One(&RESTORE_TIMES),
+            One(&[b"broken"]),
+            One(&[b"REPLACE"]),
+        ],
+    ),
+];
+
+// No command here answers with a number that the server chooses.
 const STREAM_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
     (24, b"XADD", &[STREAM, One(&NEW_IDS), Pairs]),
     (
@@ -993,6 +1140,64 @@ const STREAM_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
         &[ReadCount, One(&[b"STREAMS"]), STREAM, One(&IDS)],
     ),
     (
+        4,
+        b"XREAD",
+        &[
+            ReadCount,
+            One(&[b"BLOCK"]),
+            One(&BLOCK_TIMES),
+            One(&[b"STREAMS"]),
+            STREAM,
+            One(&IDS),
+        ],
+    ),
+    (
+        4,
+        b"XREADGROUP",
+        &[
+            One(&[b"GROUP"]),
+            GROUP,
+            GROUP,
+            One(&[b"BLOCK"]),
+            One(&BLOCK_TIMES),
+            One(&[b"STREAMS"]),
+            STREAM,
+            One(&[b">", b">", b"0"]),
+        ],
+    ),
+    (
+        6,
+        b"XPENDING",
+        &[
+            STREAM,
+            GROUP,
+            One(&IDS),
+            One(&[b"+", b"+", b"2"]),
+            One(&NUMBERS),
+        ],
+    ),
+    (
+        6,
+        b"XPENDING",
+        &[
+            STREAM,
+            GROUP,
+            One(&[b"IDLE"]),
+            One(&IDLE_TIMES),
+            One(&[b"-"]),
+            One(&[b"+"]),
+            One(&[b"10"]),
+            GROUP,
+        ],
+    ),
+    (6, b"XINFO", &[One(&[b"CONSUMERS"]), STREAM, GROUP]),
+    (4, b"XINFO", &[One(&[b"STREAM"]), STREAM]),
+    (
+        4,
+        b"XINFO",
+        &[One(&[b"STREAM"]), STREAM, One(&[b"FULL"]), ReadCount],
+    ),
+    (
         8,
         b"XGROUP",
         &[One(&[b"CREATE"]), STREAM, GROUP, One(&START_IDS)],
@@ -1010,11 +1215,7 @@ const STREAM_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
             One(&NUMBERS),
         ],
     ),
-    (
-        4,
-        b"XGROUP",
-        &[One(&[b"SETID"]), STREAM, GROUP, One(&START_IDS)],
-    ),
+    (4, b"XGROUP", &[One(&[b"SETID"]), STREAM, GROUP, LAST_ID]),
     (2, b"XGROUP", &[One(&[b"DESTROY"]), STREAM, GROUP]),
     (
         6,
@@ -1145,6 +1346,28 @@ const PATH_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
         b"PHPREFIXES",
         &[PATHS, One(&PATH_NAMES), Any(&[b"EXCLUDESELF", b"LENGTHS"])],
     ),
+    (
+        6,
+        b"PHPREFIXES",
+        &[
+            PATHS,
+            One(&PATH_NAMES),
+            Any(&[b"EXCLUDESELF", b"LENGTHS"]),
+            One(&[b"WITHVALUES"]),
+        ],
+    ),
+    (
+        4,
+        b"PHPREFIXES",
+        &[
+            PATHS,
+            One(&PATH_NAMES),
+            One(&[b"COUNT", b"MAXPATHLEN"]),
+            One(&NUMBERS),
+            One(&[b"FIELDS"]),
+            CountedFields,
+        ],
+    ),
     (2, b"HGETALL", &[PATHS]),
     (2, b"TYPE", &[PATHS]),
     (2, b"COPY", &[PATHS, Key, CopyOptions]),
@@ -1152,7 +1375,7 @@ const PATH_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
     (1, b"PHGETALL", &[Key, One(&PATH_NAMES)]),
 ];
 
-const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 12] = [
+const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 16] = [
     (8, b"SUBSCRIBE", &[Fields]),
     (8, b"PSUBSCRIBE", &[Pattern]),
     (4, b"PSUBSCRIBE", &[Pattern, Pattern, One(&[b"*"])]),
@@ -1161,13 +1384,138 @@ const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 12] = [
     (4, b"PUNSUBSCRIBE", &[Pattern, One(&[b"*"])]),
     (2, b"PUNSUBSCRIBE", &[]),
     (4, b"PUBLISH", &[One(&CHANNELS), Text]),
+    (8, b"SSUBSCRIBE", &[Fields]),
+    (4, b"SUNSUBSCRIBE", &[Fields]),
+    (2, b"SUNSUBSCRIBE", &[]),
+    (2, b"SPUBLISH", &[One(&CHANNELS), Text]),
     (2, b"PING", &[Text]),
     (2, b"HELLO", &[One(&[b"2", b"3"])]),
     (2, b"GET", &[Key]),
     (1, b"RESET", &[]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 65] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 79] = [
+    KnownDifference {
+        command: "XPENDING",
+        reason: "#344: the number of words is checked first",
+        is_expected: |_, valkey, _| valkey == b"-ERR syntax error\r\n",
+    },
+    KnownDifference {
+        command: "PUBSUB",
+        reason: "#344: Valkey leaves out the empty channel",
+        is_expected: |words, valkey, hotkeep| {
+            let [valkey, hotkeep] = [valkey, hotkeep].map(|reply| sort_fields(reply, 1));
+            (has_word(words, b"CHANNELS") || has_word(words, b"SHARDCHANNELS"))
+                && valkey
+                    .zip(hotkeep)
+                    .is_some_and(|((_, valkey), (_, mut hotkeep))| {
+                        hotkeep.retain(|channel| channel != b"$0\r\n\r\n");
+                        valkey == hotkeep
+                    })
+        },
+    },
+    KnownDifference {
+        command: "XINFO",
+        reason: "#344: a consumer that waited in vain is not active",
+        is_expected: |_, valkey, hotkeep| {
+            let lines = split_lines(valkey);
+            let hotkeep = split_lines(hotkeep);
+            let is_unused = |place: usize| {
+                lines[place] == b":-1\r"
+                    && [&b"inactive\r"[..], b"active-time\r"].contains(&lines[place - 1])
+            };
+            let mut same = hotkeep.clone();
+            for place in 1..lines.len().min(same.len()) {
+                if is_unused(place) {
+                    same[place] = lines[place];
+                }
+            }
+            has_same_stream(valkey, &same.join(&b'\n'))
+        },
+    },
+    KnownDifference {
+        command: "XINFO",
+        reason: "#344: the error shows the subcommand as it was sent",
+        is_expected: |_, valkey, hotkeep| {
+            valkey.starts_with(b"-ERR unknown subcommand") && valkey.eq_ignore_ascii_case(hotkeep)
+        },
+    },
+    KnownDifference {
+        command: "XACKDEL",
+        reason: "#344: the kind of the key is checked before the options",
+        is_expected: |_, valkey, hotkeep| {
+            valkey.starts_with(b"-WRONGTYPE ") && hotkeep.starts_with(b"-ERR ")
+        },
+    },
+    KnownDifference {
+        command: "XDELEX",
+        reason: "#344: the kind of the key is checked before the options",
+        is_expected: |_, valkey, hotkeep| {
+            valkey.starts_with(b"-WRONGTYPE ") && hotkeep.starts_with(b"-ERR ")
+        },
+    },
+    KnownDifference {
+        command: "OBJECT",
+        reason: "#344: the error of FREQ says more",
+        is_expected: |_, valkey, hotkeep| {
+            hotkeep.starts_with(b"-ERR An LFU") && valkey.starts_with(hotkeep.trim_ascii_end())
+        },
+    },
+    KnownDifference {
+        command: "DUMP",
+        reason: "each server has its own form, it must restore the same value",
+        is_expected: |_, valkey, hotkeep| {
+            read_dump(valkey).is_some() && read_dump(hotkeep).is_some()
+        },
+    },
+    KnownDifference {
+        command: "PUBSUB",
+        reason: "the order of the channels is not fixed, everything else must be the same",
+        is_expected: |words, valkey, hotkeep| {
+            (has_word(words, b"CHANNELS") || has_word(words, b"SHARDCHANNELS"))
+                && is_same_sorted(valkey, hotkeep, 1)
+        },
+    },
+    KnownDifference {
+        command: "TIME",
+        reason: "the clock goes on between the two servers, a second is accepted",
+        is_expected: |_, valkey, hotkeep| {
+            let [valkey, hotkeep] = [valkey, hotkeep].map(|reply| {
+                let seconds = split_replies(reply, 2)?.swap_remove(0);
+                str::from_utf8(split_lines(&seconds).get(1)?)
+                    .ok()?
+                    .trim_end()
+                    .parse::<u64>()
+                    .ok()
+            });
+            valkey
+                .zip(hotkeep)
+                .is_some_and(|(valkey, hotkeep)| valkey.abs_diff(hotkeep) <= 1)
+        },
+    },
+    KnownDifference {
+        command: "OBJECT",
+        reason: "the clock goes on between the two servers, a second is accepted",
+        is_expected: |words, valkey, hotkeep| {
+            has_word(words, b"IDLETIME")
+                && time_between(valkey, hotkeep).is_some_and(|between| between <= 1)
+        },
+    },
+    KnownDifference {
+        command: "XPENDING",
+        reason: "the clock goes on between the two servers, up to a second is accepted",
+        is_expected: |_, valkey, hotkeep| has_same_stream(valkey, hotkeep),
+    },
+    KnownDifference {
+        command: "XINFO",
+        reason: "as for XPENDING, and each server keeps streams in its own tree",
+        is_expected: |_, valkey, hotkeep| has_same_stream(valkey, hotkeep),
+    },
+    KnownDifference {
+        command: "PHPREFIXES",
+        reason: "the order of the fields is not fixed, everything else must be the same",
+        is_expected: |_, valkey, hotkeep| has_same_prefixes(valkey, hotkeep),
+    },
     KnownDifference {
         command: "HELLO",
         reason: "each server describes itself, only the protocol must be the same",
@@ -1434,6 +1782,17 @@ const STREAM: Argument = One(&[STREAM_KEY]);
 const STREAM_KEY: &[u8] = b"#8";
 const PATHS: Argument = One(&[PATHS_KEY]);
 const PATHS_KEY: &[u8] = b"#9";
+const DUMP: Argument = One(&[b"dump"]);
+const DUMPED_KEYS: [&[u8]; 7] = [
+    LIST_KEY, SET_KEY, HASH_KEY, WORLD_KEY, STREAM_KEY, STREAM_KEY, PATHS_KEY,
+];
+const RESTORED_KEYS: [&[u8]; 4] = [HASH_KEY, STREAM_KEY, STREAM_KEY, PATHS_KEY];
+const RESTORE_TIMES: [&[u8]; 9] = [
+    b"0", b"0", b"0", b"0", b"100000", b"300499", b"-1", b"text", b"",
+];
+const BLOCK_TIMES: [&[u8]; 6] = [b"1", b"10", b"10", b"-1", b"0.01", b"text"];
+// An earlier ID wakes those who wait in hotkeep, but not in Valkey (#344).
+const LAST_ID: Argument = One(&[b"$"]);
 const GROUP: Argument = One(&[b"1", b"1", b"1", b"2", b"2", b"3"]);
 const NEW_IDS: [&[u8]; 14] = [
     b"1-*", b"1-*", b"1-*", b"2-*", b"2-*", b"2-*", b"3-*", b"3-*", b"1", b"2-7", b"3-7", b"9-*",
@@ -2215,6 +2574,71 @@ fn read_score(line: &[u8]) -> Option<(f64, String)> {
         .trim_start_matches(',');
     let digits = text.split('e').next()?.replace(['-', '.'], "");
     Some((text.parse().ok()?, digits.trim_matches('0').into()))
+}
+
+fn read_dump(reply: &[u8]) -> Option<&[u8]> {
+    let end = reply.iter().position(|byte| *byte == b'\n')? + 1;
+    let is_dump = reply.starts_with(b"$") && !reply.starts_with(b"$-1");
+    reply[end..].strip_suffix(b"\r\n").filter(|_| is_dump)
+}
+
+/// The words with the value that the server dumped in place of its name.
+fn with_dump(words: &[Vec<u8>], dump: &[u8]) -> Vec<Vec<u8>> {
+    let mut words = words.to_vec();
+    if is_one_of(&words, &["RESTORE"])
+        && let Some(word) = words.get_mut(3)
+    {
+        let is_broken = word.eq_ignore_ascii_case(b"broken");
+        if is_broken || word.eq_ignore_ascii_case(b"dump") {
+            *word = dump.to_vec();
+        }
+        if is_broken && let Some(last) = word.last_mut() {
+            *last ^= 1;
+        }
+    }
+    words
+}
+
+/// Only times and the size of the tree may differ. In the entries that wait for XACK the time
+/// stands before the number of deliveries.
+fn has_same_stream(valkey: &[u8], hotkeep: &[u8]) -> bool {
+    let [valkey, hotkeep] = [valkey, hotkeep].map(split_lines);
+    valkey.len() == hotkeep.len()
+        && (0..valkey.len()).all(|place| {
+            let before = place.checked_sub(1).map_or(&b""[..], |place| valkey[place]);
+            let is_number = valkey[place].starts_with(b":") && hotkeep[place].starts_with(b":");
+            let is_time = [
+                &b"idle\r"[..],
+                b"inactive\r",
+                b"seen-time\r",
+                b"active-time\r",
+            ]
+            .contains(&before)
+                || valkey
+                    .get(place + 1)
+                    .is_some_and(|after| after.starts_with(b":"));
+            valkey[place] == hotkeep[place]
+                || is_number && before.starts_with(b"radix-tree-")
+                || is_time
+                    && time_between(valkey[place], hotkeep[place])
+                        .is_some_and(|between| between <= 1000)
+        })
+}
+
+fn has_same_prefixes(valkey: &[u8], hotkeep: &[u8]) -> bool {
+    let [valkey, hotkeep] = [valkey, hotkeep].map(|reply| {
+        let count = str::from_utf8(split_lines(reply)[0].strip_prefix(b"*")?).ok()?;
+        split_replies(reply, count.trim_end().parse().ok()?)
+    });
+    valkey.zip(hotkeep).is_some_and(|(valkey, hotkeep)| {
+        valkey.len() == hotkeep.len()
+            && valkey.iter().zip(&hotkeep).all(|(valkey, hotkeep)| {
+                let pairs = split_replies(valkey, 2).zip(split_replies(hotkeep, 2));
+                pairs.is_some_and(|(valkey, hotkeep)| {
+                    valkey[0] == hotkeep[0] && is_same_sorted(&valkey[1], &hotkeep[1], 2)
+                })
+            })
+    })
 }
 
 fn read_time(reply: &[u8]) -> Option<u64> {
@@ -3088,6 +3512,14 @@ fn any_words_of(
     if name.starts_with(b"GEOSEARCH") || name.starts_with(b"GEORADIUS") {
         fix_search(&mut words);
     }
+    // Without ABSTTL this would be a life of one millisecond.
+    if *name == b"RESTORE" && !has_word(&words, b"ABSTTL") {
+        for word in words.iter_mut().skip(2).take(1) {
+            if word == b"1" {
+                *word = b"0".to_vec();
+            }
+        }
+    }
     if *name == b"SPOP" && words.len() == 2 {
         words.pop();
     }
@@ -3097,20 +3529,27 @@ fn any_words_of(
     words
 }
 
+fn is_stream_read(words: &[Vec<u8>]) -> bool {
+    is_one_of(words, &["XREAD", "XREADGROUP"])
+}
+
 fn is_waiting(words: &[Vec<u8>]) -> bool {
     let names = ["BLPOP", "BRPOP", "BLMOVE", "BRPOPLPUSH", "BLMPOP"];
-    is_one_of(words, &names) || is_one_of(words, &["BZPOPMIN", "BZPOPMAX", "BZMPOP"])
+    is_one_of(words, &names)
+        || is_one_of(words, &["BZPOPMIN", "BZPOPMAX", "BZMPOP"])
+        || is_stream_read(words) && has_word(words, b"BLOCK")
 }
 
 fn is_long_waiting(words: &[Vec<u8>]) -> bool {
     is_waiting(words) && LONG_TIMEOUTS.iter().any(|time| has_word(words, time))
 }
 
-fn any_waking_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
+fn any_waking_commands(
+    random: &mut Random,
+    commands: &[(usize, &'static [u8], &[Argument])],
+) -> VecDeque<Vec<Vec<u8>>> {
     let count = 1 + random.below(4);
-    let mut commands: VecDeque<_> = (0..count)
-        .map(|_| any_words_of(random, &WAKING_COMMANDS))
-        .collect();
+    let mut commands: VecDeque<_> = (0..count).map(|_| any_words_of(random, commands)).collect();
     if random.below(2) == 0 {
         commands.push_front(vec![b"MULTI".to_vec()]);
         commands.push_back(vec![b"EXEC".to_vec()]);
@@ -3163,6 +3602,34 @@ fn any_path_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
     maybe_in_multi(random, commands)
 }
 
+fn any_dump_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
+    let restore = any_words_of(random, RESTORE_COMMANDS);
+    let mut reads = Vec::new();
+    if let Some(key) = restore.get(1) {
+        reads.push(vec![b"TYPE".to_vec(), key.clone()]);
+        let read: &[&[u8]] = random.pick(&[
+            &[b"GET"],
+            &[b"HGETALL"],
+            &[b"SMEMBERS"],
+            &[b"LRANGE", b"0", b"-1"],
+            &[b"ZRANGE", b"0", b"-1"],
+            &[b"XINFO", b"STREAM", b"FULL"],
+            &[b"XINFO", b"GROUPS"],
+        ]);
+        let mut read: Vec<_> = read.iter().map(|word| word.to_vec()).collect();
+        read.insert(if read[0] == b"XINFO" { 2 } else { 1 }, key.clone());
+        reads.push(read);
+    }
+    let write = any_words_of(random, DUMPED_COMMANDS);
+    let dump = match write.get(1) {
+        Some(key) if random.below(4) > 0 => vec![b"DUMP".to_vec(), key.clone()],
+        _ => any_words_of(random, DUMP_COMMANDS),
+    };
+    let mut commands = VecDeque::from([write, dump, restore]);
+    commands.extend(reads);
+    commands
+}
+
 fn maybe_in_multi(
     random: &mut Random,
     mut commands: VecDeque<Vec<Vec<u8>>>,
@@ -3180,6 +3647,7 @@ fn any_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
         2 => return any_hash_commands(random),
         3 => return any_stream_commands(random),
         4 => return any_path_commands(random),
+        5 => return any_dump_commands(random),
         _ => return [any_words(random)].into(),
     }
     let mut commands = VecDeque::new();
@@ -3243,17 +3711,30 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
         let start = match random.below(40) {
             0 => Some((WAITER, &WAITING_COMMANDS[..])),
             1..4 => Some((SUBSCRIBER, &SUBSCRIBER_COMMANDS[..])),
+            4 => Some((WAITER, WAITING_STREAM_COMMANDS)),
             _ => None,
         };
         if let Some((connection, commands)) = start {
+            let words = any_words_of(random, commands);
+            let waking_commands = if is_stream_read(&words) {
+                let create = ["XGROUP", "CREATE", "#8", "1", "$", "MKSTREAM"];
+                steps.push(Step {
+                    connection: READER,
+                    with_last: false,
+                    words: create.map(|word| word.into()).to_vec(),
+                });
+                WAKING_STREAM_COMMANDS
+            } else {
+                &WAKING_COMMANDS
+            };
             steps.push(Step {
                 connection,
                 with_last: false,
-                words: any_words_of(random, commands),
+                words,
             });
             let waking = random.below(CONNECTIONS);
             if connection == WAITER && waiting[waking].is_empty() {
-                waiting[waking] = any_waking_commands(random);
+                waiting[waking] = any_waking_commands(random, waking_commands);
             }
         }
         let with_last = together && !waiting[connection].is_empty() || random.below(5) == 0;
@@ -3385,7 +3866,9 @@ fn split_messages(words: &[Vec<u8>], mut replies: &[u8]) -> [Vec<Vec<u8>>; 3] {
         if starts_with(b"$8\r\npmessage") {
             unordered.push(reply);
         } else if words.len() == 1
-            && (starts_with(b"$11\r\nunsubscribe") || starts_with(b"$12\r\npunsubscribe"))
+            && (starts_with(b"$11\r\nunsubscribe")
+                || starts_with(b"$12\r\npunsubscribe")
+                || starts_with(b"$12\r\nsunsubscribe"))
         {
             let end = reply.iter().rposition(|byte| *byte == b':').unwrap_or(0);
             counts.push(reply.split_off(end));
@@ -3403,8 +3886,17 @@ fn wake(
     words: &[Vec<u8>],
 ) -> io::Result<[Vec<u8>; 2]> {
     let is_pop = is_one_of(words, &["BLMPOP", "BZMPOP"]);
-    let key = &words[if is_pop { 3 } else { 1 }];
-    let add: &[&[u8]] = if words[0].to_ascii_uppercase().starts_with(b"BZ") {
+    let streams = words
+        .iter()
+        .position(|word| word.eq_ignore_ascii_case(b"STREAMS"));
+    let key = &words[if is_pop {
+        3
+    } else {
+        streams.map_or(1, |place| place + 1)
+    }];
+    let add: &[&[u8]] = if streams.is_some() {
+        &[b"XADD", key, b"18446744073709551615-1", b"a", b"end"]
+    } else if words[0].to_ascii_uppercase().starts_with(b"BZ") {
         &[b"ZADD", key, b"1", b"end"]
     } else {
         &[b"RPUSH", key, b"end"]
@@ -3417,6 +3909,12 @@ fn wake(
             read_reply(&mut server[READER], &mut Vec::new())?;
         }
         read_reply(&mut server[WAITER], reply)?;
+        // Nothing could be added to the stream after the largest number.
+        if streams.is_some() {
+            let delete = [b"DEL".to_vec(), key.clone()];
+            server[READER].get_mut().write_all(&request(&delete))?;
+            read_reply(&mut server[READER], &mut Vec::new())?;
+        }
     }
     Ok(replies)
 }
@@ -3434,6 +3932,7 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
     }
     let mut queued = [const { Vec::new() }; SUBSCRIBER + 1];
     let mut waiting: Option<&Step> = None;
+    let mut dumps = [b"dump".to_vec(), b"dump".to_vec()];
     let mut position = 0;
     let groups = steps.chunk_by(|a, b| {
         b.with_last
@@ -3441,9 +3940,16 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
             && !is_quit(a)
             && !is_scan(&a.words)
             && !is_choice(&a.words)
+            && !is_one_of(&a.words, &["DUMP"])
     });
     for group in groups {
-        if [READER, WAITER].contains(&group[0].connection)
+        // Valkey creates the waiting consumer in a stream that is restored (#344).
+        let replaces_stream = waiting.is_some_and(|step| is_stream_read(&step.words))
+            && group
+                .iter()
+                .chain(queued[group[0].connection].iter().copied())
+                .any(|step| is_one_of(&step.words, &["RESTORE"]));
+        if (replaces_stream || [READER, WAITER].contains(&group[0].connection))
             && let Some(step) = waiting.take()
         {
             let [valkey, hotkeep] = wake(&mut connections, &step.words)?;
@@ -3455,15 +3961,20 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
                 }));
             }
         }
-        let mut requests: Vec<u8> = group.iter().flat_map(|step| request(&step.words)).collect();
-        if group[0].connection == SUBSCRIBER {
-            requests.extend(LAST_PING);
-        }
-        if group[0].connection == WAITER && is_waiting(&group[0].words) {
-            requests.splice(0..0, PING.iter().copied());
+        let is_long = group[0].connection == WAITER && is_waiting(&group[0].words);
+        if is_long {
             waiting = Some(&group[0]);
         }
-        for server in &mut connections {
+        for (server, dump) in connections.iter_mut().zip(&dumps) {
+            let mut requests = if is_long { PING.to_vec() } else { Vec::new() };
+            requests.extend(
+                group
+                    .iter()
+                    .flat_map(|step| request(&with_dump(&step.words, dump))),
+            );
+            if group[0].connection == SUBSCRIBER {
+                requests.extend(LAST_PING);
+            }
             let _ = server[group[0].connection].get_mut().write_all(&requests);
         }
         let mut other_sum = false;
@@ -3503,6 +4014,11 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
                     valkey: shown(&valkey.0, &valkey.1),
                     hotkeep: shown(&hotkeep.0, &hotkeep.1),
                 }));
+            }
+            if is_one_of(&step.words, &["DUMP"])
+                && let (Some(valkey), Some(hotkeep)) = (read_dump(&valkey.1), read_dump(&hotkeep.1))
+            {
+                dumps = [valkey.to_vec(), hotkeep.to_vec()];
             }
             let has_float_step = is_float_step(&step.words)
                 || is_exec(step) && queue.iter().any(|step| is_float_step(&step.words));
