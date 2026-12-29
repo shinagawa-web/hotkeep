@@ -93,7 +93,8 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
         | (b"COMMAND", b"COUNT")
         | (b"OBJECT", b"HELP")
         | (b"PUBSUB", b"NUMPAT") => 2..=2,
-        (b"COMMAND", b"INFO") | (b"PUBSUB", b"CHANNELS" | b"NUMSUB") => 2..=MANY,
+        (b"COMMAND", b"INFO")
+        | (b"PUBSUB", b"CHANNELS" | b"NUMSUB" | b"SHARDCHANNELS" | b"SHARDNUMSUB") => 2..=MANY,
         (b"CONFIG", b"GET") | (b"MEMORY", b"USAGE") => 3..=MANY,
         (b"OBJECT", b"ENCODING" | b"FREQ" | b"IDLETIME" | b"REFCOUNT") => 3..=3,
         _ => {
