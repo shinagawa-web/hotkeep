@@ -221,8 +221,8 @@ fn hide_passwords(name: &[u8], mut request: Vec<Key>) -> Vec<Key> {
     }
     let is_migrate = name == b"MIGRATE";
     let mut hidden = request.len() * usize::from(name == b"AUTH");
-    let words = request.iter_mut().skip(1 + 5 * usize::from(is_migrate));
-    for word in words {
+    let start = 1 + 5 * usize::from(is_migrate && request.len() > 5);
+    for word in request.iter_mut().skip(start) {
         if hidden > 0 {
             *word = b"(redacted)".as_slice().into();
             hidden -= 1;
