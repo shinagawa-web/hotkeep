@@ -573,7 +573,7 @@ impl Cluster {
             node.failed = false;
         }
         if message.kind == PONG {
-            node.answered = node.pinged;
+            node.answered = node.answered.max(node.pinged);
         }
         let me = self.nodes.get(&self.me)?;
         let followed = me.primary.unwrap_or(self.me);
