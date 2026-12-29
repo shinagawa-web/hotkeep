@@ -1,9 +1,23 @@
 name: Clients
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/clients.yml
+      - tests/clients/**
+      - tests/common.sh
+      - tests/run-clients.sh
+      - tests/run-on-valkey.sh
 
 permissions:
   contents: read
+
+# A run that has started goes on, of those that wait only the newest is kept.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
 
 jobs:
   clients:
