@@ -300,6 +300,7 @@ impl Cluster {
         }
         for node in cluster.nodes.values_mut().filter(|node| node.id != me) {
             node.seen = 0;
+            node.answered = 0;
             node.suspected = true;
         }
         Some(cluster)
@@ -557,7 +558,7 @@ impl Cluster {
             failed: false,
             seen: 0,
             pinged: 0,
-            answered: 0,
+            answered: now * u64::from(is_direct),
             reports: BTreeMap::new(),
         });
         (is_direct | (message.epoch > node.epoch)).then_some(())?;
@@ -747,8 +748,7 @@ impl Cluster {
             let reports = node.count_reports(&primaries, now, self.timeout);
             let is_known = own + reports > primaries.len() / 2;
             node.failed = node.suspected & is_known;
-            let seen = [node.seen, 0][usize::from(primaries.contains(&node.id))];
-            if now >= seen.max(node.pinged) + self.timeout / 4 {
+            if now >= node.pinged + self.timeout / 4 {
                 node.pinged = now;
                 wanted.push((node.place, PING));
             }
