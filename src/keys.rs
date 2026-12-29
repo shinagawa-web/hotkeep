@@ -62,7 +62,7 @@ pub fn lock_tables(numbers: BTreeSet<usize>, held: &mut Locks) -> Option<()> {
         if let Entry::Vacant(place) = held.tables.entry(number)
             && let Some(table) = find_table(number)
         {
-            place.insert(table.lock().ok()?);
+            place.insert(table.lock()?);
         }
     }
     Some(())
@@ -254,6 +254,8 @@ pub fn swap(first: &[u8], second: &[u8], held: &mut Locks, replies: &mut Vec<u8>
     let shards = 0..if first == second { 0 } else { shard_count() };
     let numbers = shards.map(|shard| [first * SHARDS + shard, second * SHARDS + shard]);
     lock_tables(numbers.clone().flatten().collect(), held)?;
+    let words = [first, second].map(|database| database.to_string());
+    held.note(&[b"SWAPDB", words[0].as_bytes(), words[1].as_bytes()]);
     for [first, second] in numbers {
         let mut contents = Contents::default();
         for number in [first, second, first] {
@@ -396,6 +398,7 @@ pub fn remove_all(
     let shards = databases
         .flat_map(|database| (0..shard_count()).map(move |shard| database * SHARDS + shard));
     lock_tables(shards.collect(), held)?;
+    held.note(&[name]);
     let mut removed = Vec::new();
     for (_, table) in held.tables.range_mut(numbers) {
         if MEMORY_LIMIT.get().is_some() {

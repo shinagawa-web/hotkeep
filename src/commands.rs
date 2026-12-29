@@ -112,14 +112,18 @@ commands! {
         b"PUBLISH" => (Connections, 3..=3, Nothing),
         b"PUNSUBSCRIBE" => (Connections, 1..=MANY, Nothing),
         b"QUIT" => (Connections, 1..=MANY, NotInMulti),
+        b"REPLICAOF" => (Connections, 3..=3, Nothing),
         b"RESET" => (Connections, 1..=1, NotInMulti),
+        b"ROLE" => (Connections, 1..=1, Nothing),
         b"SELECT" => (Connections, 2..=2, Nothing),
+        b"SLAVEOF" => (Connections, 3..=3, Nothing),
         b"SPUBLISH" => (Connections, 3..=3, First),
         b"SSUBSCRIBE" => (Connections, 2..=MANY, All),
         b"SUBSCRIBE" => (Connections, 2..=MANY, Nothing),
         b"SUNSUBSCRIBE" => (Connections, 1..=MANY, All),
         b"UNSUBSCRIBE" => (Connections, 1..=MANY, Nothing),
         b"UNWATCH" => (Connections, 1..=1, Nothing),
+        b"WAIT" => (Connections, 3..=3, Nothing),
         b"WATCH" => (Connections, 2..=MANY, AllNotInMulti),
 
         b"COPY" => (Keys, 3..=MANY, FirstTwo),
@@ -376,6 +380,117 @@ fn find_valid(name: &[u8], request: &[Key]) -> Option<KeyPlaces> {
     let is_valid =
         lengths.contains(&request.len()) && check_subcommand(&kind, name, request).is_ok();
     is_valid.then_some(places)
+}
+
+pub fn is_write(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"COPY"
+            | b"DEL"
+            | b"EXPIRE"
+            | b"EXPIREAT"
+            | b"FLUSHALL"
+            | b"FLUSHDB"
+            | b"MIGRATE"
+            | b"MOVE"
+            | b"PERSIST"
+            | b"PEXPIRE"
+            | b"PEXPIREAT"
+            | b"RENAME"
+            | b"RENAMENX"
+            | b"RESTORE"
+            | b"SORT"
+            | b"SWAPDB"
+            | b"UNLINK"
+            | b"APPEND"
+            | b"BITFIELD"
+            | b"BITOP"
+            | b"DECR"
+            | b"DECRBY"
+            | b"DELEX"
+            | b"DELIFEQ"
+            | b"GETDEL"
+            | b"GETEX"
+            | b"GETSET"
+            | b"INCR"
+            | b"INCRBY"
+            | b"INCRBYFLOAT"
+            | b"INCREX"
+            | b"MSET"
+            | b"MSETEX"
+            | b"MSETNX"
+            | b"PFADD"
+            | b"PFMERGE"
+            | b"PSETEX"
+            | b"SET"
+            | b"SETBIT"
+            | b"SETEX"
+            | b"SETNX"
+            | b"SETRANGE"
+            | b"HDEL"
+            | b"HEXPIRE"
+            | b"HEXPIREAT"
+            | b"HGETDEL"
+            | b"HGETEX"
+            | b"HINCRBY"
+            | b"HINCRBYFLOAT"
+            | b"HMSET"
+            | b"HPERSIST"
+            | b"HPEXPIRE"
+            | b"HPEXPIREAT"
+            | b"HSET"
+            | b"HSETEX"
+            | b"HSETNX"
+            | b"LINSERT"
+            | b"LMOVE"
+            | b"LMPOP"
+            | b"LPOP"
+            | b"LPUSH"
+            | b"LPUSHX"
+            | b"LREM"
+            | b"LSET"
+            | b"LTRIM"
+            | b"RPOP"
+            | b"RPOPLPUSH"
+            | b"RPUSH"
+            | b"RPUSHX"
+            | b"SADD"
+            | b"SDIFFSTORE"
+            | b"SINTERSTORE"
+            | b"SMOVE"
+            | b"SPOP"
+            | b"SREM"
+            | b"SUNIONSTORE"
+            | b"ZADD"
+            | b"ZDIFFSTORE"
+            | b"ZINCRBY"
+            | b"ZINTERSTORE"
+            | b"ZMPOP"
+            | b"ZPOPMAX"
+            | b"ZPOPMIN"
+            | b"ZRANGESTORE"
+            | b"ZREM"
+            | b"ZREMRANGEBYLEX"
+            | b"ZREMRANGEBYRANK"
+            | b"ZREMRANGEBYSCORE"
+            | b"ZUNIONSTORE"
+            | b"GEOADD"
+            | b"GEORADIUS"
+            | b"GEORADIUSBYMEMBER"
+            | b"GEOSEARCHSTORE"
+            | b"BLMOVE"
+            | b"BLMPOP"
+            | b"BLPOP"
+            | b"BRPOP"
+            | b"BRPOPLPUSH"
+            | b"BZMPOP"
+            | b"BZPOPMAX"
+            | b"BZPOPMIN"
+    )
+}
+
+pub fn is_valid_write(name: &[u8], request: &[Key]) -> bool {
+    is_write(name) && find_valid(name, request).is_some()
 }
 
 pub fn is_refused_to_listeners(name: &[u8], request: &[Key]) -> bool {

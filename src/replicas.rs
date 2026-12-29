@@ -1,0 +1,567 @@
+use std::collections::BTreeMap;
+use std::io::{self, ErrorKind, Write};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::task::Poll;
+use std::time::Duration;
+use std::{future::poll_fn, mem};
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::net::tcp::{ReadHalf, WriteHalf};
+use tokio::sync::Notify;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::task::AbortHandle;
+use tokio::time::{sleep, timeout};
+
+use crate::clients::Client;
+use crate::{
+    Item, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
+    Transaction, blocking, bulk, bulks, cluster, commands, database_count, hash_key, keys,
+    parse_number, random, read_buffered, read_line, read_request, send, shard_count, values,
+};
+
+pub const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
+const NOT_IN_CLUSTER: &str = "-ERR REPLICAOF not allowed in cluster mode.\r\n";
+const NO_LINK: &str = "-NOMASTERLINK This replica has no whole copy yet.\r\n";
+const BAD_PORT: &str = "-ERR Invalid master port\r\n";
+const BAD_TIMEOUT: &str = "-ERR timeout is not an integer or out of range\r\n";
+const NO_WAIT: &str = "-ERR WAIT cannot be used with replica instances. \
+    Writes to a replica are refused, so that there is nothing to wait for.\r\n";
+const QUEUE_LIMIT: usize = 256 * 1024 * 1024;
+const POSITION_PAUSE: Duration = Duration::from_secs(1);
+const RETRY_PAUSE: Duration = Duration::from_millis(100);
+const LINK_LIMIT: Duration = Duration::from_secs(60);
+
+pub static PORT: AtomicU16 = AtomicU16::new(0);
+static NAME: LazyLock<String> =
+    LazyLock::new(|| format!("{:016x}{:016x}{:08x}", random(), random(), random() as u32));
+static ARE_THERE: AtomicBool = AtomicBool::new(false);
+static POSITION: AtomicU64 = AtomicU64::new(0);
+static REPLICAS: Mutex<BTreeMap<u64, Replica>> = Mutex::new(BTreeMap::new());
+static CONFIRMED: Notify = Notify::const_new();
+static ROUND: AtomicU64 = AtomicU64::new(0);
+static LAST_ROUND: AtomicU64 = AtomicU64::new(0);
+static PRIMARY: Mutex<Option<Primary>> = Mutex::new(None);
+static PASSWORD: Mutex<Option<Key>> = Mutex::new(None);
+
+type Message = (u64, Arc<Vec<u8>>);
+
+struct Replica {
+    host: String,
+    port: String,
+    queue: UnboundedSender<Message>,
+    waiting: Arc<AtomicUsize>,
+    confirmed: Arc<AtomicU64>,
+    is_copied: Arc<AtomicBool>,
+    task: Arc<OnceLock<AbortHandle>>,
+}
+
+struct Feed {
+    id: u64,
+    queue: UnboundedReceiver<Message>,
+    waiting: Arc<AtomicUsize>,
+    confirmed: Arc<AtomicU64>,
+    is_copied: Arc<AtomicBool>,
+    position: u64,
+}
+
+struct Primary {
+    host: String,
+    port: u16,
+    round: u64,
+    name: String,
+    position: u64,
+    is_linked: bool,
+    task: AbortHandle,
+}
+
+pub struct Wait {
+    count: usize,
+    limit: Duration,
+    position: u64,
+}
+
+#[derive(Default)]
+pub struct Changes {
+    bytes: Vec<u8>,
+    count: usize,
+}
+
+impl Changes {
+    pub fn select(&mut self, database: usize) {
+        write_request(
+            &[b"SELECT", database.to_string().as_bytes()],
+            &mut self.bytes,
+        );
+    }
+
+    pub fn add(&mut self, words: &[&[u8]]) {
+        self.count += 1;
+        write_request(words, &mut self.bytes);
+    }
+
+    fn put(&mut self, item: &Item) {
+        let expiry = match item.expiry {
+            NEVER => 0,
+            expiry => expiry.max(1),
+        };
+        let (expiry, value) = (expiry.to_string(), values::to_bytes(&item.value));
+        let words = [b"RESTORE", &*item.key, expiry.as_bytes(), &value];
+        self.add(&[&words[..], &[b"ABSTTL", b"REPLACE"]].concat());
+    }
+
+    pub fn collect(&mut self, table: &mut Table) {
+        let dirty = mem::take(&mut table.dirty);
+        if !dirty.is_empty() {
+            self.select(table.number / SHARDS);
+        }
+        for key in dirty {
+            match table.find(hash_key(&key), &key) {
+                Some(position) => self.put(&table.rows.items[position]),
+                None => self.add(&[b"DEL", &key]),
+            }
+        }
+    }
+
+    pub fn send(mut self) {
+        if self.count > 1 {
+            let mut bytes = Vec::with_capacity(self.bytes.len());
+            write_request(&[b"MULTI"], &mut bytes);
+            bytes.append(&mut self.bytes);
+            write_request(&[b"EXEC"], &mut bytes);
+            self.bytes = bytes;
+        }
+        if self.count > 0 {
+            send_to_all(self.bytes);
+        }
+    }
+}
+
+impl Drop for Replica {
+    fn drop(&mut self) {
+        self.task.get().inspect(|task| task.abort());
+    }
+}
+
+impl Primary {
+    fn is_linked(&self) -> bool {
+        self.is_linked
+    }
+}
+
+impl Drop for Primary {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        change_replicas(|replicas| replicas.remove(&self.id));
+    }
+}
+
+impl Feed {
+    fn new(id: u64, host: String, port: &[u8], task: Arc<OnceLock<AbortHandle>>) -> Feed {
+        let (sender, queue) = unbounded_channel();
+        let mut feed = Feed {
+            id,
+            queue,
+            waiting: Arc::default(),
+            confirmed: Arc::default(),
+            is_copied: Arc::default(),
+            position: 0,
+        };
+        let replica = Replica {
+            host,
+            port: String::from_utf8_lossy(port).into(),
+            queue: sender,
+            waiting: feed.waiting.clone(),
+            confirmed: feed.confirmed.clone(),
+            is_copied: feed.is_copied.clone(),
+            task,
+        };
+        change_replicas(|replicas| {
+            feed.position = POSITION.load(Relaxed);
+            replicas.insert(id, replica)
+        });
+        feed
+    }
+
+    fn take(&mut self, first: Option<Message>, limit: usize, bytes: &mut Vec<u8>) {
+        let mut next = first;
+        while let Some((position, message)) = next {
+            self.waiting.fetch_sub(message.len(), Relaxed);
+            self.position = position;
+            bytes.extend(&*message);
+            let has_room = bytes.len() < limit;
+            next = has_room.then(|| self.queue.try_recv().ok()).flatten();
+        }
+    }
+
+    fn copy(&mut self, shard: usize) -> Option<Vec<u8>> {
+        let mut held = Locks::default();
+        let numbers = (0..database_count()).map(|database| database * SHARDS + shard);
+        keys::lock_tables(numbers.collect(), &mut held)?;
+        let mut changes = Changes::default();
+        let first = self.queue.try_recv().ok();
+        self.take(first, usize::MAX, &mut changes.bytes);
+        for table in held.tables.values() {
+            changes.select(table.number / SHARDS);
+            table.rows.items.iter().for_each(|item| changes.put(item));
+        }
+        Some(changes.bytes)
+    }
+
+    async fn write(mut self, output: &mut WriteHalf<'_>) -> io::Result<()> {
+        let mut bytes = Vec::new();
+        write_request(&[b"FLUSHALL"], &mut bytes);
+        for shard in 0..shard_count() {
+            bytes.extend(self.copy(shard).ok_or(ErrorKind::Other)?);
+            send(output, &mut bytes).await?;
+        }
+        self.is_copied.store(true, Relaxed);
+        loop {
+            let position = self.position.to_string();
+            let words = [b"POSITION", position.as_bytes(), NAME.as_bytes()];
+            write_request(&words, &mut bytes);
+            send(output, &mut bytes).await?;
+            let next = timeout(POSITION_PAUSE, self.queue.recv()).await;
+            self.take(next.ok().flatten(), PIECE, &mut bytes);
+        }
+    }
+}
+
+fn write_request(words: &[&[u8]], bytes: &mut Vec<u8>) {
+    bulks('*', words.len(), words.iter(), bytes);
+}
+
+fn change_replicas<T>(change: impl FnOnce(&mut BTreeMap<u64, Replica>) -> T) -> Option<T> {
+    let mut replicas = REPLICAS.lock().ok()?;
+    let result = change(&mut replicas);
+    ARE_THERE.store(!replicas.is_empty(), Relaxed);
+    Some(result)
+}
+
+fn send_to_all(message: Vec<u8>) {
+    let (length, message) = (message.len(), Arc::new(message));
+    change_replicas(|replicas| {
+        let position = POSITION.fetch_add(length as u64, Relaxed) + length as u64;
+        replicas.retain(|_, replica| {
+            let waiting = replica.waiting.fetch_add(length, Relaxed);
+            let _ = replica.queue.send((position, message.clone()));
+            waiting <= QUEUE_LIMIT
+        });
+    });
+}
+
+pub fn are_there() -> bool {
+    ARE_THERE.load(Relaxed)
+}
+
+pub fn is_following() -> bool {
+    ROUND.load(Relaxed) != 0
+}
+
+pub fn publish(name: &[u8], channel: &[u8], text: &[u8]) {
+    if are_there() {
+        let mut changes = Changes::default();
+        changes.add(&[name, channel, text]);
+        changes.send();
+    }
+}
+
+async fn first_of<T>(one: impl Future<Output = T>, other: impl Future<Output = T>) -> T {
+    let (mut one, mut other) = (pin!(one), pin!(other));
+    poll_fn(|context| match one.as_mut().poll(context) {
+        Poll::Pending => other.as_mut().poll(context),
+        ready => ready,
+    })
+    .await
+}
+
+pub fn accept(port: &Key, client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
+    let primary = PRIMARY.lock().ok()?;
+    let is_whole = primary.as_ref().is_none_or(Primary::is_linked);
+    client.follower = is_whole.then(|| port.clone());
+    replies.extend([NO_LINK, "+OK\r\n"][usize::from(is_whole)].as_bytes());
+    Some(())
+}
+
+pub async fn feed(
+    port: &[u8],
+    client: &Client,
+    input: &mut BufReader<ReadHalf<'_>>,
+    output: &mut WriteHalf<'_>,
+) -> Result<()> {
+    let host = input.get_ref().peer_addr()?.ip().to_string();
+    let feed = Feed::new(client.id, host, port, client.task.clone());
+    let confirmed = feed.confirmed.clone();
+    let reading = async {
+        loop {
+            let line = read_line(input, "").await?;
+            let position = parse_number(&line, 0..=i64::MAX).ok_or(ErrorKind::InvalidData)?;
+            confirmed.store(position as u64, Relaxed);
+            CONFIRMED.notify_waiters();
+        }
+    };
+    first_of(reading, feed.write(output))
+        .await
+        .map_err(Into::into)
+}
+
+fn count_confirmed(position: u64) -> Option<usize> {
+    let replicas = REPLICAS.lock().ok()?;
+    let has_all = |replica: &&Replica| {
+        replica.is_copied.load(Relaxed) && replica.confirmed.load(Relaxed) >= position
+    };
+    Some(replicas.values().filter(has_all).count())
+}
+
+impl Wait {
+    fn read(count: &[u8], time: &[u8]) -> Outcome<Wait> {
+        (!is_following()).then_some(()).ok_or(NO_WAIT)?;
+        let count = parse_number(count, 0..=i64::MAX).ok_or(NOT_A_NUMBER)?;
+        let time = parse_number(time, 0..=i64::MAX).ok_or(BAD_TIMEOUT)?;
+        let limit = Some(time as u64).filter(|time| *time > 0);
+        Ok(Wait {
+            count: count as usize,
+            limit: limit.map_or(Duration::MAX, Duration::from_millis),
+            position: POSITION.load(Relaxed),
+        })
+    }
+
+    pub async fn run(
+        self,
+        input: &mut BufReader<ReadHalf<'_>>,
+        output: &mut WriteHalf<'_>,
+        replies: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        send(output, replies).await?;
+        let waiting = async {
+            loop {
+                let confirmed = CONFIRMED.notified();
+                if count_confirmed(self.position) >= Some(self.count) {
+                    return Ok(());
+                }
+                confirmed.await;
+            }
+        };
+        let closing = async { Err(blocking::notice_close(input.get_ref()).await) };
+        let done = timeout(self.limit, first_of(waiting, closing)).await;
+        done.unwrap_or(Ok(()))?;
+        let count = count_confirmed(self.position).unwrap_or_default();
+        write!(replies, ":{count}\r\n")
+    }
+}
+
+pub fn wait(
+    count: &[u8],
+    time: &[u8],
+    client: &mut Client,
+    held: &Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    match Wait::read(count, time) {
+        Ok(wait) => {
+            let count = count_confirmed(wait.position)?;
+            if held.in_multi || count >= wait.count {
+                write!(replies, ":{count}\r\n").ok()?;
+            } else {
+                client.wait = Some(wait);
+            }
+        }
+        Err(error) => replies.extend(error.as_bytes()),
+    }
+    Some(())
+}
+
+pub fn set_password(password: &Key, replies: &mut Vec<u8>) -> Option<()> {
+    *PASSWORD.lock().ok()? = Some(password.clone()).filter(|password| !password.is_empty());
+    replies.extend(b"+OK\r\n");
+    Some(())
+}
+
+fn read_primary(host: &[u8], port: &[u8]) -> Outcome<Option<(String, u16)>> {
+    (!cluster::is_on()).then_some(()).ok_or(NOT_IN_CLUSTER)?;
+    if host.eq_ignore_ascii_case(b"NO") && port.eq_ignore_ascii_case(b"ONE") {
+        return Ok(None);
+    }
+    let port = parse_number(port, 0..=65535).ok_or(BAD_PORT)?;
+    Ok(Some((String::from_utf8_lossy(host).into(), port as u16)))
+}
+
+fn change_primary(address: Option<(String, u16)>) -> Option<()> {
+    let mut primary = PRIMARY.lock().ok()?;
+    let round = address
+        .as_ref()
+        .map_or(0, |_| LAST_ROUND.fetch_add(1, Relaxed) + 1);
+    ROUND.store(round, Relaxed);
+    *primary = address.map(|(host, port)| Primary {
+        task: tokio::spawn(keep_following(format!("{host}:{port}"), round)).abort_handle(),
+        host,
+        port,
+        round,
+        name: NAME.clone(),
+        position: 0,
+        is_linked: false,
+    });
+    Some(())
+}
+
+pub fn follow(host: &[u8], port: &[u8], replies: &mut Vec<u8>) {
+    let changed = read_primary(host, port).map(change_primary);
+    replies.extend(changed.map_or_else(|error| error, |_| "+OK\r\n").as_bytes());
+}
+
+fn update_primary(round: u64, update: impl FnOnce(&mut Primary)) -> Option<()> {
+    let mut primary = PRIMARY.lock().ok()?;
+    primary
+        .as_mut()
+        .filter(|primary| primary.round == round)
+        .map(update)
+}
+
+async fn keep_following(address: String, round: u64) {
+    loop {
+        let _ = follow_once(&address, round).await;
+        update_primary(round, |primary| primary.is_linked = false);
+        sleep(RETRY_PAUSE).await;
+    }
+}
+
+async fn follow_once(address: &str, round: u64) -> Result<()> {
+    let mut stream = timeout(LINK_LIMIT, TcpStream::connect(address)).await??;
+    stream.set_nodelay(true)?;
+    let password = PASSWORD.lock().map_or(None, |password| password.clone());
+    let mut greeting = Vec::new();
+    if let Some(password) = &password {
+        write_request(&[b"AUTH", password], &mut greeting);
+    }
+    let port = PORT.load(Relaxed).to_string();
+    write_request(&[b"HOTKEEP.FOLLOW", port.as_bytes()], &mut greeting);
+    let (input, mut output) = stream.split();
+    output.write_all(&greeting).await?;
+    let mut input = BufReader::with_capacity(PIECE, input);
+    for _ in 0..1 + usize::from(password.is_some()) {
+        let line = timeout(LINK_LIMIT, read_line(&mut input, "")).await??;
+        line.starts_with(b"+").then_some(()).ok_or("refused")?;
+    }
+    let mut client = Client::new();
+    let mut transaction = None;
+    loop {
+        let mut request = Vec::new();
+        if let Some(length) = read_buffered(input.buffer(), &mut request) {
+            input.consume(length);
+        } else {
+            let next = read_request((&mut input).take(REQUEST_LIMIT), true);
+            request = timeout(LINK_LIMIT, next).await??;
+        }
+        match &*request {
+            [name, position, primary_name] if **name == *b"POSITION" => {
+                let position = parse_number(position, 0..=i64::MAX).ok_or("no position")?;
+                update_primary(round, |primary| {
+                    primary.is_linked = true;
+                    primary.position = position as u64;
+                    primary.name = String::from_utf8_lossy(primary_name).into();
+                });
+                output
+                    .write_all(format!("{position}\r\n").as_bytes())
+                    .await?;
+            }
+            [name] if **name == *b"MULTI" => transaction = Some(Transaction::new(client.database)),
+            [name] if **name == *b"EXEC" => {
+                let transaction = transaction.take().ok_or("no transaction")?;
+                apply(transaction, round, &mut client).ok_or("not applied")?;
+            }
+            _ => {
+                let is_alone = transaction.is_none();
+                let open = transaction.get_or_insert_with(|| Transaction::new(client.database));
+                add(open, request).ok_or("unknown change")?;
+                if is_alone && let Some(change) = transaction.take() {
+                    apply(change, round, &mut client).ok_or("not applied")?;
+                }
+            }
+        }
+    }
+}
+
+fn add(transaction: &mut Transaction, mut request: Vec<Key>) -> Option<()> {
+    let name = request.first()?.clone();
+    let shards = commands::find_shards(&name, &request)?;
+    transaction.add(&name, &mut request, shards)
+}
+
+fn apply(mut transaction: Transaction, round: u64, client: &mut Client) -> Option<()> {
+    let mut held = Locks::new(client.database);
+    held.in_multi = true;
+    keys::lock_tables(mem::take(&mut transaction.shards), &mut held)?;
+    (ROUND.load(Relaxed) == round).then_some(())?;
+    let applied = transaction.go_on(held, client, &mut Vec::new());
+    blocking::forget_ready();
+    applied
+}
+
+pub fn describe() -> Option<String> {
+    let mut lines = vec!["# Replication".to_string()];
+    let mut name = NAME.clone();
+    match &*PRIMARY.lock().ok()? {
+        Some(primary) => {
+            name.clone_from(&primary.name);
+            let link = ["down", "up"][usize::from(primary.is_linked())];
+            lines.extend([
+                "role:slave".into(),
+                format!("master_host:{}", primary.host),
+                format!("master_port:{}", primary.port),
+                format!("master_link_status:{link}"),
+                format!("slave_repl_offset:{}", primary.position),
+                "slave_read_only:1".into(),
+            ]);
+        }
+        None => lines.push("role:master".into()),
+    }
+    let replicas = REPLICAS.lock().ok()?;
+    lines.push(format!("connected_slaves:{}", replicas.len()));
+    for (number, replica) in replicas.values().enumerate() {
+        let (host, port) = (&replica.host, &replica.port);
+        let state = ["send_bulk", "online"][usize::from(replica.is_copied.load(Relaxed))];
+        let confirmed = replica.confirmed.load(Relaxed);
+        lines.push(format!(
+            "slave{number}:ip={host},port={port},state={state},offset={confirmed},lag=0"
+        ));
+    }
+    lines.push(format!("master_replid:{name}"));
+    lines.push(format!("master_repl_offset:{}", POSITION.load(Relaxed)));
+    Some(lines.join("\r\n") + "\r\n")
+}
+
+pub fn describe_role(replies: &mut Vec<u8>) -> Option<()> {
+    if let Some(primary) = &*PRIMARY.lock().ok()? {
+        let state = ["connect", "connected"][usize::from(primary.is_linked())];
+        replies.extend(b"*5\r\n$5\r\nslave\r\n");
+        bulk(primary.host.as_bytes(), replies)?;
+        write!(replies, ":{}\r\n", primary.port).ok()?;
+        bulk(state.as_bytes(), replies)?;
+        return write!(replies, ":{}\r\n", primary.position).ok();
+    }
+    let position = POSITION.load(Relaxed);
+    let replicas = REPLICAS.lock().ok()?;
+    write!(
+        replies,
+        "*3\r\n$6\r\nmaster\r\n:{position}\r\n*{}\r\n",
+        replicas.len()
+    )
+    .ok()?;
+    for replica in replicas.values() {
+        let confirmed = replica.confirmed.load(Relaxed).to_string();
+        bulks(
+            '*',
+            3,
+            [&replica.host, &replica.port, &confirmed].iter(),
+            replies,
+        )?;
+    }
+    Some(())
+}
