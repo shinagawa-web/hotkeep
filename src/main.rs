@@ -46,6 +46,7 @@ mod field_expiry;
 mod fields_with_options;
 mod geo;
 mod hashes;
+mod hyperloglog;
 mod keys;
 mod lcs;
 mod lists;

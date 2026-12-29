@@ -5,9 +5,9 @@ use crate::sorted_set::{NOT_A_FLOAT, read_score};
 use crate::{
     Item, Key, LENGTH_LIMIT, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, SetOptions,
     SetReply, Table, Value, WRONG_TYPE, add, bit_fields, bit_operations, bits, bulk, change_stored,
-    decimal, find_range, from_start, get, get_and_remove, hash_key, lock_shard, missing, now,
-    parse_number, read_expiry, read_options, read_positions, set, set_all, strings_with_options,
-    wrong_number,
+    decimal, find_range, from_start, get, get_and_remove, hash_key, hyperloglog, lock_shard,
+    missing, now, parse_number, read_expiry, read_options, read_positions, set, set_all,
+    strings_with_options, wrong_number,
 };
 
 pub const NOT_FINITE: &str = "-ERR increment would produce NaN or Infinity\r\n";
@@ -335,6 +335,9 @@ pub fn run(
         (b"BITFIELD" | b"BITFIELD_RO", [_, key, words @ ..]) => {
             let only_reads = name == b"BITFIELD_RO";
             bit_fields::run(key, words, only_reads, protocol, held, replies)?
+        }
+        (b"PFADD" | b"PFCOUNT" | b"PFMERGE", [_, keys @ ..]) if !keys.is_empty() => {
+            hyperloglog::run(name, keys, held, replies)?
         }
         (b"LCS", [_, _, _, ..]) => {
             crate::lcs::run(&request[1..3], &request[3..], protocol, held, replies)?
