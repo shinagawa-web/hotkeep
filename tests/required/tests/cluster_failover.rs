@@ -1,11 +1,12 @@
 use std::fmt::Debug;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{scope, sleep};
 use std::time::{Duration, Instant};
 use support::{Connection, OwnServer, free_port, request, start_server_with};
 
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
-const PAUSE: Duration = Duration::from_millis(20);
+const PAUSE: Duration = Duration::from_millis(5);
 const NODE_TIMEOUT: Duration = Duration::from_millis(1500);
 const UNKNOWN: &str = "0123456789012345678901234567890123456789";
 const DOWN: &str = "-CLUSTERDOWN The cluster is down";
@@ -18,6 +19,7 @@ struct Member {
     server: OwnServer,
     cluster_port: u16,
     id: String,
+    kept: Mutex<Option<Connection>>,
 }
 
 fn start_member() -> Member {
@@ -38,6 +40,7 @@ fn start_member() -> Member {
         server: start_server_with(&arguments, &[]),
         cluster_port,
         id: String::new(),
+        kept: Mutex::new(None),
     };
     member.id = member.ask("CLUSTER MYID");
     member
@@ -82,7 +85,7 @@ fn check_on(connection: &mut Connection, steps: &[(&str, &str)]) {
     }
 }
 
-fn wait_until<T: Debug + PartialEq>(expected: T, value: impl Fn() -> T) {
+fn wait_until<T: Debug + PartialEq>(expected: T, mut value: impl FnMut() -> T) {
     let deadline = Instant::now() + LONGEST_WAIT;
     while Instant::now() < deadline {
         if value() == expected {
@@ -95,7 +98,13 @@ fn wait_until<T: Debug + PartialEq>(expected: T, value: impl Fn() -> T) {
 
 impl Member {
     fn ask(&self, line: &str) -> String {
-        ask_on(&mut self.server.connect(""), line)
+        let mut kept = self.kept.lock().unwrap();
+        ask_on(kept.get_or_insert_with(|| self.server.connect("")), line)
+    }
+
+    fn start_again(&self) {
+        *self.kept.lock().unwrap() = None;
+        self.server.start_again();
     }
 
     fn check(&self, line: &str, reply: &str) {
@@ -119,7 +128,10 @@ impl Member {
     }
 
     fn wait_to_read_here(&self, key: &str, value: &str) {
-        wait_until(value.to_string(), || self.read_here(key));
+        let mut connection = self.server.connect("");
+        check_on(&mut connection, &[("READONLY", "+OK")]);
+        let line = format!("GET {key}");
+        wait_until(value.to_string(), || ask_on(&mut connection, &line));
     }
 
     fn write_to_both(&self, key: &str, value: &str) {
@@ -549,7 +561,7 @@ fn a_replica_takes_over_from_a_killed_primary() {
     }
     second.check("GET b", &new.moved("3300"));
     new.check("SET b other", "+OK");
-    old.server.start_again();
+    old.start_again();
     wait_until_agreed(&members.each_ref(), lines(old.replica_of(new)));
     old.wait_to_read_here("b", "other");
     old.check("GET b", &new.moved("3300"));
@@ -626,7 +638,7 @@ fn a_dead_primary_without_a_replica_takes_the_cluster_down() {
             member.wait_for(&format!("GET {key}"), DOWN);
         }
     }
-    third.server.start_again();
+    third.start_again();
     wait_until_agreed(&members.each_ref(), lines(third.with_slots(THIRDS[2])));
     first.check("GET b", "value");
     second.check("GET c", "value");
@@ -639,7 +651,7 @@ fn a_replica_started_again_follows_its_primary() {
     first.write_to_both("foo", "old");
     replica.server.kill();
     first.check("SET foo new", "+OK");
-    replica.server.start_again();
+    replica.start_again();
     replica.check("CLUSTER MYID", &replica.id);
     replica.wait_to_read_here("foo", "new");
     let lines = vec![first.with_slots(ALL), replica.replica_of(first)];
