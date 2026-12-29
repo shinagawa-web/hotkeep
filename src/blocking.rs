@@ -117,7 +117,7 @@ impl Drop for Waiting {
     }
 }
 
-async fn notice_close(input: &ReadHalf<'_>) -> io::Error {
+pub async fn notice_close(input: &ReadHalf<'_>) -> io::Error {
     loop {
         match input.ready(Interest::READABLE).await {
             Ok(ready) if !ready.is_read_closed() => sleep(LOOK_PAUSE).await,
@@ -128,6 +128,10 @@ async fn notice_close(input: &ReadHalf<'_>) -> io::Error {
 
 pub fn nothing(protocol: i64) -> &'static str {
     if protocol == 3 { "_\r\n" } else { "*-1\r\n" }
+}
+
+pub fn forget_ready() {
+    READY.take();
 }
 
 pub fn serve_ready() {

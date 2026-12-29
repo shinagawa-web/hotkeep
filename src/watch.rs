@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::{
     Key, Locks, REQUEST_LIMIT, SHARDS, Table, find_shard, find_table, hash_key, lock_table, now,
+    replicas,
 };
 
 const WATCH_MEMORY: u64 = 256;
@@ -30,7 +31,7 @@ impl Watching {
             let key = &watched.1;
             self.memory += key.len() as u64 * 2 + WATCH_MEMORY;
             (self.memory <= REQUEST_LIMIT).then_some(())?;
-            let mut table = find_table(number)?.lock().ok()?;
+            let mut table = find_table(number)?.lock()?;
             let start = now();
             table.get_current(hash, key);
             let expired = table.find_expired(hash, key);
@@ -79,7 +80,14 @@ impl Table {
         (!self.rows.items[position].is_present()).then_some(position)
     }
 
+    pub fn note_dirty(&mut self, key: &[u8]) {
+        if replicas::are_there() {
+            self.dirty.insert(key.into());
+        }
+    }
+
     pub fn mark_changed(&mut self, key: &[u8]) {
+        self.note_dirty(key);
         if !self.watched.is_empty() {
             for (mark, _) in self.watched.remove(key).unwrap_or_default() {
                 mark.store(true, Relaxed);

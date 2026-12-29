@@ -294,6 +294,7 @@ impl Table {
             let after = item.value.first_expiry();
             change_expiry(&mut self.field_expiries, &key, before, after);
             self.mark_expired(&key, last);
+            self.note_dirty(&key);
         }
         removed
     }

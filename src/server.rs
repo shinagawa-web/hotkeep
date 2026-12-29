@@ -8,11 +8,12 @@ use crate::sorted_set::SortedSet;
 use crate::{
     CLOCK, ERROR_LIMIT, Group, Hash, Item, Key, List, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome,
     REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk, bulks, channels, cluster, database_count,
-    hash_key, lock_shard, missing, parse_number, scan, set_kind, shorten, wrong_number,
+    hash_key, lock_shard, missing, parse_number, replicas, scan, set_kind, shorten, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
 const SHORT: usize = 44;
+const PASSWORD_SETTINGS: [&[u8]; 2] = [b"primaryauth", b"masterauth"];
 const NO_FREQUENCY: &str =
     "-ERR An LFU maxmemory policy is not selected, access frequency not tracked\r\n";
 const OBJECT_HELP: &str = "*5\r\n\
@@ -96,6 +97,12 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
         | (b"PUBSUB", b"NUMPAT") => 2..=2,
         (b"COMMAND", b"INFO")
         | (b"PUBSUB", b"CHANNELS" | b"NUMSUB" | b"SHARDCHANNELS" | b"SHARDNUMSUB") => 2..=MANY,
+        (b"CONFIG", b"SET")
+            if let Some(setting) = request.get(2)
+                && PASSWORD_SETTINGS.contains(&&*setting.to_ascii_lowercase()) =>
+        {
+            4..=4
+        }
         (b"CONFIG", b"GET") | (b"MEMORY", b"USAGE") => 3..=MANY,
         (b"OBJECT", b"ENCODING" | b"FREQ" | b"IDLETIME" | b"REFCOUNT") => 3..=3,
         _ => {
@@ -280,6 +287,7 @@ pub fn run(
         (b"CLUSTER", subcommand, [_, _, words @ ..]) => {
             cluster::run(subcommand, words, protocol, held, replies)?
         }
+        (b"CONFIG", b"SET", [.., password]) => replicas::set_password(password, replies)?,
         (b"CONFIG", _, [_, _, names @ ..]) => settings(names, protocol, replies)?,
         (b"MEMORY", _, [_, _, key, options @ ..]) => memory(key, options, protocol, held, replies)?,
         (b"OBJECT", b"HELP", _) => replies.extend(OBJECT_HELP.as_bytes()),

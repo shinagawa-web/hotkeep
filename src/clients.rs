@@ -8,6 +8,7 @@ use tokio::task::AbortHandle;
 use crate::blocking::Waiting;
 use crate::channels::Subscriptions;
 use crate::migrate::Migration;
+use crate::replicas::Wait;
 use crate::{
     ERROR_LIMIT, Key, SYNTAX_ERROR, Transaction, bulk, check_client_name, missing, shorten,
     show_text,
@@ -43,6 +44,8 @@ pub struct Client {
     pub waiting: Option<Waiting>,
     pub migration: Option<Migration>,
     pub stopped: Option<Transaction>,
+    pub follower: Option<Key>,
+    pub wait: Option<Wait>,
     pub task: Arc<OnceLock<AbortHandle>>,
     pub subscriptions: Option<Subscriptions>,
 }
@@ -57,6 +60,8 @@ impl Client {
             waiting: None,
             migration: None,
             stopped: None,
+            follower: None,
+            wait: None,
             task: Arc::default(),
             subscriptions: None,
         };

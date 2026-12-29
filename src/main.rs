@@ -29,9 +29,11 @@ use tokio::time::{sleep, timeout};
 use blocking::Waiter;
 use clients::Client;
 use commands::Kind::{Blocking, Hashes, Lists, Nearby, Places, Server, Sets, SortedSets, Strings};
+use commands::Shards;
 use field_expiry::ExpiringHash;
 use packed::Packed;
 use path_hashes::PathHash;
+use replicas::Changes;
 use slots::{SLOTS, find_slot};
 use sorted_set::SortedSet;
 use watch::{Mark, Watching};
@@ -58,6 +60,7 @@ mod migrate;
 mod packed;
 mod path_hashes;
 mod places;
+mod replicas;
 mod scan;
 mod server;
 mod sets;
@@ -96,6 +99,7 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
 const NEVER: i64 = i64::MIN;
+const READ_TOGETHER: usize = 1024;
 const REMOVED_TOGETHER: usize = 16;
 const CLOCK_START: u32 = 1 << 31;
 const REMOVE_PAUSE: Duration = Duration::from_millis(100);
@@ -168,10 +172,13 @@ struct Table {
     watched: BTreeMap<Key, Vec<Mark>>,
     waiting: BTreeMap<Key, Vec<Arc<Waiter>>>,
     replaced: Vec<Item>,
+    dirty: BTreeSet<Key>,
 }
 
+struct Locked(MutexGuard<'static, Table>);
+
 enum Access<'a> {
-    Taken(MutexGuard<'static, Table>),
+    Taken(Locked),
     Held(&'a mut Table),
 }
 
@@ -179,7 +186,8 @@ enum Access<'a> {
 struct Locks {
     database: usize,
     in_multi: bool,
-    tables: BTreeMap<usize, MutexGuard<'static, Table>>,
+    tables: BTreeMap<usize, Locked>,
+    changes: Changes,
 }
 
 struct Transaction {
@@ -282,6 +290,36 @@ enum SetReply {
     Before,
 }
 
+impl Shard {
+    fn lock(&'static self) -> Option<Locked> {
+        self.0.lock().ok().map(Locked)
+    }
+}
+
+impl Deref for Locked {
+    type Target = Table;
+
+    fn deref(&self) -> &Table {
+        &self.0
+    }
+}
+
+impl DerefMut for Locked {
+    fn deref_mut(&mut self) -> &mut Table {
+        &mut self.0
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        if !self.dirty.is_empty() {
+            let mut changes = Changes::default();
+            changes.collect(self);
+            changes.send();
+        }
+    }
+}
+
 impl Deref for Access<'_> {
     type Target = Table;
 
@@ -304,16 +342,41 @@ impl DerefMut for Access<'_> {
 
 impl Locks {
     fn new(database: usize) -> Locks {
-        Locks {
-            database,
-            ..Locks::default()
-        }
+        let mut held = Locks::default();
+        held.database = database;
+        held
     }
 
     fn let_go(&mut self) {
         if !self.in_multi {
-            self.tables.clear();
+            self.finish();
         }
+    }
+
+    fn collect(&mut self) {
+        for table in self.tables.values_mut() {
+            self.changes.collect(table);
+        }
+    }
+
+    fn finish(&mut self) {
+        self.collect();
+        mem::take(&mut self.changes).send();
+        self.tables.clear();
+    }
+
+    fn note(&mut self, words: &[&[u8]]) {
+        if replicas::are_there() {
+            self.collect();
+            self.changes.select(self.database);
+            self.changes.add(words);
+        }
+    }
+}
+
+impl Drop for Locks {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -326,6 +389,37 @@ impl Index<&usize> for Locks {
 }
 
 impl Transaction {
+    fn new(database: usize) -> Transaction {
+        Transaction {
+            database,
+            requests: VecDeque::new(),
+            shards: BTreeSet::new(),
+            slots: BTreeSet::new(),
+            memory_left: REQUEST_LIMIT,
+            failed: false,
+        }
+    }
+
+    fn add(&mut self, name: &[u8], request: &mut Vec<Key>, shards: Shards) -> Option<()> {
+        let databases = keys::find_databases(name, request, self.database);
+        let shards = shards.list();
+        for database in &databases {
+            let numbers = shards.iter().map(|shard| database * SHARDS + shard);
+            self.shards.extend(numbers);
+        }
+        if name == b"SELECT" {
+            self.database = *databases.last()?;
+        }
+        request[0] = name.into();
+        request.shrink_to_fit();
+        self.queue(mem::take(request))
+    }
+
+    fn changes_data(&self) -> bool {
+        let mut requests = self.requests.iter();
+        requests.any(|request| commands::is_write(&request[0]))
+    }
+
     fn queue(&mut self, request: Vec<Key>) -> Option<()> {
         let memory = request
             .iter()
@@ -398,7 +492,7 @@ impl Transaction {
             let name = mem::take(&mut request[0]);
             run(&name, &mut request, client, &mut held, replies)?;
             if client.migration.is_some() {
-                self.shards = held.tables.into_keys().collect();
+                self.shards = held.tables.keys().copied().collect();
                 client.stopped = Some(self);
                 break;
             }
@@ -1184,6 +1278,7 @@ fn main() -> Result<()> {
     }
     let is_safe = PASSWORD.get().is_some() || addresses.iter().all(IpAddr::is_loopback);
     is_safe.then_some(()).ok_or(PASSWORD_NEEDED)?;
+    replicas::PORT.store(port.get(), Relaxed);
     open(0);
     let mut listeners = Vec::new();
     for address in addresses {
@@ -1269,8 +1364,7 @@ fn remove_expired() {
         let mut more = false;
         let opened = DATA.iter().filter_map(OnceLock::get);
         for shard in opened.flat_map(|shards| shards.iter()) {
-            let table = shard.0.lock().ok();
-            let removed = table.map(|mut table| {
+            let removed = shard.lock().map(|mut table| {
                 let replaced = mem::take(&mut table.replaced);
                 let items = table.remove_expired(now);
                 (items, table.remove_expired_fields(now), replaced)
@@ -1286,7 +1380,8 @@ fn remove_expired() {
 }
 
 async fn make_room() {
-    let Some(limit) = MEMORY_LIMIT.get() else {
+    let limit = MEMORY_LIMIT.get();
+    let Some(limit) = limit.filter(|_| !replicas::is_following()) else {
         return;
     };
     let mut tried = 0;
@@ -1305,12 +1400,13 @@ fn remove_unused() {
     let samples = opened.flat_map(|database| [database; SAMPLES]);
     let samples = samples.filter_map(|(shards, filled)| {
         let shard = &shards[choose_filled(filled)?];
-        let (used, position) = shard.0.lock().ok()?.sample()?;
+        let (used, position) = shard.lock()?.sample()?;
         Some((used, position, shard))
     });
     if let Some((used, position, shard)) = samples.min_by_key(|(used, ..)| *used) {
-        let table = shard.0.lock().ok();
-        let removed = table.map(|mut table| table.remove_sample(used, position));
+        let removed = shard
+            .lock()
+            .map(|mut table| table.remove_sample(used, position));
         drop(removed);
     }
 }
@@ -1379,18 +1475,18 @@ fn lock_shard(hash: u64, held: &mut Locks) -> Option<Access<'_>> {
 fn lock_table(number: usize, held: &mut Locks) -> Option<Access<'_>> {
     match held.tables.get_mut(&number) {
         Some(table) => Some(Access::Held(table)),
-        None => find_table(number)?.lock().ok().map(Access::Taken),
+        None => find_table(number)?.lock().map(Access::Taken),
     }
 }
 
-fn find_table(number: usize) -> Option<&'static Mutex<Table>> {
+fn find_table(number: usize) -> Option<&'static Shard> {
     let shards = DATA[number / SHARDS].get()?;
-    Some(&shards.get(number % SHARDS)?.0)
+    shards.get(number % SHARDS)
 }
 
 fn open(database: usize) {
     if DATA[database].get().is_none() {
-        let first = find_table(0).map(Mutex::lock);
+        let first = find_table(0).map(Shard::lock);
         DATA[database].get_or_init(|| {
             let tables = (0..shard_count()).map(|shard| {
                 let number = database * SHARDS + shard;
@@ -1524,6 +1620,13 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             let stopped = client.stopped.take();
             answered = stopped.map_or(Some(()), |rest| rest.resume(&mut client, &mut replies));
             blocking::serve_ready();
+        }
+        if let Some(port) = client.follower.take() {
+            send(&mut output, &mut replies).await?;
+            return Box::pin(replicas::feed(&port, &client, &mut input, &mut output)).await;
+        }
+        if let Some(wait) = client.wait.take() {
+            Box::pin(wait.run(&mut input, &mut output, &mut replies)).await?;
         }
         request.clear();
         request.shrink_to(KEPT_ARGUMENTS);
@@ -1769,7 +1872,7 @@ async fn answer(
     if name == b"EXEC" {
         match transaction.take() {
             None => replies.extend(b"-ERR EXEC without MULTI\r\n"),
-            Some(open) if open.failed => {
+            Some(open) if open.failed || replicas::is_following() && open.changes_data() => {
                 watching.end(&mut Locks::default())?;
                 replies.extend(b"-EXECABORT Transaction discarded because of previous errors.\r\n")
             }
@@ -1792,6 +1895,18 @@ async fn answer(
         replies.extend(b"+RESET\r\n");
         return Some(());
     }
+    if name == b"HOTKEEP.FOLLOW"
+        && let [_, port] = &**request
+    {
+        return replicas::accept(port, client, replies);
+    }
+    if replicas::is_following() && commands::is_valid_write(name, request) {
+        if let Some(open) = transaction {
+            open.failed = true;
+        }
+        replies.extend(replicas::READ_ONLY.as_bytes());
+        return Some(());
+    }
     let mut slot = None;
     if cluster::is_on()
         && let Some(keys) = commands::find_valid_keys(name, request)
@@ -1809,32 +1924,14 @@ async fn answer(
     }
     if let Some(open) = transaction {
         if let Some(shards) = commands::find_shards(name, request) {
-            let databases = keys::find_databases(name, request, open.database);
-            let shards = shards.list();
-            for database in &databases {
-                let numbers = shards.iter().map(|shard| database * SHARDS + shard);
-                open.shards.extend(numbers);
-            }
             open.slots.extend(slot);
-            if name == b"SELECT" {
-                open.database = *databases.last()?;
-            }
-            request[0] = name.into();
-            request.shrink_to_fit();
-            open.queue(mem::take(request))?;
+            open.add(name, request, shards)?;
             replies.extend(b"+QUEUED\r\n");
             return Some(());
         }
         open.failed = true;
     } else if name == b"MULTI" && request.len() == 1 {
-        *transaction = Some(Transaction {
-            database: client.database,
-            requests: VecDeque::new(),
-            shards: BTreeSet::new(),
-            slots: BTreeSet::new(),
-            memory_left: REQUEST_LIMIT,
-            failed: false,
-        });
+        *transaction = Some(Transaction::new(client.database));
         replies.extend(b"+OK\r\n");
         return Some(());
     } else if name == b"WATCH" && request.len() > 1 {
@@ -1845,14 +1942,11 @@ async fn answer(
         watching.end(&mut Locks::default())?;
     } else if name == b"MGET" && request.len() > 1 {
         replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
-        for key in &request[1..] {
-            get(
-                name,
-                key,
-                client.protocol,
-                &mut Locks::new(client.database),
-                replies,
-            )?;
+        let mut keys = &request[1..];
+        while !keys.is_empty() {
+            let together = &keys[..keys.len().min(READ_TOGETHER)];
+            let count = get_together(together, client, replies)?;
+            keys = &keys[count..];
             if replies.len() >= REPLIES_LIMIT {
                 send(output, replies).await.ok()?;
             }
@@ -1909,11 +2003,20 @@ fn run(
         (b"UNSUBSCRIBE" | b"PUNSUBSCRIBE" | b"SUNSUBSCRIBE", [_, names @ ..]) => {
             channels::change(name, names, client, replies)?
         }
-        (b"PUBLISH", [_, channel, text]) => channels::publish(channel, text, replies)?,
-        (b"SPUBLISH", [_, channel, text]) => channels::publish_sharded(channel, text, replies)?,
+        (b"PUBLISH", [_, channel, text]) => {
+            replicas::publish(name, channel, text);
+            channels::publish(channel, text, replies)?
+        }
+        (b"SPUBLISH", [_, channel, text]) => {
+            replicas::publish(name, channel, text);
+            channels::publish_sharded(channel, text, replies)?
+        }
         (b"PING", [_]) => replies.extend(b"+PONG\r\n"),
         (b"PING" | b"ECHO", [_, message]) => bulk(message, replies)?,
         (b"INFO", [_, sections @ ..]) => info(sections, *protocol, replies)?,
+        (b"REPLICAOF" | b"SLAVEOF", [_, host, port]) => replicas::follow(host, port, replies),
+        (b"ROLE", [_]) => replicas::describe_role(replies)?,
+        (b"WAIT", [_, count, time]) => replicas::wait(count, time, client, held, replies)?,
         (b"QUIT", _) => {
             replies.extend(b"+OK\r\n");
             return None;
@@ -2072,6 +2175,9 @@ fn info(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     if shows(b"persistence") {
         shown.push("# Persistence\r\nloading:0\r\n".into());
     }
+    if shows(b"replication") {
+        shown.push(replicas::describe()?);
+    }
     if shows(b"cluster") {
         let enabled = i32::from(cluster::is_on());
         shown.push(format!("# Cluster\r\ncluster_enabled:{enabled}\r\n"));
@@ -2106,6 +2212,19 @@ fn get(
         _ => missing(protocol, replies),
     }
     Some(())
+}
+
+fn get_together(keys: &[Key], client: &Client, replies: &mut Vec<u8>) -> Option<usize> {
+    let mut held = Locks::new(client.database);
+    if keys.len() > 1 {
+        lock_all(keys.iter(), &mut held)?;
+    }
+    let mut count = 0;
+    while count < keys.len() && replies.len() < REPLIES_LIMIT {
+        get(b"MGET", &keys[count], client.protocol, &mut held, replies)?;
+        count += 1;
+    }
+    Some(count)
 }
 
 fn read_hash(
