@@ -1,8 +1,8 @@
 use std::ops::RangeInclusive;
 
 use crate::{
-    COUNT_LIMIT, Key, Outcome, SHARDS, SYNTAX_ERROR, clients, find_shard, hash_key, parse_number,
-    server, sort,
+    COUNT_LIMIT, Key, Outcome, SYNTAX_ERROR, clients, find_shard, hash_key, parse_number, server,
+    shard_count, sort,
 };
 use KeyPlaces::{
     All, AllAfterFirst, AllButLast, AllNotInMulti, AllShards, Counted, CountedPairs, EverySecond,
@@ -74,7 +74,7 @@ impl Shards {
 
     pub fn list(self) -> Vec<usize> {
         match self {
-            Shards::All => (0..SHARDS).collect(),
+            Shards::All => (0..shard_count()).collect(),
             Shards::Certain(shards) => shards,
             Shards::Nowhere => Vec::new(),
         }
@@ -294,7 +294,7 @@ commands! {
 
         b"ACL" => (Server, 2..=MANY, Nothing),
         b"ASKING" => (Server, 1..=1, Nothing),
-        b"CLUSTER" => (Server, 2..=MANY, Nothing),
+        b"CLUSTER" => (Server, 2..=MANY, AllShards),
         b"COMMAND" => (Server, 1..=MANY, Nothing),
         b"CONFIG" => (Server, 2..=MANY, Nothing),
         b"LASTSAVE" => (Server, 1..=1, Nothing),
@@ -415,6 +415,13 @@ fn find_keys<'a>(
         FirstAndStored | Sorted => (&request[1..2], find_stored(name, request), 1),
     };
     Some(first.iter().chain(rest.iter().step_by(step)))
+}
+
+pub fn find_valid_keys<'a>(
+    name: &[u8],
+    request: &'a [Key],
+) -> Option<impl Iterator<Item = &'a Key> + use<'a>> {
+    find_keys(name, request, &find_valid(name, request)?)
 }
 
 pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Shards> {

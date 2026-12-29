@@ -1,4 +1,4 @@
-const SLOTS: u16 = 16384;
+pub const SLOTS: usize = 16384;
 const POLYNOMIAL: u16 = 0x1021;
 
 static TABLES: [[u16; 256]; 8] = {
@@ -32,7 +32,7 @@ fn find_tag(key: &[u8]) -> &[u8] {
     key
 }
 
-pub fn find_slot(key: &[u8]) -> u16 {
+pub fn find_slot(key: &[u8]) -> usize {
     let (chunks, rest) = find_tag(key).as_chunks::<8>();
     let sum = chunks.iter().fold(0, |sum: u16, chunk| {
         let mixed = u64::from_be_bytes(*chunk) ^ (u64::from(sum) << 48);
@@ -44,5 +44,13 @@ pub fn find_slot(key: &[u8]) -> u16 {
         let [high, low] = sum.to_be_bytes();
         u16::from(low) << 8 ^ TABLES[0][usize::from(high ^ byte)]
     });
-    sum % SLOTS
+    usize::from(sum) % SLOTS
+}
+
+pub fn may_leave_slot(pattern: &[u8], key: &[u8]) -> bool {
+    let Some(star) = pattern.iter().position(|byte| *byte == b'*') else {
+        return false;
+    };
+    let before = &pattern[..star];
+    find_tag(before).len() == before.len() || find_slot(before) != find_slot(key)
 }

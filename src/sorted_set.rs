@@ -6,8 +6,8 @@ use std::ops::Range;
 
 use crate::{
     Group, Key, Locks, NEVER, NOT_A_COUNT, NOT_A_NUMBER, Outcome, Packed, Row, Rows, SYNTAX_ERROR,
-    Value, WRONG_TYPE, allocated, bulk, change_group, find_range, hash_key, lock_all, lock_shard,
-    missing, parse_number, read_positions, scan, sorted_set_algebra,
+    Value, WRONG_TYPE, allocated, bulk, change_group, find_range, hash_key, hash_member, lock_all,
+    lock_shard, missing, parse_number, read_positions, scan, sorted_set_algebra,
 };
 
 const SORTED_SET_MEMORY: usize = 80;
@@ -199,7 +199,7 @@ impl SortedSet {
         }
         let mut large = LargeSortedSet::default();
         for (name, score) in members {
-            large.insert((*name).into(), *score, hash_key(name) as u32);
+            large.insert((*name).into(), *score, hash_member(name));
         }
         SortedSet::Large(Box::new(large))
     }
@@ -287,7 +287,7 @@ impl SortedSet {
         {
             let mut large = LargeSortedSet::default();
             for (name, score) in pairs(packed) {
-                large.insert(name.into(), score, hash_key(name) as u32);
+                large.insert(name.into(), score, hash_member(name));
             }
             *self = SortedSet::Large(Box::new(large));
         }
@@ -442,7 +442,7 @@ impl LargeSortedSet {
     }
 
     fn find(&self, name: &[u8]) -> Option<usize> {
-        self.members.find(hash_key(name) as u32, name)
+        self.members.find(hash_member(name), name)
     }
 
     fn in_order(&self, range: Range<usize>) -> impl Iterator<Item = (&[u8], f64)> {
@@ -536,7 +536,7 @@ impl LargeSortedSet {
         score: f64,
         options: &AddOptions,
     ) -> Outcome<Option<(f64, bool)>> {
-        let hash = hash_key(name) as u32;
+        let hash = hash_member(name);
         let found = self.members.find(hash, name);
         let before = found.map(|position| self.members.items[position].score);
         let added = options.apply(before, score)?;

@@ -4,12 +4,14 @@ use std::io::Write;
 use std::mem;
 
 use crate::{
-    DATABASES, Item, Key, Locks, MEMORY_LIMIT, NEVER, NO_DATABASE, NOT_A_NUMBER, Outcome, Row,
-    Rows, SHARDS, SYNTAX_ERROR, Table, bulk, change_stored, find_shard, find_table, hash_key,
-    lock_shard, lock_table, missing, now, parse_number, random, scan, select, shorten,
+    Item, Key, Locks, MEMORY_LIMIT, NEVER, NO_DATABASE, NOT_A_NUMBER, Outcome, Row, Rows, SHARDS,
+    SYNTAX_ERROR, Table, bulk, change_stored, cluster, database_count, find_shard, find_table,
+    hash_key, lock_shard, lock_table, missing, now, parse_number, random, scan, select,
+    shard_count, shorten,
 };
 
 pub const NO_KEY: &str = "-ERR no such key\r\n";
+const NO_SWAP: &str = "-ERR SWAPDB is not allowed in cluster mode\r\n";
 const SAME_KEY: &str = "-ERR source and destination objects are the same\r\n";
 const BAD_TIME: &str = "-ERR invalid expire time in 'expireat' command\r\n";
 const NOT_WITH_NX: &str =
@@ -68,7 +70,7 @@ pub fn lock_tables(numbers: BTreeSet<usize>, held: &mut Locks) -> Option<()> {
 
 pub fn find_databases(name: &[u8], request: &[Key], database: usize) -> Vec<usize> {
     let other = match name {
-        b"FLUSHALL" => return (0..DATABASES).collect(),
+        b"FLUSHALL" => return (0..database_count()).collect(),
         b"SWAPDB" => return read_swap(&request[1], &request[2]).map_or(Vec::new(), Vec::from),
         b"SELECT" => select(&request[1]).ok(),
         b"MOVE" => select(&request[2]).ok(),
@@ -228,6 +230,9 @@ pub fn change_database(
 }
 
 fn read_swap(first: &[u8], second: &[u8]) -> Outcome<[usize; 2]> {
+    if cluster::is_on() {
+        return Err(NO_SWAP);
+    }
     let read = |number: &[u8], error| match select(number) {
         Err(NO_DATABASE) => Ok(None),
         read => read.map(Some).map_err(|_| error),
@@ -246,7 +251,7 @@ pub fn swap(first: &[u8], second: &[u8], held: &mut Locks, replies: &mut Vec<u8>
             return Some(());
         }
     };
-    let shards = 0..if first == second { 0 } else { SHARDS };
+    let shards = 0..if first == second { 0 } else { shard_count() };
     let numbers = shards.map(|shard| [first * SHARDS + shard, second * SHARDS + shard]);
     lock_tables(numbers.clone().flatten().collect(), held)?;
     for [first, second] in numbers {
@@ -310,7 +315,7 @@ fn put(
 pub fn find(pattern: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let mut count = 0;
     let mut bulks = Vec::new();
-    for shard in 0..SHARDS {
+    for shard in 0..shard_count() {
         let table = lock_shard((shard as u64) << 32, held)?;
         for item in &table.rows.items {
             if scan::matches(pattern, &item.key) && item.is_present() {
@@ -326,7 +331,7 @@ pub fn find(pattern: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<(
 
 pub fn count(held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let mut count = 0;
-    for shard in 0..SHARDS {
+    for shard in 0..shard_count() {
         count += read_present(shard, held, |table| table.rows.items.len())?;
     }
     write!(replies, ":{count}\r\n").ok()
@@ -335,7 +340,7 @@ pub fn count(held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
 pub fn choose(protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let mut count = 0;
     let mut chosen = None;
-    for shard in 0..SHARDS {
+    for shard in 0..shard_count() {
         read_present(shard, held, |table| {
             let items = &table.rows.items;
             count += items.len();
@@ -351,7 +356,11 @@ pub fn choose(protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<
     Some(())
 }
 
-fn read_present<T>(shard: usize, held: &mut Locks, read: impl FnOnce(&Table) -> T) -> Option<T> {
+pub fn read_present<T>(
+    shard: usize,
+    held: &mut Locks,
+    read: impl FnOnce(&Table) -> T,
+) -> Option<T> {
     let now = now();
     let mut removed = Vec::new();
     let mut table = lock_shard((shard as u64) << 32, held)?;
@@ -378,13 +387,15 @@ pub fn remove_all(
         replies.extend(SYNTAX_ERROR.as_bytes());
         return Some(());
     }
-    let first = held.database * SHARDS;
-    let numbers = if name == b"FLUSHALL" {
-        0..DATABASES * SHARDS
+    let databases = if name == b"FLUSHALL" {
+        0..database_count()
     } else {
-        first..first + SHARDS
+        held.database..held.database + 1
     };
-    lock_tables(numbers.clone().collect(), held)?;
+    let numbers = databases.start * SHARDS..databases.end * SHARDS;
+    let shards = databases
+        .flat_map(|database| (0..shard_count()).map(move |shard| database * SHARDS + shard));
+    lock_tables(shards.collect(), held)?;
     let mut removed = Vec::new();
     for (_, table) in held.tables.range_mut(numbers) {
         if MEMORY_LIMIT.get().is_some() {

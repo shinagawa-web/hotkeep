@@ -6,14 +6,13 @@ use crate::commands::{self, Command, KeyPlaces::*, NAMES};
 use crate::slots::find_slot;
 use crate::sorted_set::SortedSet;
 use crate::{
-    CLOCK, DATABASES, ERROR_LIMIT, Group, Hash, Item, Key, List, Locks, MEMORY_LIMIT, NOT_A_NUMBER,
-    Outcome, REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk, bulks, channels, hash_key,
-    lock_shard, missing, parse_number, scan, set_kind, shorten, wrong_number,
+    CLOCK, ERROR_LIMIT, Group, Hash, Item, Key, List, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome,
+    REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk, bulks, channels, cluster, database_count,
+    hash_key, lock_shard, missing, parse_number, scan, set_kind, shorten, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
 const SHORT: usize = 44;
-const NO_CLUSTER: &str = "-ERR This instance has cluster support disabled\r\n";
 const NO_FREQUENCY: &str =
     "-ERR An LFU maxmemory policy is not selected, access frequency not tracked\r\n";
 const OBJECT_HELP: &str = "*5\r\n\
@@ -178,7 +177,7 @@ fn memory(
 
 fn settings(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let limit = MEMORY_LIMIT.get().copied().unwrap_or_default().to_string();
-    let databases = DATABASES.to_string();
+    let databases = database_count().to_string();
     let mut settings = vec![
         ["appendonly", "no"],
         ["databases", &databases],
@@ -274,7 +273,11 @@ pub fn run(
         (b"ACL", b"WHOAMI", _) => bulk(b"default", replies)?,
         (b"READONLY" | b"READWRITE", _, [_]) => replies.extend(b"+OK\r\n"),
         (b"CLUSTER", b"KEYSLOT", [_, _, key]) => write!(replies, ":{}\r\n", find_slot(key)).ok()?,
-        (b"ASKING", _, [_]) | (b"CLUSTER", _, [_, _, ..]) => replies.extend(NO_CLUSTER.as_bytes()),
+        (b"ASKING", _, [_]) if cluster::is_on() => replies.extend(b"+OK\r\n"),
+        (b"ASKING", _, [_]) => replies.extend(cluster::DISABLED.as_bytes()),
+        (b"CLUSTER", subcommand, [_, _, words @ ..]) => {
+            cluster::run(subcommand, words, protocol, held, replies)?
+        }
         (b"CONFIG", _, [_, _, names @ ..]) => settings(names, protocol, replies)?,
         (b"MEMORY", _, [_, _, key, options @ ..]) => memory(key, options, protocol, held, replies)?,
         (b"OBJECT", b"HELP", _) => replies.extend(OBJECT_HELP.as_bytes()),
