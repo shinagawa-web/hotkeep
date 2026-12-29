@@ -1,3 +1,5 @@
+mod replicas;
+
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -3507,6 +3509,9 @@ fn number(variable: &str, default: u64) -> io::Result<u64> {
 }
 
 fn main() -> io::Result<ExitCode> {
+    if env::args().nth(1).as_deref() == Some("replicas") {
+        return replicas::main();
+    }
     let start = Instant::now();
     let servers = [Server::start("VALKEY_BIN")?, Server::start("HOTKEEP_BIN")?];
     let mut commands = 0;
