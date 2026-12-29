@@ -207,26 +207,35 @@ fn find_name(first: &[u8]) -> Name {
     (name, length)
 }
 
+fn count_hidden(name: &[u8], word: &[u8]) -> usize {
+    match (name, &*word.to_ascii_uppercase()) {
+        (b"CONFIG", b"REQUIREPASS" | b"MASTERAUTH" | b"PRIMARYAUTH") | (b"MIGRATE", b"AUTH") => 1,
+        (b"MIGRATE", b"AUTH2") | (b"HELLO", b"AUTH") => 2,
+        _ => 0,
+    }
+}
+
 fn hide_passwords(name: &[u8], mut request: Vec<Key>) -> Vec<Key> {
-    let is = |word: &Key, text: &str| word.eq_ignore_ascii_case(text.as_bytes());
-    let hidden = match name {
-        b"AUTH" => 1..request.len(),
-        b"HELLO" => {
-            let login = request.iter().position(|word| is(word, "AUTH"));
-            login.map_or(0..0, |place| place + 1..place + 3)
+    if !matches!(name, b"AUTH" | b"CONFIG" | b"HELLO" | b"MIGRATE") {
+        return request;
+    }
+    let is_migrate = name == b"MIGRATE";
+    let mut hidden = request.len() * usize::from(name == b"AUTH");
+    let start = 1 + 5 * usize::from(is_migrate && request.len() > 5);
+    for word in request.iter_mut().skip(start) {
+        if hidden > 0 {
+            *word = b"(redacted)".as_slice().into();
+            hidden -= 1;
+        } else if is_migrate && word.eq_ignore_ascii_case(b"KEYS") {
+            break;
+        } else {
+            hidden = count_hidden(name, word);
         }
-        b"CONFIG" => {
-            let place = request.iter().position(|word| is(word, "requirepass"));
-            place.map_or(0..0, |place| place + 1..place + 2)
-        }
-        _ => 0..0,
-    };
-    let words = request.iter_mut().skip(hidden.start).take(hidden.len());
-    words.for_each(|word| *word = b"(redacted)".as_slice().into());
+    }
     request
 }
 
-fn trim(request: &[Key]) -> Vec<Key> {
+fn trim(name: &[u8], request: &[Key]) -> Vec<Key> {
     let is_long = request.len() > SHOWN_ARGUMENTS;
     let count = SHOWN_ARGUMENTS - usize::from(is_long);
     let left = request.len().saturating_sub(count);
@@ -239,7 +248,8 @@ fn trim(request: &[Key]) -> Vec<Key> {
         [start, end.as_bytes()].concat().into()
     });
     let end = is_long.then_some(format!("... ({left} more arguments)"));
-    words
+    hide_passwords(name, words.collect())
+        .into_iter()
         .chain(end.map(|end| end.into_bytes().into()))
         .collect()
 }
@@ -453,7 +463,7 @@ impl Meter {
         let mut watched = Watched {
             name: found,
             size: request.iter().map(|word| word.len() + LENGTH_LINE).sum(),
-            arguments: hide_passwords(name, trim(request)),
+            arguments: trim(name, request),
             line: String::new(),
             was_open,
         };
@@ -514,7 +524,10 @@ impl Meter {
         let mut limits = values.iter().zip(&SETTINGS);
         if limits.any(|(value, setting)| *value >= setting.get() as u64) {
             let (name, arguments) = watched.map_or_else(
-                || (self.quick[self.place].name, trim(request)),
+                || {
+                    let name = self.quick[self.place].name;
+                    (name, trim(&name.0[..name.1], request))
+                },
                 |watched| (watched.name, watched.arguments),
             );
             log(client, &name.0[..name.1], values, &arguments);

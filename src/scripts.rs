@@ -8,7 +8,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use mlua::chunk::ChunkMode;
-use mlua::{Function, HookTriggers, IntoLua, Lua, LuaOptions, StdLib, Table, Value, VmState};
+use mlua::debug::Debug;
+use mlua::thread::ThreadStatus;
+use mlua::{
+    Function, HookTriggers, IntoLua, Lua, LuaOptions, StdLib, Table, Thread, Value, VmState,
+};
 use tokio::task::block_in_place;
 
 use crate::clients::Client;
@@ -45,6 +49,9 @@ const KEPT: usize = 1000;
 const HANDOVER: Duration = Duration::from_millis(1);
 const HANDOVER_PAUSE: Duration = Duration::from_millis(100);
 const INSTRUCTIONS: u32 = 10000;
+const LOAD_LIMIT: Duration = Duration::from_millis(500);
+const LOADS_TOO_LONG: &str = "Error registering functions: ERR FUNCTION LOAD timeout";
+const COROUTINES: &str = "coroutines";
 
 const NEVER_REFUSED: &[&[u8]] = &[
     b"AUTH",
@@ -177,6 +184,7 @@ struct Watch {
     start: Instant,
     function: Option<Call>,
     handovers: u32,
+    end: Duration,
     stage: Arc<AtomicU8>,
 }
 
@@ -324,6 +332,13 @@ impl State {
         })?;
         lua.globals()
             .set("searchtext", lua.create_function(search_text)?)?;
+        let coroutines = lua.create_table()?;
+        let is_weak = wrap(&lua, "__mode", "k")?;
+        coroutines.set_metatable(is_weak.as_table().cloned())?;
+        lua.set_named_registry_value(COROUTINES, &coroutines)?;
+        lua.globals().set("coroutinesmade", coroutines)?;
+        let check = lua.create_function(|lua, ()| check_or_stop(lua).map(drop))?;
+        lua.globals().set("checkrun", check)?;
         lua.globals().set("sha1hex", hash)?;
         lua.globals().set("setresp", set_protocol)?;
         script_libraries::add(&lua)?;
@@ -341,8 +356,8 @@ impl State {
         if let Some(script) = self.compiled.get(hash) {
             return Ok(script.clone());
         }
-        if let Some((library, name)) = hash.split_once(':') {
-            self.compile_library(library, name, text).or(Err(""))?;
+        if let Some((library, _)) = hash.split_once(':') {
+            self.compile_library(library, text).or(Err(""))?;
             return Ok(self.compiled.get(hash).cloned().ok_or("")?);
         }
         let chunk = self
@@ -365,8 +380,8 @@ impl State {
         Ok(script)
     }
 
-    fn compile_library(&mut self, hash: &str, name: &str, text: &[u8]) -> Loaded<()> {
-        let tables = self.load_library(name, text)?;
+    fn compile_library(&mut self, hash: &str, text: &[u8]) -> Loaded<()> {
+        let tables = self.load_library(text)?;
         let has_room = tables.len() + self.compiled.len() <= KEPT;
         self.compiled.retain(|_, _| has_room);
         for table in tables {
@@ -377,7 +392,7 @@ impl State {
         Ok(())
     }
 
-    pub fn load_library(&self, name: &str, text: &[u8]) -> Loaded<Vec<Table>> {
+    pub fn load_library(&self, text: &[u8]) -> Loaded<Vec<Table>> {
         let chunk = self
             .lua
             .load(skip_first_line(text))
@@ -385,14 +400,11 @@ impl State {
         let library = chunk.set_mode(ChunkMode::Text).into_function();
         let library = library.map_err(|error| format!("Error compiling function: {error}"))?;
         let stage = Arc::new(AtomicU8::new(RUNS));
-        let _long = LongRun(stage.clone());
-        let command = [&b"FUNCTION"[..], b"LOAD"].map(Key::from).to_vec();
-        watch(&self.lua, stage.clone(), Some((name.into(), command)))?;
+        watch(&self.lua, stage.clone(), None, LOAD_LIMIT)?;
         let load = &self.load;
         let result = load.call::<(Option<Vec<Table>>, Option<mlua::LuaString>)>(library);
         let is_killed = stage.load(Relaxed) == KILLED;
-        let killed = KILLED_FUNCTION.trim_start_matches("-ERR ").trim_end();
-        (!is_killed).then_some(()).ok_or(killed)?;
+        (!is_killed).then_some(()).ok_or(LOADS_TOO_LONG)?;
         let (tables, error) = result?;
         let error = error.map(|error| error.to_string_lossy());
         let error = error.unwrap_or_default();
@@ -600,7 +612,7 @@ fn start(
     TIME.set(SystemTime::UNIX_EPOCH.elapsed().ok());
     let long = LongRun(stage.clone());
     let killed = [KILLED_REPLY, KILLED_FUNCTION][usize::from(function.is_some())];
-    watch(&state.lua, stage.clone(), function).ok()?;
+    watch(&state.lua, stage.clone(), function, Duration::MAX).ok()?;
     let protocol = run.client.protocol;
     let result = state.lua.scope(|scope| {
         let call = scope.create_function_mut(|lua, words: Vec<mlua::LuaString>| {
@@ -624,22 +636,38 @@ fn start(
     Some(result.unwrap_or(TOO_DEEP.into()))
 }
 
-fn watch(lua: &Lua, stage: Arc<AtomicU8>, function: Option<Call>) -> mlua::Result<()> {
+fn watch(
+    lua: &Lua,
+    stage: Arc<AtomicU8>,
+    function: Option<Call>,
+    end: Duration,
+) -> mlua::Result<()> {
     WATCH.set(Some(Watch {
         start: Instant::now(),
         function,
         handovers: 0,
+        end,
         stage,
     }));
     let every = HookTriggers::new().every_nth_instruction(INSTRUCTIONS);
-    lua.set_global_hook(every, |lua, _| {
-        if let Err(error) = check_run() {
-            let every = HookTriggers::new().every_nth_instruction(1);
-            lua.set_global_hook(every, |_, _| Err(mlua::Error::runtime(KILLED_REPLY)))?;
-            return Err(mlua::Error::runtime(error));
+    lua.set_global_hook(every, |lua, _| check_or_stop(lua))
+}
+
+fn check_or_stop(lua: &Lua) -> mlua::Result<VmState> {
+    let Err(error) = check_run() else {
+        return Ok(VmState::Continue);
+    };
+    let every = HookTriggers::new().every_nth_instruction(1);
+    let stop = |_: &Lua, _: &Debug| Err(mlua::Error::runtime(KILLED_REPLY));
+    lua.set_global_hook(every, |lua, _| check_or_stop(lua))?;
+    let coroutines = lua.named_registry_value::<Table>(COROUTINES)?;
+    for pair in coroutines.pairs::<Thread, bool>() {
+        let (coroutine, _) = pair?;
+        if coroutine.status() == ThreadStatus::Normal {
+            coroutine.set_hook(every, stop)?;
         }
-        Ok(VmState::Continue)
-    })
+    }
+    Err(mlua::Error::runtime(error))
 }
 
 fn check_run() -> Outcome<()> {
@@ -647,7 +675,12 @@ fn check_run() -> Outcome<()> {
         let watch = watch.as_mut().ok_or(KILLED_REPLY)?;
         let limit = SETTINGS[measures::BUSY].get() as u64;
         let limit = Duration::from_millis(limit);
-        if !limit.is_zero() && watch.start.elapsed() >= limit + HANDOVER_PAUSE * watch.handovers {
+        let time = watch.start.elapsed();
+        if time >= watch.end {
+            watch.stage.store(KILLED, Relaxed);
+        }
+        let can_be_long = !limit.is_zero() && watch.end == Duration::MAX;
+        if can_be_long && time >= limit + HANDOVER_PAUSE * watch.handovers {
             if watch.handovers == 0
                 && let Ok(mut runs) = LONG_RUNS.lock()
             {
