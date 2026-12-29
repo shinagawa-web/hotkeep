@@ -522,6 +522,21 @@ pub fn is_write(name: &[u8]) -> bool {
             | b"BZMPOP"
             | b"BZPOPMAX"
             | b"BZPOPMIN"
+            | b"PHDEL"
+            | b"PHMSET"
+            | b"PHPATHDEL"
+            | b"PHSET"
+            | b"XACK"
+            | b"XACKDEL"
+            | b"XADD"
+            | b"XAUTOCLAIM"
+            | b"XCLAIM"
+            | b"XDEL"
+            | b"XDELEX"
+            | b"XGROUP"
+            | b"XREADGROUP"
+            | b"XSETID"
+            | b"XTRIM"
     )
 }
 
