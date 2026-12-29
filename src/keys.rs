@@ -2,13 +2,14 @@ use std::collections::BTreeSet;
 use std::collections::btree_map::Entry;
 use std::io::Write;
 use std::mem;
+use std::sync::atomic::Ordering::Relaxed;
 
 use crate::operating;
 use crate::{
-    Item, Key, Locks, MEMORY_LIMIT, NEVER, NO_DATABASE, NOT_A_NUMBER, Outcome, Row, Rows, SHARDS,
-    SYNTAX_ERROR, Table, bulk, change_stored, cluster, database_count, find_shard, find_table,
-    hash_key, lock_shard, lock_table, missing, parse_number, random, scan, select, shard_count,
-    shorten,
+    DATA, Item, Key, Locks, MEMORY_LIMIT, NEVER, NO_DATABASE, NOT_A_NUMBER, Outcome, Row, Rows,
+    SHARDS, STORED, SYNTAX_ERROR, Table, bulk, change_stored, cluster, database_count, find_shard,
+    find_table, hash_key, lock_shard, lock_table, missing, parse_number, random, scan, select,
+    shard_count, shorten, wait_for,
 };
 
 pub const NO_KEY: &str = "-ERR no such key\r\n";
@@ -63,7 +64,13 @@ pub fn lock_tables(numbers: BTreeSet<usize>, held: &mut Locks) -> Option<()> {
         if let Entry::Vacant(place) = held.tables.entry(number)
             && let Some(table) = find_table(number)
         {
-            place.insert(table.lock()?);
+            let table = if held.in_script {
+                table.try_lock()
+            } else {
+                wait_for(table)
+            };
+            held.missed |= table.is_none();
+            place.insert(table?);
         }
     }
     Some(())
@@ -402,7 +409,7 @@ pub fn remove_all(
     held.note(&[name]);
     let mut removed = Vec::new();
     for (_, table) in held.tables.range_mut(numbers) {
-        if MEMORY_LIMIT.get().is_some() {
+        if MEMORY_LIMIT.load(Relaxed) > 0 {
             let items = table.rows.items.iter();
             change_stored(items.map(|item| item.memory()).sum(), 0);
         }
@@ -413,5 +420,23 @@ pub fn remove_all(
     held.let_go();
     drop(removed);
     replies.extend(b"+OK\r\n");
+    Some(())
+}
+
+pub fn lock_everything(held: &mut Locks) -> Option<()> {
+    let databases = (0..DATA.len()).filter(|database| DATA[*database].get().is_some());
+    let numbers = databases.flat_map(|database| {
+        let first = database * SHARDS;
+        first..first + shard_count()
+    });
+    lock_tables(numbers.collect(), held)
+}
+
+pub fn change_memory_limit(limit: usize, held: &mut Locks) -> Option<()> {
+    lock_everything(held)?;
+    let items = held.tables.values().flat_map(|table| &table.rows.items);
+    STORED.0.store(items.map(Item::memory).sum(), Relaxed);
+    MEMORY_LIMIT.store(limit, Relaxed);
+    held.tables.values().for_each(|table| table.note_filled());
     Some(())
 }

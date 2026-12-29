@@ -9,8 +9,8 @@ use crate::measures::{self, SETTINGS, SPIKED, hold};
 use crate::saving::{self, After, Saving};
 use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
-    bulks, channels, commands, hash_key, lock_shard, missing, now, parse_number, set_kind, shorten,
-    show_text, wrong_number,
+    bulks, channels, commands, hash_key, keys, lock_shard, missing, now, parse_number,
+    read_memory_limit, set_kind, shorten, show_text, wrong_number,
 };
 
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
@@ -108,12 +108,22 @@ pub fn run(
     Some(())
 }
 
-pub fn change_settings(pairs: &[Key]) -> Result<(), String> {
+pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     let mut changes = Vec::new();
-    let mut password = None;
+    let (mut password, mut memory_limit) = (None, None);
     for pair in pairs.chunks(2) {
-        let name = String::from_utf8_lossy(&pair[0]).to_lowercase();
+        let mut name = String::from_utf8_lossy(&pair[0]).to_lowercase();
         let value = pair.get(1);
+        if name == "lua-time-limit" {
+            name = SETTINGS[measures::BUSY].name.into();
+        }
+        let start = format!("-ERR CONFIG SET failed (possibly related to argument '{name}') - ");
+        if name == "maxmemory" {
+            let limit = value.and_then(|value| read_memory_limit(str::from_utf8(value).ok()?));
+            let error = format!("{start}argument must be a memory value\r\n");
+            memory_limit = Some(limit.ok_or(error)?);
+            continue;
+        }
         if name == "requirepass" {
             password = value;
             continue;
@@ -124,12 +134,17 @@ pub fn change_settings(pairs: &[Key]) -> Result<(), String> {
         );
         let found = SETTINGS.iter().find(|setting| setting.name == name);
         let (setting, value) = found.zip(value).ok_or(unknown)?;
-        let start = "-ERR CONFIG SET failed (possibly related to argument";
         let read = setting.read(value);
-        changes.push((
-            setting,
-            read.map_err(|error| format!("{start} '{name}') - {error}\r\n"))?,
-        ));
+        let read = read.map_err(|error| format!("{start}{error}\r\n"))?;
+        changes.push((setting, read));
+        let is_new = changes[1..]
+            .iter()
+            .all(|(before, _)| before.name != changes[0].0.name);
+        let error = format!("{start}duplicate parameter\r\n");
+        is_new.then_some(()).ok_or(error)?;
+    }
+    if let Some(limit) = memory_limit {
+        keys::change_memory_limit(limit, held).ok_or("")?;
     }
     if let Some(password) = password {
         *hold(&PASSWORD) = password.to_vec();
