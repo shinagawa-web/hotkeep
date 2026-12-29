@@ -62,10 +62,13 @@ build_server
 in_client redis-py "$python" pip install --quiet --no-cache-dir --target packages redis==8.2.1
 in_client node "$node" npm install --no-audit --no-fund --ignore-scripts
 in_client go-redis "$go" sh -c 'go mod init client && go get github.com/redis/go-redis/v9@v9.24.1 && go build -o cluster/client ./cluster'
+in_client java "$maven" mvn --quiet -Dmaven.repo.local=/tmp/maven compile dependency:copy-dependencies
 
 try redis-py redis-py --env PYTHONPATH=packages "$python" timeout 200 python cluster.py
 try ioredis node "$node" timeout 200 node cluster.mjs
 try go-redis go-redis "$go" timeout 200 cluster/client
+try jedis java "$maven" timeout 200 java -cp 'target/classes:target/dependency/*' JedisClusterChecks
+try lettuce java "$maven" timeout 200 java -cp 'target/classes:target/dependency/*' LettuceClusterChecks
 
 while read -r name; do
   grep -qxF "$name" "$work/failed-on-hotkeep" ||
