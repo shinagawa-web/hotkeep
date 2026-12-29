@@ -11,7 +11,8 @@ use mlua::chunk::ChunkMode;
 use mlua::debug::Debug;
 use mlua::thread::ThreadStatus;
 use mlua::{
-    Function, HookTriggers, IntoLua, Lua, LuaOptions, StdLib, Table, Thread, Value, VmState,
+    Function, HookTriggers, IntoLua, Lua, LuaOptions, StdLib, Table, Thread, Value, VmState, ffi,
+    lua_State,
 };
 use tokio::task::block_in_place;
 
@@ -34,11 +35,12 @@ const NOT_BUSY: &str = "-NOTBUSY No scripts in execution right now.\r\n";
 const UNKILLABLE: &str = "-UNKILLABLE Sorry the script already executed write commands against \
     the dataset. You can either wait the script termination or kill the server in a hard way using \
     the SHUTDOWN NOSAVE command.\r\n";
-const KILLED_REPLY: &str = "-ERR Script killed by user with SCRIPT KILL.\r\n";
-const KILLED_FUNCTION: &str = "-ERR Script killed by user with FUNCTION KILL.\r\n";
+const KILLED_REPLY: &str = "-ERR Script killed by user with SCRIPT KILL.";
+const KILLED_FUNCTION: &str = "-ERR Script killed by user with FUNCTION KILL.";
 const BAD_COUNT: &str = "-ERR Bad number of keys provided\r\n";
 const LOCK_MISSED: &str = "ERR Script used a key it did not declare while that key was busy";
 const NO_CLUSTER: &str = "-ERR Can not run script on cluster, 'no-cluster' flag is set.\r\n";
+const NOT_ALLOWED: &str = "ERR This Valkey command is not allowed from script";
 const NOT_LOCAL: &str = "ERR Attempted to access a non local key in a cluster node";
 const OTHER_SLOT: &str = "ERR Script attempted to access keys that do not hash to the same slot";
 const TOO_DEEP: &str = "-ERR reached lua stack limit\r\n";
@@ -51,7 +53,16 @@ const HANDOVER_PAUSE: Duration = Duration::from_millis(100);
 const INSTRUCTIONS: u32 = 10000;
 const LOAD_LIMIT: Duration = Duration::from_millis(500);
 const LOADS_TOO_LONG: &str = "Error registering functions: ERR FUNCTION LOAD timeout";
+const OWN_CHUNK: &str = "=scripts.lua";
 const COROUTINES: &str = "coroutines";
+
+const FLAGS: [&str; 5] = [
+    "allow-cross-slot-keys",
+    "allow-oom",
+    "allow-stale",
+    "no-cluster",
+    "no-writes",
+];
 
 const NEVER_REFUSED: &[&[u8]] = &[
     b"AUTH",
@@ -76,6 +87,7 @@ const REFUSED_COMMANDS: &[&[u8]] = &[
     b"AUTH",
     b"CLIENT",
     b"CONFIG",
+    b"DEBUG",
     b"DISCARD",
     b"EVAL",
     b"EVALSHA",
@@ -160,6 +172,7 @@ static SCRIPTS: LazyLock<Mutex<BTreeMap<String, Arc<Script>>>> = LazyLock::new(M
 thread_local! {
     pub static REFUSED: Cell<bool> = const { Cell::new(false) };
     static TIME: Cell<Option<Duration>> = const { Cell::new(None) };
+    static PLACE: RefCell<Option<String>> = const { RefCell::new(None) };
     static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
@@ -315,6 +328,30 @@ pub fn sha1(text: &[u8]) -> String {
     state.map(|part| format!("{part:08x}")).concat()
 }
 
+unsafe extern "C-unwind" fn run_native(state: *mut lua_State) -> i32 {
+    unsafe {
+        ffi::lua_pushvalue(state, ffi::lua_upvalueindex(1));
+        ffi::lua_insert(state, 1);
+        ffi::lua_call(state, ffi::lua_gettop(state) - 1, ffi::LUA_MULTRET);
+        ffi::lua_gettop(state)
+    }
+}
+
+unsafe extern "C-unwind" fn make_native(state: *mut lua_State) -> i32 {
+    unsafe { ffi::lua_pushcclosure(state, run_native, 1) };
+    1
+}
+
+fn find_place(lua: &Lua) -> Option<String> {
+    let read = |debug: &Debug| {
+        let source = debug.source().source?;
+        let line = debug.current_line()?;
+        (source != OWN_CHUNK).then(|| format!("{source}:{line}"))
+    };
+    let mut places = (0..).map_while(|level| lua.inspect_stack(level, read));
+    places.find_map(|place| place)
+}
+
 impl State {
     fn new() -> mlua::Result<State> {
         let libraries = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::OS;
@@ -323,11 +360,8 @@ impl State {
         let protocol = Arc::new(AtomicU8::new(2));
         let shared = protocol.clone();
         let hash = lua.create_function(|_, text: mlua::LuaString| Ok(sha1(&text.as_bytes())))?;
-        let set_protocol = lua.create_function(move |_, version: f64| {
-            if version != 2.0 && version != 3.0 {
-                return Err(mlua::Error::runtime("RESP version must be 2 or 3."));
-            }
-            shared.store(version as u8, Relaxed);
+        let set_protocol = lua.create_function(move |_, version: u8| {
+            shared.store(version, Relaxed);
             Ok(())
         })?;
         lua.globals()
@@ -339,10 +373,23 @@ impl State {
         lua.globals().set("coroutinesmade", coroutines)?;
         let check = lua.create_function(|lua, ()| check_or_stop(lua).map(drop))?;
         lua.globals().set("checkrun", check)?;
+        let is_known = lua.create_function(|_, words: Vec<mlua::LuaString>| {
+            let words: Vec<_> = words.iter().map(|word| (*word.as_bytes()).into()).collect();
+            Ok(commands::is_known(&words))
+        })?;
+        lua.globals().set("isknown", is_known)?;
+        let native = unsafe { lua.create_c_function(make_native) }?;
+        lua.globals().set("native", native)?;
+        let place = lua.create_function(|lua, ()| Ok(find_place(lua)))?;
+        lua.globals().set("findplace", place)?;
+        lua.globals().set("ownversion", env!("CARGO_PKG_VERSION"))?;
         lua.globals().set("sha1hex", hash)?;
         lua.globals().set("setresp", set_protocol)?;
         script_libraries::add(&lua)?;
-        let (start, load) = lua.load(include_str!("scripts.lua")).eval()?;
+        let (start, load) = lua
+            .load(include_str!("scripts.lua"))
+            .set_name(OWN_CHUNK)
+            .eval()?;
         Ok(State {
             lua,
             start,
@@ -366,7 +413,9 @@ impl State {
             .set_name("@user_script");
         let script = chunk.set_mode(ChunkMode::Text).into_function();
         let script = script.map_err(|error| {
-            let shown = shorten(error.to_string().as_bytes(), usize::MAX);
+            let error = error.to_string();
+            let shown = error.trim_start_matches("syntax error: ");
+            let shown = shorten(shown.as_bytes(), usize::MAX);
             [
                 b"-ERR Error compiling script (new function): ",
                 &*shown,
@@ -398,7 +447,11 @@ impl State {
             .load(skip_first_line(text))
             .set_name("@user_function");
         let library = chunk.set_mode(ChunkMode::Text).into_function();
-        let library = library.map_err(|error| format!("Error compiling function: {error}"))?;
+        let library = library.map_err(|error| {
+            let error = error.to_string();
+            let shown = error.trim_start_matches("syntax error: ");
+            format!("Error compiling function: {shown}")
+        })?;
         let stage = Arc::new(AtomicU8::new(RUNS));
         watch(&self.lua, stage.clone(), None, LOAD_LIMIT)?;
         let load = &self.load;
@@ -408,7 +461,7 @@ impl State {
         let (tables, error) = result?;
         let error = error.map(|error| error.to_string_lossy());
         let error = error.unwrap_or_default();
-        Ok(tables.ok_or(format!("Error registering functions: {error}"))?)
+        Ok(tables.ok_or(error)?)
     }
 }
 
@@ -429,18 +482,47 @@ pub fn use_state<T>(action: impl FnOnce(&mut State) -> T) -> Option<T> {
     })
 }
 
+fn read_flags(text: &[u8]) -> Result<Vec<String>, String> {
+    let end = text.iter().position(|byte| *byte == b'\n');
+    let end = end.ok_or("Invalid script shebang")?;
+    let line = String::from_utf8_lossy(&text[2..end]);
+    let mut words = line.split(char::is_whitespace);
+    let engine = words.next().unwrap_or_default();
+    let mut flags = Vec::new();
+    for word in words.filter(|word| !word.is_empty()) {
+        let given = word.strip_prefix("flags=");
+        let given = given.ok_or(format!("Unknown lua shebang option: {word}"))?;
+        for flag in given.split(',').filter(|_| !given.is_empty()) {
+            let is_known = FLAGS.contains(&flag);
+            is_known
+                .then_some(())
+                .ok_or(format!("Unexpected flag in script shebang: {flag}"))?;
+            flags.push(flag.into());
+        }
+    }
+    let is_lua = engine.eq_ignore_ascii_case("lua");
+    is_lua
+        .then_some(flags)
+        .ok_or(format!("Could not find scripting engine '{engine}'"))
+}
+
 fn load(text: &[u8]) -> Option<Result<Found, Vec<u8>>> {
     let hash = sha1(text);
     if let Some(script) = SCRIPTS.lock().ok()?.get(&hash) {
         return Some(Ok((hash, script.clone())));
     }
+    let has_flags = text.starts_with(b"#!");
+    let flags = has_flags.then(|| read_flags(text)).transpose();
+    let flags = match flags {
+        Ok(flags) => flags.unwrap_or_default(),
+        Err(error) => return Some(Err(format!("-ERR {error}\r\n").into())),
+    };
     if let Err(error) = use_state(|state| state.compile(&hash, text).map(drop))? {
         return Some(Err(error));
     }
-    let line = text.split(|byte| *byte == b'\n').next()?;
-    let line = String::from_utf8_lossy(line);
-    let has_flags = line.starts_with("#!");
-    let script = Script::new(text, has_flags, |flag| has_flags && line.contains(flag));
+    let script = Script::new(text, has_flags, |wanted| {
+        flags.iter().any(|flag| flag == wanted)
+    });
     let script = Arc::new(script);
     let mut scripts = SCRIPTS.lock().ok()?;
     scripts.insert(hash.clone(), script.clone());
@@ -631,7 +713,8 @@ fn start(
     });
     drop(long);
     if stage.load(Relaxed) == KILLED {
-        return Some(killed.into());
+        let place = PLACE.take().unwrap_or_default();
+        return Some(format!("{killed} script: on {place}.\r\n").into());
     }
     Some(result.unwrap_or(TOO_DEEP.into()))
 }
@@ -657,6 +740,9 @@ fn check_or_stop(lua: &Lua) -> mlua::Result<VmState> {
     let Err(error) = check_run() else {
         return Ok(VmState::Continue);
     };
+    if let Some(place) = find_place(lua) {
+        PLACE.set(Some(place));
+    }
     let every = HookTriggers::new().every_nth_instruction(1);
     let stop = |_: &Lua, _: &Debug| Err(mlua::Error::runtime(KILLED_REPLY));
     lua.set_global_hook(every, |lua, _| check_or_stop(lua))?;
@@ -725,7 +811,10 @@ fn search_text(
         Ok(found.zip(Some(parts?)))
     });
     let ((start, end), mut parts) = match found {
-        Err(error) => return Ok((false, error.into_lua(lua)?, None, None)),
+        Err(error) => {
+            check_or_stop(lua)?;
+            return Ok((false, error.into_lua(lua)?, None, None));
+        }
         Ok(None) => return Ok((true, Value::Nil, None, None)),
         Ok(Some(found)) => found,
     };
@@ -750,11 +839,17 @@ impl Run<'_> {
         let name = first.to_ascii_uppercase();
         let name = &*name;
         if REFUSED_COMMANDS.contains(&name) {
-            return Err("ERR This Valkey command is not allowed from script".into());
+            return Err(NOT_ALLOWED.into());
         }
         let command = commands::find(name).ok_or("ERR Unknown command called from script")?;
         if !command.1.contains(&request.len()) {
             return Err("ERR Wrong number of args calling command from script".into());
+        }
+        let is_cluster_change = name == b"CLUSTER"
+            && (request[1].eq_ignore_ascii_case(b"RESET")
+                || request.len() == 3 && request[1].eq_ignore_ascii_case(b"REPLICATE"));
+        if is_cluster_change {
+            return Err(NOT_ALLOWED.into());
         }
         if cluster::is_on()
             && let Some(keys) = commands::find_valid_keys(name, &request)

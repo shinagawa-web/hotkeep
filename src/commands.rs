@@ -447,6 +447,15 @@ fn find_valid(name: &[u8], request: &[Key]) -> Option<KeyPlaces> {
     is_valid.then_some(places)
 }
 
+pub fn is_known(request: &[Key]) -> bool {
+    let name = request[0].to_ascii_uppercase();
+    find(&name).is_some_and(|(kind, lengths, _)| {
+        let is_unknown = |error: Vec<u8>| error.starts_with(b"-ERR unknown subcommand");
+        !lengths.contains(&request.len())
+            || !check_subcommand(&kind, &name, request).is_err_and(is_unknown)
+    })
+}
+
 pub fn is_valid(name: &[u8], request: &[Key]) -> bool {
     find_valid(name, request).is_some()
 }

@@ -18,6 +18,7 @@ const BAD_POLICY: &str =
     "Wrong restore policy given, value should be either FLUSH, APPEND or REPLACE.";
 const DAMAGED: &str = "DUMP payload version or checksum are wrong";
 const NO_LIBRARIES: &str = "The libraries cannot be read";
+const NO_NAME: &str = "library name argument was not given";
 const NO_STATE: &str = "Lua cannot be started";
 const CHANGES: [&[u8]; 4] = [b"DELETE", b"FLUSH", b"LOAD", b"RESTORE"];
 const DUMP_START: &[u8] = b"functions\x01";
@@ -32,6 +33,7 @@ struct Library {
 }
 
 struct Function {
+    name: String,
     description: Option<Key>,
     flags: Vec<String>,
     script: Found,
@@ -72,8 +74,9 @@ fn read_function(table: &Table, hash: &str, text: &[u8]) -> Loaded<(String, Func
         description: description.map(|text| (*text.as_bytes()).into()),
         flags,
         script: (format!("{hash}:{name}"), Arc::new(script)),
+        name: name.clone(),
     };
-    Ok((name, function))
+    Ok((name.to_lowercase(), function))
 }
 
 fn read_library(text: &[u8]) -> Loaded<(String, Library)> {
@@ -106,12 +109,12 @@ fn add(
     (is_new || replaces)
         .then_some(())
         .ok_or(format!("Library {quote}{name}{quote} already exists"))?;
-    for function in library.functions.keys() {
+    for (key, function) in &library.functions {
         let mut others = libraries.values();
-        let is_free = others.all(|other| !other.functions.contains_key(function));
+        let is_free = others.all(|other| !other.functions.contains_key(key));
         is_free
             .then_some(())
-            .ok_or(format!("Function {function} already exists"))?;
+            .ok_or(format!("Function {} already exists", function.name))?;
     }
     libraries.insert(name, Arc::new(library));
     Ok(())
@@ -183,14 +186,9 @@ pub fn restore(bytes: &[u8], policy: Option<&Key>) -> Loaded<()> {
     })
 }
 
-fn describe(
-    function: (&String, &Function),
-    protocol: i64,
-    replies: &mut Vec<u8>,
-) -> std::io::Result<()> {
-    let (name, function) = function;
+fn describe(function: &Function, protocol: i64, replies: &mut Vec<u8>) -> std::io::Result<()> {
     write!(replies, "{}$4\r\nname\r\n", map(protocol, 3))?;
-    bulk(name.as_bytes(), replies);
+    bulk(function.name.as_bytes(), replies);
     replies.extend(b"$11\r\ndescription\r\n");
     let mut description = Vec::new();
     missing(protocol, &mut description);
@@ -208,15 +206,16 @@ fn describe(
 }
 
 fn list(mut options: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Loaded<()> {
-    let (mut pattern, mut with_code) = (&b"*"[..], false);
+    let (mut pattern, mut with_code) = (None, false);
     while let [option, rest @ ..] = options {
         options = match (&*option.to_ascii_uppercase(), rest) {
-            (b"WITHCODE", _) => {
+            (b"WITHCODE", _) if !with_code => {
                 with_code = true;
                 rest
             }
-            (b"LIBRARYNAME", [name, rest @ ..]) => {
-                pattern = name;
+            (b"LIBRARYNAME", _) if pattern.is_none() => {
+                let (name, rest) = rest.split_first().ok_or(NO_NAME)?;
+                pattern = Some(name.to_ascii_lowercase());
                 rest
             }
             _ => {
@@ -226,9 +225,10 @@ fn list(mut options: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Loaded<()>
         };
     }
     let libraries = LIBRARIES.lock().ok().ok_or(NO_LIBRARIES)?;
+    let pattern = pattern.unwrap_or(b"*".into());
     let found = libraries
         .iter()
-        .filter(|(name, _)| matches(pattern, name.as_bytes()));
+        .filter(|(name, _)| matches(&pattern, name.to_lowercase().as_bytes()));
     let found = found.collect::<Vec<_>>();
     write!(replies, "*{}\r\n", found.len())?;
     for (name, library) in found {
@@ -240,7 +240,7 @@ fn list(mut options: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Loaded<()>
             replies,
             "$6\r\nengine\r\n$3\r\nLUA\r\n$9\r\nfunctions\r\n*{count}\r\n"
         )?;
-        for function in &library.functions {
+        for function in library.functions.values() {
             describe(function, protocol, replies)?;
         }
         if with_code {
@@ -275,8 +275,15 @@ fn describe_run(protocol: i64, replies: &mut Vec<u8>) -> Loaded<()> {
     Ok(())
 }
 
-fn answer(subcommand: &[u8], words: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Loaded<()> {
-    match (subcommand, words) {
+fn answer(name: &[u8], request: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Loaded<()> {
+    match (name, &request[2..]) {
+        (b"FLUSH", [_, _, ..]) | (b"RESTORE", [_, _, _, ..]) => {
+            let shown = String::from_utf8_lossy(&request[1]);
+            return Err(format!(
+                "unknown subcommand or wrong number of arguments for '{shown}'. Try FUNCTION HELP."
+            )
+            .into());
+        }
         (b"LOAD", [options @ .., text]) => return load(options, text, replies),
         (b"LIST", options) => return list(options, protocol, replies),
         (b"STATS", _) => return describe_run(protocol, replies),
@@ -313,18 +320,18 @@ fn answer(subcommand: &[u8], words: &[Key], protocol: i64, replies: &mut Vec<u8>
     Ok(())
 }
 
-pub fn manage(subcommand: &[u8], words: &[Key], protocol: i64, replies: &mut Vec<u8>) {
-    if let Err(error) = answer(subcommand, words, protocol, replies) {
+pub fn manage(name: &[u8], request: &[Key], protocol: i64, replies: &mut Vec<u8>) {
+    if let Err(error) = answer(name, request, protocol, replies) {
         let shown = shorten(error.to_string().as_bytes(), ERROR_LIMIT * 8);
         replies.extend([b"-ERR ", &*shown, b"\r\n"].concat());
     }
 }
 
 pub fn find(name: &[u8], only_reads: bool) -> Option<Result<Found, Vec<u8>>> {
-    let name = String::from_utf8_lossy(name);
+    let name = String::from_utf8_lossy(name).to_lowercase();
     let libraries = LIBRARIES.lock().ok()?;
     let mut functions = libraries.values().map(|library| &library.functions);
-    let function = functions.find_map(|functions| functions.get(&*name));
+    let function = functions.find_map(|functions| functions.get(&name));
     let found = function.ok_or(NOT_FOUND).and_then(|function| {
         let is_allowed = !only_reads || function.script.1.reads_only;
         is_allowed.then_some(&function.script).ok_or(NOT_READ_ONLY)

@@ -123,10 +123,11 @@ impl Options<'_> {
             Group::Hash(_) | Group::Paths(_) | Group::Stream(_) => return Err(WRONG_TYPE),
         };
         let has_order = !self.keeps_order || !matches!(group, Group::Set(_));
-        if !has_order && self.target.is_some() {
+        let is_repeatable = self.target.is_some() || held.in_script;
+        if !has_order && is_repeatable {
             elements.sort_unstable();
         }
-        if self.descending && (has_order || self.target.is_some()) {
+        if self.descending && (has_order || is_repeatable) {
             elements.reverse();
         }
         if !self.keeps_order {
