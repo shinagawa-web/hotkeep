@@ -17,7 +17,7 @@ use crate::commands::find_shards;
 use crate::sorted_set::read_float;
 use crate::{
     Key, Locks, Outcome, Table, hash_key, keys, lists, lock_shard, now, parse_number,
-    sorted_set_algebra, streams, wrong_number,
+    sorted_set_algebra, stream_groups, streams, wrong_number,
 };
 
 const NOT_A_TIMEOUT: &str = "-ERR timeout is not a float or out of range\r\n";
@@ -57,6 +57,9 @@ impl Table {
     }
 
     fn is_ready(&self, key: &[u8], waiter: &Waiter) -> bool {
+        if waiter.kind == "group" {
+            return self.has_news_for_group(key, &waiter.request);
+        }
         let item = self.get(hash_key(key), key);
         item.is_some_and(|item| item.value.kind() == waiter.kind)
             && (waiter.kind != "stream" || self.has_new_entries(key, &waiter.request))
@@ -188,7 +191,8 @@ fn try_now(
             lists::move_value([&request[1], &request[2]], ends, protocol, held, replies)?
         }
         b"BLMPOP" => lists::pop_first(&request[2], &request[3..], protocol, held, replies)?,
-        b"XREAD" => streams::read_new(&request[1..], protocol, held, replies)?,
+        b"XREAD" => streams::read_new(request, protocol, held, replies)?,
+        b"XREADGROUP" => stream_groups::read_new(request, protocol, held, replies)?,
         b"BZMPOP" => sorted_set_algebra::pop_first(&request[2..], protocol, held, replies)?,
         _ => {
             let (keys, reversed) = (&request[1..last], name == b"BZPOPMAX");
@@ -204,9 +208,10 @@ fn read<'a>(
 ) -> Outcome<(&'a [Key], &'static str, Option<Duration>)> {
     let last = request.len() - 1;
     let (keys, kind, timeout) = match name {
-        b"XREAD" => {
-            let read = streams::read_streams(&request[1..])?;
-            return Ok((read.keys, "stream", read.timeout));
+        b"XREAD" | b"XREADGROUP" => {
+            let read = streams::read_streams(name, request)?;
+            let kind = if name == b"XREAD" { "stream" } else { "group" };
+            return Ok((read.keys, kind, read.timeout));
         }
         b"BLPOP" | b"BRPOP" => (&request[1..last], "list", last),
         b"BLMOVE" => {

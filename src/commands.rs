@@ -308,10 +308,17 @@ commands! {
         b"ZUNION" => (SortedSets, 3..=MANY, Counted),
         b"ZUNIONSTORE" => (SortedSets, 4..=MANY, TargetAndCounted),
 
+        b"XACK" => (Streams, 4..=MANY, First),
+        b"XACKDEL" => (Streams, 6..=MANY, First),
         b"XADD" => (Streams, 5..=MANY, First),
+        b"XAUTOCLAIM" => (Streams, 6..=MANY, First),
+        b"XCLAIM" => (Streams, 6..=MANY, First),
         b"XDEL" => (Streams, 3..=MANY, First),
+        b"XDELEX" => (Streams, 5..=MANY, First),
+        b"XGROUP" => (Streams, 2..=MANY, OfSubcommand),
         b"XINFO" => (Streams, 2..=MANY, OfSubcommand),
         b"XLEN" => (Streams, 2..=2, First),
+        b"XPENDING" => (Streams, 3..=MANY, First),
         b"XRANGE" => (Streams, 4..=MANY, First),
         b"XREVRANGE" => (Streams, 4..=MANY, First),
         b"XSETID" => (Streams, 3..=MANY, First),
@@ -351,10 +358,16 @@ commands! {
         b"BZPOPMAX" => (Blocking, 3..=MANY, AllButLast),
         b"BZPOPMIN" => (Blocking, 3..=MANY, AllButLast),
         b"XREAD" => (Blocking, 4..=MANY, AfterStreams),
+        b"XREADGROUP" => (Blocking, 7..=MANY, AfterStreams),
 }
 
 pub fn find_with_subcommand(name: &[u8]) -> Option<Command> {
     match name {
+        b"XGROUP|CREATE" | b"XGROUP|SETID" => Some((Streams, 5..=MANY, Second)),
+        b"XGROUP|CREATECONSUMER" | b"XGROUP|DELCONSUMER" => Some((Streams, 5..=5, Second)),
+        b"XGROUP|DESTROY" => Some((Streams, 4..=4, Second)),
+        b"XINFO|CONSUMERS" => Some((Streams, 4..=4, Second)),
+        b"XINFO|GROUPS" => Some((Streams, 3..=3, Second)),
         b"XINFO|STREAM" => Some((Streams, 3..=MANY, Second)),
         _ => find(name),
     }
@@ -388,7 +401,9 @@ pub fn count_pair_words(count: &[u8], words: &[Key]) -> Outcome<usize> {
 
 fn check_subcommand(kind: &Kind, name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
     match (kind, request) {
-        _ if matches!(kind, Server) || name == b"XINFO" => server::check(name, request),
+        _ if matches!(kind, Server) || matches!(name, b"XGROUP" | b"XINFO") => {
+            server::check(name, request)
+        }
         (_, [_, subcommand, ..]) if name == b"CLIENT" => {
             clients::check(subcommand, request.len()).map(drop)
         }
@@ -507,6 +522,21 @@ pub fn is_write(name: &[u8]) -> bool {
             | b"BZMPOP"
             | b"BZPOPMAX"
             | b"BZPOPMIN"
+            | b"PHDEL"
+            | b"PHMSET"
+            | b"PHPATHDEL"
+            | b"PHSET"
+            | b"XACK"
+            | b"XACKDEL"
+            | b"XADD"
+            | b"XAUTOCLAIM"
+            | b"XCLAIM"
+            | b"XDEL"
+            | b"XDELEX"
+            | b"XGROUP"
+            | b"XREADGROUP"
+            | b"XSETID"
+            | b"XTRIM"
     )
 }
 
@@ -568,7 +598,7 @@ fn find_keys<'a>(
         EverySecond => (&[][..], &request[1..], 2),
         Counted => (find_counted(&request[1..])?, &[][..], 1),
         TimeoutAndCounted => (find_counted(&request[2..])?, &[][..], 1),
-        AfterStreams => (streams::read_streams(&request[1..]).ok()?.keys, &[][..], 1),
+        AfterStreams => (streams::read_streams(name, request).ok()?.keys, &[][..], 1),
         CountedPairs => (&[][..], find_paired(&request[1..])?, 2),
         TargetAndCounted => (&request[1..2], find_counted(&request[2..])?, 1),
         Migrated => (migrate::read(request).ok()?.keys, &[][..], 1),

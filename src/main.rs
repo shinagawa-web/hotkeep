@@ -73,6 +73,7 @@ mod sort;
 mod sorted_set;
 mod sorted_set_algebra;
 mod stream;
+mod stream_groups;
 mod streams;
 mod strings;
 mod strings_with_options;
@@ -1219,6 +1220,7 @@ impl Table {
 
     fn remove(&mut self, hash: u64, key: &[u8]) -> Option<Item> {
         let position = self.find(hash, key)?;
+        self.note_ready(key);
         Some(self.remove_at(position))
     }
 

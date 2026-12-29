@@ -5,7 +5,7 @@ use crate::blocking::{nothing, read_milliseconds};
 use crate::stream::{Entry, Id, NewId, Rule, Stream, Trim};
 use crate::{
     Group, Key, Locks, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Table, WRONG_TYPE, bulk, change_group,
-    hash_key, lock_shard, missing, now, parse_number, server, wrong_number,
+    hash_key, lock_shard, missing, now, parse_number, server, stream_groups, wrong_number,
 };
 
 const INVALID_ID: &str = "-ERR Invalid stream ID specified as stream command argument\r\n";
@@ -23,7 +23,13 @@ const NEGATIVE_LENGTH: &str = "-ERR The MAXLEN argument must be >= 0.\r\n";
 const NEGATIVE_LIMIT: &str = "-ERR The LIMIT argument must be >= 0.\r\n";
 const UNBALANCED: &str = "-ERR Unbalanced 'xread' list of streams: \
     for each stream key an ID or '$' must be specified.\r\n";
-const NO_KEY: &str = "-ERR no such key\r\n";
+const UNBALANCED_GROUP: &str = "-ERR Unbalanced 'xreadgroup' list of streams: \
+    for each stream key an ID or '>' must be specified.\r\n";
+const GROUP_IN_XREAD: &str =
+    "-ERR The GROUP option is only supported by XREADGROUP. You called XREAD instead.\r\n";
+const NEW_IN_XREAD: &str = "-ERR The > ID can be specified only when calling XREADGROUP \
+    using the GROUP <group> <consumer> option.\r\n";
+pub const NO_KEY: &str = "-ERR no such key\r\n";
 const SET_TOO_SMALL: &str =
     "-ERR The ID specified in XSETID is smaller than the target stream top item\r\n";
 const NEGATIVE_ADDED: &str = "-ERR entries_added must be positive\r\n";
@@ -33,15 +39,16 @@ const DELETED_TOO_LARGE: &str = "-ERR The ID specified in XSETID is smaller than
     max_deleted_entry_id\r\n";
 const INFO_WORDS: &str =
     "-ERR unknown subcommand or wrong number of arguments for 'STREAM'. Try XINFO HELP.\r\n";
-const READ_OPTIONS: [&[u8]; 3] = [b"COUNT", b"BLOCK", b"STREAMS"];
 const ABOUT_LIMIT: usize = 10000;
 const FULL_COUNT: usize = 10;
 
 pub struct Read<'a> {
     pub keys: &'a [Key],
     pub timeout: Option<Duration>,
-    ids: &'a [Key],
-    count: usize,
+    pub ids: &'a [Key],
+    pub count: usize,
+    pub group: Option<[&'a Key; 2]>,
+    pub acknowledges: bool,
 }
 
 fn read_digits(text: &[u8]) -> Outcome<u64> {
@@ -50,7 +57,7 @@ fn read_digits(text: &[u8]) -> Outcome<u64> {
     text.and_then(|text| text.parse().ok()).ok_or(INVALID_ID)
 }
 
-fn read_id(text: &[u8], sequence: u64) -> Outcome<Id> {
+pub fn read_id(text: &[u8], sequence: u64) -> Outcome<Id> {
     let mut parts = text.splitn(2, |byte| *byte == b'-');
     let time = read_digits(parts.next().unwrap_or_default())?;
     let sequence = parts.next().map_or(Ok(sequence), read_digits)?;
@@ -67,7 +74,7 @@ fn read_new_id(text: &[u8]) -> Outcome<NewId> {
     Ok(NewId::Whole(read_id(text, 0)?))
 }
 
-fn read_start(text: &[u8]) -> Outcome<Id> {
+pub fn read_start(text: &[u8]) -> Outcome<Id> {
     match text {
         b"-" => Ok(Id::default()),
         b"+" => Ok(Id::LAST),
@@ -76,7 +83,7 @@ fn read_start(text: &[u8]) -> Outcome<Id> {
     }
 }
 
-fn read_end(text: &[u8]) -> Outcome<Id> {
+pub fn read_end(text: &[u8]) -> Outcome<Id> {
     match text {
         b"-" => Ok(Id::default()),
         b"+" => Ok(Id::LAST),
@@ -85,7 +92,7 @@ fn read_end(text: &[u8]) -> Outcome<Id> {
     }
 }
 
-fn read_number(text: &[u8]) -> Outcome<i64> {
+pub fn read_number(text: &[u8]) -> Outcome<i64> {
     parse_number(text, i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER)
 }
 
@@ -93,7 +100,7 @@ fn read_size(text: &[u8], negative: &'static str) -> Outcome<usize> {
     usize::try_from(read_number(text)?).map_err(|_| negative)
 }
 
-fn count_or_all(count: i64) -> usize {
+pub fn count_or_all(count: i64) -> usize {
     if count > 0 {
         count as usize
     } else {
@@ -145,38 +152,57 @@ fn read_trim<'a>(words: &'a [Key], creates: &mut bool) -> Outcome<(Trim, &'a [Ke
     Ok((trim, rest))
 }
 
-pub fn read_streams(words: &[Key]) -> Outcome<Read<'_>> {
-    let mut count = usize::MAX;
-    let mut timeout = None;
-    let mut rest = words;
-    while let [word, value, after @ ..] = rest
-        && let Some(option) = READ_OPTIONS
-            .iter()
-            .position(|name| word.eq_ignore_ascii_case(name))
-    {
-        match option {
-            0 => count = count_or_all(read_number(value)?),
-            1 => timeout = Some(read_milliseconds(value)?),
-            _ => {
-                let (keys, ids) = rest[1..].split_at(rest.len() / 2);
-                if keys.len() != ids.len() {
-                    return Err(UNBALANCED);
+pub fn read_streams<'a>(name: &[u8], request: &'a [Key]) -> Outcome<Read<'a>> {
+    let has_group = name == b"XREADGROUP";
+    let mut read = Read {
+        keys: &[],
+        timeout: None,
+        ids: &[],
+        count: usize::MAX,
+        group: None,
+        acknowledges: true,
+    };
+    let mut rest = &request[1..];
+    loop {
+        let (word, after) = rest.split_first().ok_or(SYNTAX_ERROR)?;
+        rest = match (&*word.to_ascii_uppercase(), after) {
+            (b"COUNT", [count, after @ ..]) => {
+                read.count = count_or_all(read_number(count)?);
+                after
+            }
+            (b"BLOCK", [timeout, after @ ..]) => {
+                read.timeout = Some(read_milliseconds(timeout)?);
+                after
+            }
+            (b"GROUP", [group, consumer, after @ ..]) => {
+                if !has_group {
+                    return Err(GROUP_IN_XREAD);
                 }
-                return Ok(Read {
-                    keys,
-                    timeout,
-                    ids,
-                    count,
+                read.group = Some([group, consumer]);
+                after
+            }
+            (b"NOACK", _) if has_group => {
+                read.acknowledges = false;
+                after
+            }
+            (b"STREAMS", [_, ..]) => {
+                (read.keys, read.ids) = after.split_at(after.len().div_ceil(2));
+                if read.keys.len() == read.ids.len() {
+                    return Ok(read);
+                }
+                return Err(if has_group {
+                    UNBALANCED_GROUP
+                } else {
+                    UNBALANCED
                 });
             }
-        }
-        rest = after;
+            _ => return Err(SYNTAX_ERROR),
+        };
     }
-    Err(SYNTAX_ERROR)
 }
 
 impl Table {
-    fn stream(&self, key: &[u8]) -> Outcome<Option<&Stream>> {
+    pub fn stream(&self, key: &[u8]) -> Outcome<Option<&Stream>> {
         let item = self.get(hash_key(key), key);
         match item.map(|item| item.value.group()) {
             Some(Ok(Group::Stream(stream))) => Ok(Some(stream)),
@@ -187,7 +213,7 @@ impl Table {
 
     pub fn has_new_entries(&self, key: &[u8], request: &[Key]) -> bool {
         let last = self.stream(key).ok().flatten().and_then(Stream::last_entry);
-        let read = read_streams(&request[1..]).ok();
+        let read = read_streams(b"XREAD", request).ok();
         last.zip(read).is_some_and(|(last, read)| {
             let mut pairs = read.keys.iter().zip(read.ids);
             pairs.any(|(other, id)| **other == *key && read_id(id, 0).is_ok_and(|id| id < last.id))
@@ -195,7 +221,7 @@ impl Table {
     }
 }
 
-fn change<T>(
+pub fn change<T>(
     key: &[u8],
     creates: bool,
     held: &mut Locks,
@@ -212,7 +238,7 @@ fn change<T>(
     changed.transpose()
 }
 
-fn write_entries(entries: &[Entry], replies: &mut Vec<u8>) -> Option<()> {
+pub fn write_entries(entries: &[Entry], replies: &mut Vec<u8>) -> Option<()> {
     write!(replies, "*{}\r\n", entries.len()).ok()?;
     entries.iter().try_for_each(|entry| entry.write(replies))
 }
@@ -275,7 +301,7 @@ fn trim(key: &[u8], words: &[Key], held: &mut Locks, replies: &mut Vec<u8>) -> O
     remove(key, held, replies, |stream| Ok(stream.trim(&trim)))
 }
 
-fn look<T>(
+pub fn look<T>(
     key: &[u8],
     held: &mut Locks,
     look: impl FnOnce(Option<&Stream>) -> Outcome<Option<T>>,
@@ -323,17 +349,20 @@ fn range(
 }
 
 fn read(
-    words: &[Key],
+    request: &[Key],
     protocol: i64,
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Outcome<Option<()>> {
-    let read = read_streams(words)?;
+    let read = read_streams(b"XREAD", request)?;
     let mut found = 0;
     let mut done = Some(());
     let mut shown = Vec::new();
     for (key, id) in read.keys.iter().zip(read.ids) {
         let shown = look(key, held, |stream| {
+            if **id == *b">" {
+                return Err(NEW_IN_XREAD);
+            }
             let is_end = matches!(&**id, b"$" | b"+");
             let after = if is_end { None } else { read_id(id, 0)?.next() };
             let entries = match (stream, after) {
@@ -345,30 +374,39 @@ fn read(
                 return Ok(Some(()));
             }
             found += 1;
-            if protocol != 3 {
-                shown.extend(b"*2\r\n");
-            }
-            Ok(bulk(key, &mut shown).and_then(|()| write_entries(&entries, &mut shown)))
+            let named = write_name(key, protocol, &mut shown);
+            Ok(named.and_then(|()| write_entries(&entries, &mut shown)))
         })?;
         done = done.and(shown);
     }
+    Ok(done.and_then(|()| write_found(found, &shown, protocol, replies)))
+}
+
+pub fn write_name(key: &[u8], protocol: i64, shown: &mut Vec<u8>) -> Option<()> {
+    if protocol != 3 {
+        shown.extend(b"*2\r\n");
+    }
+    bulk(key, shown)
+}
+
+pub fn write_found(found: usize, shown: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     if found == 0 {
         replies.extend(nothing(protocol).as_bytes());
-        return Ok(Some(()));
+        return Some(());
     }
     let kind = if protocol == 3 { '%' } else { '*' };
-    let written = write!(replies, "{kind}{found}\r\n").ok();
+    write!(replies, "{kind}{found}\r\n").ok()?;
     replies.extend(shown);
-    Ok(done.and(written))
+    Some(())
 }
 
 pub fn read_new(
-    words: &[Key],
+    request: &[Key],
     protocol: i64,
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let done = read(words, protocol, held, replies);
+    let done = read(request, protocol, held, replies);
     reply_error(done, replies)
 }
 
@@ -483,11 +521,10 @@ fn write_description(
         bulk(b"entries", replies)?;
         write_entries(&stream.range(Id::default(), Id::LAST, count), replies)?;
         bulk(b"groups", replies)?;
-        replies.extend(b"*0\r\n");
-        return Some(());
+        return stream_groups::write_all(stream, count, protocol, replies);
     }
     bulk(b"groups", replies)?;
-    replies.extend(b":0\r\n");
+    write!(replies, ":{}\r\n", stream.groups.len()).ok()?;
     for (name, entry) in [("first-entry", first), ("last-entry", stream.last_entry())] {
         bulk(name.as_bytes(), replies)?;
         match entry {
@@ -517,6 +554,10 @@ pub fn run(
     {
         replies.extend(error);
         return Some(());
+    }
+    let is_group_info = matches!(request, [_, word, ..] if !word.eq_ignore_ascii_case(b"STREAM"));
+    if stream_groups::NAMES.contains(&name) || name == b"XINFO" && is_group_info {
+        return stream_groups::run(name, request, protocol, held, replies);
     }
     let done = match (name, request) {
         (b"XADD", [_, key, words @ ..]) if words.len() > 2 => {
