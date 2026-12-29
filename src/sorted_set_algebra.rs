@@ -93,7 +93,6 @@ fn combine(
             return Some(());
         }
     };
-    let is_alone = held.is_empty();
     lock_all(target.as_deref().into_iter().chain(keys), held)?;
     let sources = keys.iter().map(|key| Source::find(key, held));
     let sources = sources.collect::<Outcome<Vec<_>>>();
@@ -140,9 +139,7 @@ fn combine(
         table.insert(hash, mem::take(target), value, NEVER)
     };
     drop(table);
-    if is_alone {
-        held.clear();
-    }
+    held.let_go();
     drop(replaced);
     write!(replies, ":{count}\r\n").ok()
 }
@@ -288,7 +285,6 @@ pub fn pop_from(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let is_alone = held.is_empty();
     lock_all(keys.iter(), held)?;
     let mut popped = Ok(None);
     for key in keys {
@@ -313,11 +309,11 @@ pub fn pop_from(
             break;
         }
     }
-    if is_alone {
-        held.clear();
-    }
     match popped {
-        Ok(Some(removed)) => drop(removed?),
+        Ok(Some(removed)) => {
+            held.let_go();
+            drop(removed?);
+        }
         Ok(None) => replies.extend(nothing(protocol).as_bytes()),
         Err(error) => replies.extend(error.as_bytes()),
     }

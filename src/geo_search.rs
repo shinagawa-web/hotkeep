@@ -363,8 +363,7 @@ pub fn run(
         wrong_number(name, replies);
         return Some(());
     };
-    let is_alone = held.is_empty();
-    keys::lock(shards.into_iter(), held)?;
+    keys::lock(shards.list().into_iter(), held)?;
     let source = &request[1 + usize::from(name == b"GEOSEARCHSTORE")];
     let mut stored = None;
     sorted_set::read(source, held, replies, |set, replies| {
@@ -383,7 +382,7 @@ pub fn run(
         search.write(&found, protocol, replies)
     })?;
     match stored {
-        Some((target, set)) => sorted_set::put(target, set, is_alone, held, replies),
+        Some((target, set)) => sorted_set::put(target, set, held, replies),
         None => Some(()),
     }
 }

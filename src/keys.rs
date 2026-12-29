@@ -56,7 +56,7 @@ pub fn lock(shards: impl Iterator<Item = usize>, held: &mut Locks) -> Option<()>
 
 pub fn lock_tables(numbers: BTreeSet<usize>, held: &mut Locks) -> Option<()> {
     for number in numbers {
-        if let Entry::Vacant(place) = held.entry(number)
+        if let Entry::Vacant(place) = held.tables.entry(number)
             && let Some(table) = find_table(number)
         {
             place.insert(table.lock().ok()?);
@@ -245,7 +245,6 @@ pub fn swap(first: &[u8], second: &[u8], held: &mut Locks, replies: &mut Vec<u8>
             return Some(());
         }
     };
-    let is_alone = held.is_empty();
     let shards = 0..if first == second { 0 } else { SHARDS };
     let numbers = shards.map(|shard| [first * SHARDS + shard, second * SHARDS + shard]);
     lock_tables(numbers.clone().flatten().collect(), held)?;
@@ -255,9 +254,7 @@ pub fn swap(first: &[u8], second: &[u8], held: &mut Locks, replies: &mut Vec<u8>
             lock_table(number, held)?.exchange(&mut contents);
         }
     }
-    if is_alone {
-        held.clear();
-    }
+    held.let_go();
     replies.extend(b"+OK\r\n");
     Some(())
 }
@@ -285,7 +282,6 @@ fn put(
     replaces: bool,
     held: &mut Locks,
 ) -> Option<Outcome<bool>> {
-    let is_alone = held.is_empty();
     let (old, new) = (hash_key(from), hash_key(to));
     let source = held.database * SHARDS + find_shard(old);
     let target = database * SHARDS + find_shard(new);
@@ -305,9 +301,7 @@ fn put(
         item.value.clone()
     };
     let replaced = lock_table(target, held)?.insert(new, mem::take(to), value, expiry);
-    if is_alone {
-        held.clear();
-    }
+    held.let_go();
     drop(replaced);
     Some(Ok(true))
 }
@@ -383,7 +377,6 @@ pub fn remove_all(
         replies.extend(SYNTAX_ERROR.as_bytes());
         return Some(());
     }
-    let is_alone = held.is_empty();
     let first = held.database * SHARDS;
     let numbers = if name == b"FLUSHALL" {
         0..DATABASES * SHARDS
@@ -392,7 +385,7 @@ pub fn remove_all(
     };
     lock_tables(numbers.clone().collect(), held)?;
     let mut removed = Vec::new();
-    for (_, table) in held.range_mut(numbers) {
+    for (_, table) in held.tables.range_mut(numbers) {
         if MEMORY_LIMIT.get().is_some() {
             let items = table.rows.items.iter();
             change_stored(items.map(|item| item.memory()).sum(), 0);
@@ -401,9 +394,7 @@ pub fn remove_all(
         table.exchange(&mut contents);
         removed.push(contents);
     }
-    if is_alone {
-        held.clear();
-    }
+    held.let_go();
     drop(removed);
     replies.extend(b"+OK\r\n");
     Some(())

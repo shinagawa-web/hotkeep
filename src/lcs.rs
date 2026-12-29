@@ -35,12 +35,9 @@ pub fn run(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let is_alone = held.is_empty();
     lock_all(keys.iter(), held)?;
     let request = read_request(keys, options, held);
-    if is_alone {
-        held.clear();
-    }
+    held.let_go();
     match request {
         Ok((first, second, options)) => {
             let matches = find_matches(&first, &second);

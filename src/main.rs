@@ -162,6 +162,7 @@ enum Access<'a> {
 #[derive(Default)]
 struct Locks {
     database: usize,
+    in_multi: bool,
     tables: BTreeMap<usize, MutexGuard<'static, Table>>,
 }
 
@@ -287,22 +288,14 @@ impl Locks {
     fn new(database: usize) -> Locks {
         Locks {
             database,
-            tables: BTreeMap::new(),
+            ..Locks::default()
         }
     }
-}
 
-impl Deref for Locks {
-    type Target = BTreeMap<usize, MutexGuard<'static, Table>>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.tables
-    }
-}
-
-impl DerefMut for Locks {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.tables
+    fn let_go(&mut self) {
+        if !self.in_multi {
+            self.tables.clear();
+        }
     }
 }
 
@@ -333,6 +326,7 @@ impl Transaction {
         replies: &mut Vec<u8>,
     ) -> Option<()> {
         let mut held = Locks::new(client.database);
+        held.in_multi = true;
         let (conditions, rest) = conditions.as_chunks::<3>();
         let mut names = conditions.iter().map(|[name, ..]| name);
         let is_valid = rest.is_empty() && names.all(|name| name.eq_ignore_ascii_case(b"IFEQ"));
@@ -1650,6 +1644,7 @@ async fn answer(
     if let Some(open) = transaction {
         if let Some(shards) = commands::find_shards(name, request) {
             let databases = keys::find_databases(name, request, open.database);
+            let shards = shards.list();
             for database in &databases {
                 let numbers = shards.iter().map(|shard| database * SHARDS + shard);
                 open.shards.extend(numbers);

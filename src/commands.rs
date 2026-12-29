@@ -51,6 +51,32 @@ pub enum KeyPlaces {
     AllNotInMulti,
 }
 
+pub enum Shards {
+    All,
+    Certain(Vec<usize>),
+    Nowhere,
+}
+
+impl Shards {
+    pub fn of(keys: impl Iterator<Item = impl AsRef<[u8]>>) -> Shards {
+        let shards = keys.map(|key| find_shard(hash_key(key.as_ref())));
+        let shards: Vec<_> = shards.collect();
+        if shards.is_empty() {
+            Shards::Nowhere
+        } else {
+            Shards::Certain(shards)
+        }
+    }
+
+    pub fn list(self) -> Vec<usize> {
+        match self {
+            Shards::All => (0..SHARDS).collect(),
+            Shards::Certain(shards) => shards,
+            Shards::Nowhere => Vec::new(),
+        }
+    }
+}
+
 pub type Command = (Kind, RangeInclusive<usize>, KeyPlaces);
 
 macro_rules! commands {
@@ -324,7 +350,21 @@ pub fn is_refused_to_listeners(name: &[u8], request: &[Key]) -> bool {
     !is_allowed && find_valid(name, request).is_some()
 }
 
-pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
+fn find_stored<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a Key> {
+    let start = if name == b"GEORADIUS" { 6 } else { 5 };
+    let mut options = request[start..].iter();
+    let mut target = None;
+    while let Some(option) = options.next() {
+        match option.to_ascii_uppercase().as_slice() {
+            b"COUNT" => _ = options.next(),
+            b"STORE" | b"STOREDIST" => target = options.next(),
+            _ => {}
+        }
+    }
+    target
+}
+
+pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Shards> {
     let places = find_valid(name, request)?;
     let (keys, step) = match places {
         Nothing => (&[][..], 1),
@@ -343,20 +383,16 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Vec<usize>> {
         }
         TargetAndCounted => {
             let keys = find_counted(&request[2..]);
-            let keys = request[1..2].iter().take(keys.len()).chain(keys);
-            return Some(keys.map(|key| find_shard(hash_key(key))).collect());
+            let target = request[1..2].iter().take(keys.len());
+            return Some(Shards::of(target.chain(keys)));
         }
         FirstAndStored => {
-            let options = request.windows(2).filter(|pair| {
-                pair[0].eq_ignore_ascii_case(b"STORE") || pair[0].eq_ignore_ascii_case(b"STOREDIST")
-            });
-            let keys = request[1..2].iter().chain(options.map(|pair| &pair[1]));
-            return Some(keys.map(|key| find_shard(hash_key(key))).collect());
+            let target = find_stored(name, request);
+            return Some(Shards::of(request[1..2].iter().chain(target)));
         }
-        AllShards => return Some((0..SHARDS).collect()),
+        AllShards => return Some(Shards::All),
         Sorted => return Some(sort::find_shards(name, &request[1], &request[2..])),
         NotInMulti | AllNotInMulti => return None,
     };
-    let keys = keys.iter().step_by(step);
-    Some(keys.map(|key| find_shard(hash_key(key))).collect())
+    Some(Shards::of(keys.iter().step_by(step)))
 }

@@ -20,7 +20,6 @@ pub fn store(
         replies.extend(error.as_bytes());
         return Some(());
     }
-    let is_alone = held.is_empty();
     lock_all([&*target].into_iter().chain(sources), held)?;
     let texts = sources.iter().map(|key| find_text(key, held));
     let bytes = match texts.collect::<Outcome<Vec<_>>>() {
@@ -39,9 +38,7 @@ pub fn store(
         table.insert(hash, mem::take(target), Value::Text(bytes.into()), NEVER)
     };
     drop(table);
-    if is_alone {
-        held.clear();
-    }
+    held.let_go();
     drop(replaced);
     write!(replies, ":{length}\r\n").ok()
 }

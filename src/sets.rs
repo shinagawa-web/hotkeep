@@ -124,7 +124,6 @@ pub fn move_member(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let is_alone = held.is_empty();
     lock_all([from, to].into_iter(), held)?;
     match can_move(from, to, name, held) {
         Ok(is_found) => {
@@ -136,9 +135,7 @@ pub fn move_member(
                 }
                 let removed = change_set(from, false, held, |set| set.remove(name))?;
                 let added = change_set(to, true, held, |set| set.add(name))?;
-                if is_alone {
-                    held.clear();
-                }
+                held.let_go();
                 drop((expired, removed, added));
             }
             write!(replies, ":{}\r\n", i32::from(is_found)).ok()?;
@@ -164,7 +161,6 @@ pub fn combine(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let is_alone = held.is_empty();
     let keys = target.as_deref().into_iter().chain(sources);
     lock_all(keys, held)?;
     let empty = Set::default();
@@ -195,9 +191,7 @@ pub fn combine(
         table.insert(hash, mem::take(target), value, NEVER)
     };
     drop(table);
-    if is_alone {
-        held.clear();
-    }
+    held.let_go();
     drop(replaced);
     write!(replies, ":{count}\r\n").ok()
 }

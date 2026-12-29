@@ -220,16 +220,13 @@ pub fn run(name: &[u8], keys: &mut [Key], held: &mut Locks, replies: &mut Vec<u8
     let result = if let (b"PFADD", [key, elements @ ..]) = (name, &mut *keys) {
         add(key, elements, held)?.map(|is_changed| format!(":{}\r\n", i32::from(is_changed)))
     } else {
-        let is_alone = held.is_empty();
         lock_all(keys.iter(), held)?;
         let result = merge_all(keys, held);
         let mut replaced = None;
         if let (b"PFMERGE", Ok(highest)) = (name, &result) {
             replaced = store(&mut keys[0], highest, held)?;
         }
-        if is_alone {
-            held.clear();
-        }
+        held.let_go();
         drop(replaced);
         result.map(|highest| match name {
             b"PFMERGE" => "+OK\r\n".to_string(),
