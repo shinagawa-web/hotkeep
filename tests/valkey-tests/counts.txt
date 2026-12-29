@@ -33,7 +33,7 @@ type/stream-cgroups 68
 type/incr 87
 type/path_hash 44
 hashexpire 260
-introspection 100
+introspection 103
 expire 79
 keyspace 67
 introspection-2 65
