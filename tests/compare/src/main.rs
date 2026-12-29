@@ -3932,7 +3932,13 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
             && !is_one_of(&a.words, &["DUMP"])
     });
     for group in groups {
-        if [READER, WAITER].contains(&group[0].connection)
+        // Valkey creates the waiting consumer in a stream that is restored (#344).
+        let replaces_stream = waiting.is_some_and(|step| is_stream_read(&step.words))
+            && group
+                .iter()
+                .chain(queued[group[0].connection].iter().copied())
+                .any(|step| is_one_of(&step.words, &["RESTORE"]));
+        if (replaces_stream || [READER, WAITER].contains(&group[0].connection))
             && let Some(step) = waiting.take()
         {
             let [valkey, hotkeep] = wake(&mut connections, &step.words)?;
