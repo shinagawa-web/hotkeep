@@ -1,6 +1,7 @@
 use crate::path_hashes::PathHash;
 use crate::sorted_set::SortedSet;
 use crate::stream::{Id, NewId, Stream};
+use crate::stream_groups::Readers;
 use crate::{Group, Hash, Key, List, NEVER, Set, Value};
 
 type Reader = fn(&mut &[u8]) -> Option<Value>;
@@ -22,7 +23,6 @@ const READERS: [Reader; 7] = [
     read_paths,
     read_stream,
 ];
-const NO_GROUPS: u64 = 0;
 const SUM_START: u64 = 0xcbf29ce484222325;
 const SUM_FACTOR: u64 = 0x9e3779b97f4a7c15;
 
@@ -116,12 +116,16 @@ fn write_group(group: &Group, bytes: &mut Vec<u8>) {
             write_id(stream.last, bytes);
             write_id(stream.deleted, bytes);
             write_number(stream.added, bytes);
-            write_number(NO_GROUPS, bytes);
+            write_number(stream.groups.len() as u64, bytes);
+            for (name, group) in &stream.groups {
+                write_bytes(name, bytes);
+                group.save(bytes);
+            }
         }
     }
 }
 
-fn write_number(mut number: u64, bytes: &mut Vec<u8>) {
+pub fn write_number(mut number: u64, bytes: &mut Vec<u8>) {
     while number > 0x7f {
         bytes.push(number as u8 | 0x80);
         number >>= 7;
@@ -129,17 +133,17 @@ fn write_number(mut number: u64, bytes: &mut Vec<u8>) {
     bytes.push(number as u8);
 }
 
-fn write_bytes(text: &[u8], bytes: &mut Vec<u8>) {
+pub fn write_bytes(text: &[u8], bytes: &mut Vec<u8>) {
     write_number(text.len() as u64, bytes);
     bytes.extend(text);
 }
 
-fn write_id(id: Id, bytes: &mut Vec<u8>) {
+pub fn write_id(id: Id, bytes: &mut Vec<u8>) {
     write_number(id.time, bytes);
     write_number(id.sequence, bytes);
 }
 
-fn read_number(rest: &mut &[u8]) -> Option<u64> {
+pub fn read_number(rest: &mut &[u8]) -> Option<u64> {
     let last = rest.iter().position(|byte| *byte <= 0x7f)?;
     let (digits, after) = rest.split_at(last + 1);
     *rest = after;
@@ -147,18 +151,22 @@ fn read_number(rest: &mut &[u8]) -> Option<u64> {
     Some(digits.fold(0, |number, digit| (number << 7) | digit))
 }
 
-fn read_bytes(rest: &mut &[u8]) -> Option<Key> {
+pub fn read_bytes(rest: &mut &[u8]) -> Option<Key> {
     let length = usize::try_from(read_number(rest)?).ok()?;
     let (text, after) = rest.split_at_checked(length)?;
     *rest = after;
     Some(text.into())
 }
 
+pub fn read_signed(rest: &mut &[u8]) -> Option<i64> {
+    i64::try_from(read_number(rest)?).ok()
+}
+
 fn read_count(rest: &mut &[u8]) -> Option<u64> {
     read_number(rest).filter(|count| *count > 0)
 }
 
-fn read_id(rest: &mut &[u8]) -> Option<Id> {
+pub fn read_id(rest: &mut &[u8]) -> Option<Id> {
     let time = read_number(rest)?;
     let sequence = read_number(rest)?;
     Some(Id { time, sequence })
@@ -187,9 +195,9 @@ fn read_hash(rest: &mut &[u8]) -> Option<Value> {
     let mut hash = Hash::default();
     for _ in 0..read_count(rest)? {
         let mut pair = [read_bytes(rest)?, read_bytes(rest)?];
-        let expiry = match read_number(rest)? {
+        let expiry = match read_signed(rest)? {
             0 => NEVER,
-            expiry => i64::try_from(expiry).ok()?,
+            expiry => expiry,
         };
         hash.set(&mut pair, Some(expiry));
     }
@@ -226,8 +234,11 @@ fn read_stream(rest: &mut &[u8]) -> Option<Value> {
     }
     stream.last = stream.last.max(read_id(rest)?);
     stream.deleted = read_id(rest)?;
-    let added = i64::try_from(read_number(rest)?).ok()?;
-    stream.added = stream.added.max(added as u64);
-    let has_no_groups = read_number(rest)? == NO_GROUPS;
-    has_no_groups.then(|| Value::Group(Box::new(Group::Stream(Box::new(stream)))))
+    stream.added = stream.added.max(read_signed(rest)? as u64);
+    for _ in 0..read_number(rest)? {
+        stream
+            .groups
+            .insert(read_bytes(rest)?, Readers::load(rest)?);
+    }
+    Some(Value::Group(Box::new(Group::Stream(Box::new(stream)))))
 }

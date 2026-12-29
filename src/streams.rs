@@ -64,7 +64,7 @@ pub fn read_id(text: &[u8], sequence: u64) -> Outcome<Id> {
     Ok(Id { time, sequence })
 }
 
-fn read_new_id(text: &[u8]) -> Outcome<NewId> {
+pub fn read_new_id(text: &[u8]) -> Outcome<NewId> {
     if text == b"*" {
         return Ok(NewId::Now(now() as u64));
     }
