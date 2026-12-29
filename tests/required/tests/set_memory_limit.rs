@@ -1,4 +1,6 @@
-use support::{exchange, expect_members, key, limit_memory, on_connection, request, server_memory};
+use support::{
+    exchange, expect_members, key, limit_memory, on_connection, padded, request, server_memory,
+};
 
 const LIMIT: usize = 20 * 1024 * 1024;
 const BOUND: usize = LIMIT * 5 / 2;
@@ -10,7 +12,7 @@ const BATCHES_IN_A_STEP: usize = 128;
 
 fn members(set: usize) -> Vec<Vec<u8>> {
     (0..MEMBERS)
-        .map(|member| format!("{:0SIZE$}", set * MEMBERS + member).into_bytes())
+        .map(|member| padded(set * MEMBERS + member, SIZE))
         .collect()
 }
 
@@ -19,6 +21,7 @@ fn sets_of_10_members() {
     limit_memory("20mb");
     let sets: Vec<_> = (0..SETS).collect();
     on_connection(|connection| {
+        connection.read_ahead();
         for step in sets.chunks(BATCH * BATCHES_IN_A_STEP) {
             for batch in step.chunks(BATCH) {
                 let mut requests = Vec::new();

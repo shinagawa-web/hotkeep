@@ -9,6 +9,13 @@ pub fn key(name: &str, number: usize) -> Vec<u8> {
     format!("{name}:{number}").into_bytes()
 }
 
+pub fn padded(number: usize, size: usize) -> Vec<u8> {
+    let digits = number.to_string();
+    let mut bytes = vec![b'0'; size];
+    bytes[size - digits.len()..].copy_from_slice(digits.as_bytes());
+    bytes
+}
+
 pub fn set_many(connection: &mut Connection, name: &str, numbers: Range<usize>, size: usize) {
     let value = vec![b'v'; size];
     let batch = (BATCH_BYTES / (size + 1)).clamp(1, BATCH_KEYS);
