@@ -423,6 +423,7 @@ scripting: Script ACL check #3
 scripting: Script ACL check #4
 
 # Needs CLIENT KILL
+introspection: CLIENT KILL with IPv6 filter
 introspection: CLIENT KILL with IP filter
 introspection: CLIENT KILL with CAPA filter
 introspection: CLIENT KILL with NAME filter
@@ -461,6 +462,8 @@ tracking: Coverage: Basic CLIENT REPLY
 introspection: CLIENT command unhappy path coverage
 
 # Needs CLIENT LIST with filters, all fields of CLIENT LIST and CLIENT INFO, or CLIENT CAPA
+introspection: CLIENT LIST with IPv6 filter
+introspection: CLIENT LIST with IPv6 negative filter
 introspection: CLIENT LIST
 introspection: CLIENT LIST with IDs
 introspection: CLIENT INFO
