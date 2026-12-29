@@ -1,0 +1,36 @@
+name: New seeds
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 18 * * *"
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/new-seeds.yml
+      - tests/compare/**
+      - tests/compare-with-valkey.sh
+
+permissions:
+  contents: read
+
+# A run that has started goes on, of those that wait only the newest is kept.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  compare:
+    name: Compare with Valkey, new seeds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The seeds come from the number of the run, so running it again repeats them.
+      - run: FIRST_SEED=${GITHUB_RUN_ID}0000 tests/compare-with-valkey.sh
+        env:
+          SEQUENCES: 5000
+          MOST_DIFFERENCES: 5
+          TIME_LIMIT: 600
