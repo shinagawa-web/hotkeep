@@ -1,12 +1,13 @@
-use crate::{OK, request};
+use crate::{Connection, OK, connection, request};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::thread::sleep;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{panicking, sleep};
 use std::time::{Duration, Instant};
 use std::{env, process};
 
@@ -15,17 +16,24 @@ pub const TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_LIMIT: usize = 4096;
 pub const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 pub const PONG: &[u8] = b"+PONG\r\n";
+const STOP: i32 = 19;
+const CONTINUE: i32 = 18;
+const ONE_PROCESS: i32 = 1;
+const UNTIL_STOPPED: i32 = 2;
+const PORT_TAKEN: &str = "Address already in use";
 const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 static OPEN_FILES: OnceLock<usize> = OnceLock::new();
 static MAX_MEMORY: OnceLock<&str> = OnceLock::new();
 static PASSWORD: OnceLock<&str> = OnceLock::new();
 static STARTED: AtomicUsize = AtomicUsize::new(0);
-static SERVER: OnceLock<Result<Server, String>> = OnceLock::new();
+static SERVER: OnceLock<Result<Arc<Server>, String>> = OnceLock::new();
 
 unsafe extern "C" {
     fn atexit(callback: extern "C" fn()) -> i32;
     fn _exit(status: i32) -> !;
+    fn kill(id: i32, signal: i32) -> i32;
+    fn waitid(kind: i32, id: u32, information: *mut u8, options: i32) -> i32;
 }
 
 pub struct Server {
@@ -34,14 +42,20 @@ pub struct Server {
     dir: PathBuf,
 }
 
+pub struct OwnServer {
+    server: Arc<Server>,
+    arguments: Vec<String>,
+    variables: Vec<(String, String)>,
+}
+
 #[derive(Debug)]
 pub enum Start {
     Answers,
     Ends(ExitStatus),
 }
 
-pub fn shared() -> &'static Server {
-    match SERVER.get_or_init(start) {
+pub fn shared() -> &'static Arc<Server> {
+    match SERVER.get_or_init(|| start().map(Arc::new)) {
         Ok(server) => server,
         Err(error) => panic!("{error}"),
     }
@@ -111,14 +125,67 @@ fn memory(kind: &str) -> usize {
     words.next().unwrap().parse::<usize>().unwrap() * 1024
 }
 
-fn launch(memory_limit: Option<&str>) -> Result<Server, String> {
+pub fn start_server() -> OwnServer {
+    start_server_with(&[], &[])
+}
+
+pub fn start_server_with(arguments: &[&str], variables: &[(&str, &str)]) -> OwnServer {
+    let arguments: Vec<_> = arguments.iter().map(|text| text.to_string()).collect();
+    let variables: Vec<_> = variables
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let dir = create_directory().unwrap();
+        let port = free_port().unwrap();
+        let child = spawn_own(&arguments, &variables, port, &dir);
+        let own = OwnServer {
+            server: Arc::new(Server {
+                child: Mutex::new(child),
+                port,
+                dir,
+            }),
+            arguments: arguments.clone(),
+            variables: variables.clone(),
+        };
+        if own.comes_up(0, deadline) {
+            return own;
+        }
+    }
+}
+
+fn spawn_own(arguments: &[String], variables: &[(String, String)], port: u16, dir: &Path) -> Child {
+    let mut command = Command::new(binary().unwrap());
+    command
+        .env_remove("MAX_MEMORY")
+        .env_remove("PASSWORD")
+        .envs(variables.iter().map(|(name, value)| (name, value)));
+    run(command, port, arguments, dir).unwrap()
+}
+
+fn binary() -> Result<PathBuf, String> {
     let given = env::var_os("SERVER_BIN").ok_or("SERVER_BIN is not set")?;
-    let binary = fs::canonicalize(Path::new(REPOSITORY).join(&given)).map_err(|error| {
+    fs::canonicalize(Path::new(REPOSITORY).join(&given)).map_err(|error| {
         format!("cannot find SERVER_BIN {given:?} from the repository root: {error}")
-    })?;
+    })
+}
+
+fn create_directory() -> Result<PathBuf, String> {
     let number = STARTED.fetch_add(1, Ordering::Relaxed);
     let dir = env::temp_dir().join(format!("hotkeep-tests-{}-{number}", process::id()));
     fs::create_dir(&dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    Ok(dir)
+}
+
+fn free_port() -> io::Result<u16> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    Ok(listener.local_addr()?.port())
+}
+
+fn launch(memory_limit: Option<&str>) -> Result<Server, String> {
+    let binary = binary()?;
+    let dir = create_directory()?;
     spawn(binary, dir.clone(), memory_limit).map_err(|error| {
         let _ = fs::remove_dir_all(&dir);
         format!("cannot start the server: {error}")
@@ -139,10 +206,7 @@ fn start() -> Result<Server, String> {
 }
 
 fn spawn(binary: PathBuf, dir: PathBuf, memory_limit: Option<&str>) -> io::Result<Server> {
-    let log = File::create(dir.join("log"))?;
-    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
-        .local_addr()?
-        .port();
+    let port = free_port()?;
     let mut command = match OPEN_FILES.get() {
         Some(limit) => {
             let mut shell = Command::new("sh");
@@ -160,18 +224,26 @@ fn spawn(binary: PathBuf, dir: PathBuf, memory_limit: Option<&str>) -> io::Resul
         Some(password) => command.env("PASSWORD", password),
         None => command.env_remove("PASSWORD"),
     };
-    let child = command
-        .args(["--port", &port.to_string()])
-        .current_dir(&dir)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .spawn()?;
     Ok(Server {
-        child: Mutex::new(child),
+        child: Mutex::new(run(command, port, &[], &dir)?),
         port,
         dir,
     })
+}
+
+fn run(mut command: Command, port: u16, arguments: &[String], dir: &Path) -> io::Result<Child> {
+    let log = File::options()
+        .create(true)
+        .append(true)
+        .open(dir.join("log"))?;
+    command
+        .args(["--port", &port.to_string()])
+        .args(arguments)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .spawn()
 }
 
 extern "C" fn stop_at_exit() {
@@ -213,6 +285,25 @@ impl Server {
 
     pub fn log(&self) -> Vec<u8> {
         fs::read(self.dir.join("log")).unwrap_or_default()
+    }
+
+    fn listens(&self) -> bool {
+        let id = self.child.lock().unwrap().id();
+        let address = format!(":{:04X}", self.port);
+        let table = fs::read_to_string("/proc/net/tcp").unwrap();
+        let sockets: Vec<_> = table
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .filter(|fields| fields[1].ends_with(&address) && fields[3] == "0A")
+            .map(|fields| PathBuf::from(format!("socket:[{}]", fields[9])))
+            .collect();
+        let files = fs::read_dir(format!("/proc/{id}/fd"));
+        files.is_ok_and(|files| {
+            files
+                .flatten()
+                .filter_map(|file| fs::read_link(file.path()).ok())
+                .any(|target| sockets.contains(&target))
+        })
     }
 
     fn is_alive(&self) -> bool {
@@ -275,5 +366,80 @@ impl Server {
         let _ = child.kill();
         let _ = child.wait();
         let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl OwnServer {
+    pub fn connect(&self, name: &str) -> Connection {
+        connection::connect_to(&self.server, name)
+    }
+
+    pub fn port(&self) -> u16 {
+        self.server.port
+    }
+
+    pub fn kill(&self) {
+        let mut child = self.server.child.lock().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    pub fn pause(&self) {
+        let child = self.server.child.lock().unwrap();
+        let stopped = unsafe {
+            kill(child.id() as i32, STOP) == 0
+                && waitid(ONE_PROCESS, child.id(), null_mut(), UNTIL_STOPPED) == 0
+        };
+        assert!(stopped, "cannot pause the server");
+    }
+
+    pub fn go_on(&self) {
+        let child = self.server.child.lock().unwrap();
+        let continued = unsafe { kill(child.id() as i32, CONTINUE) == 0 };
+        assert!(continued, "cannot continue the server");
+    }
+
+    pub fn start_again(&self) {
+        self.kill();
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let old_log = self.server.log().len();
+            let child = spawn_own(
+                &self.arguments,
+                &self.variables,
+                self.port(),
+                &self.server.dir,
+            );
+            *self.server.child.lock().unwrap() = child;
+            if self.comes_up(old_log, deadline) {
+                return;
+            }
+            sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn comes_up(&self, old_log: usize, deadline: Instant) -> bool {
+        while !self.server.listens() {
+            let in_time = Instant::now() < deadline;
+            if !self.server.is_alive() {
+                let log = self.server.log();
+                let taken = String::from_utf8_lossy(&log[old_log..]).contains(PORT_TAKEN);
+                assert!(taken && in_time, "the server did not start");
+                return false;
+            }
+            assert!(in_time, "the server did not start in time");
+            sleep(Duration::from_millis(10));
+        }
+        true
+    }
+}
+
+impl Drop for OwnServer {
+    fn drop(&mut self) {
+        if panicking() {
+            let condition = self.server.condition();
+            eprintln!("server on port {}: {condition}", self.port());
+        }
+        self.server.stop();
     }
 }
