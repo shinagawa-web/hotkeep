@@ -33,6 +33,7 @@ use commands::Kind::{
     Strings,
 };
 use commands::Shards;
+use conditions::Condition;
 use field_expiry::ExpiringHash;
 use measures::{Meter, has_password, hold};
 use packed::Packed;
@@ -52,6 +53,7 @@ mod clients;
 mod cluster;
 mod cluster_state;
 mod commands;
+mod conditions;
 mod decimal;
 mod failover;
 mod field_expiry;
@@ -466,27 +468,29 @@ impl Transaction {
 
     fn check(
         &self,
-        conditions: &[Key],
+        conditions: &[Condition],
         client: &Client,
         held: &mut Locks,
-    ) -> Option<Option<String>> {
+    ) -> Option<[Option<String>; 2]> {
         if !cluster::is_on() {
-            return Some(None);
+            return Some([None, None]);
         }
         let requests = self.requests.iter();
         let used = requests.filter_map(|words| commands::find_valid_keys(&words[0], words));
-        let (conditions, _) = conditions.as_chunks::<3>();
-        let conditions = conditions.iter().map(|[_, key, _]| key);
-        let used: Vec<_> = conditions.chain(used.flatten()).collect();
-        let checked = cluster::check_keys(
-            b"EXEC",
-            &used,
-            self.is_asking,
-            client.is_reading,
-            self.changes_data(),
-            held,
-        );
-        Some(checked?.err())
+        let compared: Vec<_> = conditions.iter().map(|condition| condition.key).collect();
+        let used: Vec<_> = compared.iter().copied().chain(used.flatten()).collect();
+        let mut check = |keys: &[&Key]| {
+            let checked = cluster::check_keys(
+                b"EXEC",
+                keys,
+                self.is_asking,
+                client.is_reading,
+                self.changes_data(),
+                held,
+            );
+            Some(checked?.err())
+        };
+        Some([check(&compared)?, check(&used)?])
     }
 
     async fn run(
@@ -496,61 +500,41 @@ impl Transaction {
         client: &mut Client,
         replies: &mut Vec<u8>,
     ) -> Option<()> {
-        let keys = conditions.as_chunks::<3>().0.iter().map(|[_, key, _]| key);
+        let read = conditions::read(conditions);
+        let conditions = read.as_deref().unwrap_or_default();
+        let keys = conditions.iter().map(|condition| condition.key);
         self.shards
             .extend(keys.map(|key| client.database * SHARDS + find_shard(hash_key(key))));
         self.shards.extend(watching.shards());
-        let (error, held) = loop {
+        let (errors, mut held) = loop {
             cluster::wait_to_write(self.changes_data()).await;
             let mut held = Locks::new(client.database);
             held.in_multi = true;
             keys::lock_tables(self.shards.clone(), &mut held)?;
-            let error = self.check(conditions, client, &mut held)?;
-            if error.as_deref() != Some(cluster::HELD_BACK) {
-                break (error, held);
+            let errors = self.check(conditions, client, &mut held)?;
+            let mut found = errors.iter().flatten();
+            if found.all(|error| error != cluster::HELD_BACK) {
+                break (errors, held);
             }
         };
-        self.run_checked(error, conditions, watching, client, held, replies)
+        let is_changed = watching.end(&mut held)?;
+        let error = match (errors, read) {
+            ([Some(error), _], _) => Some(error),
+            _ if is_changed => None,
+            (_, Err(error)) => Some(error.into()),
+            ([_, Some(error)], _) => Some(error),
+            (_, Ok(conditions)) => match conditions::are_met(&conditions, &mut held)? {
+                Ok(true) => return self.start(held, client, replies),
+                Ok(false) => None,
+                Err(error) => Some(error.into()),
+            },
+        };
+        let stopped = blocking::nothing(client.protocol);
+        replies.extend(error.as_deref().unwrap_or(stopped).as_bytes());
+        Some(())
     }
 
-    fn run_checked(
-        self,
-        error: Option<String>,
-        conditions: &[Key],
-        watching: &mut Watching,
-        client: &mut Client,
-        mut held: Locks,
-        replies: &mut Vec<u8>,
-    ) -> Option<()> {
-        let (conditions, rest) = conditions.as_chunks::<3>();
-        let mut names = conditions.iter().map(|[name, ..]| name);
-        let is_valid = rest.is_empty() && names.all(|name| name.eq_ignore_ascii_case(b"IFEQ"));
-        let mut is_stopped = watching.end(&mut held)?;
-        if !is_stopped && !is_valid {
-            replies.extend(
-                b"-EXECABORT Transaction discarded because of: invalid check condition syntax\r\n",
-            );
-            return Some(());
-        }
-        for [_, key, value] in conditions {
-            let (mut found, mut wanted) = (Vec::new(), Vec::new());
-            get(b"GET", key, client.protocol, &mut held, &mut found)?;
-            bulk(value, &mut wanted)?;
-            is_stopped |= found != wanted;
-        }
-        if is_stopped {
-            let reply = if client.protocol == 3 {
-                "_\r\n"
-            } else {
-                "*-1\r\n"
-            };
-            replies.extend(reply.as_bytes());
-            return Some(());
-        }
-        if let Some(error) = error {
-            replies.extend(error.as_bytes());
-            return Some(());
-        }
+    fn start(self, held: Locks, client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
         replies.extend(format!("*{}\r\n", self.requests.len()).into_bytes());
         self.go_on(held, client, replies)
     }
