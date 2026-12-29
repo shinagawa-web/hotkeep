@@ -1,6 +1,9 @@
 use std::io::Write;
+use std::sync::LazyLock;
 
+use crate::cluster::{self, NOT_A_SLOT, read_slot};
 use crate::field_expiry::is_past;
+use crate::slots::{SLOTS, find_slot};
 use crate::{
     ERROR_LIMIT, FREE, Group, Hash, Key, Locks, NOT_A_NUMBER, Outcome, Row, Rows, SYNTAX_ERROR,
     Set, WRONG_TYPE, bulk, hash_key, lock_shard, parse_number, shard_count, shorten,
@@ -12,15 +15,28 @@ pub const MOST_IN_LOCK: usize = 1000;
 const SLOTS_LIKE_ITEM: usize = 16;
 
 pub const BAD_CURSOR: &str = "-ERR invalid cursor\r\n";
+const BAD_CLUSTER_CURSOR: &str = "-ERR Invalid cursor\r\n";
+const OTHER_SLOT: &str = "-ERR Cursor slot mismatch with SLOT argument\r\n";
+const TWO_SLOTS: &str = "-ERR SLOT option can only be specified once\r\n";
 const NO_VALUES: &str = "-ERR NOVALUES option can only be used in HSCAN\r\n";
 const KINDS: [&str; 7] = [
     "string", "hash", "list", "set", "zset", "pathhash", "stream",
 ];
 
+const TAGS_FOR_ALL_SLOTS: u32 = 109_758;
+static TAGS: LazyLock<Vec<u32>> = LazyLock::new(|| {
+    let mut tags = vec![0; SLOTS];
+    for tag in 0..TAGS_FOR_ALL_SLOTS {
+        tags[find_slot(tag.to_string().as_bytes())] = tag;
+    }
+    tags
+});
+
 struct Options<'a> {
     pattern: Option<&'a [u8]>,
     count: usize,
     kind: Option<&'static str>,
+    slot: Option<usize>,
     no_values: bool,
 }
 
@@ -33,6 +49,27 @@ pub struct Found {
 impl Options<'_> {
     fn matches(&self, name: &[u8]) -> bool {
         self.pattern.is_none_or(|pattern| matches(pattern, name))
+    }
+
+    fn walk_table(
+        &self,
+        cursor: u64,
+        left: usize,
+        held: &mut Locks,
+        found: &mut Found,
+    ) -> Option<(u64, usize)> {
+        let table = lock_shard(cursor, held)?;
+        let count = left.min(MOST_IN_LOCK);
+        let (next, looked) = table.rows.walk(cursor as u32, count, |_, item| {
+            let is_wanted = item.is_present()
+                && self.kind.is_none_or(|kind| kind == item.value.kind())
+                && self.matches(&item.key);
+            if is_wanted {
+                found.add(&item.key)?;
+            }
+            Some(())
+        })?;
+        Some(((cursor >> 32 << 32) + next, left.saturating_sub(looked)))
     }
 }
 
@@ -72,7 +109,7 @@ impl<T: Row> Rows<T> {
         let hashes = u64::from(from)..next;
         let mut looked = 0;
         let mut slot = first;
-        while slot < last || self.index[slot % slots] != FREE {
+        while slot < first + slots && (slot < last || self.index[slot % slots] != FREE) {
             let content = self.index[slot % slots];
             slot += 1;
             if content != FREE {
@@ -126,22 +163,72 @@ pub fn keys(cursor: &[u8], options: &[Key], held: &mut Locks, replies: &mut Vec<
     let mut left = options.count;
     let end = (shard_count() as u64) << 32;
     while cursor < end && left > 0 {
-        let table = lock_shard(cursor, held)?;
-        let count = left.min(MOST_IN_LOCK);
-        let (next, looked) = table.rows.walk(cursor as u32, count, |_, item| {
-            let is_wanted = item.is_present()
-                && options.kind.is_none_or(|kind| kind == item.value.kind())
-                && options.matches(&item.key);
-            if is_wanted {
-                found.add(&item.key)?;
-            }
-            Some(())
-        })?;
-        cursor = (cursor >> 32 << 32) + next;
-        left = left.saturating_sub(looked);
+        (cursor, left) = options.walk_table(cursor, left, held, &mut found)?;
     }
     let next = if cursor < end { cursor } else { 0 };
     found.write(next.to_string().as_bytes(), replies)
+}
+
+pub fn cluster_keys(
+    cursor: &[u8],
+    options: &[Key],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let (position, options) = match read_cluster_scan(cursor, options) {
+        Ok(read) => read,
+        Err(error) => {
+            replies.extend(error);
+            return Some(());
+        }
+    };
+    let mut found = Found::default();
+    let Some(position) = position else {
+        let first = options.slot.unwrap_or(0);
+        return found.write(show_cursor((first as u64) << 32).as_bytes(), replies);
+    };
+    let first = find_slot(cursor);
+    let last = options.slot.unwrap_or(SLOTS - 1);
+    let mut cursor = ((first as u64) << 32) + position;
+    let end = (last as u64 + 1) << 32;
+    let mut left = options.count;
+    while cursor < end && left > 0 {
+        let after = options.walk_table(cursor, left, held, &mut found)?;
+        let slot = (cursor >> 32) as usize;
+        if slot != first && !cluster::is_here(slot) {
+            break;
+        }
+        (cursor, left) = after;
+    }
+    let next = if cursor < end {
+        show_cursor(cursor)
+    } else {
+        "0".to_string()
+    };
+    found.write(next.as_bytes(), replies)
+}
+
+fn show_cursor(cursor: u64) -> String {
+    format!("{{{}}}{}", TAGS[(cursor >> 32) as usize], cursor as u32)
+}
+
+fn read_cluster_scan<'a>(
+    cursor: &[u8],
+    options: &'a [Key],
+) -> Result<(Option<u64>, Options<'a>), Vec<u8>> {
+    let mut position = None;
+    if cursor != b"0" {
+        let tag_end = cursor.iter().position(|byte| *byte == b'}');
+        let tag_end = tag_end.ok_or(BAD_CLUSTER_CURSOR)?;
+        let number = parse_number(&cursor[tag_end + 1..], 0..=u32::MAX.into());
+        position = Some(number.ok_or(BAD_CLUSTER_CURSOR)? as u64);
+    }
+    let options = read_options(options, b"CLUSTERSCAN")?;
+    let is_other = |slot| position.is_some() && slot != find_slot(cursor);
+    if options.slot.is_some_and(is_other) {
+        return Err(OTHER_SLOT.into());
+    }
+    Ok((position, options))
 }
 
 pub fn fields(
@@ -224,6 +311,7 @@ fn read_options<'a>(words: &'a [Key], name: &[u8]) -> Result<Options<'a>, Vec<u8
         pattern: None,
         count: DEFAULT_COUNT,
         kind: None,
+        slot: None,
         no_values: false,
     };
     let mut rest = words.iter();
@@ -245,7 +333,13 @@ fn read_options<'a>(words: &'a [Key], name: &[u8]) -> Result<Options<'a>, Vec<u8
                 }
                 options.count = (count as usize).min(MOST_IN_STEP);
             }
-            b"TYPE" if name == b"SCAN" => {
+            b"SLOT" if name == b"CLUSTERSCAN" => {
+                if options.slot.is_some() {
+                    return Err(TWO_SLOTS.into());
+                }
+                options.slot = Some(read_slot(value, NOT_A_SLOT).or(Err(NOT_A_SLOT))?);
+            }
+            b"TYPE" if name == b"SCAN" || name == b"CLUSTERSCAN" => {
                 let mut kinds = KINDS.into_iter();
                 options.kind = kinds.find(|kind| value.eq_ignore_ascii_case(kind.as_bytes()));
                 if options.kind.is_none() {

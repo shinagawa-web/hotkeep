@@ -2009,6 +2009,7 @@ async fn answer(
     }
     let is_asking = transaction.as_ref().is_some_and(|open| open.is_asking);
     let is_asking = mem::replace(&mut client.is_asking, name == b"ASKING") || is_asking;
+    let is_asking = is_asking || name == b"RESTORE-ASKING";
     let mut held = Locks::new(client.database);
     if cluster::is_on()
         && let Some(keys) = commands::find_valid_keys(name, request)
@@ -2171,6 +2172,10 @@ fn run_command(
             replies.extend(format!(":{found}\r\n").into_bytes());
         }
         (b"SCAN", [_, cursor, options @ ..]) => scan::keys(cursor, options, held, replies)?,
+        (b"CLUSTERSCAN", [_, cursor, options @ ..]) if cluster::is_on() => {
+            scan::cluster_keys(cursor, options, held, replies)?
+        }
+        (b"CLUSTERSCAN", [_, _, ..]) => replies.extend(cluster::DISABLED.as_bytes()),
         (b"DEL" | b"UNLINK", [_, _, ..]) => {
             if request.len() > 2 {
                 lock_all(request[1..].iter(), held)?;
@@ -2240,7 +2245,7 @@ fn run_command(
             keys::change_database(key, number, options, held, replies)?
         }
         (b"DUMP", [_, key]) => migrate::dump(key, *protocol, held, replies)?,
-        (b"RESTORE", [_, key, time, bytes, options @ ..]) => {
+        (b"RESTORE" | b"RESTORE-ASKING", [_, key, time, bytes, options @ ..]) => {
             migrate::restore(key, [time, bytes], options, held, replies)?
         }
         (b"MIGRATE", words) if words.len() > 5 => match migrate::read(words) {
