@@ -1,4 +1,4 @@
-use support::{array, exchange, key, limit_memory, on_connection, request, server_memory};
+use support::{array, exchange, key, limit_memory, on_connection, padded, request, server_memory};
 
 const LIMIT: usize = 20 * 1024 * 1024;
 const BOUND: usize = LIMIT * 5 / 2;
@@ -10,7 +10,7 @@ const BATCHES_IN_A_STEP: usize = 128;
 
 fn values(list: usize) -> Vec<Vec<u8>> {
     (0..VALUES)
-        .map(|value| format!("{:0SIZE$}", list * VALUES + value).into_bytes())
+        .map(|value| padded(list * VALUES + value, SIZE))
         .collect()
 }
 
@@ -19,6 +19,7 @@ fn lists_of_10_values() {
     limit_memory("20mb");
     let lists: Vec<_> = (0..LISTS).collect();
     on_connection(|connection| {
+        connection.read_ahead();
         for step in lists.chunks(BATCH * BATCHES_IN_A_STEP) {
             for batch in step.chunks(BATCH) {
                 let mut requests = Vec::new();

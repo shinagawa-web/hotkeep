@@ -5,14 +5,21 @@ pub const OK: &[u8] = b"+OK\r\n";
 pub const MISSING: &[u8] = b"$-1\r\n";
 
 pub fn bulk(bytes: &[u8]) -> Vec<u8> {
-    let length = format!("${}\r\n", bytes.len());
-    [length.as_bytes(), bytes, b"\r\n"].concat()
+    let mut bulk = Vec::new();
+    add_bulk(&mut bulk, bytes);
+    bulk
+}
+
+fn add_bulk(to: &mut Vec<u8>, bytes: &[u8]) {
+    to.extend_from_slice(format!("${}\r\n", bytes.len()).as_bytes());
+    to.extend_from_slice(bytes);
+    to.extend_from_slice(b"\r\n");
 }
 
 pub fn array(values: &[impl AsRef<[u8]>]) -> Vec<u8> {
     let mut array = format!("*{}\r\n", values.len()).into_bytes();
     for value in values {
-        array.extend(bulk(value.as_ref()));
+        add_bulk(&mut array, value.as_ref());
     }
     array
 }
@@ -20,7 +27,7 @@ pub fn array(values: &[impl AsRef<[u8]>]) -> Vec<u8> {
 pub fn request(arguments: &[&[u8]]) -> Vec<u8> {
     let mut request = format!("*{}\r\n", arguments.len()).into_bytes();
     for argument in arguments {
-        request.extend(bulk(argument));
+        add_bulk(&mut request, argument);
     }
     request
 }
@@ -76,7 +83,11 @@ pub fn expect_set(connection: &mut Connection, key: &[u8], members: &[impl AsRef
 pub fn expect_members(connection: &mut Connection, start: &[u8], members: &[impl AsRef<[u8]>]) {
     connection.expect_reply(start);
     let mut expected: Vec<_> = members.iter().map(|member| bulk(member.as_ref())).collect();
-    let reply = connection.receive_exactly(expected.iter().map(Vec::len).sum());
+    let in_order = expected.concat();
+    let reply = connection.receive_exactly(in_order.len());
+    if reply == in_order {
+        return;
+    }
     let mut rest = reply.as_slice();
     let mut received: Vec<_> = members.iter().map(|_| next_bulk(&mut rest)).collect();
     expected.sort();
@@ -114,8 +125,15 @@ pub fn expect_fields(
         .iter()
         .map(|(field, value)| (bulk(field.as_ref()), bulk(value.as_ref())))
         .collect();
-    let length = expected.iter().map(|(a, b)| a.len() + b.len()).sum();
-    let reply = connection.receive_exactly(length);
+    let mut in_order = Vec::new();
+    for (field, value) in &expected {
+        in_order.extend_from_slice(field);
+        in_order.extend_from_slice(value);
+    }
+    let reply = connection.receive_exactly(in_order.len());
+    if reply == in_order {
+        return;
+    }
     let mut rest = reply.as_slice();
     let mut received: Vec<_> = fields
         .iter()
