@@ -23,7 +23,7 @@ const PATIENCE: Duration = Duration::from_secs(20);
 const KEPT_COMMANDS: usize = 20_000;
 const SHOWN_KEYS: usize = 3;
 const SHOWN_COMMANDS: usize = 12;
-const SHOWN_LENGTH: usize = 600;
+const SHOWN_LENGTH: usize = 240;
 const LIMIT: &str = "8mb";
 const SCRIPT: &str = "redis.call('INCR', KEYS[1]) return redis.call('RPUSH', KEYS[2], ARGV[1])";
 
@@ -316,7 +316,7 @@ fn read_stream(connection: &mut Connection, key: &[u8]) -> io::Result<Vec<u8>> {
         let place = lines
             .iter()
             .position(|line| line.trim_ascii_end() == name.as_bytes());
-        let place = place.map_or(lines.len(), |place| place);
+        let place = place.unwrap_or(lines.len());
         lines
             .iter()
             .skip(place)
@@ -390,13 +390,14 @@ fn read_all(server: &Server) -> io::Result<Data> {
     Ok(data)
 }
 
-fn shown(value: Option<&Vec<u8>>) -> String {
+fn shown(value: Option<&Vec<u8>>, start: usize) -> String {
     let Some(value) = value else {
         return "nothing".into();
     };
-    let text = value.escape_ascii().to_string();
-    let cut = if text.len() > SHOWN_LENGTH { "..." } else { "" };
-    format!("\"{}\"{cut}", &text[..text.len().min(SHOWN_LENGTH)])
+    let start = start.saturating_sub(SHOWN_LENGTH / 2);
+    let part: Vec<_> = value.iter().skip(start).take(SHOWN_LENGTH).copied().collect();
+    let kind = split_lines(value)[0].trim_ascii_end().escape_ascii();
+    format!("{kind} from byte {start}: \"{}\"", part.escape_ascii())
 }
 
 fn report(number: usize, primary: &Data, replica: &Data, written: &[Written]) {
@@ -413,8 +414,11 @@ fn report(number: usize, primary: &Data, replica: &Data, written: &[Written]) {
     );
     for key in other.iter().take(SHOWN_KEYS) {
         println!("  database {}, key \"{}\"", key.0, key.1.escape_ascii());
-        println!("    primary: {}", shown(primary.get(*key)));
-        println!("    replica: {}", shown(replica.get(*key)));
+        let [ours, theirs] = [primary.get(*key), replica.get(*key)];
+        let pairs = ours.into_iter().flatten().zip(theirs.into_iter().flatten());
+        let start = pairs.take_while(|(ours, theirs)| ours == theirs).count();
+        println!("    primary: {}", shown(ours, start));
+        println!("    replica: {}", shown(theirs, start));
         let uses = written.iter().enumerate().flat_map(|(writer, written)| {
             let written = written
                 .iter()
