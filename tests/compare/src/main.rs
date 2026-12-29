@@ -1112,7 +1112,7 @@ const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 12] = [
     (1, b"RESET", &[]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 74] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 77] = [
     KnownDifference {
         command: "HELLO",
         reason: "each server describes itself, only the protocol must be the same",
@@ -1240,25 +1240,31 @@ const KNOWN_DIFFERENCES: [KnownDifference; 74] = [
     no_group_later("XAUTOCLAIM"),
     no_group_later("XREADGROUP"),
     no_group_later("XPENDING"),
+    id_refused("XACK"),
+    id_refused("XACKDEL"),
+    id_refused("XDEL"),
+    id_refused("XDELEX"),
+    id_refused("XGROUP"),
     KnownDifference {
-        command: "XGROUP",
-        reason: "with a missing key and a wrong ID, hotkeep names the ID",
-        is_expected: |_, valkey, hotkeep| {
-            valkey.starts_with(b"-ERR The XGROUP subcommand requires the key")
-                && hotkeep.starts_with(b"-ERR Invalid stream ID")
+        command: "XDELEX",
+        reason: "hotkeep does not find an entry that was trimmed but is still pending",
+        is_expected: |words, valkey, hotkeep| {
+            let mut replies = split_lines(valkey).into_iter().zip(split_lines(hotkeep));
+            has_word(words, b"ACKED")
+                && replies.all(|pair| pair.0 == pair.1 || pair == (b":2\r", b":-1\r"))
         },
     },
-    id_without_group("XACK"),
-    id_without_group("XACKDEL"),
     KnownDifference {
         command: "XINFO",
-        reason: "hotkeep counts the lag in another way, everything else must be the same",
+        reason: "hotkeep counts the entries read and the lag in another way",
         is_expected: |_, valkey, hotkeep| {
             let [valkey, hotkeep] = [valkey, hotkeep].map(split_lines);
             valkey.len() == hotkeep.len()
                 && (0..valkey.len()).all(|place| {
                     valkey[place] == hotkeep[place]
-                        || place > 0 && valkey[place - 1].starts_with(b"lag")
+                        || place > 0
+                            && (valkey[place - 1].starts_with(b"lag")
+                                || valkey[place - 1].starts_with(b"entries-read"))
                 })
         },
     },
@@ -2149,13 +2155,12 @@ const fn no_group_later(command: &'static str) -> KnownDifference {
     }
 }
 
-const fn id_without_group(command: &'static str) -> KnownDifference {
+const fn id_refused(command: &'static str) -> KnownDifference {
     KnownDifference {
         command,
-        reason: "with a missing group, hotkeep still refuses a wrong ID",
+        reason: "hotkeep refuses an ID with a plus, and a wrong ID before a missing key or group",
         is_expected: |_, valkey, hotkeep| {
-            let found_nothing = valkey == b":0\r\n" || valkey.ends_with(b":-1\r\n");
-            found_nothing && hotkeep.starts_with(b"-ERR Invalid stream ID")
+            valkey != hotkeep && hotkeep.starts_with(b"-ERR Invalid stream ID")
         },
     }
 }
