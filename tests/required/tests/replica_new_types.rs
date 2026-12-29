@@ -19,9 +19,9 @@ fn answer(connection: &mut Connection, line: &str) -> String {
 
 fn wait_until_same(primary: &mut Connection, replica: &mut Connection, line: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    let expected = answer(primary, line);
-    assert!(!expected.starts_with('-'), "{line}: {expected}");
     loop {
+        let expected = answer(primary, line);
+        assert!(!expected.starts_with('-'), "{line}: {expected}");
         let received = answer(replica, line);
         if received == expected {
             return;
