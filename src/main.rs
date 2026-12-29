@@ -29,10 +29,11 @@ use tokio::time::{sleep, timeout};
 use blocking::Waiter;
 use clients::Client;
 use commands::Kind::{
-    Blocking, Hashes, Lists, Nearby, Places, Server, Sets, SortedSets, Streams, Strings,
+    Blocking, Hashes, Lists, Nearby, Operating, Places, Server, Sets, SortedSets, Streams, Strings,
 };
 use commands::Shards;
 use field_expiry::ExpiringHash;
+use measures::{Meter, has_password, hold};
 use packed::Packed;
 use path_hashes::PathHash;
 use replicas::Changes;
@@ -60,7 +61,9 @@ mod hyperloglog;
 mod keys;
 mod lcs;
 mod lists;
+mod measures;
 mod migrate;
+mod operating;
 mod packed;
 mod path_hashes;
 mod places;
@@ -88,7 +91,7 @@ type Outcome<T> = std::result::Result<T, &'static str>;
 const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--cluster-enabled yes|no] [--cluster-port <port>] [--cluster-config-file <name>] \
     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
-    [--cluster-allow-replica-migration yes|no]";
+    [--cluster-allow-replica-migration yes|no] [--enable-debug-command yes|no]";
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
 const ARGUMENT_MEMORY: u64 = 56;
 const COUNT_LIMIT_BEFORE_LOGIN: i64 = 10;
@@ -151,7 +154,7 @@ static FILLED: [Filled; DATABASES] =
     [const { [const { AtomicU64::new(0) }; SHARDS / 64] }; DATABASES];
 static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 static MEMORY_LIMIT: OnceLock<usize> = OnceLock::new();
-static PASSWORD: OnceLock<Vec<u8>> = OnceLock::new();
+static PASSWORD: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static STORED: Stored = Stored(AtomicUsize::new(0));
 static CLOCK: AtomicU32 = AtomicU32::new(CLOCK_START);
 
@@ -370,6 +373,9 @@ impl Locks {
     }
 
     fn finish(&mut self) {
+        if self.tables.is_empty() && self.changes.is_empty() {
+            return;
+        }
         self.collect();
         mem::take(&mut self.changes).send();
         self.tables.clear();
@@ -505,8 +511,13 @@ impl Transaction {
 
     fn go_on(mut self, mut held: Locks, client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
         while let Some(mut request) = self.requests.pop_front() {
+            let mut line = String::new();
+            if measures::is_monitored() {
+                line = measures::prepare_line(&request[0], &request);
+            }
             let name = mem::take(&mut request[0]);
             run(&name, &mut request, client, &mut held, replies)?;
+            measures::show_line(&line, client);
             if client.migration.is_some() {
                 self.shards = held.tables.keys().copied().collect();
                 client.stopped = Some(self);
@@ -1294,9 +1305,9 @@ fn main() -> Result<()> {
         MEMORY_LIMIT.get_or_init(|| limit);
     }
     if let Some(password) = env::var_os("PASSWORD").filter(|password| !password.is_empty()) {
-        PASSWORD.get_or_init(|| password.into_encoded_bytes());
+        *hold(&PASSWORD) = password.into_encoded_bytes();
     }
-    let is_safe = PASSWORD.get().is_some() || addresses.iter().all(IpAddr::is_loopback);
+    let is_safe = has_password() || addresses.iter().all(IpAddr::is_loopback);
     is_safe.then_some(()).ok_or(PASSWORD_NEEDED)?;
     replicas::PORT.store(port.get(), Relaxed);
     let links = settings.map(|settings| cluster::start(port.get(), settings));
@@ -1363,10 +1374,14 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
                     "--cluster-enabled",
                     "--cluster-require-full-coverage",
                     "--cluster-allow-replica-migration",
+                    "--enable-debug-command",
                 ];
                 let is_known = switches.contains(&name) && ["yes", "no"].contains(&value.as_str());
                 is_known.then_some(())?;
                 let words = [name, value.as_str()];
+                if words == ["--enable-debug-command", "yes"] {
+                    operating::DEBUG_ALLOWED.get_or_init(|| ());
+                }
                 is_cluster |= words == ["--cluster-enabled", "yes"];
                 settings.needs_all_slots &= words != ["--cluster-require-full-coverage", "no"];
             }
@@ -1397,7 +1412,7 @@ fn remove_expired() {
     loop {
         let time = start.elapsed().as_millis() / REMOVE_PAUSE.as_millis();
         CLOCK.store(CLOCK_START.wrapping_add(time as u32), Relaxed);
-        let now = now();
+        let now = operating::removal_time();
         let mut more = false;
         let opened = DATA.iter().filter_map(OnceLock::get);
         for shard in opened.flat_map(|shards| shards.iter()) {
@@ -1564,8 +1579,8 @@ fn find_shard(hash: u64) -> usize {
 
 async fn accept(listener: tokio::net::TcpListener) {
     loop {
-        if let Ok((stream, _)) = listener.accept().await {
-            let client = Client::new();
+        if let Ok((stream, address)) = listener.accept().await {
+            let client = Client::new(address);
             let task = client.task.clone();
             task.get_or_init(|| tokio::spawn(serve(stream, client)).abort_handle());
         } else {
@@ -1578,11 +1593,12 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
     stream.set_nodelay(true)?;
     let (input, mut output) = stream.split();
     let mut input = BufReader::new(input);
-    let mut logged_in = PASSWORD.get().is_none();
+    let mut logged_in = !has_password();
     let mut transaction = None::<Transaction>;
     let mut watching = Watching::default();
     let mut replies = Vec::new();
     let mut request = Vec::new();
+    let mut meter = Meter::default();
     loop {
         if input.buffer().is_empty() {
             if !replies.is_empty() {
@@ -1600,6 +1616,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                     });
                     if let Poll::Ready(filled) = filled.await {
                         filled?;
+                        meter.begin(Instant::now());
                         break;
                     }
                 }
@@ -1610,6 +1627,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             Ok(())
         } else {
             request.clear();
+            meter.expect_long();
             let limit = transaction
                 .as_ref()
                 .map_or(REQUEST_LIMIT, |open| open.memory_left);
@@ -1617,6 +1635,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             let read = match poll_fn(|context| Poll::Ready(next.as_mut().poll(context))).await {
                 Poll::Ready(read) => read,
                 Poll::Pending => loop {
+                    meter.pause();
                     if !replies.is_empty() {
                         let_others_read().await;
                         send(&mut output, &mut replies).await?;
@@ -1635,16 +1654,29 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                 cluster::receive(&request[1..], input.get_ref().as_ref())
             }
             Ok(()) => {
-                answer(
-                    &mut request,
-                    &mut logged_in,
-                    &mut transaction,
-                    &mut watching,
-                    &mut client,
-                    &mut output,
-                    &mut replies,
-                )
-                .await
+                let before = replies.len();
+                let is_refused = !meter.is_quick(&request)
+                    && meter.watch(&request, transaction.is_some(), &client, &mut replies);
+                let answered = if is_refused {
+                    Some(())
+                } else {
+                    answer(
+                        &mut request,
+                        &mut logged_in,
+                        &mut transaction,
+                        &mut watching,
+                        &mut client,
+                        &mut output,
+                        &mut replies,
+                    )
+                    .await
+                };
+                let added = replies.len().saturating_sub(before);
+                if meter.is_noted(added) {
+                    let is_hidden = !logged_in || meter.was_open() && transaction.is_some();
+                    meter.note(&request, &client, added, is_hidden);
+                }
+                answered
             }
             Err(error) => {
                 if error.kind() == ErrorKind::InvalidData {
@@ -1667,6 +1699,9 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
         }
         if let Some(wait) = client.wait.take() {
             Box::pin(wait.run(&mut input, &mut output, &mut replies)).await?;
+        }
+        if input.buffer().is_empty() {
+            meter.end(&request, &client);
         }
         request.clear();
         request.shrink_to(KEPT_ARGUMENTS);
@@ -1926,7 +1961,8 @@ async fn answer(
         return Some(());
     }
     if name == b"RESET" && request.len() == 1 {
-        *logged_in = PASSWORD.get().is_none();
+        *logged_in = !has_password();
+        client.is_monitor = false;
         *transaction = None;
         watching.end(&mut Locks::default())?;
         client.subscriptions = None;
@@ -1982,6 +2018,10 @@ async fn answer(
             return Some(());
         }
         open.failed = true;
+        if name == b"SHUTDOWN" {
+            replies.extend(b"-ERR Command 'shutdown' not allowed inside a transaction\r\n");
+            return Some(());
+        }
     } else if name == b"MULTI" && request.len() == 1 {
         let mut open = Transaction::new(client.database);
         open.is_asking = is_asking;
@@ -2027,6 +2067,7 @@ fn run(
         Some(Streams) => return streams::run(name, request, *protocol, held, replies),
         Some(Places) => return geo::run(name, request, *protocol, held, replies),
         Some(Nearby) => return geo_search::run(name, request, *protocol, held, replies),
+        Some(Operating) => return operating::run(name, request, client, held, replies),
         Some(Server) => return server::run(name, request, *protocol, held, replies),
         Some(Blocking) => return blocking::run(name, request, client, held, replies),
         _ => {}
@@ -2260,7 +2301,7 @@ fn get(
 
 fn get_together(keys: &[Key], client: &Client, replies: &mut Vec<u8>) -> Option<usize> {
     let mut held = Locks::new(client.database);
-    if keys.len() > 1 {
+    if keys.len() > 1 && replicas::is_following() {
         lock_all(keys.iter(), &mut held)?;
     }
     let mut count = 0;
@@ -2765,15 +2806,15 @@ fn check_before_login(name: &[u8], request: &[Key]) -> std::result::Result<(), V
 }
 
 fn check_login(login: &[Key]) -> std::result::Result<(), &'static str> {
-    let password = PASSWORD.get();
+    let password = hold(&PASSWORD).clone();
     let (user, given) = match login {
         [] => return Err("-ERR wrong number of arguments for 'auth' command\r\n"),
-        [_] if password.is_none() => return Err(NO_PASSWORD),
+        [_] if password.is_empty() => return Err(NO_PASSWORD),
         [given] => (b"default".as_slice(), given),
         [user, given] => (&**user, given),
         _ => return Err(SYNTAX_ERROR),
     };
-    let is_right = password.is_none_or(|password| is_same(password, given));
+    let is_right = password.is_empty() || is_same(&password, given);
     (is_right && user == b"default")
         .then_some(())
         .ok_or(WRONG_LOGIN)

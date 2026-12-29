@@ -17,6 +17,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::cluster_state::{Cluster, Id, Letter, Message, Open, Place, ranges};
 use crate::commands::TAKE_CHANNELS;
+use crate::measures::hold;
 use crate::slots::{SLOTS, find_slot};
 use crate::{
     Key, Locks, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, blocking, bulk, bulks, channels,
@@ -148,9 +149,9 @@ async fn write(
         None => {
             let mut stream = TcpStream::connect(address).await?;
             stream.set_nodelay(true)?;
-            let password = PASSWORD.get();
-            let login = build(&[b"AUTH", password.map_or(&[], Vec::as_slice)]);
-            let login = login.filter(|_| password.is_some());
+            let password = hold(&PASSWORD).clone();
+            let login = build(&[b"AUTH", &password]);
+            let login = login.filter(|_| !password.is_empty());
             stream.write_all(&login.unwrap_or_default()).await?;
             stream
         }

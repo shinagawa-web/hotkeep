@@ -3,11 +3,12 @@ use std::collections::btree_map::Entry;
 use std::io::Write;
 use std::mem;
 
+use crate::operating;
 use crate::{
     Item, Key, Locks, MEMORY_LIMIT, NEVER, NO_DATABASE, NOT_A_NUMBER, Outcome, Row, Rows, SHARDS,
     SYNTAX_ERROR, Table, bulk, change_stored, cluster, database_count, find_shard, find_table,
-    hash_key, lock_shard, lock_table, missing, now, parse_number, random, scan, select,
-    shard_count, shorten,
+    hash_key, lock_shard, lock_table, missing, parse_number, random, scan, select, shard_count,
+    shorten,
 };
 
 pub const NO_KEY: &str = "-ERR no such key\r\n";
@@ -363,7 +364,7 @@ pub fn read_present<T>(
     held: &mut Locks,
     read: impl FnOnce(&Table) -> T,
 ) -> Option<T> {
-    let now = now();
+    let now = operating::removal_time();
     let mut removed = Vec::new();
     let mut table = lock_shard((shard as u64) << 32, held)?;
     removed.extend(table.remove_ended_hashes(now));

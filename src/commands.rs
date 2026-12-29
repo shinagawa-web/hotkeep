@@ -1,8 +1,8 @@
 use std::ops::RangeInclusive;
 
 use crate::{
-    COUNT_LIMIT, Key, Outcome, SYNTAX_ERROR, clients, find_shard, hash_key, migrate, parse_number,
-    server, shard_count, sort, streams,
+    COUNT_LIMIT, Key, Outcome, SYNTAX_ERROR, clients, find_shard, hash_key, migrate, operating,
+    parse_number, server, shard_count, sort, streams,
 };
 use KeyPlaces::{
     AfterStreams, All, AllAfterFirst, AllButLast, AllNotInMulti, AllShards, Counted, CountedPairs,
@@ -10,8 +10,8 @@ use KeyPlaces::{
     Second, Sorted, TargetAndCounted, TimeoutAndCounted,
 };
 use Kind::{
-    Blocking, Connections, Hashes, Keys, Lists, Nearby, Places, Server, Sets, SortedSets, Streams,
-    Strings,
+    Blocking, Connections, Hashes, Keys, Lists, Nearby, Operating, Places, Server, Sets,
+    SortedSets, Streams, Strings,
 };
 
 const MANY: usize = usize::MAX;
@@ -35,6 +35,7 @@ pub enum Kind {
     Places,
     Nearby,
     Server,
+    Operating,
     Blocking,
 }
 
@@ -350,6 +351,17 @@ commands! {
         b"READWRITE" => (Server, 1..=1, Nothing),
         b"TIME" => (Server, 1..=1, Nothing),
 
+        b"COMMANDLOG" => (Operating, 2..=MANY, Nothing),
+        b"DEBUG" => (Operating, 2..=MANY, AllShards),
+        b"HOTKEYS" => (Operating, 2..=MANY, Nothing),
+        b"LATENCY" => (Operating, 2..=MANY, Nothing),
+        b"LOLWUT" => (Operating, 1..=MANY, Nothing),
+        b"MODULE" => (Operating, 2..=MANY, Nothing),
+        b"MONITOR" => (Operating, 1..=1, Nothing),
+        b"SHUTDOWN" => (Operating, 1..=MANY, NotInMulti),
+        b"SLOWLOG" => (Operating, 2..=MANY, Nothing),
+        b"WAITAOF" => (Operating, 4..=4, Nothing),
+
         b"BLMOVE" => (Blocking, 6..=6, FirstTwo),
         b"BLMPOP" => (Blocking, 5..=MANY, TimeoutAndCounted),
         b"BLPOP" => (Blocking, 3..=MANY, AllButLast),
@@ -402,6 +414,7 @@ pub fn count_pair_words(count: &[u8], words: &[Key]) -> Outcome<usize> {
 
 fn check_subcommand(kind: &Kind, name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
     match (kind, request) {
+        (Operating, _) => operating::check(name, request),
         _ if matches!(kind, Server) || matches!(name, b"XGROUP" | b"XINFO") => {
             server::check(name, request)
         }
@@ -417,6 +430,10 @@ fn find_valid(name: &[u8], request: &[Key]) -> Option<KeyPlaces> {
     let is_valid =
         lengths.contains(&request.len()) && check_subcommand(&kind, name, request).is_ok();
     is_valid.then_some(places)
+}
+
+pub fn is_valid(name: &[u8], request: &[Key]) -> bool {
+    find_valid(name, request).is_some()
 }
 
 pub fn is_write(name: &[u8]) -> bool {

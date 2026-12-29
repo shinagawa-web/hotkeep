@@ -10,6 +10,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
 
 use crate::clients::Client;
+use crate::measures::{MONITORED, change_flag, hold};
 use crate::{ERROR_LIMIT, Key, REPLIES_LIMIT, bulk, bulks, missing, scan, shorten};
 
 const WAITING_LIMIT: usize = 32 * 1024 * 1024;
@@ -20,6 +21,8 @@ type Message = Arc<Vec<u8>>;
 type Names = BTreeMap<Key, BTreeMap<u64, Arc<Subscriber>>>;
 
 static CHANNELS: Mutex<[Names; 3]> = Mutex::new([const { BTreeMap::new() }; 3]);
+
+static MONITORS: Mutex<BTreeMap<u64, Arc<Subscriber>>> = Mutex::new(BTreeMap::new());
 
 struct Subscriber {
     queue: UnboundedSender<Message>,
@@ -94,13 +97,19 @@ impl Subscriptions {
     fn write(&self, message: &Message, protocol: i64, replies: &mut Vec<u8>) {
         let length = message.len() + MESSAGE_MEMORY;
         self.subscriber.waiting.fetch_sub(length, Relaxed);
-        replies.push(start(protocol));
+        if message.first() != Some(&b'+') {
+            replies.push(start(protocol));
+        }
         replies.extend(&**message);
     }
 }
 
 impl Drop for Subscriptions {
     fn drop(&mut self) {
+        let mut monitors = hold(&MONITORS);
+        monitors.remove(&self.id);
+        change_flag(MONITORED, !monitors.is_empty());
+        drop(monitors);
         for group in 0..self.names.len() {
             for name in self.names[group].clone() {
                 self.leave(group, &name);
@@ -147,6 +156,21 @@ impl Client {
 
 fn start(protocol: i64) -> u8 {
     if protocol == 3 { b'>' } else { b'*' }
+}
+
+pub fn start_monitor(client: &mut Client) {
+    let mut subscriptions = client.subscriptions.take();
+    let all = subscriptions.get_or_insert_with(|| Subscriptions::new(client));
+    let mut monitors = hold(&MONITORS);
+    monitors.insert(all.id, all.subscriber.clone());
+    change_flag(MONITORED, true);
+    client.subscriptions = subscriptions;
+    client.is_monitor = true;
+}
+
+pub fn tell_monitors(line: Vec<u8>) {
+    let line = Arc::new(line);
+    hold(&MONITORS).values().for_each(|one| one.send(&line));
 }
 
 pub fn change(
