@@ -156,8 +156,11 @@ pub fn read_fields(
     read: impl FnOnce(&Hash, &mut Vec<u8>) -> Option<()>,
 ) -> Option<()> {
     let hash = hash_key(key);
-    let mut shard = lock_shard(hash, held)?;
-    match shard.get_current(hash, key).map(|item| item.value.group()) {
+    let shard = lock_shard(hash, held)?;
+    match shard
+        .get_with_ended(hash, key)
+        .map(|item| item.value.group())
+    {
         Some(Ok(Group::Hash(hash))) => read(hash, replies),
         Some(_) => reply_text(WRONG_TYPE, replies),
         None => read(&Hash::default(), replies),
