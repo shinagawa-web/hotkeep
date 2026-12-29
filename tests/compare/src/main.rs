@@ -1397,15 +1397,15 @@ const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 16] = [
 const KNOWN_DIFFERENCES: [KnownDifference; 79] = [
     KnownDifference {
         command: "XPENDING",
-        reason: "open issue: the number of words is checked first",
+        reason: "#344: the number of words is checked first",
         is_expected: |_, valkey, _| valkey == b"-ERR syntax error\r\n",
     },
     KnownDifference {
         command: "PUBSUB",
-        reason: "open issue: SHARDCHANNELS of Valkey leaves out the empty channel",
+        reason: "#344: Valkey leaves out the empty channel",
         is_expected: |words, valkey, hotkeep| {
             let [valkey, hotkeep] = [valkey, hotkeep].map(|reply| sort_fields(reply, 1));
-            has_word(words, b"SHARDCHANNELS")
+            (has_word(words, b"CHANNELS") || has_word(words, b"SHARDCHANNELS"))
                 && valkey
                     .zip(hotkeep)
                     .is_some_and(|((_, valkey), (_, mut hotkeep))| {
@@ -1416,7 +1416,7 @@ const KNOWN_DIFFERENCES: [KnownDifference; 79] = [
     },
     KnownDifference {
         command: "XINFO",
-        reason: "open issue: a consumer that waited in vain is not active",
+        reason: "#344: a consumer that waited in vain is not active",
         is_expected: |_, valkey, hotkeep| {
             let lines = split_lines(valkey);
             let hotkeep = split_lines(hotkeep);
@@ -1435,28 +1435,28 @@ const KNOWN_DIFFERENCES: [KnownDifference; 79] = [
     },
     KnownDifference {
         command: "XINFO",
-        reason: "open issue: the error shows the subcommand as it was sent",
+        reason: "#344: the error shows the subcommand as it was sent",
         is_expected: |_, valkey, hotkeep| {
             valkey.starts_with(b"-ERR unknown subcommand") && valkey.eq_ignore_ascii_case(hotkeep)
         },
     },
     KnownDifference {
         command: "XACKDEL",
-        reason: "open issue: the kind of the key is checked before the options",
+        reason: "#344: the kind of the key is checked before the options",
         is_expected: |_, valkey, hotkeep| {
             valkey.starts_with(b"-WRONGTYPE ") && hotkeep.starts_with(b"-ERR ")
         },
     },
     KnownDifference {
         command: "XDELEX",
-        reason: "open issue: the kind of the key is checked before the options",
+        reason: "#344: the kind of the key is checked before the options",
         is_expected: |_, valkey, hotkeep| {
             valkey.starts_with(b"-WRONGTYPE ") && hotkeep.starts_with(b"-ERR ")
         },
     },
     KnownDifference {
         command: "OBJECT",
-        reason: "open issue: the error of FREQ says more",
+        reason: "#344: the error of FREQ says more",
         is_expected: |_, valkey, hotkeep| {
             hotkeep.starts_with(b"-ERR An LFU") && valkey.starts_with(hotkeep.trim_ascii_end())
         },
@@ -1788,7 +1788,7 @@ const RESTORE_TIMES: [&[u8]; 9] = [
     b"0", b"0", b"0", b"0", b"100000", b"300499", b"-1", b"text", b"",
 ];
 const BLOCK_TIMES: [&[u8]; 6] = [b"1", b"10", b"10", b"-1", b"0.01", b"text"];
-// An earlier ID wakes those who wait in hotkeep, but not in Valkey (open issue).
+// An earlier ID wakes those who wait in hotkeep, but not in Valkey (#344).
 const LAST_ID: Argument = One(&[b"$"]);
 const GROUP: Argument = One(&[b"1", b"1", b"1", b"2", b"2", b"3"]);
 const NEW_IDS: [&[u8]; 14] = [
