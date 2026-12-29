@@ -37,6 +37,8 @@ const ADDED_TOO_SMALL: &str = "-ERR The entries_added specified in XSETID is sma
     the target stream length\r\n";
 const DELETED_TOO_LARGE: &str = "-ERR The ID specified in XSETID is smaller than the provided \
     max_deleted_entry_id\r\n";
+const BELOW_DELETED: &str = "-ERR The ID specified in XSETID is smaller than current \
+    max_deleted_entry_id\r\n";
 const INFO_WORDS: &str =
     "-ERR unknown subcommand or wrong number of arguments for 'STREAM'. Try XINFO HELP.\r\n";
 const ABOUT_LIMIT: usize = 10000;
@@ -52,6 +54,8 @@ pub struct Read<'a> {
 }
 
 fn read_digits(text: &[u8]) -> Outcome<u64> {
+    let text = text.trim_ascii_start();
+    let text = text.strip_prefix(b"+").unwrap_or(text);
     let is_number = text.iter().all(u8::is_ascii_digit);
     let text = str::from_utf8(text).ok().filter(|_| is_number);
     text.and_then(|text| text.parse().ok()).ok_or(INVALID_ID)
@@ -449,6 +453,9 @@ fn set_last(
         return Err(DELETED_TOO_LARGE);
     }
     let changed = change(key, false, held, |stream| {
+        if last < stream.deleted {
+            return Err(BELOW_DELETED);
+        }
         if stream.last_entry().is_some_and(|entry| entry.id > last) {
             return Err(SET_TOO_SMALL);
         }
