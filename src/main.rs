@@ -28,7 +28,7 @@ use tokio::time::{sleep, timeout};
 
 use blocking::Waiter;
 use clients::Client;
-use commands::Kind::{Blocking, Hashes, Lists, Server, Sets, SortedSets, Strings};
+use commands::Kind::{Blocking, Hashes, Lists, Places, Server, Sets, SortedSets, Strings};
 use field_expiry::ExpiringHash;
 use packed::Packed;
 use sorted_set::SortedSet;
@@ -44,11 +44,13 @@ mod commands;
 mod decimal;
 mod field_expiry;
 mod fields_with_options;
+mod geo;
 mod hashes;
 mod keys;
 mod lcs;
 mod lists;
 mod packed;
+mod places;
 mod scan;
 mod server;
 mod sets;
@@ -1721,6 +1723,7 @@ fn run(
         Some(Lists) => return lists::run(name, request, *protocol, held, replies),
         Some(Sets) => return sets::run(name, request, *protocol, held, replies),
         Some(SortedSets) => return sorted_set::run(name, request, *protocol, held, replies),
+        Some(Places) => return geo::run(name, request, *protocol, held, replies),
         Some(Server) => return server::run(name, request, *protocol, held, replies),
         Some(Blocking) => return blocking::run(name, request, client, held, replies),
         _ => {}
