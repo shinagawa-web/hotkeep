@@ -1204,7 +1204,7 @@ fn read_arguments(arguments: &[String]) -> Option<(NonZeroU16, Vec<IpAddr>)> {
         let value = values.first().filter(|_| values.len() == 1)?;
         let is_known = match name.as_str() {
             "--port" | "--cluster-port" | "--cluster-node-timeout" => value.parse::<u32>().is_ok(),
-            "--cluster-enabled" => value == "yes" || value == "no",
+            "--cluster-enabled" => ["yes", "no"].contains(&value.as_str()),
             name => name == "--cluster-config-file",
         };
         is_known.then_some(())?;
