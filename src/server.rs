@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::SystemTime;
 
 use crate::commands::{self, Command, KeyPlaces::*, NAMES};
+use crate::slots::find_slot;
 use crate::sorted_set::SortedSet;
 use crate::{
     CLOCK, DATABASES, ERROR_LIMIT, Group, Hash, Item, Key, List, Locks, MEMORY_LIMIT, NOT_A_NUMBER,
@@ -12,6 +13,7 @@ use crate::{
 
 const MANY: usize = usize::MAX;
 const SHORT: usize = 44;
+const NO_CLUSTER: &str = "-ERR This instance has cluster support disabled\r\n";
 const NO_FREQUENCY: &str =
     "-ERR An LFU maxmemory policy is not selected, access frequency not tracked\r\n";
 const OBJECT_HELP: &str = "*5\r\n\
@@ -52,7 +54,42 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
     };
     let upper = subcommand.to_ascii_uppercase();
     let lengths = match (name, &*upper) {
-        (b"TIME" | b"LASTSAVE", _) => return Ok(()),
+        (b"ASKING" | b"LASTSAVE" | b"READONLY" | b"READWRITE" | b"TIME", _) => return Ok(()),
+        (
+            b"CLUSTER",
+            b"BUMPEPOCH"
+            | b"CANCELSLOTMIGRATIONS"
+            | b"FLUSHSLOTS"
+            | b"GETSLOTMIGRATIONS"
+            | b"HELP"
+            | b"INFO"
+            | b"LINKS"
+            | b"MYID"
+            | b"MYSHARDID"
+            | b"NODES"
+            | b"SAVECONFIG"
+            | b"SHARDS"
+            | b"SLOTS",
+        ) => 2..=2,
+        (b"CLUSTER", b"FAILOVER" | b"RESET") => 2..=MANY,
+        (
+            b"CLUSTER",
+            b"COUNT-FAILURE-REPORTS"
+            | b"COUNTKEYSINSLOT"
+            | b"FORGET"
+            | b"KEYSLOT"
+            | b"REPLICAS"
+            | b"SET-CONFIG-EPOCH"
+            | b"SLAVES",
+        ) => 3..=3,
+        (b"CLUSTER", b"ADDSLOTS" | b"DELSLOTS" | b"FLUSHSLOT" | b"REPLICATE" | b"SYNCSLOTS")
+        | (b"COMMAND", b"GETKEYS") => 3..=MANY,
+        (b"CLUSTER", b"GETKEYSINSLOT") => 4..=4,
+        (
+            b"CLUSTER",
+            b"ADDSLOTSRANGE" | b"DELSLOTSRANGE" | b"MEET" | b"MIGRATESLOTS" | b"SETSLOT"
+            | b"SLOT-STATS",
+        ) => 4..=MANY,
         (b"ACL", b"WHOAMI")
         | (b"COMMAND", b"COUNT")
         | (b"OBJECT", b"HELP")
@@ -235,6 +272,9 @@ pub fn run(
         (b"TIME", _, [_]) => time(replies)?,
         (b"LASTSAVE", _, [_]) => replies.extend(b":0\r\n"),
         (b"ACL", b"WHOAMI", _) => bulk(b"default", replies)?,
+        (b"READONLY" | b"READWRITE", _, [_]) => replies.extend(b"+OK\r\n"),
+        (b"CLUSTER", b"KEYSLOT", [_, _, key]) => write!(replies, ":{}\r\n", find_slot(key)).ok()?,
+        (b"ASKING", _, [_]) | (b"CLUSTER", _, [_, _, ..]) => replies.extend(NO_CLUSTER.as_bytes()),
         (b"CONFIG", _, [_, _, names @ ..]) => settings(names, protocol, replies)?,
         (b"MEMORY", _, [_, _, key, options @ ..]) => memory(key, options, protocol, held, replies)?,
         (b"OBJECT", b"HELP", _) => replies.extend(OBJECT_HELP.as_bytes()),
@@ -243,6 +283,10 @@ pub fn run(
         }
         (b"PUBSUB", _, [_, _, ..]) => channels::describe(request, replies)?,
         (b"COMMAND", b"COUNT", _) => write!(replies, ":{}\r\n", NAMES.len()).ok()?,
+        (b"COMMAND", b"GETKEYS", [_, _, words @ ..]) => match commands::list_keys(words) {
+            Ok(keys) => bulks('*', keys.len(), keys.into_iter(), replies)?,
+            Err(error) => replies.extend(error.as_bytes()),
+        },
         (b"COMMAND", _, [_, _, names @ ..]) if !names.is_empty() => {
             describe_commands(names.iter(), protocol, replies)?
         }
