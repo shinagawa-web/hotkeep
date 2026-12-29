@@ -974,11 +974,7 @@ const WAKING_STREAM_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
     (2, b"XDEL", &[STREAM, SomeIds]),
     (2, b"XTRIM", &[STREAM, Trim]),
     (2, b"XGROUP", &[One(&[b"DESTROY"]), STREAM, GROUP]),
-    (
-        2,
-        b"XGROUP",
-        &[One(&[b"SETID"]), STREAM, GROUP, LAST_ID],
-    ),
+    (2, b"XGROUP", &[One(&[b"SETID"]), STREAM, GROUP, LAST_ID]),
     (1, b"XSETID", &[STREAM, One(&START_IDS)]),
     (2, b"DEL", &[STREAM]),
     (1, b"RENAME", &[STREAM, Key]),
@@ -1150,11 +1146,7 @@ const STREAM_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
             One(&NUMBERS),
         ],
     ),
-    (
-        4,
-        b"XGROUP",
-        &[One(&[b"SETID"]), STREAM, GROUP, LAST_ID],
-    ),
+    (4, b"XGROUP", &[One(&[b"SETID"]), STREAM, GROUP, LAST_ID]),
     (2, b"XGROUP", &[One(&[b"DESTROY"]), STREAM, GROUP]),
     (
         6,
@@ -3439,7 +3431,7 @@ fn any_words_of(
     if *name == b"INCREX" && has_word(&words, b"SATURATE") {
         for word in &mut words {
             if word.starts_with(b"9223") || word.starts_with(b"-9223") {
-                *word = b"5".to_vec();
+                *word = b"500000".to_vec();
             }
         }
     }
