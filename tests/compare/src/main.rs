@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 use std::{env, fs, process};
 
 use Argument::{
-    Any, BitFields, Change, CopyOptions, Count, Counted, CountedFieldPairs, CountedFields,
-    CountedPairs, Cursor, Database, Field, FieldOptions, Fields, GetOptions, Key, Keys, Least,
-    Limit, Most, NamePairs, Numbers, One, Options, Pairs, Pattern, PlaceOptions, Position,
-    Protocol, ScanOptions, Score, ScoredFields, ScoredTexts, SetName, Several, SortOptions,
-    Subcommand, Text, Texts, Time, UniqueTime, User, Weights, Word,
+    Any, BitFields, Center, Change, CopyOptions, Count, Counted, CountedFieldPairs, CountedFields,
+    CountedPairs, Cursor, Database, Field, FieldOptions, Fields, FoundOptions, GeoPlace,
+    GetOptions, Key, Keys, Least, Limit, Most, NamePairs, NamedPlaces, Numbers, One, Options,
+    Pairs, Pattern, PlaceOptions, Position, Protocol, Radius, ScanOptions, Score, ScoredFields,
+    ScoredTexts, SetName, Several, Shape, SortOptions, Subcommand, Text, Texts, Time, UniqueTime,
+    User, Weights, Word,
 };
 
 const SEQUENCES: u64 = 500;
@@ -33,7 +34,7 @@ const LAST_PONGS: [&[u8]; 2] = [
     b"*2\r\n$4\r\npong\r\n$9\r\nlast ping\r\n",
 ];
 
-const COMMANDS: [(usize, &[u8], &[Argument]); 302] = [
+const COMMANDS: [(usize, &[u8], &[Argument]); 346] = [
     (2, b"PING", &[]),
     (1, b"PING", &[Text]),
     (6, b"GET", &[Key]),
@@ -711,6 +712,122 @@ const COMMANDS: [(usize, &[u8], &[Argument]); 302] = [
     (12, b"PUBSUB", &[One(&[b"NUMSUB"]), Fields]),
     (4, b"PUBSUB", &[One(&[b"NUMPAT"])]),
     (1, b"PUBSUB", &[Subcommand]),
+    (16, b"PFADD", &[UNIQUE, Texts]),
+    (12, b"PFADD", &[UNIQUE, Fields]),
+    (2, b"PFADD", &[UNIQUE]),
+    (12, b"PFCOUNT", &[UNIQUE]),
+    (8, b"PFCOUNT", &[UNIQUE, UNIQUE]),
+    (4, b"PFCOUNT", &[Keys]),
+    (8, b"PFMERGE", &[UNIQUE, UNIQUE, UNIQUE]),
+    (2, b"PFMERGE", &[UNIQUE]),
+    (3, b"PFMERGE", &[UNIQUE, Keys]),
+    (2, b"SET", &[UNIQUE, Text]),
+    (1, b"RPUSH", &[UNIQUE, Texts]),
+    (4, b"DEL", &[UNIQUE]),
+    (2, b"TYPE", &[UNIQUE]),
+    (64, b"GEOADD", &[GEO, NamedPlaces]),
+    (16, b"GEOADD", &[GEO, Any(&GEO_ADD_OPTIONS), NamedPlaces]),
+    (4, b"GEOADD", &[Key, NamedPlaces]),
+    (12, b"GEOPOS", &[GEO, Fields]),
+    (12, b"GEOHASH", &[GEO, Fields]),
+    (12, b"GEODIST", &[GEO, Field, Field]),
+    (12, b"GEODIST", &[GEO, Field, Field, One(&UNITS)]),
+    (4, b"GEOPOS", &[OTHER_KIND, Fields]),
+    (4, b"GEOHASH", &[OTHER_KIND, Fields]),
+    (4, b"GEODIST", &[OTHER_KIND, Field, Field]),
+    (64, b"GEOSEARCH", &[GEO, Center, Shape, FoundOptions]),
+    (4, b"GEOSEARCH", &[OTHER_KIND, Center, Shape, FoundOptions]),
+    (
+        24,
+        b"GEOSEARCHSTORE",
+        &[GEO, INLAND, Center, Shape, FoundOptions],
+    ),
+    (
+        12,
+        b"GEOSEARCHSTORE",
+        &[
+            Key,
+            INLAND,
+            Center,
+            Shape,
+            FoundOptions,
+            One(&[b"STOREDIST"]),
+        ],
+    ),
+    (24, b"GEORADIUS", &[GEO, GeoPlace, Radius, FoundOptions]),
+    (16, b"GEORADIUS_RO", &[GEO, GeoPlace, Radius, FoundOptions]),
+    (
+        24,
+        b"GEORADIUSBYMEMBER",
+        &[GEO, Field, Radius, FoundOptions],
+    ),
+    (
+        16,
+        b"GEORADIUSBYMEMBER_RO",
+        &[GEO, Field, Radius, FoundOptions],
+    ),
+    (
+        8,
+        b"GEORADIUS",
+        &[
+            INLAND,
+            GeoPlace,
+            Radius,
+            FoundOptions,
+            One(&[b"STORE"]),
+            GEO,
+        ],
+    ),
+    (
+        8,
+        b"GEORADIUS",
+        &[
+            INLAND,
+            GeoPlace,
+            Radius,
+            FoundOptions,
+            One(&[b"STOREDIST"]),
+            Key,
+        ],
+    ),
+    (
+        8,
+        b"GEORADIUSBYMEMBER",
+        &[INLAND, Field, Radius, FoundOptions, One(&[b"STORE"]), GEO],
+    ),
+    (
+        8,
+        b"GEORADIUSBYMEMBER",
+        &[
+            INLAND,
+            Field,
+            Radius,
+            FoundOptions,
+            One(&[b"STOREDIST"]),
+            Key,
+        ],
+    ),
+    (
+        2,
+        b"GEORADIUS_RO",
+        &[INLAND, GeoPlace, Radius, One(&[b"STORE"]), GEO],
+    ),
+    (
+        2,
+        b"GEORADIUSBYMEMBER_RO",
+        &[INLAND, Field, Radius, One(&[b"STORE"]), GEO],
+    ),
+    (
+        12,
+        b"ZRANGE",
+        &[GEO, Position, Position, Any(&RANGE_OPTIONS)],
+    ),
+    (12, b"ZSCORE", &[GEO, Field]),
+    (8, b"ZREM", &[GEO, Field]),
+    (4, b"ZCARD", &[GEO]),
+    (8, b"ZUNIONSTORE", &[Key, One(&[b"2"]), GEO, Key]),
+    (4, b"DEL", &[GEO]),
+    (2, b"SET", &[GEO, Text]),
     (1, b"UNKNOWN", &[Keys]),
     (1, b"GETS", &[Key, Text]),
     (1, b"", &[Text]),
@@ -811,7 +928,7 @@ const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 12] = [
     (1, b"RESET", &[]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 56] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 66] = [
     KnownDifference {
         command: "HELLO",
         reason: "each server describes itself, only the protocol must be the same",
@@ -979,6 +1096,23 @@ const KNOWN_DIFFERENCES: [KnownDifference; 56] = [
     },
     any_set_order("SORT"),
     any_set_order("SORT_RO"),
+    KnownDifference {
+        command: "PFCOUNT",
+        reason: "the count is an estimate, 3 percent are accepted",
+        is_expected: |_, valkey, hotkeep| {
+            let most = read_time(valkey).map(|count| (count * 3).div_ceil(100));
+            time_between(valkey, hotkeep).is_some_and(|between| Some(between) <= most)
+        },
+    },
+    other_name("GEOSEARCH"),
+    other_name("GEOSEARCHSTORE"),
+    other_name("GEORADIUSBYMEMBER"),
+    other_name("GEORADIUSBYMEMBER_RO"),
+    other_places("GEOSEARCH"),
+    other_places("GEORADIUS"),
+    other_places("GEORADIUS_RO"),
+    other_places("GEORADIUSBYMEMBER"),
+    other_places("GEORADIUSBYMEMBER_RO"),
 ];
 
 const TIMEOUTS: [&[u8]; 23] = [
@@ -1056,6 +1190,69 @@ const SET: Argument = One(&[SET_KEY]);
 const SET_KEY: &[u8] = b"#2";
 const HASH: Argument = One(&[HASH_KEY]);
 const HASH_KEY: &[u8] = b"#3";
+const UNIQUE: Argument = One(&UNIQUE_KEYS);
+const UNIQUE_KEYS: [&[u8]; 2] = [b"#4", b"#5"];
+const GEO: Argument = One(&[WORLD_KEY, INLAND_KEY]);
+const INLAND: Argument = One(&[INLAND_KEY]);
+const WORLD_KEY: &[u8] = b"#6";
+const INLAND_KEY: &[u8] = b"#7";
+const OTHER_KIND: Argument = One(&[LIST_KEY, SET_KEY, b"#4"]);
+const GEO_ADD_OPTIONS: [&[u8]; 3] = [b"NX", b"XX", b"CH"];
+const UNITS: [&[u8]; 10] = [
+    b"m", b"km", b"km", b"km", b"km", b"ft", b"mi", b"mi", b"text", b"",
+];
+const WORLD_PLACES: [[&[u8]; 2]; 18] = [
+    [b"0", b"85.05112878"],
+    [b"90", b"85.05112878"],
+    [b"180", b"85.05112878"],
+    [b"-180", b"85.05112878"],
+    [b"0", b"-85.05112878"],
+    [b"-90", b"-85.05112878"],
+    [b"180", b"-85.05112878"],
+    [b"-180", b"-85.05112878"],
+    [b"180", b"0"],
+    [b"-180", b"0"],
+    [b"179.9", b"0"],
+    [b"-179.9", b"0.1"],
+    [b"180", b"60"],
+    [b"-180", b"60"],
+    [b"0", b"0"],
+    [b"-0.000001", b"0.000001"],
+    [b"13.361389", b"38.115556"],
+    [b"-122.4", b"-37.8"],
+];
+const INLAND_PLACES: [[&[u8]; 2]; 8] = [
+    [b"0", b"0"],
+    [b"0.000001", b"0"],
+    [b"-0.000001", b"-0.000001"],
+    [b"13.361389", b"38.115556"],
+    [b"13.361390", b"38.115556"],
+    [b"15.087269", b"37.502669"],
+    [b"1.5e1", b"37"],
+    [b"-10", b"50"],
+];
+const WRONG_PLACES: [[&[u8]; 2]; 6] = [
+    [b"180.000001", b"0"],
+    [b"0", b"-85.0511288"],
+    [b"0", b"90"],
+    [b"nan", b"0"],
+    [b"0", b"text"],
+    [b"", b""],
+];
+const SIZES: [&[u8]; 16] = [
+    b"0", b"0.001", b"1", b"1", b"20", b"20", b"200", b"200", b"1000", b"1000", b"5000", b"30000",
+    b"1e2", b"-1", b"nan", b"text",
+];
+const POLYGONS: [&str; 7] = [
+    "4 -170 -50 170 -50 170 85 -170 85",
+    "4 0 0 50 0 50 50 0 50",
+    "3 -20 30 40 30 10 60",
+    "5 0 0 60 0 60 60 30 40 0 60",
+    "3 0 0 120 0 0 80",
+    "2 0 0 1 1",
+    "3 0 0 120 0 0 text",
+];
+const FOUND_COUNTS: [&[u8]; 9] = [b"1", b"1", b"2", b"2", b"3", b"100", b"0", b"-1", b"text"];
 const NUMBERS: [&[u8]; 6] = [b"1", b"2", b"3", b"10", b"-1", b"1.5"];
 const HASH_KEYS: [&[u8]; 4] = [b"01", b"02", b"03", b"010"];
 const WORD_KEYS: [&[u8]; 3] = [b"!1", b"!2", b"!3"];
@@ -1500,6 +1697,7 @@ const TEXTS: [&[u8]; 26] = [
 enum Argument {
     Any(&'static [&'static [u8]]),
     BitFields,
+    Center,
     Change,
     CopyOptions,
     Count,
@@ -1512,6 +1710,8 @@ enum Argument {
     Field,
     FieldOptions,
     Fields,
+    FoundOptions,
+    GeoPlace,
     GetOptions,
     Key,
     Keys,
@@ -1519,6 +1719,7 @@ enum Argument {
     Limit,
     Most,
     NamePairs,
+    NamedPlaces,
     Numbers,
     One(&'static [&'static [u8]]),
     Options,
@@ -1527,12 +1728,14 @@ enum Argument {
     PlaceOptions,
     Position,
     Protocol,
+    Radius,
     ScanOptions,
     Score,
     ScoredFields,
     ScoredTexts,
     SetName,
     Several(&'static [&'static [u8]]),
+    Shape,
     SortOptions,
     Subcommand,
     Text,
@@ -1828,6 +2031,69 @@ fn split_texts(reply: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
     (form, texts)
 }
 
+const fn other_places(command: &'static str) -> KnownDifference {
+    KnownDifference {
+        command,
+        reason: "Valkey misses places near the date line and the poles, equal distances have any order",
+        is_expected: has_same_places,
+    }
+}
+
+fn has_same_places(words: &[Vec<u8>], valkey: &[u8], hotkeep: &[u8]) -> bool {
+    let [valkey, hotkeep] = [valkey, hotkeep].map(split_places);
+    let Some((valkey, hotkeep)) = valkey.zip(hotkeep) else {
+        return false;
+    };
+    let is_same_count = valkey.len() == hotkeep.len();
+    if valkey.len() > hotkeep.len() || is_inland(words) && !is_same_count {
+        return false;
+    }
+    if has_word(words, b"ANY") {
+        return true;
+    }
+    let is_farther = |one: &[u8], other: &[u8]| {
+        let [one, other] = [one, other].map(read_distance);
+        let mut orders = words.iter().rev();
+        match orders.find(|word| is_one_of(&[word.to_vec()], &["ASC", "DESC"])) {
+            Some(word) if word.eq_ignore_ascii_case(b"DESC") => one <= other,
+            _ => one >= other,
+        }
+    };
+    let has_count = has_word(words, b"COUNT");
+    let has_order = has_count || has_word(words, b"ASC") || has_word(words, b"DESC");
+    let is_past_end = |place: &[u8]| {
+        let last = hotkeep.last();
+        has_count && last.is_some_and(|last| is_farther(place, last))
+    };
+    let mut pairs = hotkeep.windows(2);
+    (!has_order || pairs.all(|pair| is_farther(&pair[1], &pair[0])))
+        && valkey
+            .iter()
+            .all(|place| hotkeep.contains(place) || is_past_end(place))
+}
+
+fn split_places(reply: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let count = reply.strip_prefix(b"*")?.split(|byte| *byte == b'\r');
+    let count = str::from_utf8(count.into_iter().next()?).ok()?;
+    split_replies(reply, count.parse().ok()?)
+}
+
+fn read_distance(place: &[u8]) -> Option<f64> {
+    let (_, texts) = split_texts(place);
+    str::from_utf8(texts.get(1)?).ok()?.parse().ok()
+}
+
+const fn other_name(command: &'static str) -> KnownDifference {
+    KnownDifference {
+        command,
+        reason: "hotkeep shows other bytes for a missing member whose name is not UTF-8",
+        is_expected: |_, valkey, hotkeep| {
+            valkey.starts_with(b"-ERR member ")
+                && String::from_utf8_lossy(valkey).as_bytes() == hotkeep
+        },
+    }
+}
+
 const fn any_order(command: &'static str) -> KnownDifference {
     KnownDifference {
         command,
@@ -2082,6 +2348,73 @@ fn add_option(random: &mut Random, options: &[&[u8]], words: &mut Vec<Vec<u8>>) 
     words.push(random.pick(values).to_vec());
 }
 
+fn is_inland(words: &[Vec<u8>]) -> bool {
+    words.iter().any(|word| word == INLAND_KEY)
+}
+
+fn any_place(random: &mut Random, words: &[Vec<u8>]) -> [Vec<u8>; 2] {
+    let places = match random.below(24) {
+        0 => &WRONG_PLACES[..],
+        _ if is_inland(words) => &INLAND_PLACES,
+        _ => &WORLD_PLACES,
+    };
+    random.pick(places).map(<[u8]>::to_vec)
+}
+
+fn add_shape(random: &mut Random, words: &mut Vec<Vec<u8>>) {
+    let name = random.pick(&[b"BYRADIUS".as_slice(), b"BYRADIUS", b"BYBOX", b"BYPOLYGON"]);
+    if name == b"BYPOLYGON" {
+        if random.below(8) > 0 {
+            words.truncate(if words[0].len() == 9 { 2 } else { 3 });
+        }
+        words.push(any_case(random, name));
+        let corners = random
+            .pick(&POLYGONS[usize::from(is_inland(words))..])
+            .split(' ')
+            .map(Vec::from);
+        words.extend(corners);
+        return;
+    }
+    words.push(any_case(random, name));
+    if name == b"BYBOX" {
+        words.push(any_size(random, words));
+    }
+    add_radius(random, words);
+}
+
+fn any_size(random: &mut Random, words: &[Vec<u8>]) -> Vec<u8> {
+    let least = if is_inland(words) { 0 } else { 2 };
+    random.pick(&SIZES[least..]).to_vec()
+}
+
+fn add_radius(random: &mut Random, words: &mut Vec<Vec<u8>>) {
+    words.push(any_size(random, words));
+    words.push(random.pick(&UNITS).to_vec());
+}
+
+fn is_store(words: &[Vec<u8>]) -> bool {
+    is_one_of(words, &["GEOSEARCHSTORE"])
+        || has_word(words, b"STORE")
+        || has_word(words, b"STOREDIST")
+}
+
+fn fix_search(words: &mut Vec<Vec<u8>>) {
+    if is_store(words) {
+        for place in 1..words.len() {
+            if words[place - 1].eq_ignore_ascii_case(b"COUNT")
+                && [b"1".as_slice(), b"2", b"3"].contains(&&words[place][..])
+            {
+                words[place] = b"100".to_vec();
+            }
+        }
+    } else if [b"ASC".as_slice(), b"DESC", b"COUNT"]
+        .iter()
+        .any(|option| has_word(words, option))
+    {
+        words.push(b"WITHDIST".to_vec());
+    }
+}
+
 fn add_bit_fields(random: &mut Random, words: &mut Vec<Vec<u8>>) {
     let mut has_limits = false;
     for _ in 0..1 + random.below(4) {
@@ -2144,6 +2477,15 @@ fn any_words_of(
                 }
             }
             BitFields => add_bit_fields(random, &mut words),
+            Center => {
+                if random.below(2) == 0 {
+                    words.push(any_case(random, b"FROMMEMBER"));
+                    words.push(random.pick(&FIELDS).to_vec());
+                } else {
+                    words.push(any_case(random, b"FROMLONLAT"));
+                    words.extend(any_place(random, &words));
+                }
+            }
             Change => words.push(random.pick(&CHANGES).to_vec()),
             CopyOptions => {
                 if random.below(4) == 0 {
@@ -2200,6 +2542,35 @@ fn any_words_of(
                     words.push(random.pick(&FIELDS).to_vec());
                 }
             }
+            FoundOptions => {
+                let extras = [
+                    b"ASC".as_slice(),
+                    b"DESC",
+                    b"WITHCOORD",
+                    b"WITHHASH",
+                    b"WITHDIST",
+                ];
+                let is_store =
+                    matches!(arguments.last(), Some(One(_) | Key)) || *name == b"GEOSEARCHSTORE";
+                let extras = if is_store && random.below(8) > 0 {
+                    &extras[..2]
+                } else {
+                    &extras
+                };
+                for option in extras {
+                    if random.below(3) == 0 {
+                        words.push(any_case(random, option));
+                    }
+                }
+                if random.below(3) == 0 {
+                    words.push(any_case(random, b"COUNT"));
+                    words.push(random.pick(&FOUND_COUNTS).to_vec());
+                }
+                if random.below(8) == 0 {
+                    words.push(any_case(random, b"ANY"));
+                }
+            }
+            GeoPlace => words.extend(any_place(random, &words)),
             GetOptions => {
                 for _ in 0..random.pick(&[0, 1, 1, 1, 1, 2]) {
                     let options = [b"EX".as_slice(), b"PX", b"EXAT", b"PXAT", b"PERSIST"];
@@ -2231,6 +2602,12 @@ fn any_words_of(
                 for _ in 0..1 + random.below(8) {
                     words.push(any_text(random, NAME_BYTES, 3));
                     words.push(random.pick(&TEXTS).to_vec());
+                }
+            }
+            NamedPlaces => {
+                for _ in 0..1 + random.below(4) {
+                    words.extend(any_place(random, &words));
+                    words.push(random.pick(&FIELDS).to_vec());
                 }
             }
             Numbers => {
@@ -2268,6 +2645,7 @@ fn any_words_of(
             }
             Position => words.push(random.pick(&POSITIONS).to_vec()),
             Protocol => words.push(random.pick(&PROTOCOLS).to_vec()),
+            Radius => add_radius(random, &mut words),
             ScanOptions => {
                 for _ in 0..random.below(4) {
                     let (option, value) = match random.below(6) {
@@ -2305,6 +2683,7 @@ fn any_words_of(
                     add_option(random, options, &mut words);
                 }
             }
+            Shape => add_shape(random, &mut words),
             SortOptions => {
                 for _ in 0..random.below(5) {
                     let option = random.pick(&SORT_OPTIONS);
@@ -2380,6 +2759,16 @@ fn any_words_of(
             words.truncate(store.unwrap_or(words.len()));
         }
     }
+    if name.starts_with(b"GEOSEARCH") || name.starts_with(b"GEORADIUS") {
+        fix_search(&mut words);
+    }
+    if *name == b"INCREX" && has_word(&words, b"SATURATE") {
+        for word in &mut words {
+            if word.starts_with(b"9223") || word.starts_with(b"-9223") {
+                *word = b"5".to_vec();
+            }
+        }
+    }
     if *name == b"SPOP" && words.len() == 2 {
         words.pop();
     }
@@ -2440,7 +2829,16 @@ fn any_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
             let key = random.pick(&KEYS);
             watch.push(
                 random
-                    .pick(&[key, key, key, SAME_SCORE_KEY, LIST_KEY, HASH_KEY, b"1"])
+                    .pick(&[
+                        key,
+                        key,
+                        key,
+                        SAME_SCORE_KEY,
+                        LIST_KEY,
+                        HASH_KEY,
+                        WORLD_KEY,
+                        b"1",
+                    ])
                     .to_vec(),
             );
         }
@@ -2509,6 +2907,7 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
         for key in KEYS
             .into_iter()
             .chain([SAME_SCORE_KEY, LIST_KEY, SET_KEY, HASH_KEY, b"1"])
+            .chain([WORLD_KEY, INLAND_KEY])
         {
             reads.extend([
                 vec![b"GET", key],
@@ -2521,6 +2920,7 @@ fn any_steps(random: &mut Random) -> Vec<Step> {
                 vec![b"ZRANGE", key, b"0", b"-1", b"WITHSCORES"],
             ]);
         }
+        reads.extend(UNIQUE_KEYS.map(|key| vec![b"PFCOUNT", key]));
         steps.extend(reads.into_iter().map(|words| Step {
             connection: READER,
             with_last: true,
