@@ -1,10 +1,11 @@
 use std::fmt::Debug;
-use std::thread::sleep;
+use std::sync::Mutex;
+use std::thread::{scope, sleep};
 use std::time::{Duration, Instant};
 use support::{Connection, OwnServer, free_port, request, start_server_with};
 
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
-const PAUSE: Duration = Duration::from_millis(20);
+const PAUSE: Duration = Duration::from_millis(5);
 const NODE_TIMEOUT: &str = "1000";
 const UNKNOWN: &str = "0123456789012345678901234567890123456789";
 const FOO: &str = "12182";
@@ -19,6 +20,7 @@ struct Member {
     server: OwnServer,
     cluster_port: u16,
     id: String,
+    kept: Mutex<Option<Connection>>,
 }
 
 fn start_member(full_coverage: &str) -> Member {
@@ -41,9 +43,18 @@ fn start_member(full_coverage: &str) -> Member {
         server: start_server_with(&arguments, &[]),
         cluster_port,
         id: String::new(),
+        kept: Mutex::new(None),
     };
     member.id = member.ask("CLUSTER MYID");
     member
+}
+
+fn start_members<const COUNT: usize>(full_coverage: &str) -> [Member; COUNT] {
+    scope(|scope| {
+        [(); COUNT]
+            .map(|()| scope.spawn(|| start_member(full_coverage)))
+            .map(|start| start.join().unwrap())
+    })
 }
 
 fn receive_line(connection: &mut Connection) -> String {
@@ -86,7 +97,13 @@ fn wait_until<T: Debug + PartialEq>(expected: T, value: impl Fn() -> T) {
 
 impl Member {
     fn ask(&self, line: &str) -> String {
-        ask_on(&mut self.server.connect(""), line)
+        let mut kept = self.kept.lock().unwrap();
+        ask_on(kept.get_or_insert_with(|| self.server.connect("")), line)
+    }
+
+    fn start_again(&self) {
+        *self.kept.lock().unwrap() = None;
+        self.server.start_again();
     }
 
     fn check(&self, line: &str, reply: &str) {
@@ -195,7 +212,7 @@ fn with_thirds(members: &[Member; 3]) -> [(&Member, &str); 3] {
 }
 
 fn meet_with(full_coverage: &str) -> [Member; 3] {
-    let members = [(); 3].map(|()| start_member(full_coverage));
+    let members = start_members::<3>(full_coverage);
     for (member, slots) in with_thirds(&members) {
         let line = format!("CLUSTER ADDSLOTSRANGE {}", slots.replace('-', " "));
         member.check(&line, "+OK");
@@ -257,7 +274,7 @@ fn a_new_server_is_alone_and_has_no_slots() {
 
 #[test]
 fn three_servers_with_lists_of_slots_become_a_cluster() {
-    let members = [(); 3].map(|()| start_member("yes"));
+    let members = start_members::<3>("yes");
     for (member, slots) in members.iter().zip([0..5461, 5461..10923, 10923..16384]) {
         let slots: Vec<_> = slots.map(|slot: u16| slot.to_string()).collect();
         let line = format!("CLUSTER ADDSLOTS {}", slots.join(" "));
@@ -280,7 +297,7 @@ fn three_servers_with_lists_of_slots_become_a_cluster() {
 
 #[test]
 fn servers_can_have_several_ranges_of_slots() {
-    let members = [(); 3].map(|()| start_member("yes"));
+    let members = start_members::<3>("yes");
     let [first, second, third] = &members;
     first.check("CLUSTER ADDSLOTSRANGE 0 99 200 299", "+OK");
     second.check("CLUSTER ADDSLOTSRANGE 100 199 300 300", "+OK");
@@ -311,7 +328,7 @@ fn a_server_without_slots_joins() {
 
 #[test]
 fn a_server_that_joins_takes_the_functions_of_another() {
-    let [old, new] = [(); 2].map(|()| start_member("yes"));
+    let [old, new] = start_members::<2>("yes");
     let dump = ask_words(&mut old.server.connect(""), &[b"FUNCTION", b"DUMP"]);
     new.check("FUNCTION LIST", "*0");
     let words: [&[u8]; 3] = [b"FUNCTION", b"RESTORE", &dump];
@@ -639,7 +656,7 @@ fn epochs_are_set_once_and_bumped() {
 #[test]
 fn a_server_started_again_knows_the_cluster() {
     let [first, second, third] = &create_before_it_answers();
-    third.server.start_again();
+    third.start_again();
     let slots = [(first, THIRDS[0]), (second, THIRDS[1]), (third, THIRDS[2])];
     third.check("CLUSTER MYID", &third.id);
     assert_eq!(third.slots(third), THIRDS[2]);
@@ -662,7 +679,7 @@ fn a_dead_server_takes_the_cluster_down_until_it_is_back() {
         });
         assert_eq!(member.info("cluster_slots_fail"), "5461");
     }
-    third.server.start_again();
+    third.start_again();
     wait_until_agreed(&[(first, THIRDS[0]), (second, THIRDS[1]), (third, THIRDS[2])]);
     first.check("GET b", "value");
     third.check("GET foo", "$-1");

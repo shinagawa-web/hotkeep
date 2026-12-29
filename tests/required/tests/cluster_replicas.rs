@@ -1,10 +1,11 @@
 use std::fmt::Debug;
+use std::sync::Mutex;
 use std::thread::{scope, sleep};
 use std::time::{Duration, Instant};
 use support::{Connection, OwnServer, free_port, request, start_server_with};
 
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
-const PAUSE: Duration = Duration::from_millis(20);
+const PAUSE: Duration = Duration::from_millis(5);
 const NODE_TIMEOUT: Duration = Duration::from_millis(1500);
 const UNKNOWN: &str = "0123456789012345678901234567890123456789";
 const DOWN: &str = "-CLUSTERDOWN The cluster is down";
@@ -15,6 +16,7 @@ struct Member {
     server: OwnServer,
     cluster_port: u16,
     id: String,
+    kept: Mutex<Option<Connection>>,
 }
 
 fn start_member() -> Member {
@@ -35,6 +37,7 @@ fn start_member() -> Member {
         server: start_server_with(&arguments, &[]),
         cluster_port,
         id: String::new(),
+        kept: Mutex::new(None),
     };
     member.id = member.ask("CLUSTER MYID");
     member
@@ -79,7 +82,7 @@ fn check_on(connection: &mut Connection, steps: &[(&str, &str)]) {
     }
 }
 
-fn wait_until<T: Debug + PartialEq>(expected: T, value: impl Fn() -> T) {
+fn wait_until<T: Debug + PartialEq>(expected: T, mut value: impl FnMut() -> T) {
     let deadline = Instant::now() + LONGEST_WAIT;
     while Instant::now() < deadline {
         if value() == expected {
@@ -92,7 +95,13 @@ fn wait_until<T: Debug + PartialEq>(expected: T, value: impl Fn() -> T) {
 
 impl Member {
     fn ask(&self, line: &str) -> String {
-        ask_on(&mut self.server.connect(""), line)
+        let mut kept = self.kept.lock().unwrap();
+        ask_on(kept.get_or_insert_with(|| self.server.connect("")), line)
+    }
+
+    fn start_again(&self) {
+        *self.kept.lock().unwrap() = None;
+        self.server.start_again();
     }
 
     fn check(&self, line: &str, reply: &str) {
@@ -116,7 +125,10 @@ impl Member {
     }
 
     fn wait_to_read_here(&self, key: &str, value: &str) {
-        wait_until(value.to_string(), || self.read_here(key));
+        let mut connection = self.server.connect("");
+        check_on(&mut connection, &[("READONLY", "+OK")]);
+        let line = format!("GET {key}");
+        wait_until(value.to_string(), || ask_on(&mut connection, &line));
     }
 
     fn write_to(&self, replicas: usize, key: &str, value: &str) {
@@ -368,7 +380,7 @@ fn one_of_two_replicas_takes_over_and_the_other_follows_it() {
     new.wait_for("SET b other", "+OK");
     other.wait_to_read_here("b", "other");
     assert!(!other.is_primary());
-    old.server.start_again();
+    old.start_again();
     let lines = after_failover([new, second, third, other, old]);
     wait_until_agreed(&members.each_ref(), lines);
     assert!(new.is_primary());
@@ -400,7 +412,7 @@ fn a_replica_that_missed_writes_follows_the_one_that_has_them() {
     behind.server.go_on();
     behind.wait_to_read_here("{b}more", "value");
     behind.wait_to_read_here("b", "new");
-    old.server.start_again();
+    old.start_again();
     let lines = after_failover([new, second, third, behind, old]);
     wait_until_agreed(&members.each_ref(), lines);
     old.wait_to_read_here("{b}more", "value");
@@ -530,7 +542,7 @@ fn failure_reports_are_counted_while_servers_are_dead() {
         }
     }
     for member in dead {
-        member.server.start_again();
+        member.start_again();
     }
     for asked in &members {
         for member in &members {
@@ -596,7 +608,7 @@ fn a_replica_started_again_gets_what_the_other_has() {
     stopped.server.kill();
     first.write_to(1, "b", "new");
     assert_eq!(other.read_here("b"), "new");
-    stopped.server.start_again();
+    stopped.start_again();
     stopped.check("CLUSTER MYID", &stopped.id);
     assert!(!stopped.is_primary());
     stopped.wait_to_read_here("b", "new");
@@ -618,8 +630,8 @@ fn the_last_of_three_primaries_serves_again_when_the_others_are_back() {
     third.wait_for("GET foo", DOWN);
     third.wait_for("SET foo other", DOWN);
     third.check("GET b", DOWN);
-    first.server.start_again();
-    second.server.start_again();
+    first.start_again();
+    second.start_again();
     let lines = members.iter().zip(THIRDS);
     let lines = lines.map(|(member, slots)| member.with_slots(slots));
     wait_until_agreed(&members.each_ref(), lines.collect());

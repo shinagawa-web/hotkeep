@@ -1,10 +1,11 @@
 use std::fmt::Debug;
-use std::thread::sleep;
+use std::sync::Mutex;
+use std::thread::{scope, sleep};
 use std::time::{Duration, Instant};
 use support::{Connection, OwnServer, free_port, request, start_server_with};
 
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
-const PAUSE: Duration = Duration::from_millis(20);
+const PAUSE: Duration = Duration::from_millis(5);
 const NODE_TIMEOUT: &str = "1000";
 const FOO: &str = "12182";
 const NOT_SERVED: &str = "-CLUSTERDOWN Hash slot not served";
@@ -16,6 +17,7 @@ struct Member {
     server: OwnServer,
     cluster_port: u16,
     id: String,
+    kept: Mutex<Option<Connection>>,
 }
 
 fn start_member() -> Member {
@@ -38,9 +40,18 @@ fn start_member() -> Member {
         server: start_server_with(&arguments, &[]),
         cluster_port,
         id: String::new(),
+        kept: Mutex::new(None),
     };
     member.id = member.ask("CLUSTER MYID");
     member
+}
+
+fn start_members<const COUNT: usize>() -> [Member; COUNT] {
+    scope(|scope| {
+        [(); COUNT]
+            .map(|()| scope.spawn(start_member))
+            .map(|start| start.join().unwrap())
+    })
 }
 
 fn receive_line(connection: &mut Connection) -> String {
@@ -91,7 +102,8 @@ fn stays<T: Debug + PartialEq>(expected: T, value: impl Fn() -> T) {
 
 impl Member {
     fn ask(&self, line: &str) -> String {
-        ask_on(&mut self.server.connect(""), line)
+        let mut kept = self.kept.lock().unwrap();
+        ask_on(kept.get_or_insert_with(|| self.server.connect("")), line)
     }
 
     fn check(&self, line: &str, reply: &str) {
@@ -131,7 +143,7 @@ impl Member {
 }
 
 fn create() -> [Member; 3] {
-    let members = [(); 3].map(|()| start_member());
+    let members = start_members::<3>();
     for (number, (member, slots)) in members.iter().zip(THIRDS).enumerate() {
         let line = format!("CLUSTER ADDSLOTSRANGE {}", slots.replace('-', " "));
         member.check(&line, "+OK");
@@ -155,11 +167,18 @@ fn open_slot(slot: &str, source: &Member, target: &Member) {
     source.set_slot(slot, "MIGRATING", target);
 }
 
-fn wait_for(member: &Member, key: &str) -> Connection {
-    let mut connection = member.server.connect("");
-    connection.send(&request(&[b"BLPOP", key.as_bytes(), b"0"]));
-    connection.expect_nothing_more();
-    connection
+fn wait_for<const COUNT: usize>(member: &Member, keys: [&str; COUNT]) -> [Connection; COUNT] {
+    let connections = keys.map(|key| {
+        let mut connection = member.server.connect("");
+        connection.send(&request(&[b"BLPOP", key.as_bytes(), b"0"]));
+        connection
+    });
+    let blocked = format!("blocked_clients:{COUNT}");
+    wait_until(true, || {
+        let text = member.ask("INFO clients");
+        text.lines().any(|line| line == blocked)
+    });
+    connections
 }
 
 fn give_to(slot: &str, members: &[Member; 3], owner: &Member) {
@@ -172,11 +191,10 @@ fn give_to(slot: &str, members: &[Member; 3], owner: &Member) {
 fn waiting_clients_are_sent_to_the_new_owner_of_a_slot() {
     let members = &create();
     let [first, _, third] = members;
-    let mut leaving = [wait_for(third, "foo"), wait_for(third, "{foo}2")];
-    let mut staying = wait_for(third, "a");
+    let [one, two, mut staying] = wait_for(third, ["foo", "{foo}2", "a"]);
     open_slot(FOO, third, first);
     give_to(FOO, members, first);
-    for connection in &mut leaving {
+    for connection in &mut [one, two] {
         assert_eq!(receive_line(connection), first.moved(FOO));
         assert_eq!(ask_on(connection, "PING"), "+PONG");
     }
@@ -189,7 +207,7 @@ fn waiting_clients_are_sent_to_the_new_owner_of_a_slot() {
 #[test]
 fn waiting_clients_are_told_that_nobody_serves_a_slot() {
     let [_, _, third] = &create();
-    let mut connection = wait_for(third, "foo");
+    let [mut connection] = wait_for(third, ["foo"]);
     third.check(&format!("CLUSTER DELSLOTS {FOO}"), "+OK");
     assert_eq!(receive_line(&mut connection), NOT_SERVED);
     assert_eq!(ask_on(&mut connection, "PING"), "+PONG");
