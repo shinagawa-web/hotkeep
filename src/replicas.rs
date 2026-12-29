@@ -495,7 +495,7 @@ pub fn change_primary(address: Option<Address>, hands_over: bool) -> Option<()> 
 
 pub fn follow_from_start(host: &str, port: &str) -> Outcome<()> {
     let primary = read_primary(host.as_bytes(), port.as_bytes())?;
-    change_primary(primary).ok_or(BAD_PORT)
+    change_primary(primary, false).ok_or(BAD_PORT)
 }
 
 pub fn follow(host: &[u8], port: &[u8], replies: &mut Vec<u8>) {
