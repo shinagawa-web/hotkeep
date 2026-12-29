@@ -239,6 +239,9 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
     TIMEOUT.store(settings.timeout, Relaxed);
     STATE.get_or_init(|| Mutex::new(state));
     IS_ON.store(true, Relaxed);
+    let entered = runtime.enter();
+    follow(true);
+    drop(entered);
     let pause = Duration::from_millis((settings.timeout / 10).clamp(1, LONGEST_BEAT));
     runtime.spawn(beat(pause));
     Ok(runtime)
