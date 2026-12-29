@@ -1,0 +1,11 @@
+list-3 11
+zset 382
+list-2 2
+stream 140
+list 289
+string 124
+set 121
+hash 98
+stream-cgroups 68
+incr 87
+path_hash 44
