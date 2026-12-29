@@ -69,6 +69,7 @@ mod packed;
 mod path_hashes;
 mod places;
 mod replicas;
+mod saving;
 mod scan;
 mod server;
 mod sets;
@@ -157,6 +158,7 @@ static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 static MEMORY_LIMIT: OnceLock<usize> = OnceLock::new();
 static PASSWORD: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static STORED: Stored = Stored(AtomicUsize::new(0));
+static CHANGES: [AtomicU64; SHARDS] = [const { AtomicU64::new(0) }; SHARDS];
 static CLOCK: AtomicU32 = AtomicU32::new(CLOCK_START);
 
 #[repr(align(128))]
@@ -1307,6 +1309,7 @@ fn main() -> Result<()> {
     let links = settings.map(|settings| cluster::start(port.get(), settings));
     let links = links.transpose()?;
     open(0);
+    saving::load()?;
     let mut listeners = Vec::new();
     for address in addresses {
         let listener = TcpListener::bind((address, port.get()))
@@ -1697,6 +1700,10 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
         if let Some(wait) = client.wait.take() {
             Box::pin(wait.run(&mut input, &mut output, &mut replies)).await?;
         }
+        if let Some(saving) = client.saving.take() {
+            send(&mut output, &mut replies).await?;
+            Box::pin(saving.run(&mut replies)).await;
+        }
         if input.buffer().is_empty() {
             meter.end(&request, &client);
         }
@@ -2003,8 +2010,10 @@ async fn answer(
             return Some(());
         }
         open.failed = true;
-        if name == b"SHUTDOWN" {
-            replies.extend(b"-ERR Command 'shutdown' not allowed inside a transaction\r\n");
+        if [&b"BGSAVE"[..], b"SAVE", b"SHUTDOWN"].contains(&name) {
+            replies.extend(b"-ERR Command '");
+            replies.extend(name.to_ascii_lowercase());
+            replies.extend(b"' not allowed inside a transaction\r\n");
             return Some(());
         }
     } else if name == b"MULTI" && request.len() == 1 {
@@ -2271,7 +2280,7 @@ fn info(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
         shown.push(format!("# Memory\r\nused_memory:{used}\r\n"));
     }
     if shows(b"persistence") {
-        shown.push("# Persistence\r\nloading:0\r\n".into());
+        shown.push(saving::describe());
     }
     if shows(b"replication") {
         shown.push(replicas::describe()?);

@@ -1,3 +1,4 @@
+use std::env;
 use std::io::Write;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::SystemTime;
@@ -8,8 +9,8 @@ use crate::sorted_set::SortedSet;
 use crate::{
     CLOCK, ERROR_LIMIT, Group, Hash, Item, Key, List, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome,
     REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk, bulks, channels, cluster, database_count,
-    hash_key, lock_shard, measures, missing, operating, parse_number, replicas, scan, set_kind,
-    shorten, wrong_number,
+    hash_key, lock_shard, measures, missing, operating, parse_number, replicas, saving, scan,
+    set_kind, shorten, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
@@ -194,9 +195,12 @@ fn memory(
 fn settings(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let limit = MEMORY_LIMIT.get().copied().unwrap_or_default().to_string();
     let databases = database_count().to_string();
+    let directory = env::current_dir().unwrap_or_default();
+    let directory = directory.to_string_lossy();
     let mut settings = vec![
         ["appendonly", "no"],
         ["databases", &databases],
+        ["dir", &directory],
         ["maxmemory", &limit],
         ["maxmemory-policy", "allkeys-lru"],
         ["save", ""],
@@ -291,7 +295,7 @@ pub fn run(
     let subcommand = request.get(1).map(|word| word.to_ascii_uppercase());
     match (name, &*subcommand.unwrap_or_default(), request) {
         (b"TIME", _, [_]) => time(replies)?,
-        (b"LASTSAVE", _, [_]) => replies.extend(b":0\r\n"),
+        (b"LASTSAVE", _, [_]) => write!(replies, ":{}\r\n", saving::last_time()).ok()?,
         (b"ACL", b"WHOAMI", _) => bulk(b"default", replies)?,
         (b"READONLY" | b"READWRITE", _, [_]) => replies.extend(b"+OK\r\n"),
         (b"CLUSTER", b"KEYSLOT", [_, _, key]) => write!(replies, ":{}\r\n", find_slot(key)).ok()?,

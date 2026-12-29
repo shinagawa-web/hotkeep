@@ -351,6 +351,8 @@ commands! {
         b"READWRITE" => (Server, 1..=1, Nothing),
         b"TIME" => (Server, 1..=1, Nothing),
 
+        b"BGREWRITEAOF" => (Operating, 1..=1, Nothing),
+        b"BGSAVE" => (Operating, 1..=MANY, NotInMulti),
         b"COMMANDLOG" => (Operating, 2..=MANY, Nothing),
         b"DEBUG" => (Operating, 2..=MANY, AllShards),
         b"HOTKEYS" => (Operating, 2..=MANY, Nothing),
@@ -358,6 +360,7 @@ commands! {
         b"LOLWUT" => (Operating, 1..=MANY, Nothing),
         b"MODULE" => (Operating, 2..=MANY, Nothing),
         b"MONITOR" => (Operating, 1..=1, Nothing),
+        b"SAVE" => (Operating, 1..=1, NotInMulti),
         b"SHUTDOWN" => (Operating, 1..=MANY, NotInMulti),
         b"SLOWLOG" => (Operating, 2..=MANY, Nothing),
         b"WAITAOF" => (Operating, 4..=4, Nothing),
