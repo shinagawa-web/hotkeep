@@ -33,7 +33,8 @@ fn a_hash_nobody_reads_ends_with_its_last_field() {
     let server = start_server();
     let mut connection = server.connect("");
     for number in 0..5 {
-        run(&mut connection, &format!("HSET left:{number} a 1"), b":1\r\n");
+        let line = format!("HSET left:{number} a 1");
+        run(&mut connection, &line, b":1\r\n");
         let line = format!("HPEXPIRE left:{number} 20 FIELDS 1 a");
         run(&mut connection, &line, b"*1\r\n:1\r\n");
     }
