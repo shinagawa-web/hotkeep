@@ -2,11 +2,11 @@ use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fmt::NumBuffer;
-use std::future::poll_fn;
+use std::future::{pending, poll_fn};
 use std::hash::BuildHasher;
 use std::hint::black_box;
 use std::io::{self, ErrorKind, Write};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
 use std::pin::{Pin, pin};
@@ -73,8 +73,9 @@ type Key = Box<[u8]>;
 type Filled = [AtomicU64; SHARDS / 64];
 type Outcome<T> = std::result::Result<T, &'static str>;
 
-const USAGE: &str = "usage: hotkeep --port <port> [--cluster-enabled yes|no] \
-    [--cluster-port <port>] [--cluster-config-file <name>] [--cluster-node-timeout <milliseconds>]";
+const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
+    [--cluster-enabled yes|no] [--cluster-port <port>] [--cluster-config-file <name>] \
+    [--cluster-node-timeout <milliseconds>]";
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
 const ARGUMENT_MEMORY: u64 = 56;
 const COUNT_LIMIT_BEFORE_LOGIN: i64 = 10;
@@ -104,6 +105,9 @@ const GROUP_MEMORY: usize = 32;
 const HASH_MEMORY: usize = 64;
 const LIST_MEMORY: usize = 48;
 const SET_MEMORY: usize = 64;
+
+const PASSWORD_NEEDED: &str =
+    "set the environment variable PASSWORD to listen on an address that is not loopback";
 
 const WRONG_TYPE: &str = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 const NOT_A_NUMBER: &str = "-ERR value is not an integer or out of range\r\n";
@@ -1163,7 +1167,7 @@ impl Table {
 
 fn main() -> Result<()> {
     let arguments = env::args().skip(1).collect::<Vec<_>>();
-    let port = read_arguments(&arguments).ok_or(USAGE)?;
+    let (port, addresses) = read_arguments(&arguments).ok_or(USAGE)?;
     if let Some(limit) = env::var_os("MAX_MEMORY") {
         let limit = limit.to_str().and_then(read_memory_limit);
         let limit = limit.ok_or("MAX_MEMORY must be a size such as 100mb or 1gb")?;
@@ -1172,9 +1176,16 @@ fn main() -> Result<()> {
     if let Some(password) = env::var_os("PASSWORD").filter(|password| !password.is_empty()) {
         PASSWORD.get_or_init(|| password.into_encoded_bytes());
     }
+    let is_safe = PASSWORD.get().is_some() || addresses.iter().all(IpAddr::is_loopback);
+    is_safe.then_some(()).ok_or(PASSWORD_NEEDED)?;
     open(0);
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port.get()))?;
-    listener.set_nonblocking(true)?;
+    let mut listeners = Vec::new();
+    for address in addresses {
+        let listener = TcpListener::bind((address, port.get()))
+            .map_err(|error| format!("cannot listen on {address}: {error}"))?;
+        listener.set_nonblocking(true)?;
+        listeners.push(listener);
+    }
 
     let mut workers = Vec::new();
     for _ in 0..thread::available_parallelism()?.get() {
@@ -1182,42 +1193,49 @@ fn main() -> Result<()> {
             .enable_all()
             .event_interval(128)
             .build()?;
-        let listener = listener.try_clone()?;
-        let listener = runtime.block_on(async { tokio::net::TcpListener::from_std(listener) })?;
-        workers.push((runtime, listener));
+        for listener in &listeners {
+            let listener = listener.try_clone()?;
+            let listener =
+                runtime.block_on(async { tokio::net::TcpListener::from_std(listener) })?;
+            runtime.spawn(accept(listener));
+        }
+        workers.push(runtime);
     }
     thread::scope(|scope| {
-        for (runtime, listener) in workers {
-            scope.spawn(move || runtime.block_on(accept(listener)));
+        for runtime in workers {
+            scope.spawn(move || runtime.block_on(pending::<()>()));
         }
         scope.spawn(remove_expired);
         Ok(())
     })
 }
 
-fn read_arguments(arguments: &[String]) -> Option<NonZeroU16> {
-    let (pairs, rest) = arguments.as_chunks::<2>();
-    let are_known = pairs.iter().all(|[name, value]| {
-        let is_number = value.parse::<u32>().is_ok();
-        matches!(
-            (name.as_str(), value.as_str(), is_number),
-            (
-                "--port" | "--cluster-port" | "--cluster-node-timeout",
-                _,
-                true
-            ) | ("--cluster-enabled", "yes" | "no", _)
-                | ("--cluster-config-file", ..)
-        )
-    });
-    let find = |wanted| {
-        let mut pairs = pairs.iter().rev();
-        pairs.find_map(|[name, value]| (name == wanted).then_some(value))
-    };
-    if find("--cluster-enabled").is_some_and(|value| value == "yes") {
-        cluster::turn_on();
+fn read_arguments(arguments: &[String]) -> Option<(NonZeroU16, Vec<IpAddr>)> {
+    let mut port = None;
+    let mut addresses = vec![IpAddr::from(Ipv4Addr::LOCALHOST)];
+    for words in arguments.chunk_by(|_, word| !word.starts_with("--")) {
+        let (name, values) = words.split_first()?;
+        if name == "--bind" {
+            let values = values.iter().map(|value| value.parse().ok());
+            addresses = values.collect::<Option<_>>()?;
+            continue;
+        }
+        let value = values.first().filter(|_| values.len() == 1)?;
+        let is_known = match name.as_str() {
+            "--port" | "--cluster-port" | "--cluster-node-timeout" => value.parse::<u32>().is_ok(),
+            "--cluster-enabled" => ["yes", "no"].contains(&value.as_str()),
+            name => name == "--cluster-config-file",
+        };
+        is_known.then_some(())?;
+        if name == "--port" {
+            port = value.parse().ok();
+        }
+        if name == "--cluster-enabled" && value == "yes" {
+            cluster::turn_on();
+        }
     }
-    let port = find("--port").filter(|_| are_known && rest.is_empty())?;
-    port.parse().ok()
+    port.filter(|_| !addresses.is_empty())
+        .map(|port| (port, addresses))
 }
 
 fn read_memory_limit(text: &str) -> Option<usize> {
