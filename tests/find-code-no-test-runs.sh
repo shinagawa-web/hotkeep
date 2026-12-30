@@ -8,8 +8,8 @@ fi
 
 build_image <<<'RUN rustup component add llvm-tools'
 build_server --env LLVM_PROFILE_FILE=/dev/null \
-  --env RUSTFLAGS='-C instrument-coverage -C llvm-args=-runtime-counter-relocation \
-    -C llvm-args=-instrprof-atomic-counter-update-all'
+  --env RUSTFLAGS='-C instrument-coverage -C llvm-args=-runtime-counter-relocation'\
+' -C llvm-args=-instrprof-atomic-counter-update-all'
 
 mkdir "$work/profile"
 chmod 777 "$work/profile"
