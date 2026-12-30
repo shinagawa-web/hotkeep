@@ -2463,9 +2463,7 @@ fn info(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
         let mode = mode();
         let version = env!("CARGO_PKG_VERSION");
         let versions = format!("redis_version:{REDIS_VERSION}\r\nhotkeep_version:{version}");
-        shown.push(format!(
-            "# Server\r\n{versions}\r\nserver_mode:{mode}\r\n"
-        ));
+        shown.push(format!("# Server\r\n{versions}\r\nserver_mode:{mode}\r\n"));
     }
     if shows(b"clients") {
         let blocked = blocking::count();
