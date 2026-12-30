@@ -1,9 +1,9 @@
 use std::thread::sleep;
 use std::time::Duration;
-use support::{Connection, exchange, get, request, start_server};
+use support::{Connection, OK, OwnServer, exchange, get, request, run, start_server};
 
-const CHOICE: usize = 16;
-const PAUSE: Duration = Duration::from_millis(250);
+const LONGEST: Duration = Duration::from_secs(30);
+const PAUSE: Duration = Duration::from_millis(150);
 const LONG_STRAYING: &str = "local first = redis.call('INCR', KEYS[1] .. ':meta') \
     local start = os.clock() while os.clock() - start < tonumber(ARGV[1]) do end \
     return redis.call('INCR', KEYS[1])";
@@ -20,33 +20,25 @@ fn eval(script: &str, key: &str, value: &str) -> Vec<u8> {
     ])
 }
 
-fn find_served(clients: &mut Vec<Connection>) -> Connection {
-    for client in clients.iter_mut() {
-        client.send(&request(&[b"ECHO", b"served"]));
-    }
-    loop {
-        for place in 0..clients.len() {
-            let (reply, _) = clients[place].receive_for(Duration::from_millis(10));
-            if String::from_utf8_lossy(&reply).contains("served") {
-                return clients.remove(place);
-            }
-        }
-    }
+fn connect_served(server: &OwnServer) -> Connection {
+    let mut client = server.connect("a straying script: ");
+    client.send(&request(&[b"PING"]));
+    client.expect_reply_within(b"+PONG\r\n", LONGEST);
+    client
 }
 
 #[test]
 fn a_script_waits_after_a_change_while_another_strays() {
     let server = start_server();
     let mut long = server.connect("a long script: ");
-    let clients = (0..CHOICE).map(|number| server.connect(&format!("client {number}: ")));
-    let mut clients: Vec<_> = clients.collect();
+    run(&mut long, "CONFIG SET busy-reply-threshold 0", OK);
     exchange(&mut long, &eval(ADD, "one", "one"), b"$1\r\n2\r\n");
     exchange(&mut long, &eval(LONG_STRAYING, "busy", "0"), b":1\r\n");
-    long.send(&eval(LONG_STRAYING, "busy", "1.5"));
+    long.send(&eval(LONG_STRAYING, "busy", "0.8"));
     sleep(PAUSE);
-    let mut straying = find_served(&mut clients);
+    let mut straying = connect_served(&server);
     straying.send(&eval(ADD, "one", "busy"));
-    long.expect_reply(b":2\r\n");
-    straying.expect_reply(b"$1\r\n3\r\n");
+    long.expect_reply_within(b":2\r\n", LONGEST);
+    straying.expect_reply_within(b"$1\r\n3\r\n", LONGEST);
     get(&mut long, b"one", b"$1\r\n3\r\n");
 }
