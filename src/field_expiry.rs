@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use crate::hashes::{WRONG_COUNT, read_fields};
 use crate::{
     Group, Hash, Item, Key, Locks, NEVER, Outcome, REMOVED_TOGETHER, SYNTAX_ERROR, Table, Value,
-    WRONG_TYPE, allocated, change_group, change_stored, hash_key, keys, lists, now, read_expiry,
+    WRONG_TYPE, allocated, change_group, change_stored, keys, lists, now, read_expiry,
 };
 
 type Show<'a> = dyn FnMut(&[u8], &[u8]) -> Option<()> + 'a;
@@ -299,7 +299,7 @@ impl Table {
             let key = item.key.clone();
             change_stored(memory, item.memory());
             let after = item.value.first_expiry();
-            self.change_field_end(&key, before, after);
+            self.change_field_end(position, before, after);
             self.mark_expired(&key, last);
             self.note_dirty(&key);
         }
@@ -309,10 +309,10 @@ impl Table {
     pub fn remove_expired_fields(&mut self, now: i64) -> Vec<Value> {
         let mut removed = Vec::new();
         while removed.len() < REMOVED_TOGETHER
-            && let Some((_, key)) = self.field_expiries.first()
-            && let Some(position) = self.find(hash_key(key), key)
-            && self.rows.items[position].value.first_expiry() <= now
+            && let Some((expiry, position)) = self.field_expiries.first()
+            && *expiry <= now
         {
+            let position = *position as usize;
             if self.rows.items[position].is_present() {
                 let most = REMOVED_TOGETHER - removed.len();
                 removed.extend(self.remove_fields(position, now, most));
@@ -324,13 +324,13 @@ impl Table {
     }
 
     pub fn remove_ended_hashes(&mut self, now: i64) -> Vec<Item> {
-        let due = self.field_expiries.range(..(now + 1, Key::default()));
-        let due = due.map(|(_, key)| key.clone()).collect::<Vec<_>>();
-        let ended = due.iter().filter_map(|key| {
-            let position = self.find_expired(hash_key(key), key)?;
-            Some(self.remove_at(position))
-        });
-        ended.collect()
+        let due = self.field_expiries.range(..(now + 1, 0));
+        let due = due.map(|(_, position)| *position as usize);
+        let ended = due.filter(|position| !self.rows.items[*position].is_present());
+        let mut ended = ended.collect::<Vec<_>>();
+        ended.sort_unstable();
+        let ended = ended.into_iter().rev();
+        ended.map(|position| self.remove_at(position)).collect()
     }
 }
 

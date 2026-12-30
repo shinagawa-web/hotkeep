@@ -139,7 +139,7 @@ const REMOVE_PAUSE: Duration = Duration::from_millis(100);
 const SAMPLES: usize = 8;
 const ENTRY_MEMORY: usize = 65;
 const EXPIRY_MEMORY: usize = 35;
-const FIELD_EXPIRY_MEMORY: usize = 55;
+const FIELD_EXPIRY_MEMORY: usize = 35;
 const GROUP_MEMORY: usize = 32;
 const HASH_MEMORY: usize = 64;
 const LIST_MEMORY: usize = 48;
@@ -220,7 +220,7 @@ struct Table {
     number: usize,
     rows: Rows<Item>,
     expiries: BTreeSet<(i64, u32)>,
-    field_expiries: BTreeSet<(i64, Key)>,
+    field_expiries: BTreeSet<(i64, u32)>,
     watched: BTreeMap<Key, Vec<Mark>>,
     waiting: BTreeMap<Key, Vec<Arc<Waiter>>>,
     replaced: Vec<Item>,
@@ -1066,7 +1066,7 @@ impl Item {
         let key = allocated(self.key.len());
         let expiry = usize::from(self.expiry != NEVER) * EXPIRY_MEMORY;
         let has_ending_fields = self.value.first_expiry() != NEVER;
-        let field_expiry = usize::from(has_ending_fields) * (FIELD_EXPIRY_MEMORY + key);
+        let field_expiry = usize::from(has_ending_fields) * FIELD_EXPIRY_MEMORY;
         let value = match &self.value {
             Value::Text(text) => allocated(text.len()),
             Value::Group(group) => group.memory(),
@@ -1280,7 +1280,7 @@ impl Table {
             self.rows.items[position].value.first_expiry()
         });
         let after = item.value.first_expiry();
-        self.change_field_end(&item.key, before, after);
+        self.change_field_end(position, before, after);
         let memory = item.memory();
         if let Some(position) = found {
             let replaced = mem::replace(&mut self.rows.items[position], item);
@@ -1341,9 +1341,8 @@ impl Table {
         counts::add_to(self.number / SHARDS, counts::KEYS, -1);
         counts::add(EXPIRED, u64::from(!item.is_unexpired()));
         self.change_end(position, item.expiry, NEVER);
-        self.move_end(position);
-        let first = item.value.first_expiry();
-        self.change_field_end(&item.key, first, NEVER);
+        self.change_field_end(position, item.value.first_expiry(), NEVER);
+        self.move_ends(position);
         change_stored(item.memory(), 0);
         self.mark_changed(&item.key);
         item
@@ -1364,21 +1363,21 @@ impl Table {
     }
 
     fn change_end(&mut self, position: usize, before: i64, after: i64) {
-        change_expiry(&mut self.expiries, || position as u32, before, after);
+        change_expiry(&mut self.expiries, position, before, after);
         counts::change_end(self.number / SHARDS, before, after);
     }
 
-    fn move_end(&mut self, position: usize) {
-        let moved = self.rows.items.get(position);
-        if let Some(item) = moved.filter(|item| item.expiry != NEVER) {
-            let last = self.rows.items.len() as u32;
-            self.expiries.remove(&(item.expiry, last));
-            self.expiries.insert((item.expiry, position as u32));
+    fn move_ends(&mut self, position: usize) {
+        if let Some(item) = self.rows.items.get(position) {
+            let last = self.rows.items.len();
+            move_expiry(&mut self.expiries, item.expiry, last, position);
+            let first = item.value.first_expiry();
+            move_expiry(&mut self.field_expiries, first, last, position);
         }
     }
 
-    fn change_field_end(&mut self, key: &[u8], before: i64, after: i64) {
-        change_expiry(&mut self.field_expiries, || key.into(), before, after);
+    fn change_field_end(&mut self, position: usize, before: i64, after: i64) {
+        change_expiry(&mut self.field_expiries, position, before, after);
         counts::change_field_end(self.number / SHARDS, before, after);
     }
 
@@ -1674,21 +1673,21 @@ fn now() -> i64 {
     time.as_millis() as i64
 }
 
-fn change_expiry<T: Ord>(
-    expiries: &mut BTreeSet<(i64, T)>,
-    name: impl Fn() -> T,
-    before: i64,
-    after: i64,
-) {
+fn change_expiry(expiries: &mut BTreeSet<(i64, u32)>, position: usize, before: i64, after: i64) {
     if before == after {
         return;
     }
     if before != NEVER {
-        expiries.remove(&(before, name()));
+        expiries.remove(&(before, position as u32));
     }
     if after != NEVER {
-        expiries.insert((after, name()));
+        expiries.insert((after, position as u32));
     }
+}
+
+fn move_expiry(expiries: &mut BTreeSet<(i64, u32)>, expiry: i64, from: usize, to: usize) {
+    change_expiry(expiries, from, expiry, NEVER);
+    change_expiry(expiries, to, NEVER, expiry);
 }
 
 fn lock_shard(hash: u64, held: &mut Locks) -> Option<Access<'_>> {
@@ -2798,7 +2797,7 @@ fn change_group<T>(
     let changes = counted.max(before.abs_diff(after));
     change_stored(memory, item.memory());
     let new_first = item.value.first_expiry();
-    shard.change_field_end(key, first, new_first);
+    shard.change_field_end(position, first, new_first);
     if after == 0 {
         removed = Some(shard.remove_at(position));
         shard.count_changes(changes.saturating_sub(1) as i64);
