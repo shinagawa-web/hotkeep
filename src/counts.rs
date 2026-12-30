@@ -6,7 +6,7 @@ use std::{array, fs};
 use tikv_jemalloc_ctl::{epoch, stats};
 
 use crate::measures::hold;
-use crate::{DATABASES, Key, Locks, NEVER, commands, hash_key, lock_shard, now};
+use crate::{DATABASES, Key, Locks, NEVER, calls, commands, hash_key, lock_shard, now};
 
 pub const HITS: usize = 0;
 pub const MISSES: usize = 1;
@@ -15,7 +15,8 @@ pub const EXPIRED: usize = 3;
 pub const COMMANDS: usize = 4;
 pub const CONNECTIONS: usize = 5;
 pub const REJECTED: usize = 6;
-const TOTALS: usize = 7;
+pub const ERRORS: usize = 7;
+const TOTALS: usize = 8;
 
 pub const KEYS: usize = 0;
 const ENDING: usize = 1;
@@ -23,7 +24,11 @@ const ENDS: usize = 2;
 const WITH_ENDING_FIELDS: usize = 3;
 const OF_DATABASE: usize = 4;
 
-const PLACES: usize = TOTALS + DATABASES * OF_DATABASE;
+pub const OF_COMMAND: usize = 4;
+const COMMAND_NAMES: usize = 512;
+
+const COMMANDS_START: usize = TOTALS + DATABASES * OF_DATABASE;
+const PLACES: usize = COMMANDS_START + COMMAND_NAMES * OF_COMMAND;
 const RATE_SAMPLES: usize = 16;
 const ENDS_START: i64 = 1_767_225_600_000;
 const FARTHEST: i64 = 1 << 40;
@@ -47,7 +52,7 @@ pub struct Memory {
 }
 
 static ALL: Mutex<Vec<&'static Counts>> = Mutex::new(Vec::new());
-static BEFORE: Mutex<[u64; TOTALS]> = Mutex::new([0; TOTALS]);
+static BEFORE: Mutex<[u64; PLACES]> = Mutex::new([0; PLACES]);
 static RATE: Mutex<Rate> = Mutex::new(Rate {
     time: None,
     count: 0,
@@ -159,7 +164,21 @@ pub fn totals() -> [u64; TOTALS] {
     array::from_fn(|place| sum(place).wrapping_sub(before[place]))
 }
 
+#[inline(always)]
+pub fn add_to_command(command: usize, kind: usize, added: u64) {
+    add(COMMANDS_START + command * OF_COMMAND + kind, added);
+}
+
+pub fn of_command(command: usize) -> [u64; OF_COMMAND] {
+    let before = hold(&BEFORE);
+    array::from_fn(|kind| {
+        let place = COMMANDS_START + command * OF_COMMAND + kind;
+        sum(place).wrapping_sub(before[place])
+    })
+}
+
 pub fn reset() {
+    calls::forget_errors();
     *hold(&BEFORE) = array::from_fn(sum);
     hold(&RATE).samples = [0; RATE_SAMPLES];
 }

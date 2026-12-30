@@ -5,8 +5,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 use std::{array, mem, thread};
 
+use crate::calls;
 use crate::clients::{self, Client};
 use crate::commands::{self, Shards};
+use crate::counts::add_to_command;
 use crate::{Key, NAME_LIMIT, PASSWORD, REPLIES_LIMIT, channels, parse_number, random};
 
 pub const MONITORED: u8 = 1;
@@ -125,6 +127,7 @@ struct Counted {
     times: Arc<Times>,
     count: u32,
     shown: [u64; 4],
+    command: usize,
 }
 
 #[derive(Default)]
@@ -134,6 +137,7 @@ pub struct Meter {
     last: u64,
     count: u32,
     place: usize,
+    command: usize,
     is_long: bool,
     quick: Vec<Counted>,
     watched: Option<Watched>,
@@ -455,6 +459,18 @@ impl Inner {
 }
 
 impl Meter {
+    pub fn command(&self) -> usize {
+        self.command
+    }
+
+    pub fn uncount(&self, is_quick: bool) {
+        add_to_command(
+            self.command,
+            calls::DONE,
+            u64::from(is_quick).wrapping_neg(),
+        );
+    }
+
     pub fn pause(&mut self) {
         self.started = None;
     }
@@ -509,10 +525,12 @@ impl Meter {
                 name,
                 times: find_times(name),
                 shown: clients::pack(&name.0[..name.1]),
+                command: calls::find_shown(&name.0[..name.1].to_ascii_lowercase()),
                 count: 0,
             });
         }
         client.listed.note_command(self.quick[self.place].shown);
+        self.command = self.quick[self.place].command;
         self.last = shorten_word(word);
         self.count = 1;
         true
@@ -520,7 +538,9 @@ impl Meter {
 
     fn add_counted(&mut self) {
         if let Some(counted) = self.quick.get_mut(self.place) {
-            counted.count += mem::take(&mut self.count);
+            let count = mem::take(&mut self.count);
+            counted.count += count;
+            add_to_command(counted.command, calls::DONE, count.into());
         }
     }
 
@@ -537,6 +557,7 @@ impl Meter {
         let name = &found.0[..found.1];
         let shown = commands::show_name(name, request);
         client.listed.note_command(clients::pack(&shown));
+        self.command = calls::find_place(name, request);
         let watched = Watched {
             name: found,
             size: find_size(request),
@@ -552,6 +573,7 @@ impl Meter {
             let shards = commands::find_shards(name, request);
             if client.is_monitor && matches!(shards, Some(Shards::All | Shards::Certain(_))) {
                 replies.extend(KEYS_REFUSED);
+                client.is_refused = true;
                 self.watched = Some(watched);
                 return true;
             }
@@ -620,16 +642,19 @@ impl Meter {
     fn note_times(&mut self, watched: Option<&Watched>, spent: Duration) {
         let quick = self.quick.iter().map(|counted| counted.count).sum::<u32>();
         let count = quick + u32::from(watched.is_some());
-        let micros = (spent / count.max(1)).as_micros() as u64;
+        let each = spent / count.max(1);
+        let micros = each.as_micros() as u64;
         let bucket = (64 - micros.leading_zeros() as usize).min(BUCKETS - 1);
         for counted in self.quick.iter_mut().filter(|counted| counted.count > 0) {
             let count = mem::take(&mut counted.count);
             counted.times[bucket].fetch_add(count.into(), Relaxed);
+            calls::add_time(counted.command, each, count);
         }
         if let Some(Watched { name, .. }) = watched
             && commands::find(&name.0[..name.1]).is_some()
         {
             find_times(*name)[bucket].fetch_add(1, Relaxed);
+            calls::add_time(self.command, each, 1);
         }
     }
 }

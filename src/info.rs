@@ -3,22 +3,25 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use crate::counts::{self, shorten_size};
 use crate::{
-    KEEPS_DATA, Key, MEMORY_LIMIT, POLICY_NAMES, REDIS_VERSION, blocking, clients, cluster,
+    KEEPS_DATA, Key, MEMORY_LIMIT, POLICY_NAMES, REDIS_VERSION, blocking, calls, clients, cluster,
     database_count, limits, mode, replicas, saving, show_text,
 };
 
 const DAY: u64 = 24 * 60 * 60;
-const GROUPS: [&[u8]; 3] = [b"all", b"default", b"everything"];
+const GROUPS: [&[u8]; 3] = [b"all", b"everything", b"default"];
+const NOT_IN_DEFAULT: &[u8] = b"commandstats";
 
 type Describe = fn() -> Option<String>;
 
-const SECTIONS: [(&[u8], Describe); 8] = [
+const SECTIONS: [(&[u8], Describe); 10] = [
     (b"server", describe_server),
     (b"clients", describe_clients),
     (b"memory", describe_memory),
     (b"persistence", || Some(saving::describe())),
     (b"stats", describe_stats),
     (b"replication", replicas::describe),
+    (NOT_IN_DEFAULT, calls::describe_commands),
+    (b"errorstats", calls::describe_errors),
     (b"cluster", describe_cluster),
     (b"keyspace", describe_keyspace),
 ];
@@ -81,6 +84,7 @@ fn describe_stats() -> Option<String> {
         commands,
         connections,
         rejected,
+        errors,
     ] = counts::totals().map(|total| total.to_string());
     let fields = [
         ("total_connections_received", connections),
@@ -91,6 +95,7 @@ fn describe_stats() -> Option<String> {
         ("evicted_keys", evicted),
         ("keyspace_hits", hits),
         ("keyspace_misses", misses),
+        ("total_error_replies", errors),
     ];
     write_section("Stats", &fields)
 }
@@ -107,11 +112,13 @@ fn describe_keyspace() -> Option<String> {
 
 pub fn show(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let is_wanted = |name: &[u8]| {
+        let is_default = name != NOT_IN_DEFAULT;
+        let groups = &GROUPS[..2 + usize::from(is_default)];
         let is_one = |section: &Key| {
-            let mut names = GROUPS.iter().chain([&name]);
+            let mut names = groups.iter().chain([&name]);
             names.any(|name| section.eq_ignore_ascii_case(name))
         };
-        sections.is_empty() || sections.iter().any(is_one)
+        sections.is_empty() && is_default || sections.iter().any(is_one)
     };
     let wanted = SECTIONS.iter().filter(|(name, _)| is_wanted(name));
     let shown = wanted.map(|(_, describe)| describe());

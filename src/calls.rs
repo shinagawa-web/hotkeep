@@ -1,0 +1,153 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::mem;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use crate::clients::Client;
+use crate::counts::{self, ERRORS, OF_COMMAND, add_to_command};
+use crate::measures::hold;
+use crate::{Key, commands};
+
+pub const DONE: usize = 0;
+pub const FAILED: usize = 1;
+pub const REJECTED: usize = 2;
+const NANOS: usize = 3;
+const WORDS: usize = 128;
+const OTHER_WORDS: &str = "ERRORSTATS_OVERFLOW";
+
+static NAMES: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static FIRST_WORDS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+thread_local! {
+    static KNOWN: RefCell<BTreeMap<Vec<u8>, usize>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+#[derive(Default)]
+pub struct Tally {
+    calls: BTreeMap<(usize, usize), u64>,
+    words: BTreeMap<String, u64>,
+    last_error: Vec<u8>,
+}
+
+pub fn find_place(name: &[u8], request: &[Key]) -> usize {
+    let known = KNOWN.with_borrow(|known| known.get(name).copied());
+    known.unwrap_or_else(|| {
+        let place = find_shown(&commands::show_name(name, request));
+        if commands::find(name).is_some() && !commands::has_subcommands(name) {
+            KNOWN.with_borrow_mut(|known| known.insert(name.into(), place));
+        }
+        place
+    })
+}
+
+pub fn find_shown(shown: &[u8]) -> usize {
+    let mut names = hold(&NAMES);
+    let place = names.iter().position(|name| name == shown);
+    place.unwrap_or_else(|| {
+        names.push(shown.into());
+        names.len() - 1
+    })
+}
+
+pub fn add_time(place: usize, spent: Duration, count: u32) {
+    let nanos = spent.as_nanos() as u64 * u64::from(count);
+    add_to_command(place, NANOS, nanos);
+}
+
+fn find_error(reply: &[u8]) -> Option<&[u8]> {
+    let line = reply.split(|byte| *byte == b'\r').next()?;
+    line.starts_with(b"-").then_some(line)
+}
+
+fn first_word(error: &[u8]) -> String {
+    let text = String::from_utf8_lossy(&error[1..]);
+    let word = text.split_once(' ').map_or("ERR", |(word, _)| word);
+    word.replace(':', "_")
+}
+
+fn add_errors(word: String, count: u64) {
+    counts::add(ERRORS, count);
+    let mut words = hold(&FIRST_WORDS);
+    let is_kept = words.len() < WORDS || words.contains_key(&word);
+    let word = [OTHER_WORDS, &word][usize::from(is_kept)];
+    *words.entry(word.into()).or_default() += count;
+}
+
+pub fn note(place: usize, request: &[Key], reply: &[u8], client: &mut Client) {
+    let is_refused = mem::take(&mut client.is_refused);
+    let told = mem::take(&mut client.script_error);
+    let Some(error) = find_error(reply) else {
+        return add_to_command(place, DONE, 1);
+    };
+    let is_valid = commands::is_valid(&request[0].to_ascii_uppercase(), request);
+    let kind = [REJECTED, FAILED][usize::from(is_valid && !is_refused)];
+    add_to_command(place, kind, 1);
+    if told.is_empty() || !error.starts_with(&told) {
+        add_errors(first_word(error), 1);
+    }
+}
+
+pub fn note_late(place: usize, reply: &[u8]) {
+    if let Some(error) = find_error(reply) {
+        add_to_command(place, DONE, 1_u64.wrapping_neg());
+        add_to_command(place, FAILED, 1);
+        add_errors(first_word(error), 1);
+    }
+}
+
+impl Tally {
+    pub fn note(&mut self, place: usize, answer: &Result<Vec<u8>, String>) {
+        let refused = answer.as_ref().err().map(|error| format!("-{error}"));
+        let kind = [FAILED, REJECTED][usize::from(refused.is_some())];
+        let reply = refused.as_deref().map(str::as_bytes);
+        let reply = reply.or(answer.as_deref().ok()).unwrap_or_default();
+        let error = find_error(reply);
+        let kind = error.map_or(DONE, |_| kind);
+        *self.calls.entry((place, kind)).or_default() += 1;
+        if let Some(error) = error {
+            *self.words.entry(first_word(error)).or_default() += 1;
+            self.last_error = error.into();
+        }
+    }
+
+    pub fn end(self, client: &mut Client) {
+        for ((place, kind), count) in self.calls {
+            add_to_command(place, kind, count);
+        }
+        for (word, count) in self.words {
+            add_errors(word, count);
+        }
+        client.script_error = self.last_error;
+    }
+}
+
+pub fn forget_errors() {
+    hold(&FIRST_WORDS).clear();
+}
+
+fn describe(name: &[u8], [done, failed, rejected, nanos]: [u64; OF_COMMAND]) -> String {
+    let name = String::from_utf8_lossy(name);
+    let (calls, micros) = (done + failed, nanos / 1000);
+    let each = micros as f64 / calls.max(1) as f64;
+    format!(
+        "cmdstat_{name}:calls={calls},usec={micros},usec_per_call={each:.2},\
+         rejected_calls={rejected},failed_calls={failed}\r\n"
+    )
+}
+
+pub fn describe_commands() -> Option<String> {
+    let names = hold(&NAMES).clone();
+    let places = names.iter().enumerate();
+    let counted = places.map(|(place, name)| (name, counts::of_command(place)));
+    let shown = counted.filter(|(name, counts)| !name.is_empty() && counts[..NANOS] != [0; NANOS]);
+    let lines = shown.map(|(name, counts)| describe(name, counts));
+    Some(format!("# Commandstats\r\n{}", lines.collect::<String>()))
+}
+
+pub fn describe_errors() -> Option<String> {
+    let words = hold(&FIRST_WORDS);
+    let lines = words.iter();
+    let lines = lines.map(|(word, count)| format!("errorstat_{word}:count={count}\r\n"));
+    Some(format!("# Errorstats\r\n{}", lines.collect::<String>()))
+}

@@ -466,9 +466,13 @@ fn find_valid(name: &[u8], request: &[Key]) -> Option<KeyPlaces> {
     is_valid.then_some(places)
 }
 
+pub fn has_subcommands(name: &[u8]) -> bool {
+    CONTAINERS.contains(&name)
+}
+
 pub fn show_name(name: &[u8], request: &[Key]) -> Vec<u8> {
-    let has_subcommand = CONTAINERS.contains(&name) && request.len() > 1;
-    let words = &request[..1 + usize::from(has_subcommand)];
+    let has_subcommand = has_subcommands(name) && request.len() > 1;
+    let words = &request[..request.len().min(1 + usize::from(has_subcommand))];
     let is_shown = find(name).is_some() && (!has_subcommand || is_known(request));
     let shown = words[..words.len() * usize::from(is_shown)].join(&b'|');
     shown.to_ascii_lowercase()
