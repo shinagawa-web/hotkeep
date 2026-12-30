@@ -44,7 +44,7 @@ const QUESTIONS: [&str; 24] = [
     "DBSIZE",
     "EXISTS list other set members hash ending zset text stream",
 ];
-const CHANGES: [&str; 55] = [
+const CHANGES: [&str; 59] = [
     "SPOP set",
     "SPOP set 3",
     "SMOVE set members a",
@@ -97,6 +97,10 @@ const CHANGES: [&str; 55] = [
     "XREADGROUP GROUP group reader COUNT 1 STREAMS stream >",
     "XADD stream 9-1 a 9",
     "XADD stream 9-2 a 10",
+    "XADD stream NOMKSTREAM 9-3 a 11",
+    "XADD stream MAXLEN 4 * a 12",
+    "XADD stream MAXLEN ~ 1 LIMIT 5 * a 13",
+    "XADD stream MINID 9-2 * a 14 b 15",
     "XREADGROUP GROUP group reader STREAMS stream 0",
     "XREADGROUP GROUP group second COUNT 1 NOACK STREAMS stream >",
     "XREADGROUP GROUP group third BLOCK 1000 STREAMS stream >",
