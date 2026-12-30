@@ -6,7 +6,7 @@ use crate::strings::read_end;
 use crate::strings_with_options::{CONDITIONS, choose};
 use crate::{
     Group, Hash, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, WRONG_TYPE, bulk, change_group, missing,
-    now, parse_number,
+    now, parse_number, write_integer,
 };
 
 type Expiry = Result<Option<i64>, String>;
@@ -64,7 +64,7 @@ fn read_get(words: &mut [Key]) -> Outcome<(&[Key], Expiry)> {
     let fields = read_fields(fields)?;
     let expiry = match time {
         Some((name, _)) if name == b"PERSIST" => Ok(Some(NEVER)),
-        Some((name, word)) => read_end(&name, word, 0, "hgetex").map(Some),
+        Some((name, word)) => read_end(name, word, 0, "hgetex").map(Some),
         None => Ok(None),
     };
     Ok((fields, expiry))
@@ -86,7 +86,7 @@ fn read_set(words: &mut [Key]) -> Outcome<NewFields<'_>> {
         fields_exist: field.map(|(name, _)| name == b"FXX"),
         expiry: match time {
             Some((name, _)) if name == b"KEEPTTL" => Ok(None),
-            Some((name, word)) => read_end(&name, word, 0, "hsetex").map(Some),
+            Some((name, word)) => read_end(name, word, 0, "hsetex").map(Some),
             None => Ok(Some(NEVER)),
         },
     })
@@ -176,7 +176,7 @@ pub fn set(key: &[u8], words: &mut [Key], held: &mut Locks, replies: &mut Vec<u8
         Err(error) => Err(error.into()),
     };
     match is_set {
-        Ok(is_set) => write!(replies, ":{}\r\n", i32::from(is_set)).ok()?,
+        Ok(is_set) => write_integer(b':', is_set.into(), replies),
         Err(error) => replies.extend(error.into_bytes()),
     }
     Some(())

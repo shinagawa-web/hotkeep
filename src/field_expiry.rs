@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::io::Write;
 use std::mem;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -7,6 +6,7 @@ use crate::hashes::{WRONG_COUNT, read_fields};
 use crate::{
     Group, Hash, Item, Key, Locks, NEVER, Outcome, REMOVED_TOGETHER, SYNTAX_ERROR, Table, Value,
     WRONG_TYPE, allocated, change_group, change_stored, keys, lists, now, read_expiry,
+    write_integer,
 };
 
 type Show<'a> = dyn FnMut(&[u8], &[u8]) -> Option<()> + 'a;
@@ -274,19 +274,25 @@ impl Table {
     }
 
     pub fn get_current(&mut self, hash: u64, key: &[u8]) -> Option<&Item> {
+        let position = self.find_current(hash, key)?;
+        self.rows.items.get(position)
+    }
+
+    pub fn find_current(&mut self, hash: u64, key: &[u8]) -> Option<usize> {
         let position = self.find(hash, key)?;
         let item = &self.rows.items[position];
         let first = item.value.first_expiry();
         if first != NEVER {
             let now = now();
             if first > now && item.expiry() == NEVER {
-                return self.rows.items.get(position).map(Item::mark_used);
+                item.mark_used();
+                return Some(position);
             }
             if first <= now && item.is_present() {
                 self.remove_fields(position, now, REMOVED_TOGETHER);
             }
         }
-        self.item_at(position)
+        self.item_at(position).map(|_| position)
     }
 
     fn remove_fields(&mut self, position: usize, now: i64, most: usize) -> Vec<Value> {
@@ -361,9 +367,9 @@ fn change(
 fn reply(results: Outcome<Vec<i64>>, replies: &mut Vec<u8>) -> Option<()> {
     match results {
         Ok(results) => {
-            write!(replies, "*{}\r\n", results.len()).ok()?;
+            write_integer(b'*', results.len() as i64, replies);
             for result in results {
-                write!(replies, ":{result}\r\n").ok()?;
+                write_integer(b':', result, replies);
             }
         }
         Err(error) => replies.extend(error.as_bytes()),
