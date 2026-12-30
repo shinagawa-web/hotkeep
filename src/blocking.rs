@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::future::poll_fn;
 use std::io::{self, ErrorKind};
 use std::mem;
@@ -82,6 +83,14 @@ impl Table {
         let item = self.get(hash_key(key), key);
         item.is_some_and(|item| item.value.kind() == waiter.kind)
             && (waiter.kind != "stream" || self.has_new_entries(key, &waiter.request))
+    }
+
+    pub fn has_mover_to(&self, keys: &BTreeSet<Key>) -> bool {
+        let mut waiters = self.waiting.values().flatten();
+        waiters.any(|waiter| {
+            let is_mover = [&b"BLMOVE"[..], b"BRPOPLPUSH"].contains(&&*waiter.name);
+            is_mover && keys.contains(&waiter.request[2])
+        })
     }
 
     fn first_waiter(&self, key: &[u8]) -> Option<Arc<Waiter>> {

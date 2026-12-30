@@ -699,7 +699,11 @@ impl Transaction {
         self.shards
             .extend(keys.map(|key| client.database * SHARDS + find_shard(hash_key(key))));
         self.shards.extend(watching.shards());
+        let mut is_held = false;
         let (errors, mut held) = loop {
+            if is_held {
+                sleep(cluster::HOLD_PAUSE).await;
+            }
             cluster::wait_to_write(b"EXEC", self.may_change()).await;
             let mut held = Locks::new(client.database);
             held.in_multi = true;
@@ -707,7 +711,9 @@ impl Transaction {
             let errors = self.check(conditions, client, &mut held)?;
             let mut found = errors.iter().flatten();
             let is_late = cluster::is_holding(b"EXEC") && self.may_change();
-            if !is_late && found.all(|error| error != cluster::HELD_BACK) {
+            let mut requests = self.requests.iter();
+            is_held = requests.any(|(name, words)| migrate::holds(name, words, &held));
+            if !is_late && !is_held && found.all(|error| error != cluster::HELD_BACK) {
                 break (errors, held);
             }
         };
@@ -3070,7 +3076,11 @@ async fn answer(
     let is_asking = transaction.as_ref().is_some_and(|open| open.is_asking);
     let is_asking = mem::replace(&mut client.is_asking, name == b"ASKING") || is_asking;
     let is_asking = is_asking || name == b"RESTORE-ASKING";
+    let mut is_held = false;
     let (error, mut held) = loop {
+        if is_held {
+            sleep(cluster::HOLD_PAUSE).await;
+        }
         if cluster::is_holding(name) {
             cluster::wait_to_write(name, may_change()).await;
         }
@@ -3079,7 +3089,8 @@ async fn answer(
             scripts::lock_ahead(name, request, &mut held)?;
         }
         let error = check_request(name, request, is_asking, client, &mut held)?;
-        let is_late = cluster::is_holding(name) && may_change();
+        is_held = transaction.is_none() && migrate::holds(name, request, &held);
+        let is_late = is_held || cluster::is_holding(name) && may_change();
         if !is_late && error.as_deref() != Some(cluster::HELD_BACK) {
             break (error, held);
         }
