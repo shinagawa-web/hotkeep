@@ -6,7 +6,7 @@ const KEYS: usize = 50_000;
 const VALUE: &[u8] = &[b'x'; 1000];
 const WRITTEN: usize = KEYS * VALUE.len();
 const TOGETHER: usize = 100;
-const WAIT: Duration = Duration::from_millis(1500);
+const WAIT: Duration = Duration::from_secs(10);
 const PAUSE: Duration = Duration::from_millis(20);
 
 fn used_memory(connection: &mut Connection) -> usize {

@@ -557,10 +557,10 @@ fn a_replica_takes_over_from_a_killed_primary() {
     wait_until_agreed(&living, lines(old.failed("")));
     assert!(killed.elapsed() < 6 * NODE_TIMEOUT);
     for (primary, key) in [new, second, third].iter().zip(KEYS) {
-        primary.check(&format!("GET {key}"), "value");
+        primary.wait_for(&format!("GET {key}"), "value");
     }
-    second.check("GET b", &new.moved("3300"));
-    new.check("SET b other", "+OK");
+    second.wait_for("GET b", &new.moved("3300"));
+    new.wait_for("SET b other", "+OK");
     old.start_again();
     wait_until_agreed(&members.each_ref(), lines(old.replica_of(new)));
     old.wait_to_read_here("b", "other");
@@ -582,11 +582,12 @@ fn a_paused_primary_goes_on_as_a_replica() {
         ]
     };
     wait_until_agreed(&[new, second, third], lines(old.failed("")));
-    new.check_all(&[("GET b", "value"), ("SET b other", "+OK")]);
+    new.wait_for("GET b", "value");
+    new.wait_for("SET b other", "+OK");
     old.server.go_on();
     wait_until_agreed(&members.each_ref(), lines(old.replica_of(new)));
     old.wait_to_read_here("b", "other");
-    old.check("SET b value", &new.moved("3300"));
+    old.wait_for("SET b value", &new.moved("3300"));
 }
 
 #[test]
@@ -612,7 +613,7 @@ fn nobody_is_elected_without_a_majority_of_primaries() {
         first.failed(""),
     ];
     wait_until_agreed(&[replica, second, third], lines);
-    replica.check("GET b", "value");
+    replica.wait_for("GET b", "value");
 }
 
 #[test]

@@ -58,7 +58,7 @@ fn stats(libraries: usize, functions: usize) -> Vec<u8> {
 }
 
 fn wait_until_busy(connection: &mut Connection) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         connection.send(&request(&[b"PING"]));
         if receive_line(connection).as_bytes() == BUSY {

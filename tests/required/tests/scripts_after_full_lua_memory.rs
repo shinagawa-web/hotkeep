@@ -1,6 +1,9 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 use support::{Connection, OwnServer, bulk, exchange, request, start_server};
 
+const LONGEST_WAIT: Duration = Duration::from_secs(20);
+const PAUSE: Duration = Duration::from_millis(20);
 const ONE: &[u8] = b":1\r\n";
 const TWO: &[u8] = b":2\r\n";
 const RETURN_TWO: &str = "return 2";
@@ -42,21 +45,25 @@ fn load_library(connection: &mut Connection, text: &str, name: &str) {
     exchange(connection, &load, &bulk(name.as_bytes()));
 }
 
-fn receive_line(connection: &mut Connection) {
-    let mut line = Vec::new();
-    while !line.ends_with(b"\r\n") {
-        line.extend(connection.receive_exactly(1));
-    }
+fn after_first_line(received: &[u8]) -> &[u8] {
+    let end = received.windows(2).position(|pair| pair == b"\r\n");
+    end.map_or(&[], |end| &received[end + 2..])
 }
 
 fn expect_after(connection: &mut Connection, fill: &[u8], next: &[(Vec<u8>, &[u8])]) {
     let requests = next.iter().flat_map(|(request, _)| request);
     let requests: Vec<_> = fill.iter().chain(requests).copied().collect();
     connection.send(&requests);
-    receive_line(connection);
-    for (_, reply) in next {
-        connection.expect_reply(reply);
+    let expected: Vec<_> = next.iter().flat_map(|(_, reply)| *reply).copied().collect();
+    let deadline = Instant::now() + LONGEST_WAIT;
+    let mut received = Vec::new();
+    while after_first_line(&received).len() < expected.len() && Instant::now() < deadline {
+        received.extend(connection.receive_for(PAUSE).0);
     }
+    assert_eq!(
+        after_first_line(&received).escape_ascii().to_string(),
+        expected.escape_ascii().to_string()
+    );
 }
 
 #[test]

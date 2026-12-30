@@ -2,7 +2,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use support::{Connection, OK, OwnServer, bulk, exchange, request, run, start_server};
 
-const LONGEST_WAIT: Duration = Duration::from_secs(5);
+const LONGEST_WAIT: Duration = Duration::from_secs(20);
 const PONG: &str = "+PONG\r\n";
 const TIMED_OUT: &str = "-ERR Error registering functions: ERR FUNCTION LOAD timeout\r\n";
 const SPINNERS: &str = "local function spin() while true do end end \

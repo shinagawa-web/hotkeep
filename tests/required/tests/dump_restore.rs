@@ -277,9 +277,10 @@ fn bitmaps_counters_and_places_are_restored() {
 fn dump_of_a_key_that_is_not_there() {
     on_connection(|connection| {
         run(connection, "DUMP gone", MISSING);
-        run(connection, "SET gone value PX 300", OK);
+        run(connection, "SET gone value PX 5000000", OK);
         dump(connection, "gone");
-        sleep(Duration::from_millis(350));
+        run(connection, "PEXPIRE gone 1", b":1\r\n");
+        sleep(Duration::from_millis(20));
         run(connection, "DUMP gone", MISSING);
         run(connection, "EXISTS gone", b":0\r\n");
     });

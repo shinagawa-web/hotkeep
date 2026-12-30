@@ -67,6 +67,7 @@ mod functions;
 mod geo;
 mod geo_search;
 mod hashes;
+mod held;
 mod hyperloglog;
 mod info;
 mod keys;
@@ -140,7 +141,7 @@ const REMOVE_PAUSE: Duration = Duration::from_millis(100);
 const SAMPLES: usize = 8;
 const ENTRY_MEMORY: usize = 65;
 const EXPIRY_MEMORY: usize = 35;
-const FIELD_EXPIRY_MEMORY: usize = 55;
+const FIELD_EXPIRY_MEMORY: usize = 35;
 const GROUP_MEMORY: usize = 32;
 const HASH_MEMORY: usize = 64;
 const LIST_MEMORY: usize = 48;
@@ -221,7 +222,7 @@ struct Table {
     number: usize,
     rows: Rows<Item>,
     expiries: BTreeSet<(i64, u32)>,
-    field_expiries: BTreeSet<(i64, Key)>,
+    field_expiries: BTreeSet<(i64, u32)>,
     watched: BTreeMap<Key, Vec<Mark>>,
     waiting: BTreeMap<Key, Vec<Arc<Waiter>>>,
     replaced: Vec<Item>,
@@ -242,7 +243,7 @@ struct Locks {
     in_multi: bool,
     in_script: bool,
     missed: bool,
-    tables: BTreeMap<usize, Locked>,
+    tables: held::Tables,
     changes: Changes,
 }
 
@@ -448,7 +449,8 @@ impl Index<&usize> for Locks {
     type Output = Table;
 
     fn index(&self, shard: &usize) -> &Table {
-        &self.tables[&(self.database * SHARDS + shard)]
+        let number = self.database * SHARDS + shard;
+        self.tables.get(number).expect("a held shard")
     }
 }
 
@@ -595,7 +597,7 @@ impl Transaction {
                 inner.note(&name, &request, client, replies.len() - before);
             }
             if client.migration.is_some() {
-                self.shards = held.tables.keys().copied().collect();
+                self.shards = held.tables.numbers().collect();
                 client.stopped = Some(self);
                 break;
             }
@@ -1070,7 +1072,7 @@ impl Item {
         let key = allocated(self.key.len());
         let expiry = usize::from(self.expiry() != NEVER) * EXPIRY_MEMORY;
         let has_ending_fields = self.value.first_expiry() != NEVER;
-        let field_expiry = usize::from(has_ending_fields) * (FIELD_EXPIRY_MEMORY + key);
+        let field_expiry = usize::from(has_ending_fields) * FIELD_EXPIRY_MEMORY;
         let value = match &self.value {
             Value::Text(text) => allocated(text.len()),
             Value::Group(group) => group.memory(),
@@ -1284,7 +1286,7 @@ impl Table {
             self.rows.items[position].value.first_expiry()
         });
         let after = item.value.first_expiry();
-        self.change_field_end(&item.key, before, after);
+        self.change_field_end(position, before, after);
         let memory = item.memory();
         if let Some(position) = found {
             let replaced = mem::replace(&mut self.rows.items[position], item);
@@ -1345,9 +1347,8 @@ impl Table {
         counts::add_to(self.number / SHARDS, counts::KEYS, -1);
         counts::add(EXPIRED, u64::from(!item.is_unexpired()));
         self.change_end(position, item.end, NEVER);
-        self.move_end(position);
-        let first = item.value.first_expiry();
-        self.change_field_end(&item.key, first, NEVER);
+        self.change_field_end(position, item.value.first_expiry(), NEVER);
+        self.move_ends(position);
         change_stored(item.memory(), 0);
         self.mark_changed(&item.key);
         item
@@ -1374,23 +1375,21 @@ impl Table {
     }
 
     fn hold_end(&mut self, position: usize, before: End, after: i64) -> End {
-        let position = || position as u32;
         change_expiry(&mut self.expiries, position, before.held(), after);
         End::new(after)
     }
 
-    fn move_end(&mut self, position: usize) {
-        let moved = self.rows.items.get(position);
-        if let Some(item) = moved.filter(|item| item.expiry() != NEVER) {
-            let last = self.rows.items.len() as u32;
-            let held = item.end.held();
-            self.expiries.remove(&(held, last));
-            self.expiries.insert((held, position as u32));
+    fn move_ends(&mut self, position: usize) {
+        if let Some(item) = self.rows.items.get(position) {
+            let last = self.rows.items.len();
+            move_expiry(&mut self.expiries, item.end.held(), last, position);
+            let first = item.value.first_expiry();
+            move_expiry(&mut self.field_expiries, first, last, position);
         }
     }
 
-    fn change_field_end(&mut self, key: &[u8], before: i64, after: i64) {
-        change_expiry(&mut self.field_expiries, || key.into(), before, after);
+    fn change_field_end(&mut self, position: usize, before: i64, after: i64) {
+        change_expiry(&mut self.field_expiries, position, before, after);
         counts::change_field_end(self.number / SHARDS, before, after);
     }
 
@@ -1697,21 +1696,21 @@ fn now() -> i64 {
     time.as_millis() as i64
 }
 
-fn change_expiry<T: Ord>(
-    expiries: &mut BTreeSet<(i64, T)>,
-    name: impl Fn() -> T,
-    before: i64,
-    after: i64,
-) {
+fn change_expiry(expiries: &mut BTreeSet<(i64, u32)>, position: usize, before: i64, after: i64) {
     if before == after {
         return;
     }
     if before != NEVER {
-        expiries.remove(&(before, name()));
+        expiries.remove(&(before, position as u32));
     }
     if after != NEVER {
-        expiries.insert((after, name()));
+        expiries.insert((after, position as u32));
     }
+}
+
+fn move_expiry(expiries: &mut BTreeSet<(i64, u32)>, expiry: i64, from: usize, to: usize) {
+    change_expiry(expiries, from, expiry, NEVER);
+    change_expiry(expiries, to, NEVER, expiry);
 }
 
 fn lock_shard(hash: u64, held: &mut Locks) -> Option<Access<'_>> {
@@ -1719,12 +1718,12 @@ fn lock_shard(hash: u64, held: &mut Locks) -> Option<Access<'_>> {
 }
 
 fn lock_table(number: usize, held: &mut Locks) -> Option<Access<'_>> {
-    if held.in_script && !held.tables.contains_key(&number) {
+    if held.in_script && !held.tables.has(number) {
         keys::lock_tables([number].into(), held)?;
     }
-    match held.tables.get_mut(&number) {
-        Some(table) => Some(Access::Held(table)),
-        None => wait_for(find_table(number)?).map(Access::Taken),
+    match held.tables.find(number) {
+        Ok(place) => Some(Access::Held(held.tables.at(place))),
+        Err(_) => wait_for(find_table(number)?).map(Access::Taken),
     }
 }
 
@@ -2568,15 +2567,7 @@ fn run_command(
         }
         (b"CLUSTERSCAN", [_, _, ..]) => replies.extend(cluster::DISABLED.as_bytes()),
         (b"DEL" | b"UNLINK", [_, _, ..]) => {
-            if request.len() > 2 {
-                lock_all(request[1..].iter(), held)?;
-            }
-            let mut deleted = 0;
-            for key in &request[1..] {
-                let hash = hash_key(key);
-                let removed = lock_shard(hash, held)?.remove(hash, key);
-                deleted += usize::from(removed.is_some_and(|item| item.is_present()));
-            }
+            let deleted = delete(&request[1..], held)?;
             replies.extend(format!(":{deleted}\r\n").into_bytes());
         }
         (b"TYPE", [_, key]) => {
@@ -2829,7 +2820,7 @@ fn change_group<T>(
     let changes = counted.max(before.abs_diff(after));
     change_stored(memory, item.memory());
     let new_first = item.value.first_expiry();
-    shard.change_field_end(key, first, new_first);
+    shard.change_field_end(position, first, new_first);
     if after == 0 {
         removed = Some(shard.remove_at(position));
         shard.count_changes(changes.saturating_sub(1) as i64);
@@ -3021,21 +3012,38 @@ fn set(
     Some(())
 }
 
-fn lock_all(keys: impl Iterator<Item = impl AsRef<[u8]>>, held: &mut Locks) -> Option<()> {
-    let shards = keys.map(|key| find_shard(hash_key(key.as_ref())));
-    keys::lock(shards, held)
+fn delete(keys: &[Key], held: &mut Locks) -> Option<usize> {
+    if let [key] = keys {
+        return delete_one(hash_key(key), key, held);
+    }
+    let hashes = lock_all(keys.iter(), held)?;
+    let mut deleted = 0;
+    for (hash, key) in hashes.into_iter().zip(keys) {
+        deleted += delete_one(hash, key, held)?;
+    }
+    Some(deleted)
+}
+
+fn delete_one(hash: u64, key: &[u8], held: &mut Locks) -> Option<usize> {
+    let removed = lock_shard(hash, held)?.remove(hash, key);
+    Some(usize::from(removed.is_some_and(|item| item.is_present())))
+}
+
+fn lock_all(keys: impl Iterator<Item = impl AsRef<[u8]>>, held: &mut Locks) -> Option<Vec<u64>> {
+    let hashes: Vec<_> = keys.map(|key| hash_key(key.as_ref())).collect();
+    keys::lock(hashes.iter().map(|hash| find_shard(*hash)), held)?;
+    Some(hashes)
 }
 
 fn set_all(pairs: &mut [[Key; 2]], only_new: bool, held: &mut Locks) -> Option<bool> {
-    lock_all(pairs.iter().map(|[key, _]| key), held)?;
-    for [key, _] in pairs.iter().filter(|_| only_new) {
-        let hash = hash_key(key);
+    let hashes = lock_all(pairs.iter().map(|[key, _]| key), held)?;
+    let hashed = hashes.iter().copied().zip(pairs.iter());
+    for (hash, [key, _]) in hashed.filter(|_| only_new) {
         if lock_shard(hash, held)?.get(hash, key).is_some() {
             return Some(false);
         }
     }
-    for [key, value] in pairs {
-        let hash = hash_key(key);
+    for (hash, [key, value]) in hashes.into_iter().zip(pairs) {
         let value = Value::Text(mem::take(value));
         lock_shard(hash, held)?.insert(hash, mem::take(key), value, NEVER);
     }

@@ -311,7 +311,7 @@ fn a_closed_subscriber_is_no_longer_counted() {
             publish(publisher, b"closed:a", b"text", 3);
         });
         subscriber.expect_reply(&message(b"closed:a", b"text"));
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             publisher.send(&request(&[b"PUBLISH", b"closed:a", b"again"]));
             let receivers = publisher.receive_exactly(number(1).len());

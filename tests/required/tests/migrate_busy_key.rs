@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::thread::{scope, sleep};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use support::{OwnServer, start_server};
 
 const WRITERS: usize = 4;
@@ -45,6 +45,10 @@ fn a_key_moves_while_it_is_written_to() {
                         written.fetch_add(1, Ordering::Relaxed);
                     }
                 });
+            }
+            let deadline = Instant::now() + TIMEOUT;
+            while written.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+                sleep(Duration::from_millis(1));
             }
             sleep(Duration::from_millis(50));
             let port = target.port();

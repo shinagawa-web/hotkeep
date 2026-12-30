@@ -229,11 +229,6 @@ hashexpire: HSETEX HEXPIRE 0/past time works correctly with 1 field
 hashexpire: HSETEX HPEXPIRE 0/past time works correctly with 1 field
 hashexpire: HSETEX HEXPIREAT 0/past time works correctly with 1 field
 hashexpire: HSETEX HPEXPIREAT 0/past time works correctly with 1 field
-latency-monitor: LATENCY HISTOGRAM with empty histogram
-latency-monitor: LATENCY HISTOGRAM all commands
-latency-monitor: LATENCY HISTOGRAM sub commands
-latency-monitor: LATENCY HISTOGRAM with a subset of commands
-latency-monitor: LATENCY HISTOGRAM with wrong command name skips the invalid one
 lazyfree: lazy free a stream with deleted cgroup
 
 # Needs a field of INFO that hotkeep does not have

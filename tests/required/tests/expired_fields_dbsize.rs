@@ -1,9 +1,21 @@
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use support::{on_connection, run, start_server};
+use support::{Connection, on_connection, run, start_server};
 
 const LIMIT: Duration = Duration::from_secs(20);
 const PAUSE: Duration = Duration::from_millis(5);
+
+fn wait_for_dbsize(connection: &mut Connection, wanted: &[u8]) {
+    let start = Instant::now();
+    loop {
+        connection.send(b"*1\r\n$6\r\nDBSIZE\r\n");
+        if connection.receive_exactly(4) == wanted {
+            return;
+        }
+        assert!(start.elapsed() < LIMIT, "expired hashes are still counted");
+        sleep(PAUSE);
+    }
+}
 
 #[test]
 fn dbsize_counts_no_key_whose_fields_have_expired() {
@@ -15,15 +27,7 @@ fn dbsize_counts_no_key_whose_fields_have_expired() {
             let line = format!("HPEXPIRE goes:{number} 20 FIELDS 1 a");
             run(connection, &line, b"*1\r\n:1\r\n");
         }
-        let start = Instant::now();
-        loop {
-            connection.send(b"*1\r\n$6\r\nDBSIZE\r\n");
-            if connection.receive_exactly(4) == b":1\r\n" {
-                break;
-            }
-            assert!(start.elapsed() < LIMIT, "expired hashes are still counted");
-            sleep(PAUSE);
-        }
+        wait_for_dbsize(connection, b":1\r\n");
         run(connection, "EXISTS stays", b":1\r\n");
     });
 }
@@ -38,6 +42,5 @@ fn a_hash_nobody_reads_ends_with_its_last_field() {
         let line = format!("HPEXPIRE left:{number} 20 FIELDS 1 a");
         run(&mut connection, &line, b"*1\r\n:1\r\n");
     }
-    sleep(Duration::from_millis(500));
-    run(&mut connection, "DBSIZE", b":0\r\n");
+    wait_for_dbsize(&mut connection, b":0\r\n");
 }

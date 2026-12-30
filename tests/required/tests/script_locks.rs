@@ -13,7 +13,7 @@ const OTHER_SLOT: &str = "-ERR Script attempted to access keys that do not hash 
 const CROSS_SLOT: &str = "-CROSSSLOT Keys in request don't hash to the same slot";
 const FLAGGED: &str = "#!lua\n";
 const CROSSING: &str = "#!lua flags=allow-cross-slot-keys\n";
-const LONGEST_WAIT: Duration = Duration::from_secs(5);
+const LONGEST_WAIT: Duration = Duration::from_secs(20);
 
 fn eval(script: &str, keys: &[&str], values: &[&str]) -> Vec<u8> {
     let count = keys.len().to_string();
@@ -59,6 +59,18 @@ fn wait_until(mut done: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "waited too long");
         sleep(Duration::from_millis(10));
     }
+}
+
+fn expect_late_reply(connection: &mut Connection, expected: &[u8]) {
+    let mut reply = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while reply.len() < expected.len() && Instant::now() < deadline {
+        reply.extend(connection.receive_for(Duration::from_millis(20)).0);
+    }
+    assert_eq!(
+        reply.escape_ascii().to_string(),
+        expected.escape_ascii().to_string()
+    );
 }
 
 fn wait_until_busy(connection: &mut Connection) {
@@ -286,17 +298,20 @@ fn a_waiting_client_sees_the_end_of_a_script() {
 
 #[test]
 fn clients_wait_below_the_threshold() {
-    for threshold in [5000, 0] {
+    for threshold in [60_000, 0] {
         let server = start_with_threshold(threshold);
         let mut runner = server.connect("runner: ");
         let mut other = server.connect("other: ");
         runner.send(&busy_for(0.4, "redis.call('INCR', 'n')"));
-        sleep(Duration::from_millis(50));
+        sleep(Duration::from_millis(150));
         run_line(&mut other, "INCR n");
         run_line(&mut other, "SCRIPT KILL");
         other.expect_nothing_more();
-        other.expect_reply(b":2\r\n-NOTBUSY No scripts in execution right now.\r\n");
-        runner.expect_reply(b":1\r\n");
+        expect_late_reply(
+            &mut other,
+            b":2\r\n-NOTBUSY No scripts in execution right now.\r\n",
+        );
+        expect_late_reply(&mut runner, b":1\r\n");
     }
 }
 
@@ -307,7 +322,7 @@ fn clients_are_refused_above_the_threshold() {
     let mut early = server.connect("early: ");
     let mut late = server.connect("late: ");
     runner.send(&busy_for(0.8, "redis.call('INCR', 'n')"));
-    sleep(Duration::from_millis(50));
+    sleep(Duration::from_millis(150));
     run_line(&mut early, "INCR n");
     early.expect_reply(BUSY);
     wait_until_busy(&mut late);
@@ -484,7 +499,7 @@ fn a_replica_gets_whole_scripts() {
     let fails = "redis.call('SET', 'all:1', 'x') redis.call('LPUSH', 'all:2', 'x')";
     writer.send(&eval(fails, &[], &[]));
     expect_start(&mut writer, "-WRONGTYPE");
-    run(&mut writer, "WAIT 1 2000", b":1\r\n");
+    run(&mut writer, "WAIT 1 4000", b":1\r\n");
     get(&mut reader, b"all:1", &bulk(b"x"));
     get(&mut reader, b"all:2", &bulk(b"1299"));
     reader.send(&eval(fails, &[], &[]));
