@@ -180,7 +180,6 @@ type/string: SET IFEQ/IFNE with GET propagates a comparison value spelled GET
 type/string: SET EXAT / PXAT Expiration time is expired
 type/string: DELIFEQ propagate as DEL command to replica
 type/set: SPOP new implementation: code path #1 propagate as DEL or UNLINK
-type/list: BRPOPLPUSH does not affect WATCH while still blocked
 hyperloglog: PFADD propagates elements applied before a corrupted sparse HLL error
 dump: RESTORE should not store key that are already expired, with REPLACE will propagate it as DEL or UNLINK
 expire: All TTL in commands are propagated as absolute timestamp in replication stream
@@ -244,13 +243,11 @@ latency-monitor: LATENCY HISTOGRAM with empty histogram
 latency-monitor: LATENCY HISTOGRAM all commands
 latency-monitor: LATENCY HISTOGRAM sub commands
 latency-monitor: LATENCY HISTOGRAM with a subset of commands
-latency-monitor: LATENCY HISTOGRAM command
 latency-monitor: LATENCY HISTOGRAM with wrong command name skips the invalid one
 lazyfree: lazy free a stream with deleted cgroup
 scripting: Consistent eval error reporting
 scripting: LUA redis.error_reply API
 scripting: LUA redis.error_reply API with empty string
-scripting: LUA redis.status_reply API
 scripting: LUA redis.error_reply API sanitation
 scripting: LUA error function API sanitation
 
@@ -271,9 +268,6 @@ info-command: info command includes used_active_time_main_thread field
 lazyfree: UNLINK can reclaim memory in background
 lazyfree: FLUSHDB ASYNC can reclaim memory in background
 lazyfree: lazy free a stream with all types of metadata
-scan: {standalone} SCAN unknown type
-scan: {standalone} SCAN with expired keys
-scan: {standalone} SCAN with expired keys with TYPE filter
 scripting: SCRIPTING FLUSH ASYNC
 tls: INFO tls reports empty values when TLS disabled
 
@@ -421,30 +415,10 @@ scripting: Script ACL check #4
 
 # Needs CLIENT KILL
 introspection: CLIENT KILL with IPv6 filter
-introspection: CLIENT KILL with IP filter
 introspection: CLIENT KILL with CAPA filter
-introspection: CLIENT KILL with NAME filter
-introspection: CLIENT KILL with FLAGS filter
-introspection: CLIENT KILL with TYPE filter
-introspection: CLIENT KILL with multiple filters
-introspection: CLIENT KILL with multiple filters including idle time
-introspection: CLIENT KILL with multiple id filters
-introspection: CLIENT KILL with NOT-IP filter
 introspection: CLIENT KILL with NOT-CAPA filter
-introspection: CLIENT KILL with NOT-NAME filter
 introspection: CLIENT KILL with NOT-FLAGS filter
-introspection: CLIENT KILL with NOT-TYPE filter
-introspection: CLIENT KILL with multiple negative filters
-introspection: CLIENT KILL with both positive and negative filters including idle time
-introspection: CLIENT KILL with illegal arguments
 introspection: CLIENT KILL maxAGE will kill old clients
-introspection: CLIENT KILL SKIPME YES/NO will kill all clients
-introspection: CLIENT KILL can filter by DB
-introspection: CLIENT KILL can filter by LIB-NAME
-introspection: CLIENT KILL can filter by LIB-VER
-introspection: CLIENT KILL can filter by NOT-DB
-introspection: CLIENT KILL can filter by NOT-LIB-NAME
-introspection: CLIENT KILL can filter by NOT-LIB-VER
 
 # Needs CLIENT REPLY
 introspection: CLIENT REPLY OFF/ON: disable all commands reply
@@ -462,48 +436,15 @@ introspection: CLIENT command unhappy path coverage
 introspection: CLIENT LIST with IPv6 filter
 introspection: CLIENT LIST with IPv6 negative filter
 introspection: CLIENT LIST
-introspection: CLIENT LIST with IDs
 introspection: CLIENT INFO
 introspection: CLIENT INFO tot-mem includes watched key memory
 introspection: CLIENT INFO tot-mem includes pubsub channel/pattern memory - subscribe unsubscribe
 introspection: CLIENT INFO tot-mem includes pubsub channel/pattern memory - psubscribe punsubscribe
 introspection: CLIENT INFO tot-mem includes pubsub channel/pattern memory - ssubscribe sunsubscribe
-introspection: CLIENT LIST with ADDR filter
-introspection: CLIENT LIST with LADDR filter
-introspection: CLIENT LIST with MAXAGE filter
-introspection: CLIENT LIST with TYPE filter
-introspection: CLIENT LIST with USER filter
-introspection: CLIENT LIST with SKIPME filter
-introspection: CLIENT LIST with multiple IDs and TYPE filter
-introspection: CLIENT LIST with filters matching no clients
-introspection: CLIENT LIST with NAME filter
-introspection: CLIENT LIST with FLAGS filter
-introspection: CLIENT LIST with TYPE filter #2
-introspection: CLIENT LIST with multiple filters
-introspection: CLIENT LIST with multiple filters #2
-introspection: CLIENT LIST with IP filter
 introspection: CLIENT LIST with CAPA filter
-introspection: CLIENT LIST with NOT-NAME filter
 introspection: CLIENT LIST with NOT-FLAGS filter
-introspection: CLIENT LIST with NOT-TYPE filter
-introspection: CLIENT LIST with multiple negative filters
-introspection: CLIENT LIST with multiple id filters
-introspection: CLIENT LIST with multiple negative filters #2
-introspection: CLIENT LIST with NOT-IP filter
 introspection: CLIENT LIST with NOT-CAPA filter
-introspection: CLIENT LIST with illegal arguments
 introspection: client input output and command process statistics
-introspection: CLIENT LIST shows empty fields for unassigned names
-introspection: CLIENT SETINFO can set a library name to this connection
-introspection: CLIENT SETINFO invalid args
-introspection: RESET does NOT clean library name
-introspection: CLIENT SETINFO can clear library name
-introspection: CLIENT LIST can filter by LIB-NAME
-introspection: CLIENT LIST can filter by LIB-VER
-introspection: CLIENT LIST can filter by DB number
-introspection: CLIENT LIST can filter by NOT-LIB-NAME
-introspection: CLIENT LIST can filter by NOT-LIB-VER
-introspection: CLIENT LIST can filter by NOT-DB number
 
 # Needs COMMAND LIST, COMMAND DOCS or COMMAND GETKEYSANDFLAGS
 introspection-2: COMMAND DOCS marks sorted-set numeric arguments as doubles
@@ -549,23 +490,11 @@ functions: LIBRARIES - deleting a function frees its long description
 
 # Needs the section Keyspace of INFO
 hashexpire: HGETEX PERSIST generates hpersist keyspace notification
-hashexpire: HSETEX KEEPTTL - preserves existing TTL of field
-hashexpire: HSETEX EX - test mix of expiring and persistent fields
-hashexpire: HSETEX PX - overwrite field resets TTL
-hashexpire: RENAME Preserves Field TTLs
-hashexpire: RESTORE Preserves Field TTLs
 hashexpire: Field TTL expires before key TTL: only the specific field should expire: s,
 hashexpire: Key and field TTL expire simultaneously: entire hash should be deleted: s,
 hashexpire: Field TTL expires before key TTL: only the specific field should expire: ms
 hashexpire: Key and field TTL expire simultaneously: entire hash should be deleted: ms
-hashexpire: Ensure that key-level PERSIST on the key don't affect field TTL
-hashexpire: Overwriting hash with volatile fields updates keys_with_volatile_items tracking
-hashexpire: RESTORE REPLACE clears keys_with_volatile_items tracking
-hashexpire: Volatile-count header tracks listpack expiry transitions
-hashexpire: Volatile-count header follows HDEL of a volatile field
 hashexpire: Volatile-count header cleared when active expiry reaps last field
-hashexpire: RESTORE tracks field TTLs when the load converts mid-listpack
-keyspace: Coverage: SWAPDB and FLUSHDB
 
 # Other reply: HLEN and DBSIZE do not count what has expired but is not removed yet
 expire: Server should lazy expire keys
@@ -602,8 +531,6 @@ scripting: reject script do not cause a Lua stack leak
 scripting: Don't stop the dirty scripts when an OOM occurs midway through execution
 
 # Needs more fields in CLIENT INFO and CLIENT LIST, such as watch and qbuf
-multi: WATCH same key multiple times should be fine
-multi: WATCH with large number of keys
 querybuf: query buffer resized correctly
 querybuf: query buffer resized correctly with fat argv
 
@@ -739,7 +666,6 @@ pause: CLIENT UNBLOCK is not allow to unblock client blocked by CLIENT PAUSE
 # Needs CLIENT LIST with ID or another filter
 protocol: Partial command after blocking command is completed on unblock
 protocol: Stale argc with DONT_PARSE should not crash
-socket-prioritization: Socket Prioritization: CLIENT LIST and CLIENT KILL QOS filter
 
 # Needs CONFIG SET of maxclients, maxclients-reserved or priority-subnets
 qos: CONFIG SET / GET priority-subnets
