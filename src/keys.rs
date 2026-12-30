@@ -13,7 +13,7 @@ use crate::{
     change_stored, cluster, find_shard, find_table, hash_key, lock_shard, lock_table, missing, now,
     parse_number, random, room, run_noted, scan, select, shard_count, shorten, wait_for,
 };
-use crate::{commands, copies, counts, operating, scripts};
+use crate::{commands, copies, counts, operating, replicas, scripts};
 
 pub const NO_KEY: &str = "-ERR no such key\r\n";
 const NO_SWAP: &str = "-ERR SWAPDB is not allowed in cluster mode\r\n";
@@ -569,7 +569,11 @@ pub fn choose(protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<
             return bulk(&key, replies);
         }
     }
-    match choose_from_all(now, held)? {
+    let mut chosen = choose_from_all(now, Item::is_present, held)?;
+    if chosen.is_none() && replicas::is_following() {
+        chosen = choose_from_all(now, |_| true, held)?;
+    }
+    match chosen {
         Some(key) => bulk(&key, replies)?,
         None => missing(protocol, replies),
     }
@@ -586,7 +590,11 @@ fn try_shard(shard: usize, now: i64, held: &mut Locks) -> Option<Option<Key>> {
     })
 }
 
-fn choose_from_all(now: i64, held: &mut Locks) -> Option<Option<Key>> {
+fn choose_from_all(
+    now: i64,
+    is_wanted: impl Fn(&Item) -> bool,
+    held: &mut Locks,
+) -> Option<Option<Key>> {
     let (database, visits_all) = (held.database, held.in_script);
     let mut count = 0;
     let mut chosen = None;
@@ -595,7 +603,8 @@ fn choose_from_all(now: i64, held: &mut Locks) -> Option<Option<Key>> {
             continue;
         }
         read_present_at(shard, now, held, |table| {
-            let items = &table.rows.items;
+            let items = table.rows.items.iter().filter(|item| is_wanted(item));
+            let items: Vec<_> = items.collect();
             count += items.len();
             if !items.is_empty() && random() % count < items.len() {
                 chosen = Some(items[random() % items.len()].key.clone());
