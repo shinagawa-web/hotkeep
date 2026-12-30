@@ -19,7 +19,7 @@ use crate::{
 const MANY: usize = usize::MAX;
 const SHORT: usize = 44;
 const PASSWORD_SETTINGS: [&[u8]; 2] = [b"primaryauth", b"masterauth"];
-const PATTERN_BYTES: &[u8] = b"*?[\\";
+const PATTERN_BYTES: &[u8] = b"*?[";
 const OTHER_SETTINGS: [&str; 8] = [
     "appendonly",
     "cluster-databases",
@@ -254,13 +254,12 @@ fn read_setting(name: &str) -> String {
 }
 
 fn settings(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
-    let mut bytes = names.iter().flat_map(|name| name.iter());
-    let has_pattern = bytes.any(|byte| PATTERN_BYTES.contains(byte));
     let is_wanted = |setting: &str| {
         let setting = setting.as_bytes();
         names.iter().any(|name| {
             name.eq_ignore_ascii_case(setting)
-                || has_pattern && scan::matches(&name.to_ascii_lowercase(), setting)
+                || name.iter().any(|byte| PATTERN_BYTES.contains(byte))
+                    && scan::matches(&name.to_ascii_lowercase(), setting)
         })
     };
     let found = SETTING_NAMES.iter().filter(|name| is_wanted(name));
