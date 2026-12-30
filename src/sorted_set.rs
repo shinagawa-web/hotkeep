@@ -1,6 +1,6 @@
 use std::fmt::NumBuffer;
 use std::io::Write;
-use std::iter::from_fn;
+use std::iter::{from_fn, once};
 use std::mem;
 use std::ops::Range;
 
@@ -15,6 +15,7 @@ const SORTED_SET_MEMORY: usize = 80;
 const BLOCK_LIMIT: usize = 512;
 const SCORE_ROOM: &[u8] = &[0; 8];
 const LARGEST_WHOLE: u64 = 1 << 62;
+const NO_LIMIT: (usize, usize) = (0, usize::MAX);
 
 pub const NOT_A_FLOAT: &str = "-ERR value is not a valid float\r\n";
 const NOT_A_LIMIT: &str = "-ERR min or max is not a float\r\n";
@@ -367,37 +368,34 @@ impl SortedSet {
         first.is_some_and(|(_, score)| self.rank_of_score(score, true) < self.len())
     }
 
-    fn walk_names(&self, limits: &Limits, reversed: bool, skipped: usize) -> Range<usize> {
-        let mut names: Vec<_> = self.in_order().map(|(name, _)| name).collect();
-        let mut tests = [(&limits.0, true), (&limits.1, false)];
-        let ends = [names[names.len() - 1], names[0]];
-        let mut ends = ends.iter().zip(tests);
-        if !ends.all(|(name, (limit, is_least))| limit.allows(name, is_least)) {
-            return 0..0;
+    fn walk_names(&self, limits: &Limits, reversed: bool, limit: (usize, usize)) -> Range<usize> {
+        match self {
+            SortedSet::Small(packed) => {
+                let names: Vec<_> = pairs(packed).map(|(name, _)| name).collect();
+                find_names(names.iter().copied(), limits, reversed, limit)
+            }
+            SortedSet::Large(large) => find_names(large.names(), limits, reversed, limit),
         }
-        if reversed {
-            names.reverse();
-            tests.reverse();
-        }
-        let [(first, starts_least), (last, ends_least)] = tests;
-        let starts = |name: &&[u8]| first.allows(name, starts_least);
-        let goes_on = |name: &&[u8]| last.allows(name, ends_least);
-        let start = names.iter().take_while(|name| !starts(name)).count();
-        let is_found = names.get(start).is_some_and(goes_on);
-        let start = start.saturating_add(skipped).min(names.len());
-        let found = names[start..].iter().take_while(|name| goes_on(name));
-        start..start + found.count() * usize::from(is_found)
     }
 
-    fn between(&self, limits: &Limits, reversed: bool, skipped: usize) -> Range<usize> {
+    fn between(
+        &self,
+        limits: &Limits,
+        reversed: bool,
+        (skipped, count): (usize, usize),
+    ) -> Range<usize> {
         let (least, most) = limits;
+        if allow_nothing(limits) {
+            return 0..0;
+        }
         if !matches!(least, Limit::Score(..)) && self.has_mixed_scores() {
-            return self.walk_names(limits, reversed, skipped);
+            return self.walk_names(limits, reversed, (skipped, count));
         }
         let end = self.rank_of_limit(most, false);
         let start = self.rank_of_limit(least, true).min(end);
         let Range { start, end } = self.turn(start..end, reversed);
-        start.saturating_add(skipped).min(end)..end
+        let start = start.saturating_add(skipped).min(end);
+        start..start.saturating_add(count).min(end)
     }
 
     fn turn(&self, range: Range<usize>, reversed: bool) -> Range<usize> {
@@ -415,9 +413,8 @@ impl SortedSet {
             Wanted::Positions(positions) => find_range(*positions, length),
             Wanted::Between(limits, (skipped, count)) => {
                 let skipped = usize::try_from(*skipped).unwrap_or(usize::MAX);
-                let Range { start, end } = self.between(limits, selection.reversed, skipped);
                 let count = usize::try_from(*count).unwrap_or(usize::MAX);
-                start..start.saturating_add(count).min(end)
+                self.between(limits, selection.reversed, (skipped, count))
             }
         };
         self.turn(range, selection.reversed)
@@ -502,6 +499,11 @@ impl LargeSortedSet {
             let member = &self.members.items[place.position as usize];
             (&*member.name, member.score)
         })
+    }
+
+    fn names(&self) -> impl DoubleEndedIterator<Item = &[u8]> + Clone {
+        let order = self.blocks.iter().flatten();
+        order.map(|place| &*self.members.items[place.position as usize].name)
     }
 
     fn find_place(&self, score: f64, is_before: impl Fn(&Scored) -> bool) -> (usize, usize) {
@@ -629,6 +631,51 @@ impl LargeSortedSet {
 
 fn before<T: PartialOrd>(wanted: T, after_equal: bool) -> impl Fn(T) -> bool {
     move |other| other < wanted || (after_equal && other == wanted)
+}
+
+fn allow_nothing(limits: &Limits) -> bool {
+    match *limits {
+        (Limit::Name(least, is_open), Limit::Name(most, ends_open)) => {
+            least > most || (least == most && (is_open || ends_open))
+        }
+        _ => false,
+    }
+}
+
+fn find_names<'a>(
+    names: impl DoubleEndedIterator<Item = &'a [u8]> + Clone,
+    limits: &Limits,
+    reversed: bool,
+    limit: (usize, usize),
+) -> Range<usize> {
+    let (least, most) = limits;
+    let is_after = |name: &&[u8]| least.allows(name, true);
+    let is_before = |name: &&[u8]| most.allows(name, false);
+    let (first, last) = (names.clone().next(), names.clone().next_back());
+    if !last.is_some_and(|name| is_after(&name)) || !first.is_some_and(|name| is_before(&name)) {
+        0..0
+    } else if reversed {
+        find_run(names.rev(), is_before, is_after, limit)
+    } else {
+        find_run(names, is_after, is_before, limit)
+    }
+}
+
+fn find_run<'a>(
+    mut names: impl Iterator<Item = &'a [u8]>,
+    starts: impl Fn(&&[u8]) -> bool,
+    goes_on: impl Fn(&&[u8]) -> bool,
+    (skipped, count): (usize, usize),
+) -> Range<usize> {
+    let start = names.by_ref().enumerate().find(|(_, name)| starts(name));
+    let Some((start, name)) = start.filter(|(_, name)| goes_on(name)) else {
+        return 0..0;
+    };
+    let rest = once(name).chain(names).skip(skipped);
+    match rest.take(count).take_while(goes_on).count() {
+        0 => 0..0,
+        found => start + skipped..start + skipped + found,
+    }
 }
 
 fn pairs(packed: &Packed) -> impl Iterator<Item = (&[u8], f64)> {
@@ -773,7 +820,7 @@ fn remove_between(
 ) -> Option<()> {
     match limits {
         Ok(limits) => take(key, held, replies, |set| {
-            set.remove_range(set.between(&limits, false, 0))
+            set.remove_range(set.between(&limits, false, NO_LIMIT))
         })?,
         Err(error) => replies.extend(error.as_bytes()),
     }
@@ -853,7 +900,8 @@ fn count_between(
 ) -> Option<()> {
     match limits {
         Ok(limits) => read(key, held, replies, |set, replies| {
-            write!(replies, ":{}\r\n", set.between(&limits, false, 0).len()).ok()
+            let range = set.between(&limits, false, NO_LIMIT);
+            write!(replies, ":{}\r\n", range.len()).ok()
         })?,
         Err(error) => replies.extend(error.as_bytes()),
     }
