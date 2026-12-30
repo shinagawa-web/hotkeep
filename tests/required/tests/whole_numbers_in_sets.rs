@@ -56,3 +56,17 @@ fn many_numbers_stay_when_more_come() {
         run(connection, "SCARD many", b":600\r\n");
     });
 }
+
+#[test]
+fn large_numbers_are_found_and_removed() {
+    on_connection(|connection| {
+        for number in 0..40 {
+            let number = 5_000_000_000 + number * 7;
+            run(connection, &format!("SADD large {number}"), b":1\r\n");
+        }
+        run(connection, "SISMEMBER large 5000000273", b":1\r\n");
+        run(connection, "SISMEMBER large 5000000274", b":0\r\n");
+        run(connection, "SREM large 5000000000 5000000274", b":1\r\n");
+        run(connection, "SCARD large", b":39\r\n");
+    });
+}
