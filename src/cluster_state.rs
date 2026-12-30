@@ -673,7 +673,8 @@ impl Cluster {
     fn count_vote(&mut self, message: &Message, now: u64) -> Option<()> {
         let voters = self.primaries();
         let epoch = self.election.epoch;
-        let is_counted = (epoch > 0) & (message.last_vote == epoch);
+        let is_late = (self.by_hand_until > 0) & (now >= self.by_hand_until);
+        let is_counted = (epoch > 0) & (message.last_vote == epoch) & !is_late;
         (is_counted & voters.contains(&message.from)).then_some(())?;
         self.election.votes.insert(message.from);
         let is_elected = self.election.votes.len() > voters.len() / 2;
@@ -771,8 +772,7 @@ impl Cluster {
                 letters.extend(won.map_or(Vec::new(), |()| self.tell_all()));
             }
             HOLD if is_mine => {
-                let until = now + BY_HAND_TIME + 2 * self.timeout;
-                self.held.insert(from, until);
+                self.held.insert(from, now + BY_HAND_TIME);
             }
             LET_GO => self.held.retain(|holder, _| *holder != from),
             READY => self.goal = [self.goal, message.offset][usize::from(is_followed)],
