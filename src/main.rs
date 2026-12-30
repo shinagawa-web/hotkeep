@@ -1879,7 +1879,7 @@ fn remove_expired() -> ! {
                 if table.is_unused() {
                     room::note_unused(table.number);
                 }
-                more |= table.first_held(now).is_some() || fields.len() == REMOVED_TOGETHER;
+                more |= table.first_held(now).is_some() || fields.len() >= REMOVED_TOGETHER;
                 (items, fields, replaced)
             });
             drop(removed);
@@ -3174,13 +3174,13 @@ fn read_hash(
         }
         None => None,
     };
-    let fields = fields.filter(|fields| request.len() > 2 || !fields.has_ended());
     let now = fields.map_or(NEVER, Hash::reading_time);
+    let fields = fields.filter(|fields| request.len() > 2 || !fields.has_ended(|| now));
     let count = || fields.map_or(0, |fields| fields.count_unexpired(now));
     let find = |field: &Key| fields.and_then(|fields| fields.get_at(field, now));
     match name {
         b"HLEN" => {
-            write!(replies, ":{}\r\n", count()).ok()?;
+            write_integer(b':', count() as i64, replies);
         }
         b"HEXISTS" => {
             let found = i32::from(find(&request[2]).is_some());

@@ -1,6 +1,7 @@
 use std::ops::Range;
 use std::slice;
 
+use crate::field_expiry::is_past;
 use crate::{Key, NEVER, allocated};
 
 const COUNT_LIMIT: usize = 128;
@@ -118,6 +119,23 @@ impl Packed {
         let times = self.0[self.times_start()..].as_chunks::<TIME>().0;
         let times = times.iter().take(self.len() / 3);
         times.map(|time| i64::from_le_bytes(*time))
+    }
+
+    pub fn without_past(&self, now: i64) -> Packed {
+        let mut entries = self.entries(0);
+        let mut kept = Vec::with_capacity(self.len());
+        let mut times = Vec::with_capacity(self.len() / 3);
+        for time in self.times() {
+            let pair = [entries.next(), entries.next()];
+            if !is_past(time, now) {
+                kept.extend(pair.into_iter().flatten());
+                times.push(time.to_le_bytes());
+            }
+        }
+        kept.extend(times.iter().map(<[u8; TIME]>::as_slice));
+        let mut packed = Packed::default();
+        packed.insert(0, &kept);
+        packed
     }
 
     pub fn set_time(&mut self, position: usize, time: i64) {
