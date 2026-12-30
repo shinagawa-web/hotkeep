@@ -268,6 +268,7 @@ struct Locks {
     in_multi: bool,
     in_script: bool,
     missed: bool,
+    idle: Option<Vec<(Key, u32)>>,
     tables: held::Tables,
     changes: Changes,
 }

@@ -457,7 +457,13 @@ fn put(
     let Some(item) = item else {
         return Some(Err(NO_KEY));
     };
-    if source == target && *from == **to || is_taken && !replaces {
+    if source == target && *from == **to {
+        return Some(Ok(false));
+    }
+    if is_taken && !replaces {
+        if held.idle.is_none() {
+            lock_table(target, held)?.get(new, to);
+        }
         return Some(Ok(false));
     }
     let expiry = item.expiry();
@@ -466,6 +472,9 @@ fn put(
     } else {
         item.value.clone()
     };
+    if database == held.database {
+        held.forget_idle(to);
+    }
     let mut table = lock_table(target, held)?;
     let replaced = table.remove(new, to);
     table.count_changes(-i64::from(moves) - i64::from(replaced.is_some()));
@@ -686,6 +695,14 @@ pub fn change_memory_limit(limit: usize, held: &mut Locks) -> Option<()> {
     Some(())
 }
 
+impl Locks {
+    pub fn forget_idle(&mut self, key: &[u8]) {
+        if let Some(idle) = &mut self.idle {
+            idle.retain(|(known, _)| **known != *key);
+        }
+    }
+}
+
 pub fn run_unnoticed(
     name: &[u8],
     request: &mut [Key],
@@ -702,8 +719,9 @@ pub fn run_unnoticed(
         drop(shard);
         idle.extend(used.map(|used| (key, used)));
     }
+    held.idle = Some(idle);
     let done = run_noted(name, request, client, held, replies);
-    for (key, used) in idle {
+    for (key, used) in held.idle.take().into_iter().flatten() {
         if let Some(item) = lock_shard(hash_key(&key), held)?.look_at(&key) {
             item.used.store(used, Relaxed);
         }
