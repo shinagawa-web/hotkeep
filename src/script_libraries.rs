@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::iter::once;
 use std::slice;
 
-use mlua::{Error, Lua, MultiValue, Result, Table, Value};
+use mlua::{Error, Lua, MultiValue, Result, Table, Value, ffi, ffi::lua_State};
 
 const JSON_DEPTH: usize = 1000;
 const PACKED_DEPTH: usize = 16;
@@ -28,6 +28,7 @@ const TOKENS: &[(&str, &str)] = &[
     ("false", "T_BOOLEAN"),
 ];
 
+type Raw<T> = std::result::Result<T, &'static str>;
 type Action = fn(&Lua, &[Value]) -> Result<Vec<Value>>;
 
 struct Shape {
@@ -101,25 +102,36 @@ fn whole(value: &Value) -> Option<i64> {
     number.map(|number| number as i64)
 }
 
-fn take<'a>(rest: &mut &'a [u8], count: usize, text: &str) -> Result<&'a [u8]> {
-    let (taken, after) = rest.split_at_checked(count).ok_or(error(text))?;
+fn take<'a>(rest: &mut &'a [u8], count: usize, text: &'static str) -> Raw<&'a [u8]> {
+    let (taken, after) = rest.split_at_checked(count).ok_or(text)?;
     *rest = after;
     Ok(taken)
 }
 
+impl Shape {
+    fn new() -> Shape {
+        Shape {
+            is_list: true,
+            count: 0,
+            last: 0,
+        }
+    }
+
+    fn add(&mut self, key: &Value) {
+        let place = whole(key).unwrap_or(0).max(0) as usize;
+        self.is_list &= place > 0;
+        self.count += 1;
+        self.last = self.last.max(place);
+    }
+}
+
 fn find_shape(table: &Table) -> Result<Shape> {
-    let (mut is_list, mut count, mut last) = (true, 0, 0);
+    let mut shape = Shape::new();
     table.for_each(|key: Value, _: Value| {
-        let place = whole(&key).unwrap_or(0).max(0) as usize;
-        is_list &= place > 0;
-        (count, last) = (count + 1, last.max(place));
+        shape.add(&key);
         Ok(())
     })?;
-    Ok(Shape {
-        is_list,
-        count,
-        last,
-    })
+    Ok(shape)
 }
 
 fn write_json_text(text: &[u8], output: &mut Vec<u8>) {
@@ -416,9 +428,8 @@ fn write_length(count: usize, few: (usize, u8), marks: [u8; 3], output: &mut Vec
     }
 }
 
-fn write_number(value: &Value, output: &mut Vec<u8>) {
-    let Some(whole) = whole(value) else {
-        let number = number(value).unwrap_or_default();
+fn write_number(number: f64, output: &mut Vec<u8>) {
+    let Some(whole) = whole(&Value::Number(number)) else {
         let short = number as f32;
         if f64::from(short) == number {
             output.push(0xca);
@@ -444,35 +455,77 @@ fn write_number(value: &Value, output: &mut Vec<u8>) {
     output.extend(&whole.to_be_bytes()[8 - length..]);
 }
 
-fn write_packed(value: &Value, depth: usize, output: &mut Vec<u8>) -> Result<()> {
-    require(output.len() < SIZE, "the result is too large")?;
-    match value {
-        Value::Boolean(is_true) => output.push(0xc2 + u8::from(*is_true)),
-        Value::Integer(_) | Value::Number(_) => write_number(value, output),
-        Value::String(text) => {
-            let text = text.as_bytes();
-            write_length(text.len(), (32, 0xa0), [0xd9, 0xda, 0xdb], output);
-            output.extend(&*text);
+unsafe fn find_raw_shape(state: *mut lua_State) -> Shape {
+    let mut shape = Shape::new();
+    unsafe {
+        ffi::lua_pushnil(state);
+        while ffi::lua_next(state, -2) != 0 {
+            let is_number = ffi::lua_type(state, -2) == ffi::LUA_TNUMBER;
+            let number = is_number.then(|| ffi::lua_tonumber(state, -2));
+            shape.add(&number.map_or(Value::Nil, Value::Number));
+            ffi::lua_pop(state, 1);
         }
-        Value::Table(table) if depth < PACKED_DEPTH => {
-            let shape = find_shape(table)?;
-            if shape.is_list && shape.count == shape.last {
-                write_length(shape.count, (16, 0x90), [0, 0xdc, 0xdd], output);
-                for place in 1..=shape.count {
-                    write_packed(&table.raw_get(place)?, depth + 1, output)?;
-                }
-                return Ok(());
+    }
+    shape
+}
+
+unsafe fn write_packed(state: *mut lua_State, depth: usize, output: &mut Vec<u8>) -> Raw<()> {
+    let has_room = output.len() < SIZE;
+    has_room.then_some(()).ok_or("the result is too large")?;
+    unsafe {
+        match ffi::lua_type(state, -1) {
+            ffi::LUA_TBOOLEAN => output.push(0xc2 + ffi::lua_toboolean(state, -1) as u8),
+            ffi::LUA_TNUMBER => write_number(ffi::lua_tonumber(state, -1), output),
+            ffi::LUA_TSTRING => {
+                let mut length = 0;
+                let start = ffi::lua_tolstring(state, -1, &mut length);
+                write_length(length, (32, 0xa0), [0xd9, 0xda, 0xdb], output);
+                output.extend(slice::from_raw_parts(start.cast::<u8>(), length));
             }
-            write_length(shape.count, (16, 0x80), [0, 0xde, 0xdf], output);
-            for pair in table.pairs::<Value, Value>() {
-                let (key, value) = pair?;
-                write_packed(&key, depth + 1, output)?;
-                write_packed(&value, depth + 1, output)?;
+            ffi::LUA_TTABLE if depth < PACKED_DEPTH => {
+                write_packed_table(state, depth + 1, output)?;
             }
+            _ => output.push(0xc0),
         }
-        _ => output.push(0xc0),
     }
     Ok(())
+}
+
+unsafe fn write_packed_table(state: *mut lua_State, depth: usize, output: &mut Vec<u8>) -> Raw<()> {
+    unsafe {
+        let shape = find_raw_shape(state);
+        if shape.is_list && shape.count == shape.last {
+            write_length(shape.count, (16, 0x90), [0, 0xdc, 0xdd], output);
+            for place in 1..=shape.count {
+                ffi::lua_rawgeti(state, -1, place as _);
+                write_packed(state, depth, output)?;
+                ffi::lua_pop(state, 1);
+            }
+            return Ok(());
+        }
+        write_length(shape.count, (16, 0x80), [0, 0xde, 0xdf], output);
+        ffi::lua_pushnil(state);
+        while ffi::lua_next(state, -2) != 0 {
+            ffi::lua_pushvalue(state, -2);
+            write_packed(state, depth, output)?;
+            ffi::lua_pop(state, 1);
+            write_packed(state, depth, output)?;
+            ffi::lua_pop(state, 1);
+        }
+    }
+    Ok(())
+}
+
+fn write_packed_value(lua: &Lua, value: &Value, output: &mut Vec<u8>) -> Result<()> {
+    let mut result = Ok(());
+    unsafe {
+        lua.exec_raw::<()>(value, |state| {
+            ffi::luaL_checkstack(state, 4 * PACKED_DEPTH as i32, c"".as_ptr());
+            result = write_packed(state, 0, output);
+            ffi::lua_settop(state, 0);
+        })
+    }?;
+    result.map_err(error)
 }
 
 fn read_whole(bytes: &[u8], is_signed: bool) -> f64 {
@@ -494,42 +547,92 @@ fn read_float(bytes: &[u8]) -> f64 {
     }
 }
 
-fn read_packed(lua: &Lua, rest: &mut &[u8], depth: usize) -> Result<Value> {
-    require(depth < READ_DEPTH, "too many nested values")?;
+unsafe fn push_packed(state: *mut lua_State, rest: &mut &[u8], depth: usize) -> Raw<()> {
+    let is_flat = depth < READ_DEPTH;
+    is_flat.then_some(()).ok_or("too many nested values")?;
     let mark = take(rest, 1, MISSING_BYTES)?[0];
-    let mut size = |first: u8| -> Result<&[u8]> { take(rest, 1 << (mark - first), MISSING_BYTES) };
-    let count = match mark {
-        0..0x80 => return Ok(Value::Number(mark.into())),
-        0xe0.. => return Ok(Value::Number((mark as i8).into())),
-        0xc0 => return Ok(Value::Nil),
-        0xc2 | 0xc3 => return Ok(Value::Boolean(mark == 0xc3)),
-        0xca | 0xcb => return Ok(Value::Number(read_float(size(0xc8)?))),
-        0xcc..=0xcf => return Ok(Value::Number(read_whole(size(0xcc)?, mark == 0xcf))),
-        0xd0..=0xd3 => return Ok(Value::Number(read_whole(size(0xd0)?, true))),
+    let mut size = |first: u8| take(rest, 1 << (mark - first), MISSING_BYTES);
+    let number = match mark {
+        0..0x80 => mark.into(),
+        0xe0.. => (mark as i8).into(),
+        0xc0 => {
+            unsafe { ffi::lua_pushnil(state) };
+            return Ok(());
+        }
+        0xc2 | 0xc3 => {
+            unsafe { ffi::lua_pushboolean(state, i32::from(mark == 0xc3)) };
+            return Ok(());
+        }
+        0xca | 0xcb => read_float(size(0xc8)?),
+        0xcc..=0xcf => read_whole(size(0xcc)?, mark == 0xcf),
+        0xd0..=0xd3 => read_whole(size(0xd0)?, true),
         0x80..0xa0 => (mark & 15).into(),
         0xa0..0xc0 => (mark & 31).into(),
         0xd9..=0xdb => read_whole(size(0xd9)?, false),
         0xdc | 0xdd => read_whole(size(0xdb)?, false),
         0xde | 0xdf => read_whole(size(0xdd)?, false),
-        _ => return Err(error(BAD_DATA)),
-    } as usize;
-    if matches!(mark, 0xa0..0xc0 | 0xd9..=0xdb) {
-        return string(lua, take(rest, count, MISSING_BYTES)?);
+        _ => return Err(BAD_DATA),
+    };
+    let count = number as usize;
+    match mark {
+        0xa0..0xc0 | 0xd9..=0xdb => {
+            let text = take(rest, count, MISSING_BYTES)?;
+            unsafe { ffi::lua_pushlstring(state, text.as_ptr().cast(), count) };
+        }
+        0x90..0xa0 | 0xdc | 0xdd => unsafe { push_packed_list(state, rest, count, depth + 1)? },
+        0x80..0x90 | 0xde | 0xdf => unsafe { push_packed_fields(state, rest, count, depth + 1)? },
+        _ => unsafe { ffi::lua_pushnumber(state, number) },
     }
-    let table = lua.create_table()?;
-    let is_list = matches!(mark, 0x90..0xa0 | 0xdc | 0xdd);
+    Ok(())
+}
+
+unsafe fn push_packed_list(
+    state: *mut lua_State,
+    rest: &mut &[u8],
+    count: usize,
+    depth: usize,
+) -> Raw<()> {
+    unsafe { ffi::lua_newtable(state) };
     for place in 1..=count {
-        let key = if is_list {
-            Value::Number(place as f64)
-        } else {
-            read_packed(lua, rest, depth + 1)?
-        };
-        let value = read_packed(lua, rest, depth + 1)?;
-        let is_key = !key.is_nil() && !number(&key).is_some_and(f64::is_nan);
-        require(is_key, "table index is nil")?;
-        table.raw_set(key, value)?;
+        unsafe {
+            push_packed(state, rest, depth)?;
+            ffi::lua_rawseti(state, -2, place as _);
+        }
     }
-    Ok(Value::Table(table))
+    Ok(())
+}
+
+unsafe fn push_packed_fields(
+    state: *mut lua_State,
+    rest: &mut &[u8],
+    count: usize,
+    depth: usize,
+) -> Raw<()> {
+    unsafe { ffi::lua_newtable(state) };
+    for _ in 0..count {
+        unsafe {
+            push_packed(state, rest, depth)?;
+            push_packed(state, rest, depth)?;
+            if ffi::lua_type(state, -2) == ffi::LUA_TNIL || ffi::lua_rawequal(state, -2, -2) == 0 {
+                return Err("table index is nil");
+            }
+            ffi::lua_rawset(state, -3);
+        }
+    }
+    Ok(())
+}
+
+fn read_packed(lua: &Lua, rest: &mut &[u8]) -> Result<Value> {
+    let mut result = Ok(());
+    let value = unsafe {
+        lua.exec_raw((), |state| {
+            ffi::luaL_checkstack(state, 3 * READ_DEPTH as i32, c"".as_ptr());
+            result = push_packed(state, rest, 0);
+            ffi::lua_settop(state, 1);
+        })
+    }?;
+    result.map_err(error)?;
+    Ok(value)
 }
 
 fn pack(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
@@ -539,7 +642,7 @@ fn pack(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
     )?;
     let mut output = Vec::new();
     for value in values {
-        write_packed(value, 0, &mut output)?;
+        write_packed_value(lua, value, &mut output)?;
     }
     Ok(vec![string(lua, &output)?])
 }
@@ -554,7 +657,7 @@ fn unpack_some(lua: &Lua, text: &[u8], limit: f64, offset: f64) -> Result<Vec<Va
     let mut rest = &text[offset as usize..];
     let mut found = Vec::new();
     while !rest.is_empty() && (is_all || (found.len() as f64) < limit) {
-        found.push(read_packed(lua, &mut rest, 0)?);
+        found.push(read_packed(lua, &mut rest)?);
     }
     if !is_all {
         let next = if rest.is_empty() {
@@ -720,12 +823,12 @@ fn struct_unpack(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
         usize::MAX
     };
     let mut rest = &*data;
-    take(&mut rest, start, SHORT_DATA)?;
+    take(&mut rest, start, SHORT_DATA).map_err(error)?;
     let mut found = Vec::new();
     for part in read_format(&text(lua, values, 0)?)? {
         part.check()?;
         let gap = part.gap(data.len() - rest.len());
-        take(&mut rest, gap, SHORT_DATA)?;
+        take(&mut rest, gap, SHORT_DATA).map_err(error)?;
         let size = match (part.kind, part.size) {
             (b's', _) => {
                 let end = rest.iter().position(|byte| *byte == 0);
@@ -737,7 +840,7 @@ fn struct_unpack(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
             }
             (_, size) => size,
         };
-        let bytes = take(&mut rest, size, SHORT_DATA)?;
+        let bytes = take(&mut rest, size, SHORT_DATA).map_err(error)?;
         match part.kind {
             b'x' => {}
             b's' => {
