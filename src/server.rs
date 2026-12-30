@@ -7,10 +7,10 @@ use crate::commands::{self, Command, KeyPlaces::*, NAMES};
 use crate::slots::find_slot;
 use crate::sorted_set::SortedSet;
 use crate::{
-    CLOCK, ERROR_LIMIT, Group, Hash, Item, Key, List, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome,
-    REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk, bulks, channels, cluster, database_count,
-    descriptions, functions, hash_key, lock_shard, measures, missing, operating, parse_number,
-    replicas, saving, scan, scripts, shorten, wrong_number,
+    CLOCK, ERROR_LIMIT, Group, Hash, Item, KEEPS_DATA, Key, List, Locks, MEMORY_LIMIT,
+    NOT_A_NUMBER, Outcome, REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk, bulks, channels,
+    cluster, database_count, descriptions, functions, hash_key, lock_shard, measures, missing,
+    operating, parse_number, replicas, saving, scan, scripts, shorten, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
@@ -201,6 +201,7 @@ fn memory(
 
 fn settings(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let limit = MEMORY_LIMIT.load(Relaxed).to_string();
+    let policy = ["allkeys-lru", "noeviction"][usize::from(KEEPS_DATA.load(Relaxed))];
     let databases = database_count().to_string();
     let directory = env::current_dir().unwrap_or_default();
     let directory = directory.to_string_lossy();
@@ -210,7 +211,7 @@ fn settings(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
         ["databases", &databases],
         ["dir", &directory],
         ["maxmemory", &limit],
-        ["maxmemory-policy", "allkeys-lru"],
+        ["maxmemory-policy", policy],
         ["save", ""],
     ];
     let measured = measures::SETTINGS.iter();

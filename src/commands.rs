@@ -2,7 +2,7 @@ use std::ops::RangeInclusive;
 
 use crate::{
     COUNT_LIMIT, Key, Outcome, SYNTAX_ERROR, clients, conditions, find_shard, functions, hash_key,
-    migrate, operating, parse_number, server, shard_count, sort, streams,
+    migrate, operating, parse_number, scripts, server, shard_count, sort, streams,
 };
 use KeyPlaces::{
     AfterStreams, All, AllAfterFirst, AllButLast, AllNotInMulti, AllShards, Counted, CountedPairs,
@@ -581,6 +581,37 @@ pub fn is_write(name: &[u8]) -> bool {
             | b"XSETID"
             | b"XTRIM"
     )
+}
+
+fn adds_data(name: &[u8], request: &[Key]) -> bool {
+    let is_one = |words: &[&[u8]]| {
+        words
+            .iter()
+            .any(|word| request[1].eq_ignore_ascii_case(word))
+    };
+    match name {
+        b"APPEND" | b"BITFIELD" | b"BITOP" | b"COPY" | b"DECR" | b"DECRBY" | b"GEOADD"
+        | b"GEORADIUS" | b"GEORADIUSBYMEMBER" | b"GEOSEARCHSTORE" | b"GETSET" | b"HINCRBY"
+        | b"HINCRBYFLOAT" | b"HMSET" | b"HSET" | b"HSETEX" | b"HSETNX" | b"INCR" | b"INCRBY"
+        | b"INCRBYFLOAT" | b"INCREX" | b"LINSERT" | b"LMOVE" | b"LPUSH" | b"LPUSHX" | b"LSET"
+        | b"MSET" | b"MSETEX" | b"MSETNX" | b"PFADD" | b"PFMERGE" | b"PHMSET" | b"PHSET"
+        | b"PSETEX" | b"RESTORE" | b"RESTORE-ASKING" | b"RPOPLPUSH" | b"RPUSH" | b"RPUSHX"
+        | b"SADD" | b"SDIFFSTORE" | b"SET" | b"SETBIT" | b"SETEX" | b"SETNX" | b"SETRANGE"
+        | b"SINTERSTORE" | b"SORT" | b"SUNIONSTORE" | b"XADD" | b"XSETID" | b"ZADD"
+        | b"ZDIFFSTORE" | b"ZINCRBY" | b"ZINTERSTORE" | b"ZRANGESTORE" | b"ZUNIONSTORE"
+        | b"BLMOVE" | b"BRPOPLPUSH" => true,
+        b"XGROUP" => is_one(&[b"CREATE", b"CREATECONSUMER"]),
+        b"FUNCTION" => is_one(&[b"LOAD", b"RESTORE"]),
+        b"SCRIPT" => is_one(&[b"LOAD"]),
+        b"EVAL" | b"EVAL_RO" | b"EVALSHA" | b"EVALSHA_RO" | b"FCALL" | b"FCALL_RO" => {
+            scripts::adds_data(name, &request[1])
+        }
+        _ => false,
+    }
+}
+
+pub fn needs_room(name: &[u8], request: &[Key]) -> bool {
+    find_valid(name, request).is_some() && adds_data(name, request)
 }
 
 pub fn is_valid_write(name: &[u8], request: &[Key]) -> bool {

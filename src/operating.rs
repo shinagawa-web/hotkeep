@@ -8,9 +8,9 @@ use crate::clients::Client;
 use crate::measures::{self, SETTINGS, SPIKED, hold};
 use crate::saving::{self, After, Saving};
 use crate::{
-    ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
-    bulks, channels, commands, hash_key, keys, lock_shard, missing, now, parse_number,
-    read_memory_limit, set_kind, shorten, show_text, wrong_number,
+    ERROR_LIMIT, KEEPS_DATA, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR,
+    Value, bulk, bulks, channels, commands, hash_key, keys, lock_shard, missing, now, parse_number,
+    read_memory_limit, read_memory_policy, set_kind, shorten, show_text, wrong_number,
 };
 
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
@@ -110,7 +110,7 @@ pub fn run(
 
 pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     let mut changes = Vec::new();
-    let (mut password, mut memory_limit) = (None, None);
+    let (mut password, mut memory_limit, mut memory_policy) = (None, None, None);
     for pair in pairs.chunks(2) {
         let mut name = String::from_utf8_lossy(&pair[0]).to_lowercase();
         let value = pair.get(1);
@@ -122,6 +122,16 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
             let limit = value.and_then(|value| read_memory_limit(str::from_utf8(value).ok()?));
             let error = format!("{start}argument must be a memory value\r\n");
             memory_limit = Some(limit.ok_or(error)?);
+            continue;
+        }
+        if name == "maxmemory-policy"
+            && let Some(value) = value
+        {
+            let read = read_memory_policy(value);
+            let read = read.map_err(|error| format!("{start}{error}\r\n"))?;
+            let is_new = memory_policy.replace(read).is_none();
+            let error = format!("{start}duplicate parameter\r\n");
+            is_new.then_some(()).ok_or(error)?;
             continue;
         }
         if name == "requirepass" {
@@ -145,6 +155,9 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     }
     if let Some(limit) = memory_limit {
         keys::change_memory_limit(limit, held).ok_or("")?;
+    }
+    if let Some(keeps_data) = memory_policy {
+        KEEPS_DATA.store(keeps_data, Relaxed);
     }
     if let Some(password) = password {
         *hold(&PASSWORD) = password.to_vec();

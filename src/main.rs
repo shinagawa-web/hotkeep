@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::num::NonZeroU16;
 use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
@@ -156,6 +156,22 @@ const WRONG_LOGIN: &str = "-WRONGPASS invalid username-password pair or user is 
 const NO_PASSWORD: &str = "-ERR AUTH <password> called without any password configured for the \
     default user. Are you sure your configuration is correct?\r\n";
 
+const OUT_OF_MEMORY: &str = "-OOM command not allowed when used memory > 'maxmemory'.\r\n";
+const EXEC_OUT_OF_MEMORY: &str = "-EXECABORT Transaction discarded because of: \
+    OOM command not allowed when used memory > 'maxmemory'.\r\n";
+const POLICIES: [&str; 6] = [
+    "volatile-lru",
+    "volatile-lfu",
+    "volatile-random",
+    "volatile-ttl",
+    "allkeys-lfu",
+    "allkeys-random",
+];
+const UNKNOWN_POLICY: &str = "argument(s) must be one of the following: volatile-lru, \
+    volatile-lfu, volatile-random, volatile-ttl, allkeys-lru, allkeys-lfu, allkeys-random, \
+    noeviction";
+const MISSING_POLICY: &str = "hotkeep does not have this rule yet, only allkeys-lru and noeviction";
+
 const SHARDS: usize = SLOTS;
 const DATABASES: usize = 16;
 const FREE: u32 = u32::MAX;
@@ -169,6 +185,7 @@ static FILLED: [Filled; DATABASES] =
     [const { [const { AtomicU64::new(0) }; SHARDS / 64] }; DATABASES];
 static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 static MEMORY_LIMIT: AtomicUsize = AtomicUsize::new(0);
+static KEEPS_DATA: AtomicBool = AtomicBool::new(false);
 static PASSWORD: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static STORED: Stored = Stored(AtomicUsize::new(0));
 static CHANGES: [AtomicU64; SHARDS] = [const { AtomicU64::new(0) }; SHARDS];
@@ -457,6 +474,11 @@ impl Transaction {
         requests.any(|(name, _)| commands::is_write(name))
     }
 
+    fn is_refused(&self) -> bool {
+        let mut requests = self.requests.iter();
+        requests.any(|(name, request)| is_refused(name, request))
+    }
+
     fn queue(&mut self, name: &[u8], request: Vec<Key>) -> Option<()> {
         let memory = request
             .iter()
@@ -520,7 +542,8 @@ impl Transaction {
         };
         let is_changed = watching.end(&mut held)?;
         let [compared, used] = errors;
-        let refused = if is_changed { compared } else { used };
+        let full = self.is_refused().then(|| EXEC_OUT_OF_MEMORY.into());
+        let refused = if is_changed { compared } else { used.or(full) };
         let error = match (refused, read) {
             (Some(error), _) => Some(error),
             _ if is_changed => None,
@@ -1476,6 +1499,27 @@ fn read_memory_limit(text: &str) -> Option<usize> {
     number.parse::<usize>().ok()?.checked_mul(unit)
 }
 
+fn read_memory_policy(text: &[u8]) -> Outcome<bool> {
+    let is_one = |policy: &str| text.eq_ignore_ascii_case(policy.as_bytes());
+    let is_known = POLICIES.into_iter().any(is_one);
+    let error = [UNKNOWN_POLICY, MISSING_POLICY][usize::from(is_known)];
+    let is_ours = is_one("noeviction") || is_one("allkeys-lru");
+    is_ours.then(|| is_one("noeviction")).ok_or(error)
+}
+
+fn is_full(request: &[Key]) -> bool {
+    let limit = MEMORY_LIMIT.load(Relaxed);
+    let added = || request.iter().map(|part| part.len()).sum();
+    KEEPS_DATA.load(Relaxed)
+        && limit > 0
+        && !replicas::is_following()
+        && STORED.0.load(Relaxed).saturating_add(added()) > limit
+}
+
+fn is_refused(name: &[u8], request: &[Key]) -> bool {
+    is_full(request) && commands::needs_room(name, request)
+}
+
 fn remove_expired() {
     let start = Instant::now();
     loop {
@@ -1506,7 +1550,7 @@ async fn make_room() {
         return;
     }
     let mut tried = 0;
-    while STORED.0.load(Relaxed) > limit {
+    while STORED.0.load(Relaxed) > limit && !KEEPS_DATA.load(Relaxed) {
         remove_unused();
         tried += 1;
         if tried % REMOVED_TOGETHER == 0 {
@@ -2078,7 +2122,10 @@ async fn answer(
         }
         *logged_in = name != b"QUIT";
     }
-    if client.only_listens() && commands::is_refused_to_listeners(name, request) {
+    if client.only_listens()
+        && commands::is_refused_to_listeners(name, request)
+        && !is_refused(name, request)
+    {
         channels::refuse(name, request, replies);
         return Some(());
     }
@@ -2166,7 +2213,8 @@ async fn answer(
             break (error, held);
         }
     };
-    if let Some(error) = error {
+    let full = is_refused(name, request).then(|| OUT_OF_MEMORY.into());
+    if let Some(error) = error.or(full) {
         if let Some(open) = transaction {
             open.failed = true;
         }

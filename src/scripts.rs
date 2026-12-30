@@ -22,9 +22,9 @@ use crate::lua_patterns::{Part, Search};
 use crate::measures::{self, SETTINGS};
 use crate::slots::find_slot;
 use crate::{
-    ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome, REDIS_VERSION, SHARDS, STORED,
-    bulk, cluster, find_shard, functions, hash_key, keys, missing, parse_number, replicas,
-    script_libraries, select, shorten,
+    ENTRY_MEMORY, KEEPS_DATA, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, OUT_OF_MEMORY, Outcome,
+    REDIS_VERSION, SHARDS, STORED, bulk, cluster, find_shard, functions, hash_key, is_full, keys,
+    missing, parse_number, replicas, script_libraries, select, shorten,
 };
 
 const BUSY: &str =
@@ -182,6 +182,8 @@ pub struct Script {
     pub reads_only: bool,
     in_one_slot: bool,
     not_in_cluster: bool,
+    ignores_limit: bool,
+    adds_data: bool,
     habit: AtomicU8,
 }
 
@@ -214,6 +216,7 @@ struct Run<'a> {
     held: &'a mut Locks,
     declared: BTreeSet<usize>,
     reads_only: bool,
+    is_full: bool,
     in_one_slot: bool,
     slot: Option<usize>,
     strays: bool,
@@ -233,6 +236,8 @@ impl Script {
             reads_only: has("no-writes"),
             in_one_slot: has_flags && !has("allow-cross-slot-keys"),
             not_in_cluster: has("no-cluster"),
+            ignores_limit: has("allow-oom"),
+            adds_data: has_flags && !has("allow-oom") && !has("no-writes"),
             habit: AtomicU8::new(UNKNOWN),
         }
     }
@@ -507,24 +512,36 @@ fn read_flags(text: &[u8]) -> Result<Vec<String>, String> {
         .ok_or(format!("Could not find scripting engine '{engine}'"))
 }
 
+pub fn adds_data(name: &[u8], text: &[u8]) -> bool {
+    let found = match name {
+        b"EVAL" | b"EVAL_RO" => return read_script(text).is_ok_and(|script| script.adds_data),
+        b"EVALSHA" | b"EVALSHA_RO" => find(text).flatten(),
+        _ => functions::find(text, false).and_then(Result::ok),
+    };
+    found.is_some_and(|(_, script)| script.adds_data)
+}
+
+fn read_script(text: &[u8]) -> Result<Script, String> {
+    let has_flags = text.starts_with(b"#!");
+    let flags = has_flags.then(|| read_flags(text)).transpose()?;
+    let flags = flags.unwrap_or_default();
+    Ok(Script::new(text, has_flags, |wanted| {
+        flags.iter().any(|flag| flag == wanted)
+    }))
+}
+
 fn load(text: &[u8]) -> Option<Result<Found, Vec<u8>>> {
     let hash = sha1(text);
     if let Some(script) = SCRIPTS.lock().ok()?.get(&hash) {
         return Some(Ok((hash, script.clone())));
     }
-    let has_flags = text.starts_with(b"#!");
-    let flags = has_flags.then(|| read_flags(text)).transpose();
-    let flags = match flags {
-        Ok(flags) => flags.unwrap_or_default(),
+    let script = match read_script(text) {
+        Ok(script) => Arc::new(script),
         Err(error) => return Some(Err(format!("-ERR {error}\r\n").into())),
     };
     if let Err(error) = use_state(|state| state.compile(&hash, text).map(drop))? {
         return Some(Err(error));
     }
-    let script = Script::new(text, has_flags, |wanted| {
-        flags.iter().any(|flag| flag == wanted)
-    });
-    let script = Arc::new(script);
     let mut scripts = SCRIPTS.lock().ok()?;
     scripts.insert(hash.clone(), script.clone());
     Some(Ok((hash, script)))
@@ -629,6 +646,7 @@ pub fn run(
         return Some(());
     }
     WERE_RUN.store(true, Relaxed);
+    let is_full = is_full(request) && !script.ignores_limit;
     let reads_only = script.reads_only || name.ends_with(b"_RO");
     let first = held.database * SHARDS;
     let (names, values) = words.split_at(count);
@@ -650,6 +668,7 @@ pub fn run(
             held,
             declared: declared.clone(),
             reads_only,
+            is_full,
             in_one_slot: script.in_one_slot && cluster::is_on(),
             slot: names.first().map(|key| find_slot(key)),
             strays: false,
@@ -889,6 +908,10 @@ impl Run<'_> {
     }
 
     fn check_write(&self, name: &[u8], request: &[Key]) -> Result<(), &'static str> {
+        let is_first = self.stage.load(Relaxed) == RUNS;
+        if self.is_full && is_first && commands::needs_room(name, request) {
+            return Err(OUT_OF_MEMORY.trim_start_matches('-').trim_end());
+        }
         if self.reads_only {
             return Err("ERR Write commands are not allowed from read-only scripts.");
         }
@@ -897,9 +920,10 @@ impl Run<'_> {
         }
         let limit = MEMORY_LIMIT.load(Relaxed);
         let added = ENTRY_MEMORY + request.iter().map(|part| part.len()).sum::<usize>();
-        let is_full = limit > 0 && STORED.0.load(Relaxed) + added > limit + limit / 4;
+        let removes = limit > 0 && !KEEPS_DATA.load(Relaxed);
+        let is_full = removes && STORED.0.load(Relaxed) + added > limit + limit / 4;
         if is_full && !SHRINKING_COMMANDS.contains(&name) {
-            return Err("OOM command not allowed when used memory > 'maxmemory'.");
+            return Err(OUT_OF_MEMORY.trim_start_matches('-').trim_end());
         }
         let before = self.stage.compare_exchange(RUNS, WROTE, Relaxed, Relaxed);
         (before != Err(KILLED)).then_some(()).ok_or(KILLED_REPLY)
