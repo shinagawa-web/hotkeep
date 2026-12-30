@@ -146,6 +146,7 @@ const SPINS: usize = 200;
 const LOCK_STARTS: usize = 8;
 const LATE_TRIES: usize = 1000;
 const NOT_AWAITED: usize = usize::MAX;
+const FREED_AT_ONCE: usize = 4096;
 const LOCK_PAUSE: Duration = Duration::from_micros(20);
 const STACK: usize = 8 * 1024 * 1024;
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
@@ -3873,9 +3874,13 @@ fn delete(keys: &[Key], held: &mut Locks) -> Option<usize> {
 
 fn delete_one(hash: u64, key: &[u8], held: &mut Locks) -> Option<usize> {
     let removed = lock_shard(hash, held)?.remove_and_check(hash, key);
-    Some(usize::from(
-        removed.is_some_and(|(_, was_present)| was_present),
-    ))
+    let was_present = removed.as_ref().is_some_and(|(_, present)| *present);
+    let is_long =
+        |(item, _): &(Item, bool)| item.value.group().map_or(0, Group::len) > FREED_AT_ONCE;
+    if removed.as_ref().is_some_and(is_long) {
+        let_others_run(|| drop(removed));
+    }
+    Some(usize::from(was_present))
 }
 
 fn lock_all(keys: impl Iterator<Item = impl AsRef<[u8]>>, held: &mut Locks) -> Option<Vec<u64>> {
