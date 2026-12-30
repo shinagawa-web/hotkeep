@@ -78,11 +78,22 @@ impl List {
         }
     }
 
-    fn find(&self, wanted: &[u8], from_end: bool, most: usize) -> impl Iterator<Item = usize> {
+    fn find<'a>(
+        &'a self,
+        wanted: &'a [u8],
+        from_end: bool,
+        most: usize,
+    ) -> Box<dyn Iterator<Item = usize> + 'a> {
         let length = self.len();
-        (0..most.min(length))
-            .map(move |distance| place(distance, from_end, length))
-            .filter(move |position| self.get(*position) == Some(wanted))
+        let places = (0..most.min(length)).map(move |distance| place(distance, from_end, length));
+        match self {
+            List::Small(packed) => {
+                Box::new(places.filter(move |position| packed.entry(*position) == wanted))
+            }
+            List::Large(large) => {
+                Box::new(places.filter(move |position| *large.values[*position] == *wanted))
+            }
+        }
     }
 
     fn take_equal(&mut self, wanted: &[u8], from_end: bool, most: usize) -> Vec<Key> {
