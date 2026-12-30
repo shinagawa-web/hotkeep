@@ -108,8 +108,8 @@ fn a_key_that_ran_out_is_counted_when_it_is_read() {
     let connection = &mut server.connect("");
     assert_eq!(count(connection, "expired_keys"), 0);
     for expired in 1..=5 {
-        run(connection, "SET key v PX 1", OK);
-        sleep(Duration::from_millis(20));
+        run(connection, "SET key v PX 20", OK);
+        sleep(Duration::from_millis(50));
         run(connection, "GET key", MISSING);
         run(connection, "GET key", MISSING);
         wait_for(connection, "expired_keys", expired);
@@ -120,8 +120,8 @@ fn a_key_that_ran_out_is_counted_when_it_is_read() {
 fn a_key_that_ran_out_is_counted_when_it_is_written() {
     let server = start_server();
     let connection = &mut server.connect("");
-    run(connection, "SET key v PX 1", OK);
-    sleep(Duration::from_millis(20));
+    run(connection, "SET key v PX 20", OK);
+    sleep(Duration::from_millis(50));
     run(connection, "INCR key", ONE);
     assert_eq!(count(connection, "expired_keys"), 1);
 }
