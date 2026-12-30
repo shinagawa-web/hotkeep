@@ -16,6 +16,7 @@ use mlua::{
 };
 use tokio::task::block_in_place;
 
+use crate::calls::{self, Tally};
 use crate::clients::Client;
 use crate::commands::{self, Shards};
 use crate::lua_patterns::{Part, Search};
@@ -231,6 +232,7 @@ struct Run<'a> {
     strays: bool,
     stage: Arc<AtomicU8>,
     protocol: Arc<AtomicU8>,
+    tally: Tally,
 }
 
 pub type Found = (String, Arc<Script>);
@@ -689,12 +691,14 @@ pub fn run(
             strays: false,
             stage: stage.clone(),
             protocol: Arc::default(),
+            tally: Tally::default(),
         };
         let function =
             is_function.then(|| (String::from_utf8_lossy(text).into(), request.to_vec()));
         let reply =
             use_state(|state| start(state, &hash, &script, names, values, function, &mut run));
         let strays = run.strays;
+        let tally = run.tally;
         let missed = held.missed;
         client.protocol = protocol;
         held.database = database;
@@ -706,6 +710,7 @@ pub fn run(
                 .store([KEEPS, STRAYS][usize::from(strays)], Relaxed);
         }
         if !missed | in_multi | (stage.load(Relaxed) == WROTE) {
+            tally.end(client);
             result = Some(reply??);
         }
     }
@@ -737,7 +742,7 @@ fn start(
                 let word = words.raw_get::<mlua::LuaString>(place)?;
                 Ok(Key::from(&*word.as_bytes()))
             });
-            match run.call(words.collect::<mlua::Result<_>>()?) {
+            match run.call_counted(words.collect::<mlua::Result<_>>()?) {
                 Ok(reply) => read_reply(lua, &mut &*reply),
                 Err(error) => wrap(lua, "err", error),
             }
@@ -870,6 +875,14 @@ fn search_text(
 }
 
 impl Run<'_> {
+    fn call_counted(&mut self, request: Vec<Key>) -> Result<Vec<u8>, String> {
+        let name = request.first().map(|first| first.to_ascii_uppercase());
+        let place = calls::find_place(&name.unwrap_or_default(), &request);
+        let answer = self.call(request);
+        self.tally.note(place, &answer);
+        answer
+    }
+
     fn call(&mut self, mut request: Vec<Key>) -> Result<Vec<u8>, String> {
         let first = request
             .first()

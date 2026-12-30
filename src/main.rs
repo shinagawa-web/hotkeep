@@ -48,6 +48,7 @@ mod bit_fields;
 mod bit_operations;
 mod bits;
 mod blocking;
+mod calls;
 mod channels;
 mod clients;
 mod cluster;
@@ -114,6 +115,7 @@ const LENGTH_LIMIT_BEFORE_LOGIN: i64 = 16384;
 const PIECE: usize = 65536;
 const LIST_PIECE: usize = 4096;
 const NAME_LIMIT: usize = 21;
+const QUEUED: &[u8] = b"+QUEUED\r\n";
 const KEPT_ARGUMENTS: usize = 16;
 const LINE_LIMIT: u64 = 65536;
 const COUNT_LIMIT: i64 = 2147483647;
@@ -582,7 +584,9 @@ impl Transaction {
             let size = measures::find_size(&request);
             let inner = measures::watch_inner(&name, &request, size, client);
             let before = replies.len();
+            let command = calls::find_place(&name, &request);
             run(&name, &mut request, client, &mut held, replies)?;
+            calls::note(command, &request, &replies[before..], client);
             if let Some(inner) = inner {
                 measures::show_line(client, client.database, client.address);
                 inner.note(&name, &request, client, replies.len() - before);
@@ -1837,7 +1841,8 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             Ok(()) => {
                 writing = failover::start_write(&request, transaction.as_ref()).await;
                 let before = replies.len();
-                let is_refused = !meter.is_quick(&request, &client)
+                let is_quick = meter.is_quick(&request, &client);
+                let is_refused = !is_quick
                     && meter.watch(&request, transaction.is_some(), &mut client, &mut replies);
                 scripts::REFUSED.set(false);
                 let answered = if is_refused {
@@ -1859,6 +1864,17 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                 let busy = scripts::busy_reply().as_bytes();
                 replies.extend(&busy[..busy.len() * usize::from(is_refused)]);
                 let answered = answered.or(is_refused.then_some(()));
+                client.is_refused |= is_refused;
+                let is_plain = is_quick && transaction.is_none();
+                if !is_plain || replies.get(before) == Some(&b'-') {
+                    let is_sent = mem::take(&mut client.is_sent);
+                    let start = [before, replies.len()][usize::from(is_sent)];
+                    let reply = replies.get(start..).unwrap_or_default();
+                    meter.uncount(is_quick);
+                    if transaction.is_none() || reply != QUEUED {
+                        calls::note(meter.command(), &request, reply, &mut client);
+                    }
+                }
                 let added = replies.len().saturating_sub(before);
                 if meter.is_noted(added) {
                     let is_hidden = !logged_in || meter.was_open() && transaction.is_some();
@@ -1929,6 +1945,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
         if let Some(waiting) = waiting {
             Box::pin(waiting.wait(input.get_ref(), &mut replies)).await?;
             client.listed.set(BLOCKED, false);
+            calls::note_late(meter.command(), &replies);
             meter.note(&request, &mut client, replies.len(), false);
         }
     }
@@ -2167,6 +2184,7 @@ async fn answer(
     let name = &*name;
     if !*logged_in {
         if let Err(error) = check_before_login(name, request) {
+            client.is_refused = !matches!(name, b"AUTH" | b"HELLO");
             replies.extend(error);
             return Some(());
         }
@@ -2176,6 +2194,7 @@ async fn answer(
         && commands::is_refused_to_listeners(name, request)
         && !is_refused(name, request)
     {
+        client.is_refused = true;
         channels::refuse(name, request, replies);
         return Some(());
     }
@@ -2193,6 +2212,7 @@ async fn answer(
         if let Some(open) = transaction {
             open.failed = true;
         }
+        client.is_refused = true;
         replies.extend(scripts::busy_reply().as_bytes());
         return Some(());
     }
@@ -2253,6 +2273,7 @@ async fn answer(
             keys = &keys[count..];
             if replies.len() >= REPLIES_LIMIT {
                 is_sent = true;
+                client.is_sent = true;
                 send(output, replies).await.ok()?;
             }
         }
@@ -2274,6 +2295,7 @@ async fn answer(
         if let Some(open) = transaction {
             open.failed = true;
         }
+        client.is_refused = true;
         replies.extend(error.as_bytes());
         return Some(());
     }
@@ -2281,16 +2303,18 @@ async fn answer(
         if let Some(open) = transaction {
             open.failed = true;
         }
+        client.is_refused = true;
         replies.extend(replicas::READ_ONLY.as_bytes());
         return Some(());
     }
     if let Some(open) = transaction {
         if let Some(shards) = commands::find_shards(name, request) {
             open.add(name, request, shards)?;
-            replies.extend(b"+QUEUED\r\n");
+            replies.extend(QUEUED);
             return Some(());
         }
         open.failed = true;
+        client.is_refused = true;
         if [&b"BGSAVE"[..], b"SAVE", b"SHUTDOWN"].contains(&name) {
             replies.extend(b"-ERR Command '");
             replies.extend(name.to_ascii_lowercase());

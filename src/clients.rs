@@ -104,6 +104,9 @@ pub struct Client {
     pub listed: Arc<Listed>,
     pub killed: Option<Vec<AbortHandle>>,
     pub last_reply: Option<usize>,
+    pub is_refused: bool,
+    pub is_sent: bool,
+    pub script_error: Vec<u8>,
 }
 
 impl Client {
@@ -134,6 +137,9 @@ impl Client {
             listed,
             killed: None,
             last_reply: None,
+            is_refused: false,
+            is_sent: false,
+            script_error: Vec::new(),
         })
     }
 
