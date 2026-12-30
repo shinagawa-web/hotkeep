@@ -360,7 +360,7 @@ pub fn note_repeated(mut words: Vec<Key>, held: &mut Locks) -> Option<()> {
     let number = held.database * SHARDS + find_shard(hash);
     let place = held.tables.find(number).ok()?;
     let table = held.tables.at(place);
-    if EXPIRING.contains(&&*words[0]) {
+    if table.dirty.contains(&words[1]) && EXPIRING.contains(&&*words[0]) {
         let item = &table.rows.items[table.find(hash, &words[1])?];
         words[0] = (*b"PEXPIREAT").into();
         words[2] = item.expiry().to_string().into_bytes().into();
