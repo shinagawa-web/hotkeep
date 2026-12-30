@@ -39,6 +39,12 @@ fn listed(asker: &mut Connection, filters: &str) -> Vec<u64> {
         .collect()
 }
 
+fn sorted(ids: impl Into<Vec<u64>>) -> Vec<u64> {
+    let mut ids = ids.into();
+    ids.sort();
+    ids
+}
+
 fn wait_for_a_second(asker: &mut Connection, id: u64, name: &str) {
     let deadline = Instant::now() + LIMIT;
     loop {
@@ -92,7 +98,7 @@ fn ids() {
             (format!("ID {b} 999999999"), vec![b]),
             (format!("ID {a} ID {c}"), vec![a, c]),
         ] {
-            assert_eq!(listed(asker, &filters), expected, "{filters}");
+            assert_eq!(listed(asker, &filters), sorted(expected), "{filters}");
         }
     });
 }
@@ -148,7 +154,7 @@ fn types() {
         ("NOT-TYPE normal", vec![s]),
         ("NOT-TYPE pubsub", vec![a, m]),
     ] {
-        assert_eq!(listed(&mut asker, filters), expected, "{filters}");
+        assert_eq!(listed(&mut asker, filters), sorted(expected), "{filters}");
     }
 }
 
@@ -184,7 +190,7 @@ fn addresses() {
         ("IP 127.0.0.2".into(), vec![]),
         ("NOT-IP 127.0.0.1".into(), vec![]),
     ] {
-        assert_eq!(listed(&mut asker, &filters), expected, "{filters}");
+        assert_eq!(listed(&mut asker, &filters), sorted(expected), "{filters}");
     }
 }
 
@@ -196,7 +202,8 @@ fn users() {
         };
         let [a, b] = [id(asker), id(other)];
         let ids = format!("ID {a} {b}");
-        assert_eq!(listed(asker, &format!("{ids} USER default")), [a, b]);
+        let both = listed(asker, &format!("{ids} USER default"));
+        assert_eq!(both, sorted([a, b]));
         assert_eq!(listed(asker, &format!("{ids} NOT-USER default")), NONE);
         for name in ["USER", "NOT-USER"] {
             let line = format!("CLIENT LIST {name} nobody");
@@ -218,7 +225,7 @@ fn skipme() {
             ("SKIPME no", vec![a, b]),
         ] {
             let filters = format!("ID {a} {b} {option}");
-            assert_eq!(listed(asker, &filters), expected, "{filters}");
+            assert_eq!(listed(asker, &filters), sorted(expected), "{filters}");
         }
     });
     check_errors(&[("SKIPME maybe", SYNTAX), ("SKIPME", SYNTAX)]);
@@ -238,7 +245,7 @@ fn age_and_idle_time() {
             (format!("ID {a} {b} IDLE 1"), vec![b]),
             (format!("ID {a} {b} IDLE 100000"), vec![]),
         ] {
-            assert_eq!(listed(asker, &filters), expected, "{filters}");
+            assert_eq!(listed(asker, &filters), sorted(expected), "{filters}");
         }
     });
 }
@@ -284,7 +291,7 @@ fn names_libraries_and_databases() {
                 (format!("NOT-{name} {wrong}"), vec![a, b]),
             ] {
                 let filters = format!("ID {a} {b} {filter}");
-                assert_eq!(listed(asker, &filters), expected, "{filters}");
+                assert_eq!(listed(asker, &filters), sorted(expected), "{filters}");
             }
         }
     });
@@ -309,7 +316,7 @@ fn flags() {
             ("NOT-FLAGS x", vec![a, s]),
         ] {
             let filters = format!("ID {a} {q} {s} {filter}");
-            assert_eq!(listed(asker, &filters), expected, "{filters}");
+            assert_eq!(listed(asker, &filters), sorted(expected), "{filters}");
         }
     });
     check_errors(&[
@@ -328,7 +335,8 @@ fn not_ids() {
     let mut connections = [(); 3].map(|()| server.connect(""));
     let [a, b, c] = connections.each_mut().map(id);
     let asker = &mut connections[0];
-    assert_eq!(listed(asker, &format!("NOT-ID {b}")), [a, c]);
+    let others = listed(asker, &format!("NOT-ID {b}"));
+    assert_eq!(others, sorted([a, c]));
     assert_eq!(listed(asker, &format!("NOT-ID {a} {c}")), [b]);
     assert_eq!(listed(asker, &format!("ID {a} {b} NOT-ID {a}")), [b]);
 }
@@ -349,7 +357,7 @@ fn several_filters_together() {
             (format!("TYPE pubsub ID {a} {b} {c}"), vec![]),
             (format!("SKIPME yes USER default ID {a} {b}"), vec![b]),
         ] {
-            assert_eq!(listed(asker, &filters), expected, "{filters}");
+            assert_eq!(listed(asker, &filters), sorted(expected), "{filters}");
         }
     });
 }
