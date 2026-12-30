@@ -279,7 +279,7 @@ impl Table {
         let first = item.value.first_expiry();
         if first != NEVER {
             let now = now();
-            if first > now && item.expiry == NEVER {
+            if first > now && item.expiry() == NEVER {
                 return self.rows.items.get(position).map(Item::mark_used);
             }
             if first <= now && item.is_present() {

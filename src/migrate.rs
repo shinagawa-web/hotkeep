@@ -352,7 +352,7 @@ fn read_key(database: usize, key: &Key, watching: &mut Watching) -> Option<(Vec<
     let mut shard = lock_shard(hash, &mut held)?;
     shard.leaving.insert(key.clone());
     let item = shard.get(hash, key)?;
-    Some((values::to_bytes(&item.value), item.expiry))
+    Some((values::to_bytes(&item.value), item.expiry()))
 }
 
 fn remove(database: usize, key: &[u8], watching: &mut Watching) -> Option<bool> {

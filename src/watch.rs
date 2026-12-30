@@ -65,7 +65,7 @@ impl Watching {
             let mut table = lock_table(number, held)?;
             table.end_fields(hash, &key);
             let position = table.find_expired(hash, &key);
-            let expiry = position.map(|position| table.rows.items[position].expiry);
+            let expiry = position.map(|position| table.rows.items[position].expiry());
             if let Some(marks) = table.watched.get_mut(&key) {
                 let mut own = marks
                     .iter()

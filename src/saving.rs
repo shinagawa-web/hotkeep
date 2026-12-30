@@ -96,7 +96,7 @@ impl Saving {
                 for item in &shard.lock()?.rows.items {
                     let value = values::to_bytes(&item.value);
                     piece.push(database as u8);
-                    piece.extend(item.expiry.to_le_bytes());
+                    piece.extend(item.expiry().to_le_bytes());
                     for bytes in [&*item.key, &value] {
                         write_bytes(bytes, &mut piece);
                     }

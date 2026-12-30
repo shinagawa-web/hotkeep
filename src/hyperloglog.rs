@@ -224,7 +224,7 @@ fn merge_all(keys: &[Key], held: &Locks) -> Outcome<Vec<u8>> {
 fn store(key: &mut Key, highest: &[u8], held: &mut Locks) -> Option<Option<Item>> {
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
-    let expiry = shard.get(hash, key).map_or(NEVER, |item| item.expiry);
+    let expiry = shard.get(hash, key).map_or(NEVER, |item| item.expiry());
     let text = Value::Text(pack(highest).into());
     Some(shard.insert(hash, mem::take(key), text, expiry))
 }

@@ -147,7 +147,10 @@ pub fn add_float(
 ) -> Option<()> {
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
-    let (before, expiry) = match shard.get(hash, key).map(|item| (&item.value, item.expiry)) {
+    let (before, expiry) = match shard
+        .get(hash, key)
+        .map(|item| (&item.value, item.expiry()))
+    {
         Some((Value::Text(text), expiry)) => (&**text, expiry),
         Some((Value::Group(_), _)) => {
             replies.extend(WRONG_TYPE.as_bytes());
@@ -187,7 +190,7 @@ pub fn get_and_expire(
     };
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
-    match counts::found(shard.get(hash, key)).map(|item| (&item.value, item.expiry)) {
+    match counts::found(shard.get(hash, key)).map(|item| (&item.value, item.expiry())) {
         Some((Value::Text(text), before)) => {
             bulk(text, replies)?;
             if let Some(expiry) = expiry.filter(|expiry| before.max(*expiry) != NEVER) {

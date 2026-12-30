@@ -113,7 +113,7 @@ impl Changes {
     }
 
     fn put(&mut self, item: &Item) {
-        let expiry = match item.expiry {
+        let expiry = match item.expiry() {
             NEVER => 0,
             expiry => expiry.max(1),
         };
@@ -295,7 +295,7 @@ pub fn read_addition(name: &[u8], request: &[Key], held: &mut Locks) -> Option<V
     keys::lock_tables([number].into(), held)?;
     let table = held.tables.get(&number)?;
     let item = &table.rows.items[table.find(hash, &request[1])?];
-    let expires = item.expiry != NEVER || item.value.first_expiry() != NEVER;
+    let expires = item.expiry() != NEVER || item.value.first_expiry() != NEVER;
     let is_whole = !expires && !table.dirty.contains(&request[1]);
     is_whole.then(|| [&[name.into()], &request[1..]].concat())
 }
