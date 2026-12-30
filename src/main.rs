@@ -1520,13 +1520,10 @@ fn main() -> Result<()> {
     for (runtime, listener) in accepting {
         runtime.spawn(accept(listener));
     }
-    thread::scope(|scope| {
-        for runtime in workers.into_iter().chain(links) {
-            scope.spawn(move || runtime.block_on(pending::<()>()));
-        }
-        scope.spawn(remove_expired);
-        Ok(())
-    })
+    if let Some(links) = links {
+        thread::spawn(move || links.block_on(pending::<()>()));
+    }
+    remove_expired()
 }
 
 type Arguments = (
@@ -1623,7 +1620,7 @@ fn is_refused(name: &[u8], request: &[Key]) -> bool {
     is_full(request) && commands::needs_room(name, request)
 }
 
-fn remove_expired() {
+fn remove_expired() -> ! {
     let start = Instant::now();
     loop {
         let time = start.elapsed().as_millis() / REMOVE_PAUSE.as_millis();
