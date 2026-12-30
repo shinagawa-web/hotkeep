@@ -4,7 +4,8 @@ local native = native
 local unpack, concat = unpack, table.concat
 local find, gsub, rep, sub, tonumber = string.find, string.gsub, string.rep, string.sub, tonumber
 local lower, find_version, next = string.lower, string.match, next
-local globals, inner, server, run_request = _G, {}, {}, runrequest
+local globals, inner, server = _G, {}, {}
+local run_short, read_answer = runshort, readanswer
 
 local contents = { [globals] = inner }
 
@@ -174,13 +175,15 @@ inner.pairs = function(...)
     return function(_, key) return next(source, key) end, values
 end
 
-local function pass(...)
-    return run_request({ ... }, select('#', ...))
+server.pcall = function(...)
+    local is_short, reply = run_short(...)
+    if is_short then return reply end
+    return read_answer()
 end
-
-server.pcall = pass
 server.call = function(...)
-    local reply = pass(...)
+    local is_short, reply = run_short(...)
+    if is_short then return reply end
+    reply = read_answer()
     if type(reply) == 'table' and reply.err then error(reply, 0) end
     return reply
 end
@@ -423,7 +426,7 @@ local loading = only_known({ redis = while_loading, server = while_loading })
 
 for name in pairs(inner) do globals[name] = nil end
 for _, name in ipairs({ 'collectgarbage', 'dofile', 'gcinfo', 'getfenv', 'loadfile', 'module', 'pairs',
-    'newproxy', 'print', 'require', 'setfenv', 'searchtext', 'isknown', 'runrequest', 'ownversion', 'redisversion', 'native', 'findplace', 'setmetatable', 'checkrun', 'coroutinesmade', 'sha1hex', 'setresp', 'package', 'io', 'debug' }) do
+    'newproxy', 'print', 'require', 'setfenv', 'searchtext', 'isknown', 'runshort', 'readanswer', 'ownversion', 'redisversion', 'native', 'findplace', 'setmetatable', 'checkrun', 'coroutinesmade', 'sha1hex', 'setresp', 'package', 'io', 'debug' }) do
     globals[name] = nil
 end
 local searched = {
