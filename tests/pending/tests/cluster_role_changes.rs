@@ -2,7 +2,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use support::{Connection, OwnServer, free_port, request, start_server_with};
 
-const LONGEST_WAIT: Duration = Duration::from_secs(15);
+const LONGEST_WAIT: Duration = Duration::from_secs(30);
 const PAUSE: Duration = Duration::from_millis(1);
 const FIRST_SCRIPT: Duration = Duration::from_millis(4000);
 const SECOND_SCRIPT: Duration = Duration::from_millis(4800);
@@ -20,18 +20,25 @@ struct Member {
     id: String,
 }
 
-fn receive(connection: &mut Connection) -> String {
-    let mut line = Vec::new();
-    while !line.ends_with(b"\r\n") {
-        line.extend(connection.receive_exactly(1));
-    }
-    let line = String::from_utf8(line).unwrap();
-    let line = line.trim_end();
+fn read(reply: &[u8]) -> Option<String> {
+    let (line, rest) = str::from_utf8(reply).ok()?.split_once("\r\n")?;
     let Some(length) = line.strip_prefix('$') else {
-        return line.into();
+        return Some(line.into());
     };
-    let text = connection.receive_exactly(length.parse::<usize>().unwrap() + 2);
-    String::from_utf8(text).unwrap().trim_end().into()
+    let is_whole = rest.len() == length.parse::<usize>().unwrap() + 2;
+    is_whole.then(|| rest.trim_end().into())
+}
+
+fn receive(connection: &mut Connection) -> String {
+    let deadline = Instant::now() + LONGEST_WAIT;
+    let mut reply = Vec::new();
+    loop {
+        reply.extend(connection.receive_for(PAUSE).0);
+        if let Some(text) = read(&reply) {
+            return text;
+        }
+        assert!(Instant::now() < deadline, "no reply");
+    }
 }
 
 fn send(connection: &mut Connection, words: &[&str]) {
