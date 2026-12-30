@@ -2271,7 +2271,7 @@ fn run(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    if client.leaves_idle_time && name != b"TOUCH" {
+    if client.leaves_idle_time && name != b"TOUCH" && !commands::is_script(name) {
         return keys::run_unnoticed(name, request, client, held, replies);
     }
     run_noted(name, request, client, held, replies)

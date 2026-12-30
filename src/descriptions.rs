@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use crate::{bulk, set_kind};
+use crate::{bulk, bulks, set_kind};
 
 const NOTES: [&str; 10] = [
     "Condition keys are determined by EXEC condition tokens.",
@@ -187,6 +187,23 @@ const GROUPS: &str = "\
     write|write stream slow|RW+delete@2|xgroup|delconsumer xgroup|destroy\n\
     readonly|read stream slow|RO+access@2|xinfo|consumers xinfo|groups xinfo|stream";
 
+const TIPS: &str = "\
+    nondeterministic_output|dump hrandfield hscan lastsave migrate phscan pttl spop \
+        srandmember sscan time ttl xadd xautoclaim xclaim xinfo|consumers xpending xtrim \
+        zrandmember zscan\n\
+    nondeterministic_output request_policy:all_shards response_policy:special|info\n\
+    nondeterministic_output request_policy:special response_policy:special|clusterscan scan\n\
+    nondeterministic_output_order|command hgetall hkeys hvals phgetall sdiff sinter smembers \
+        sunion\n\
+    request_policy:all_shards nondeterministic_output_order|keys\n\
+    request_policy:all_shards response_policy:agg_min|wait waitaof\n\
+    request_policy:all_shards response_policy:agg_sum|dbsize\n\
+    request_policy:all_shards response_policy:all_succeeded|flushall flushdb ping\n\
+    request_policy:all_shards response_policy:special nondeterministic_output|randomkey\n\
+    request_policy:multi_shard|mget\n\
+    request_policy:multi_shard response_policy:agg_sum|del exists touch unlink\n\
+    request_policy:multi_shard response_policy:all_succeeded|mset msetex";
+
 fn write_flags(kind: char, start: &str, flags: &str, separator: char, replies: &mut Vec<u8>) {
     let flags: Vec<_> = flags
         .split(separator)
@@ -259,6 +276,14 @@ fn write_places(text: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> 
     write_part("find_keys", kind, &values, protocol, replies)
 }
 
+fn write_tips(name: &str, kind: char, replies: &mut Vec<u8>) -> Option<()> {
+    let groups = TIPS.lines().filter_map(|group| group.split_once('|'));
+    let mut groups = groups.filter(|(_, names)| names.split(' ').any(|known| known == name));
+    let tips = groups.next().map_or("", |(tips, _)| tips);
+    let tips: Vec<_> = tips.split_whitespace().collect();
+    bulks(kind, tips.len(), tips.iter(), replies)
+}
+
 pub fn write(name: &str, numbers: [i64; 4], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let groups = GROUPS.lines().map(|group| group.splitn(4, '|'));
     let mut groups = groups.filter_map(|mut parts| {
@@ -278,8 +303,8 @@ pub fn write(name: &str, numbers: [i64; 4], protocol: i64, replies: &mut Vec<u8>
     write_flags(kind, "", flags, ' ', replies);
     write!(replies, ":{first}\r\n:{last}\r\n:{step}\r\n").ok()?;
     write_flags(kind, "@", categories, ' ', replies);
-    replies.extend(b"*0\r\n");
-    write!(replies, "*{}\r\n", places.split_whitespace().count()).ok()?;
+    write_tips(name, kind, replies)?;
+    write!(replies, "{kind}{}\r\n", places.split_whitespace().count()).ok()?;
     for places in places.split_whitespace() {
         write_places(places, protocol, replies)?;
     }

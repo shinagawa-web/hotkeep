@@ -120,11 +120,15 @@ string.gfind = string.gmatch
 string.dump = nil
 getmetatable('').__metatable = false
 
-inner.unpack = native(function(values, first, last)
-    local room = 8000 - (last and 3 or first and 2 or 1)
-    first, last = first or 1, last or #values
-    if not (last - first < room) then error('too many results to unpack', 3) end
-    return unpack(values, first, last)
+inner.unpack = native(function(...)
+    local values, first, last = ...
+    if type(values) ~= 'table' then
+        local found = select('#', ...) == 0 and 'no value' or type(values)
+        error("bad argument #1 to 'unpack' (table expected, got " .. found .. ')', 3)
+    end
+    local room = 8000 - select('#', ...)
+    if not ((last or #values) - (first or 1) < room) then error('too many results to unpack', 3) end
+    return unpack(...)
 end)
 inner.rawset = native(function(values, key, value)
     if getmetatable(values) == false then error('Attempt to modify a readonly table', 0) end
@@ -147,6 +151,16 @@ inner.load = function(read, name)
         parts[#parts + 1] = part
     end
     return inner.loadstring(concat(parts), name or '=(load)')
+end
+
+local function show_problem(succeeded, ...)
+    local problem = ...
+    if not succeeded and type(problem) == 'table' and problem.err ~= nil then return false, problem.err end
+    return succeeded, ...
+end
+inner.pcall = function(...)
+    if select('#', ...) == 0 then return false, 'attempt to call a boolean value' end
+    return show_problem(pcall(...))
 end
 
 inner.pairs = function(...)
@@ -288,7 +302,7 @@ local known_fields = { function_name = true, callback = true, description = true
 
 local function is_text(value) return type(value) == 'string' or type(value) == 'number' end
 
-local function register(...)
+local register = native(function(...)
     if not registered then refuse('server.register_function can only be called on FUNCTION LOAD command') end
     local given, callback = ...
     local count = select('#', ...)
@@ -343,14 +357,13 @@ local function register(...)
             return callback(keys, values)
         end,
     }
-end
-register = native(register)
+end)
 for _, name in ipairs({ 'call', 'log', 'setresp', 'set_repl', 'sha1hex', 'acl_check_cmd' }) do
     server[name] = native(server[name])
 end
 server.LOG_DEBUG, server.LOG_VERBOSE, server.LOG_NOTICE, server.LOG_WARNING = 0, 1, 2, 3
 
-for _, name in ipairs({ 'assert', 'error', 'getmetatable', 'ipairs', 'next', 'pcall',
+for _, name in ipairs({ 'assert', 'error', 'ipairs', 'next',
     'rawequal', 'rawget', 'select', 'tonumber', 'tostring', 'type', 'xpcall',
     '_VERSION' }) do
     inner[name] = globals[name]
@@ -390,21 +403,44 @@ inner.os = locked({ clock = os.clock })
 inner.redis = locked(server)
 inner.server = inner.redis
 inner._G = globals
+
+local function only_known(values)
+    return setmetatable(values, {
+        __index = function(_, name)
+            error("Script attempted to access nonexistent global variable '" .. tostring(name) .. "'", 2)
+        end,
+    })
+end
+local text_actions = locked({ __index = inner.string })
+local global_actions = locked({ __index = getmetatable(only_known(inner)).__index })
+inner.getmetatable = native(function(...)
+    if select('#', ...) == 0 then error("bad argument #1 to 'getmetatable' (value expected)", 3) end
+    local value = ...
+    if type(value) == 'string' then return text_actions end
+    if value == globals then return global_actions end
+    if contents[value] then return nil end
+    return getmetatable(value)
+end)
+
+local while_loading = only_known({ register_function = register })
+for _, name in ipairs({ 'log', 'LOG_DEBUG', 'LOG_VERBOSE', 'LOG_NOTICE', 'LOG_WARNING', 'SERVER_NAME',
+    'REDIS_VERSION', 'REDIS_VERSION_NUM', 'VALKEY_VERSION', 'VALKEY_VERSION_NUM' }) do
+    while_loading[name] = server[name]
+end
+while_loading = locked(while_loading)
+local loading = only_known({ redis = while_loading, server = while_loading })
+
 for name in pairs(inner) do globals[name] = nil end
 for _, name in ipairs({ 'collectgarbage', 'dofile', 'gcinfo', 'getfenv', 'loadfile', 'module', 'pairs',
     'newproxy', 'print', 'require', 'setfenv', 'searchtext', 'isknown', 'ownversion', 'redisversion', 'native', 'findplace', 'setmetatable', 'checkrun', 'coroutinesmade', 'sha1hex', 'setresp', 'package', 'io', 'debug' }) do
     globals[name] = nil
 end
-setmetatable(inner, {
-    __index = function(_, name)
-        error("Script attempted to access nonexistent global variable '" .. tostring(name) .. "'", 2)
-    end,
-})
-setmetatable(globals, {
+local searched = {
     __index = inner,
     __newindex = function() error('Attempt to modify a readonly table', 2) end,
     __metatable = false,
-})
+}
+setmetatable(globals, searched)
 
 local function explain(problem)
     local text = 'ERR ' .. tostring(problem)
@@ -414,7 +450,7 @@ local function explain(problem)
 end
 
 local function start(script, keys, values, run)
-    registered = nil
+    registered, searched.__index = nil, inner
     inner.KEYS, inner.ARGV, runner = keys, values, run
     local succeeded, result = run_guarded(script, explain)
     if succeeded or type(result) == 'table' then return result end
@@ -422,12 +458,10 @@ local function start(script, keys, values, run)
 end
 
 local function load(library)
-    inner.KEYS, inner.ARGV, registered = nil, nil, {}
-    server.register_function = register
-    runner = function() error('commands can only be called inside a function', 0) end
+    registered, searched.__index = {}, loading
     local succeeded, problem = pcall(library)
     local found = registered
-    registered, server.register_function = nil, nil
+    registered = nil
     if succeeded then return found end
     if type(problem) ~= 'table' then problem = { err = 'ERR ' .. tostring(problem) } end
     return nil, problem.whole or 'Error registering functions: ' .. tostring(problem.err)
