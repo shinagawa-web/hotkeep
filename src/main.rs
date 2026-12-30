@@ -558,11 +558,11 @@ impl Index<&usize> for Locks {
     }
 }
 
-fn find_whole(name: &[u8], request: &[Key]) -> usize {
+fn find_whole(name: &[u8], request: &[Key], keeps_to_keys: bool) -> usize {
     if operating::changes_limit(name, request) {
         return DATABASES;
     }
-    database_count() * usize::from(commands::is_script(name))
+    database_count() * usize::from(commands::is_script(name) && !keeps_to_keys)
 }
 
 impl Transaction {
@@ -580,7 +580,13 @@ impl Transaction {
 
     fn add(&mut self, name: &[u8], request: &mut Vec<Key>, shards: Shards) -> Option<()> {
         let databases = keys::find_databases(name, request, self.database);
-        self.whole = self.whole.max(find_whole(name, request));
+        let keeps_to_keys = scripts::keeps_to_keys(name, request);
+        self.whole = self.whole.max(find_whole(name, request, keeps_to_keys));
+        let shards = if keeps_to_keys {
+            commands::find_valid_keys(name, request).map_or(Shards::Nowhere, Shards::of)
+        } else {
+            shards
+        };
         let shards = shards.list();
         for database in &databases {
             let numbers = shards.iter().map(|shard| database * SHARDS + shard);
