@@ -721,6 +721,9 @@ impl Meter {
         if watched.is_kept {
             self.kept.keep(request);
         }
+        if uses_times(name) {
+            self.note_counted();
+        }
         self.limit = 0;
         self.last = 0;
         let flags = FLAGS.load(Relaxed);
@@ -793,6 +796,12 @@ impl Meter {
         }
     }
 
+    fn note_counted(&mut self) {
+        let now = Instant::now();
+        let spent = now - self.started.replace(now).unwrap_or(now);
+        self.note_times(None, spent);
+    }
+
     fn note_times(&mut self, watched: Option<&Watched>, spent: Duration) {
         let quick = self.known.iter().map(|counted| counted.count).sum::<u32>();
         let count = quick + u32::from(watched.is_some());
@@ -816,6 +825,10 @@ impl Meter {
             calls::add_time(self.command, each, 1);
         }
     }
+}
+
+pub fn uses_times(name: &[u8]) -> bool {
+    matches!(name, b"CONFIG" | b"INFO" | b"LATENCY")
 }
 
 fn split_time(nanos: u64, count: u64) -> u64 {

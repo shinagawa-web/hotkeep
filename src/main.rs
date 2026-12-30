@@ -751,9 +751,13 @@ impl Transaction {
 
     fn go_on(mut self, mut held: Locks, client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
         let line = mem::take(&mut client.line);
-        let started = Instant::now();
+        let mut started = Instant::now();
         let mut called = Vec::with_capacity(self.requests.len());
         while let Some((name, mut request)) = self.requests.pop_front() {
+            if measures::uses_times(&name) {
+                measures::share_time(started, &mem::take(&mut called));
+                started = Instant::now();
+            }
             let size = measures::find_size(&request);
             let inner = measures::watch_inner(&name, &request, size, client);
             let before = replies.len();
