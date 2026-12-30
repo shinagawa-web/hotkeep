@@ -191,9 +191,13 @@ impl Hash {
             return;
         }
         match self {
-            Hash::Small(packed) => {
+            Hash::Small(packed) if packed.is_short() => {
                 packed.add_times(packed.len() / 2);
                 *self = Hash::Timed(mem::take(packed));
+            }
+            Hash::Small(_) => {
+                self.enlarge();
+                self.keep_times(vec![NEVER; self.len()]);
             }
             Hash::Large(large) => {
                 let times = vec![NEVER; large.fields.items.len()];

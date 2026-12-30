@@ -191,7 +191,7 @@ impl SortedSet {
     pub fn with_scores(&self, scores: Range<f64>) -> Box<dyn Iterator<Item = (&[u8], f64)> + '_> {
         let range = self.rank_of_score(scores.start, false)..self.rank_of_score(scores.end, false);
         match self {
-            SortedSet::Small(packed) => Box::new(pairs(packed).skip(range.start).take(range.len())),
+            SortedSet::Small(packed) => Box::new(pairs_from(packed, range.start).take(range.len())),
             SortedSet::Large(large) => Box::new(large.in_order(range)),
         }
     }
@@ -205,7 +205,7 @@ impl SortedSet {
         let entries = pairs.flat_map(|((name, score), bytes)| [*name, &bytes[zeros(*score)..]]);
         let entries: Vec<_> = entries.collect();
         let mut packed = Packed::default();
-        if packed.has_room(&entries) {
+        if packed.has_room_for_pairs(&entries) {
             packed.insert(0, &entries);
             return SortedSet::Small(packed);
         }
@@ -238,7 +238,7 @@ impl SortedSet {
 
     fn rank(&self, name: &[u8]) -> Option<usize> {
         match self {
-            SortedSet::Small(packed) => pairs(packed).position(|(other, _)| other == name),
+            SortedSet::Small(packed) => Some(packed.find::<2>(name)? / 2),
             SortedSet::Large(large) => Some(large.rank(large.place_of(large.find(name)?))),
         }
     }
@@ -247,8 +247,7 @@ impl SortedSet {
         let is_before = before(score, after_equal);
         match self {
             SortedSet::Small(packed) => {
-                let before = pairs(packed).take_while(|(_, other)| is_before(*other));
-                before.count()
+                packed.pairs_before(|_, other| is_before(from_bytes(other)))
             }
             SortedSet::Large(large) => {
                 large.rank(large.find_place(score, |member| is_before(member.score)))
@@ -259,10 +258,7 @@ impl SortedSet {
     fn rank_of_name(&self, name: &[u8], after_equal: bool) -> usize {
         let is_before = before(name, after_equal);
         match self {
-            SortedSet::Small(packed) => {
-                let before = pairs(packed).take_while(|(other, _)| is_before(other));
-                before.count()
-            }
+            SortedSet::Small(packed) => packed.pairs_before(|other, _| is_before(other)),
             SortedSet::Large(large) => large.rank(
                 large.search(|place| is_before(&large.members.items[place.position as usize].name)),
             ),
@@ -295,7 +291,7 @@ impl SortedSet {
         options: &AddOptions,
     ) -> Outcome<Option<(f64, bool)>> {
         if let SortedSet::Small(packed) = self
-            && !packed.has_room(&[name, SCORE_ROOM])
+            && !packed.has_room_for_pairs(&[name, SCORE_ROOM])
             && packed.find::<2>(name).is_none()
         {
             let mut large = LargeSortedSet::default();
@@ -455,7 +451,7 @@ impl SortedSet {
         write!(replies, "*{length}\r\n").ok()?;
         match self {
             SortedSet::Small(packed) => {
-                let members = pairs(packed).skip(range.start).take(range.len());
+                let members = pairs_from(packed, range.start).take(range.len());
                 write_members(members, selection, protocol, replies)
             }
             SortedSet::Large(large) => {
@@ -632,7 +628,11 @@ fn before<T: PartialOrd>(wanted: T, after_equal: bool) -> impl Fn(T) -> bool {
 }
 
 fn pairs(packed: &Packed) -> impl Iterator<Item = (&[u8], f64)> {
-    let mut entries = packed.entries(0);
+    pairs_from(packed, 0)
+}
+
+fn pairs_from(packed: &Packed, first: usize) -> impl Iterator<Item = (&[u8], f64)> {
+    let mut entries = packed.entries(first * 2);
     from_fn(move || Some((entries.next()?, from_bytes(entries.next()?))))
 }
 
@@ -663,14 +663,13 @@ fn add_to_packed(
     if let Some((after, true)) = added {
         let score = after + 0.0;
         let bytes = &score.to_le_bytes()[zeros(score)..];
-        if let Some(place) = found {
-            packed.replace(place + 1..place + 2, &[bytes]);
-        }
-        let before = pairs(packed)
-            .take_while(|(other, other_score)| (*other_score, *other) <= (score, name));
-        let place = before.count() * 2;
+        let is_before = |other: &[u8], bytes: &[u8]| (from_bytes(bytes), other) <= (score, name);
+        let place = packed.pairs_before(is_before) * 2;
         match found {
-            Some(start) => packed.shift(start..start + 2, place),
+            Some(start) => {
+                packed.replace(start + 1..start + 2, &[bytes]);
+                packed.shift(start..start + 2, place);
+            }
             None => packed.insert(place, &[name, bytes]),
         }
     }
