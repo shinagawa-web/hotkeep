@@ -1,0 +1,105 @@
+name: Use cases
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to measure
+        default: main
+      pr:
+        description: Number of a pull request to measure instead of ref
+      base:
+        description: Branch, tag or commit to compare with, the newest version tag if empty
+      cases:
+        description: Names of cases or groups with spaces between them
+        default: all
+  pull_request:
+    paths:
+      - .github/workflows/use-cases.yml
+      - bench/use-cases.sh
+      - bench/use_cases.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    name: Measure use cases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Find the commits
+        id: commits
+        run: |
+          fail() { echo "$*" >&2; exit 1; }
+          commit_of() {
+            [[ "$1" =~ ^[A-Za-z0-9._/+-]+$ ]] || fail "this is no name of a branch, tag or commit"
+            git rev-parse --verify --quiet --end-of-options "refs/remotes/origin/$1^{commit}" ||
+              git rev-parse --verify --quiet --end-of-options "$1^{commit}" ||
+              fail "this is no branch, tag or commit: $1"
+          }
+          if [ "$EVENT" = pull_request ]; then
+            PR='' REF=$PR_HEAD BASE=$PR_BASE
+          fi
+          if [ -n "$PR" ]; then
+            [[ "$PR" =~ ^[0-9]+$ ]] || fail "a pull request number has only digits"
+            git fetch --quiet origin "refs/pull/$PR/head"
+            REF=FETCH_HEAD
+          fi
+          [ -n "$BASE" ] || BASE=$(git tag --list 'v[0-9]*' --sort=-version:refname | head -n 1)
+          commit=$(commit_of "$REF")
+          base=$(commit_of "$BASE")
+          name=$REF
+          [ -z "$PR" ] || name="pull request $PR"
+          {
+            echo "commit=$commit"
+            echo "base=$base"
+            echo "label=$name, $commit"
+            echo "base_label=$BASE, $base"
+          } >> "$GITHUB_OUTPUT"
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          REF: ${{ inputs.ref }}
+          PR: ${{ inputs.pr }}
+          BASE: ${{ inputs.base }}
+      # Both versions are built with the Rust version of the lint job.
+      - name: Build both versions
+        run: |
+          rust=$(sed -n 's/.*cargo +\([0-9.]*\) fmt.*/\1/p' .github/workflows/tests.yml)
+          rustup toolchain install "$rust" --profile minimal
+          build() {
+            git worktree add --detach "$RUNNER_TEMP/$1" "$2"
+            (cd "$RUNNER_TEMP/$1" && cargo "+$rust" build --release --locked --bin hotkeep)
+          }
+          build hotkeep "$COMMIT"
+          build hotkeep-base "$BASE"
+        env:
+          COMMIT: ${{ steps.commits.outputs.commit }}
+          BASE: ${{ steps.commits.outputs.base }}
+      - name: Measure
+        run: |
+          read -r -a cases <<< "$CASES"
+          bench/use-cases.sh "$MODE" "$RUNNER_TEMP/hotkeep/target/release/hotkeep" "$LABEL" \
+            "$RUNNER_TEMP/hotkeep-base/target/release/hotkeep" "$BASE_LABEL" "${cases[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+        env:
+          MODE: ${{ github.event_name == 'pull_request' && 'short' || 'full' }}
+          CASES: ${{ inputs.cases || 'all' }}
+          LABEL: ${{ steps.commits.outputs.label }}
+          BASE_LABEL: ${{ steps.commits.outputs.base_label }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: use-cases
+          path: bench/results/
+          if-no-files-found: ignore
