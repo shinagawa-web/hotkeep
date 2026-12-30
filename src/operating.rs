@@ -441,7 +441,7 @@ fn describe(key: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Outcome<()> 
     let hash = hash_key(key);
     let table = lock_shard(hash, held).ok_or("")?;
     let item = table.get(hash, key).ok_or(NO_KEY)?;
-    let (encoding, memory) = (item.value.encoding(), item.memory());
+    let (encoding, memory) = (item.encoding(), item.memory());
     let text = format!("+Value refcount:1 encoding:{encoding} serializedlength:{memory}\r\n");
     replies.extend(text.into_bytes());
     Ok(())

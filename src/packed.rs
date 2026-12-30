@@ -34,6 +34,10 @@ impl Packed {
         self.0.last() != Some(&WIDE)
     }
 
+    pub fn has_longer(&self, limit: u8) -> bool {
+        self.lengths().iter().any(|length| *length > limit)
+    }
+
     pub fn has_room(&self, added: &[impl AsRef<[u8]>]) -> bool {
         let (count, bytes) = self.limits();
         self.has_room_within(count, bytes, added)
