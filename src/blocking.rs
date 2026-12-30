@@ -211,8 +211,14 @@ fn serve_first(database: usize, key: &[u8]) -> Option<()> {
     let shards = find_shards(&waiter.name, &waiter.request)?;
     keys::lock(shards.list().into_iter(), &mut held)?;
     let is_ready = lock_shard(hash, &mut held)?.is_ready(key, &waiter);
-    let sender = is_ready.then(|| waiter.leave(&mut held)).flatten();
-    if let Some(sender) = sender {
+    if is_ready {
+        answer(&waiter, held)?;
+    }
+    Some(())
+}
+
+fn answer(waiter: &Arc<Waiter>, mut held: Locks) -> Option<()> {
+    if let Some(sender) = waiter.leave(&mut held) {
         let mut reply = Vec::new();
         let (name, request) = (&waiter.name, &waiter.request);
         if is_refused(name, request) {
@@ -232,11 +238,17 @@ fn meet_waiters(database: usize, key: &[u8]) -> Option<()> {
         .waiting
         .get(key)?
         .clone();
-    for waiter in waiters.iter().filter(|waiter| waiter.kind == "group") {
+    for waiter in &waiters {
         let shards = find_shards(&waiter.name, &waiter.request)?;
         let mut held = Locks::new(database);
         keys::lock(shards.list().into_iter(), &mut held)?;
-        stream_groups::meet(&waiter.request, &mut held);
+        if waiter.kind == "group" {
+            stream_groups::meet(&waiter.request, &mut held);
+        } else if waiter.kind == "stream"
+            && streams::meets_another_type(key, &waiter.keys, &mut held)
+        {
+            answer(waiter, held)?;
+        }
     }
     Some(())
 }
