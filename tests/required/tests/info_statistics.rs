@@ -134,7 +134,7 @@ fn keys_that_ran_out_are_counted_without_a_read() {
     run(connection, "SET stays v", OK);
     run(connection, "SET stays-long v EX 1000", OK);
     for number in 0..50 {
-        run(connection, &format!("SET key-{number} v PX 1"), OK);
+        run(connection, &format!("SET key-{number} v PX 20"), OK);
     }
     run(connection, "HSET hash f v", ONE);
     run(connection, "PEXPIRE hash 1", ONE);

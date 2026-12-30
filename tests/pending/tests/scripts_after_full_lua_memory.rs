@@ -5,16 +5,23 @@ const ONE: &[u8] = b":1\r\n";
 const TWO: &[u8] = b":2\r\n";
 const RETURN_TWO: &str = "return 2";
 const RETURN_TWO_HASH: &str = "7f923f79fe76194c868d7e1d0820de36700eb649";
-const FILL: &str = "local last for i = 1, 4000000 do last = { last } end return 1";
+const FILL: &str = "local last local zeros = {} for i = 1, 100 do zeros[i] = 0 end
+pcall(function() for i = 1, 200000 do last = { last, unpack(zeros) } end end)
+for i = 1, 100000 do last = { last } end return 1";
 const FILL_AND_CATCH: &str = "pcall(function()
-    local last for i = 1, 4000000 do last = { last } end
+    local last local zeros = {} for i = 1, 100 do zeros[i] = 0 end
+    pcall(function() for i = 1, 200000 do last = { last, unpack(zeros) } end end)
+    for i = 1, 100000 do last = { last } end
 end) return 1";
 const LIBRARY: &str = "#!lua name=lib
 server.register_function('two', function() return 2 end)";
 const KEEPING_LIBRARY: &str = "#!lua name=keeping
 local last
+local zeros = {}
+for i = 1, 100 do zeros[i] = 0 end
 server.register_function('keep', function()
-    for i = 1, 4000000 do last = { last } end
+    pcall(function() for i = 1, 200000 do last = { last, unpack(zeros) } end end)
+    for i = 1, 100000 do last = { last } end
     return 1
 end)";
 
