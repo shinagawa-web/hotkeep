@@ -1915,15 +1915,32 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                     writing = failover::start_write(&request, transaction.as_ref()).await;
                 }
                 let before = replies.len();
+<<<<<<< HEAD
                 let is_quick = meter.is_quick(&request, client);
                 is_plain = is_quick && is_usual && !is_full(&request);
                 let is_refused =
                     !is_quick && meter.watch(&request, transaction.is_some(), client, &mut replies);
+||||||| 24d0451
+                let is_quick = meter.is_quick(&request, &client);
+                let is_refused = !is_quick
+                    && meter.watch(&request, transaction.is_some(), &mut client, &mut replies);
+=======
+                let is_quick = meter.is_quick(&request, &client);
+                is_plain = is_quick && is_usual && !is_full(&request);
+                let is_refused = !is_quick
+                    && meter.watch(&request, transaction.is_some(), &mut client, &mut replies);
+>>>>>>> origin/main
                 scripts::REFUSED.set(false);
                 let answered = if is_refused {
                     Some(())
+<<<<<<< HEAD
                 } else if is_plain {
                     answer_plain(&mut request, client, &mut replies)
+||||||| 24d0451
+=======
+                } else if is_plain {
+                    answer_plain(&mut request, &mut client, &mut replies)
+>>>>>>> origin/main
                 } else {
                     answer(
                         &mut request,
@@ -1963,6 +1980,16 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                     let queued = transaction.as_ref().map(|open| open.requests.len());
                     client.listed.note_open(queued, watching.count());
                 }
+<<<<<<< HEAD
+||||||| 24d0451
+                let queued = transaction.as_ref().map(|open| open.requests.len());
+                client.listed.note_open(queued, watching.count());
+=======
+                if !is_plain {
+                    let queued = transaction.as_ref().map(|open| open.requests.len());
+                    client.listed.note_open(queued, watching.count());
+                }
+>>>>>>> origin/main
                 answered
             }
             Err(error) => {
@@ -1973,6 +2000,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             }
         };
         blocking::serve_ready();
+<<<<<<< HEAD
         if !is_plain {
             while let Some(migration) = client.migration.take() {
                 send(&mut output, &mut replies).await?;
@@ -2002,6 +2030,65 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 send(&mut output, &mut replies).await?;
                 Box::pin(saving.run(&mut replies)).await;
             }
+||||||| 24d0451
+        while let Some(migration) = client.migration.take() {
+            send(&mut output, &mut replies).await?;
+            Box::pin(migration.run(&mut replies)).await;
+            let stopped = client.stopped.take();
+            answered = stopped.map_or(Some(()), |rest| rest.resume(&mut client, &mut replies));
+            blocking::serve_ready();
+        }
+        drop(writing);
+        if let Some(tasks) = client.killed.take() {
+            Box::pin(clients::wait_for_end(tasks)).await;
+        }
+        if let Some(end) = client.last_reply.take() {
+            replies.truncate(end);
+            answered = None;
+        }
+        if let Some(port) = client.follower.take() {
+            send(&mut output, &mut replies).await?;
+            return Box::pin(replicas::feed(&port, &client, &mut input, &mut output)).await;
+        }
+        if let Some(wait) = client.wait.take() {
+            client.listed.set(BLOCKED, true);
+            Box::pin(wait.run(&mut input, &mut output, &mut replies)).await?;
+            client.listed.set(BLOCKED, false);
+        }
+        if let Some(saving) = client.saving.take() {
+            send(&mut output, &mut replies).await?;
+            Box::pin(saving.run(&mut replies)).await;
+=======
+        if !is_plain {
+            while let Some(migration) = client.migration.take() {
+                send(&mut output, &mut replies).await?;
+                Box::pin(migration.run(&mut replies)).await;
+                let stopped = client.stopped.take();
+                answered = stopped.map_or(Some(()), |rest| rest.resume(&mut client, &mut replies));
+                blocking::serve_ready();
+            }
+            drop(writing);
+            if let Some(tasks) = client.killed.take() {
+                Box::pin(clients::wait_for_end(tasks)).await;
+            }
+            if let Some(end) = client.last_reply.take() {
+                replies.truncate(end);
+                answered = None;
+            }
+            if let Some(port) = client.follower.take() {
+                send(&mut output, &mut replies).await?;
+                return Box::pin(replicas::feed(&port, &client, &mut input, &mut output)).await;
+            }
+            if let Some(wait) = client.wait.take() {
+                client.listed.set(BLOCKED, true);
+                Box::pin(wait.run(&mut input, &mut output, &mut replies)).await?;
+                client.listed.set(BLOCKED, false);
+            }
+            if let Some(saving) = client.saving.take() {
+                send(&mut output, &mut replies).await?;
+                Box::pin(saving.run(&mut replies)).await;
+            }
+>>>>>>> origin/main
         }
         if input.buffer().is_empty() {
             meter.end(&request, client);

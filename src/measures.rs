@@ -567,6 +567,7 @@ impl Meter {
         true
     }
 
+<<<<<<< HEAD
     fn find_known(&mut self, word: &Key) -> bool {
         let mut known = self.known.iter();
         if let Some(place) = known.position(|counted| counted.word == *word) {
@@ -596,6 +597,37 @@ impl Meter {
         true
     }
 
+||||||| 24d0451
+=======
+    fn find_known(&mut self, word: &Key) -> bool {
+        let mut known = self.known.iter();
+        if let Some(place) = known.position(|counted| counted.word == *word) {
+            self.place = place;
+            return true;
+        }
+        let name = find_name(word);
+        let shown = &name.0[..name.1];
+        let found = commands::find(shown).filter(|_| !commands::has_subcommands(shown));
+        let Some((_, lengths, _)) = found.filter(|_| self.known.len() < KNOWN_LIMIT) else {
+            return false;
+        };
+        let command = calls::find_shown(&shown.to_ascii_lowercase());
+        self.place = self.known.len();
+        self.known.push(Counted {
+            word: word.clone(),
+            name,
+            times: find_times(command),
+            shown: clients::pack(shown),
+            command,
+            lengths,
+            is_quick: is_quick(shown),
+            count: 0,
+            rejected: 0,
+        });
+        true
+    }
+
+>>>>>>> origin/main
     fn add_counted(&mut self) {
         if let Some(counted) = self.known.get_mut(self.place) {
             let count = mem::take(&mut self.count);
