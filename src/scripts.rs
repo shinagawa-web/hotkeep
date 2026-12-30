@@ -628,13 +628,19 @@ fn read_flags(text: &[u8]) -> Result<Vec<String>, String> {
         .ok_or(format!("Could not find scripting engine '{engine}'"))
 }
 
+fn find_known(name: &[u8], text: &[u8]) -> Option<Found> {
+    match name {
+        b"EVAL" | b"EVAL_RO" => find(find_hash(text).as_bytes())?,
+        b"EVALSHA" | b"EVALSHA_RO" => find(text)?,
+        _ => functions::find(text, false)?.ok(),
+    }
+}
+
 pub fn adds_data(name: &[u8], text: &[u8]) -> bool {
-    let found = match name {
-        b"EVAL" | b"EVAL_RO" => return read_script(text).is_ok_and(|script| script.adds_data),
-        b"EVALSHA" | b"EVALSHA_RO" => find(text).flatten(),
-        _ => functions::find(text, false).and_then(Result::ok),
-    };
-    found.is_some_and(|(_, script)| script.adds_data)
+    if [&b"EVAL"[..], b"EVAL_RO"].contains(&name) {
+        return read_script(text).is_ok_and(|script| script.adds_data);
+    }
+    find_known(name, text).is_some_and(|(_, script)| script.adds_data)
 }
 
 fn read_script(text: &[u8]) -> Result<Script, String> {
@@ -725,6 +731,17 @@ fn read_count(count: &[u8], rest: usize, is_function: bool) -> Outcome<usize> {
     (count <= rest).then_some(count).ok_or(error)
 }
 
+pub fn lock_ahead(name: &[u8], request: &[Key], held: &mut Locks) -> Option<()> {
+    let is_script = name.starts_with(b"EVAL") || name.starts_with(b"FCALL");
+    if !cluster::is_on() || !is_script || request.len() < 2 {
+        return Some(());
+    }
+    let known = find_known(name, &request[1]);
+    let keeps = known.is_some_and(|(_, script)| script.habit.load(Relaxed) == KEEPS);
+    let count = database_count() * usize::from(!keeps || measures::is_monitored());
+    keys::lock_everything(count, held)
+}
+
 pub fn run(
     name: &[u8],
     request: &mut [Key],
@@ -775,7 +792,8 @@ pub fn run(
     let mut result = None;
     while result.is_none() {
         let habit = script.habit.load(Relaxed);
-        if !in_multi && habit == KEEPS && !measures::is_monitored() {
+        let is_locked = !held.is_free() || habit == KEEPS && !measures::is_monitored();
+        if !in_multi && is_locked {
             keys::lock_sorted(declared.iter().copied(), held)?;
         } else if !in_multi {
             keys::lock_everything(database_count(), held)?;
