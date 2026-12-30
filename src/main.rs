@@ -218,6 +218,8 @@ trait Row {
     fn hash(&self) -> u32;
 }
 
+type FoundPlaces = [Option<usize>; TOUCHED_TOGETHER];
+
 struct Rows<T> {
     items: Vec<T>,
     index: Vec<u32>,
@@ -681,12 +683,16 @@ impl Hash {
         }
     }
 
-    fn touch(&self, names: &[Key]) {
-        if let Hash::Large(large) = self.plain()
-            && names.len() > 1
-        {
-            large.touch(names);
+    fn find_together(&self, names: &[Key]) -> FoundPlaces {
+        let mut places = [None; TOUCHED_TOGETHER];
+        if let Hash::Large(large) = self.plain() {
+            large.find_together(names, &mut places);
+        } else {
+            for (place, name) in places.iter_mut().zip(names) {
+                *place = self.find(name);
+            }
         }
+        places
     }
 
     fn value(&self, position: usize) -> &[u8] {
@@ -695,6 +701,11 @@ impl Hash {
             Hash::Large(large) => large.fields.items[position].pair().1,
             Hash::Expiring(expiring) => expiring.fields.value(position),
         }
+    }
+
+    fn value_at(&self, position: usize, now: i64) -> Option<&[u8]> {
+        let is_past = field_expiry::is_past(self.expiry(position), now);
+        (!is_past).then(|| self.value(position))
     }
 
     fn get(&self, field: &[u8]) -> Option<&[u8]> {
@@ -810,16 +821,23 @@ impl Field {
 }
 
 impl LargeHash {
-    fn touch(&self, names: &[Key]) {
-        let hashes = names.iter().map(|name| hash_member(name));
-        let hashes = hashes.collect::<Vec<_>>();
-        hashes.iter().for_each(|hash| self.fields.touch_slot(*hash));
-        for hash in &hashes {
-            black_box(self.fields.guess(*hash).map(|field| field.hash));
+    fn find_together(&self, names: &[Key], places: &mut FoundPlaces) {
+        let mut hashes = [0; TOUCHED_TOGETHER];
+        for (hash, name) in hashes.iter_mut().zip(names) {
+            *hash = hash_member(name);
+            self.fields.touch_slot(*hash);
         }
-        for hash in &hashes {
-            let field = self.fields.guess(*hash);
-            black_box(field.and_then(|field| field.texts.first().copied()));
+        let hashes = &hashes[..names.len()];
+        for (place, hash) in places.iter_mut().zip(hashes) {
+            *place = self.fields.guess_place(*hash);
+            black_box(place.map(|place| self.fields.items[place].hash));
+        }
+        for place in places.iter().flatten() {
+            black_box(self.fields.items[*place].texts.first().copied());
+        }
+        for ((place, hash), name) in places.iter_mut().zip(hashes).zip(names) {
+            let guessed = place.filter(|place| self.fields.is_at(*place, *hash, name));
+            *place = guessed.or_else(|| self.fields.find(*hash, name));
         }
     }
 
@@ -1261,7 +1279,16 @@ impl<T: Row> Rows<T> {
         black_box(self.index.get(self.first_slot(hash)).copied());
     }
 
+    fn is_at(&self, position: usize, hash: u32, key: &[u8]) -> bool {
+        let item = &self.items[position];
+        item.hash() == hash && item.key() == key
+    }
+
     fn guess(&self, hash: u32) -> Option<&T> {
+        self.items.get(self.guess_place(hash)?)
+    }
+
+    fn guess_place(&self, hash: u32) -> Option<usize> {
         let mut slot = self.first_slot(hash);
         let mut content = *self.index.get(slot)?;
         let bits = self.position_bits();
@@ -1270,7 +1297,7 @@ impl<T: Row> Rows<T> {
             slot = self.next_slot(slot);
             content = self.index[slot];
         }
-        self.items.get((content & bits) as usize)
+        (content != FREE).then_some((content & bits) as usize)
     }
 
     fn find_slot(&self, hash: u32, content: u32) -> usize {
@@ -3034,15 +3061,22 @@ fn read_hash(
             if name == b"HMGET" {
                 write!(replies, "*{}\r\n", request.len() - 2).ok()?;
             }
-            for names in request[2..].chunks(TOUCHED_TOGETHER) {
-                if let Some(fields) = fields {
-                    fields.touch(names);
+            let mut show = |value: Option<&[u8]>| match value {
+                Some(value) => bulk(value, replies),
+                None => {
+                    missing(protocol, replies);
+                    Some(())
                 }
-                for field in names {
-                    match find(field) {
-                        Some(value) => bulk(value, replies)?,
-                        None => missing(protocol, replies),
-                    }
+            };
+            for names in request[2..].chunks(TOUCHED_TOGETHER) {
+                if let [name] = names {
+                    show(find(name))?;
+                    continue;
+                }
+                let places = fields.map(|fields| fields.find_together(names));
+                let places = places.unwrap_or_default();
+                for place in &places[..names.len()] {
+                    show(place.and_then(|place| fields?.value_at(place, now)))?;
                 }
             }
         }
