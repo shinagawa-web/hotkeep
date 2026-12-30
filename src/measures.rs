@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Display;
 use std::ops::RangeInclusive;
@@ -46,6 +47,10 @@ static HOT: Mutex<Hot> = Mutex::new(Hot {
     last: Vec::new(),
 });
 pub static SPIKED: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
+
+thread_local! {
+    static KNOWN_TIMES: RefCell<BTreeMap<usize, Arc<Times>>> = const { RefCell::new(BTreeMap::new()) };
+}
 
 macro_rules! settings {
     ($($name:literal => $value:expr, $least:literal..=$most:expr;)*) => {
@@ -136,7 +141,7 @@ struct Counted {
     name: Name,
     times: Arc<Times>,
     count: u32,
-    rejected: u32,
+    left_out: u32,
     shown: [u64; 4],
     command: usize,
     lengths: RangeInclusive<usize>,
@@ -153,7 +158,7 @@ pub struct Meter {
     place: usize,
     command: usize,
     is_long: bool,
-    is_rejected: bool,
+    is_left_out: bool,
     is_known: bool,
     known: Vec<Counted>,
     kept: Kept,
@@ -512,11 +517,11 @@ impl Meter {
         );
     }
 
-    pub fn note_rejected(&mut self, is_quick: bool) {
+    pub fn leave_out(&mut self, is_quick: bool) {
         if is_quick {
-            self.known[self.place].rejected += 1;
+            self.known[self.place].left_out += 1;
         } else {
-            self.is_rejected = true;
+            self.is_left_out = true;
         }
     }
 
@@ -594,7 +599,7 @@ impl Meter {
             is_quick: is_quick(shown),
             is_unchanged: is_quick_inside(shown) && !commands::is_write(shown),
             count: 0,
-            rejected: 0,
+            left_out: 0,
         });
         true
     }
@@ -725,16 +730,15 @@ impl Meter {
     fn note_times(&mut self, watched: Option<&Watched>, spent: Duration) {
         let quick = self.known.iter().map(|counted| counted.count).sum::<u32>();
         let count = quick + u32::from(watched.is_some());
-        let each = split_time(spent.as_nanos() as u64, count);
-        let micros = each / 1000;
-        let bucket = (64 - micros.leading_zeros() as usize).min(BUCKETS - 1);
+        let each = split_time(spent.as_nanos() as u64, count.into());
+        let bucket = find_bucket(each);
         for counted in self.known.iter_mut().filter(|counted| counted.count > 0) {
-            let count = mem::take(&mut counted.count) - mem::take(&mut counted.rejected);
+            let count = mem::take(&mut counted.count) - mem::take(&mut counted.left_out);
             counted.times[bucket].fetch_add(count.into(), Relaxed);
-            calls::add_time(counted.command, each, count);
+            calls::add_time(counted.command, each, count.into());
         }
         if let Some(Watched { name, known, .. }) = watched
-            && !mem::take(&mut self.is_rejected)
+            && !mem::take(&mut self.is_left_out)
         {
             if let Some(place) = *known {
                 self.known[place].times[bucket].fetch_add(1, Relaxed);
@@ -748,12 +752,26 @@ impl Meter {
     }
 }
 
-fn split_time(nanos: u64, count: u32) -> u64 {
-    if count > 1 {
-        nanos / u64::from(count)
-    } else {
-        nanos
-    }
+fn split_time(nanos: u64, count: u64) -> u64 {
+    if count > 1 { nanos / count } else { nanos }
+}
+
+fn find_bucket(nanos: u64) -> usize {
+    let micros = nanos / 1000;
+    (64 - micros.leading_zeros() as usize).min(BUCKETS - 1)
+}
+
+pub fn share_time(started: Instant, called: &[(usize, u64)]) {
+    let spent = started.elapsed().as_nanos() as u64;
+    let each = split_time(spent, called.iter().map(|(_, count)| count).sum());
+    let bucket = find_bucket(each);
+    KNOWN_TIMES.with_borrow_mut(|known| {
+        for &(command, count) in called {
+            let times = known.entry(command).or_insert_with(|| find_times(command));
+            times[bucket].fetch_add(count, Relaxed);
+            calls::add_time(command, each, count);
+        }
+    });
 }
 
 fn is_over(values: [u64; 3]) -> bool {

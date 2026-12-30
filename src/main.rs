@@ -582,6 +582,7 @@ impl Transaction {
         client.listed.note_open(Some(self.requests.len()), 0);
         let [compared, used] = errors;
         let full = self.is_refused().then(|| EXEC_OUT_OF_MEMORY.into());
+        client.is_refused = !is_changed && full.is_some();
         let refused = if is_changed { compared } else { used.or(full) };
         let error = match (refused, read) {
             (Some(error), _) => Some(error),
@@ -612,6 +613,8 @@ impl Transaction {
 
     fn go_on(mut self, mut held: Locks, client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
         let line = mem::take(&mut client.line);
+        let started = Instant::now();
+        let mut called = Vec::with_capacity(self.requests.len());
         while let Some((name, mut request)) = self.requests.pop_front() {
             let size = measures::find_size(&request);
             let inner = measures::watch_inner(&name, &request, size, client);
@@ -619,6 +622,7 @@ impl Transaction {
             let command = calls::find_place(&name, &request);
             run(&name, &mut request, client, &mut held, replies)?;
             calls::note(command, &request, &replies[before..], client);
+            called.push((command, 1));
             if let Some(inner) = inner {
                 measures::show_line(client, client.database, client.address);
                 inner.note(&name, &request, client, replies.len() - before);
@@ -630,6 +634,7 @@ impl Transaction {
             }
         }
         client.line = line;
+        measures::share_time(started, &called);
         Some(())
     }
 }
@@ -2032,10 +2037,10 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                     let start = [before, replies.len()][usize::from(is_sent)];
                     let reply = replies.get(start..).unwrap_or_default();
                     meter.uncount(is_quick);
-                    if (transaction.is_none() || reply != QUEUED)
-                        && calls::note(meter.command(), &request, reply, client)
+                    if transaction.is_some() && reply == QUEUED
+                        || calls::note(meter.command(), &request, reply, client)
                     {
-                        meter.note_rejected(is_quick);
+                        meter.leave_out(is_quick);
                     }
                 }
                 let added = replies.len().saturating_sub(before);
@@ -2472,6 +2477,7 @@ async fn answer(
         match transaction.take() {
             None => replies.extend(b"-ERR EXEC without MULTI\r\n"),
             Some(open) if open.failed || replicas::is_following() && open.changes_data() => {
+                client.is_refused = !open.failed;
                 watching.end(&mut Locks::default())?;
                 replies.extend(b"-EXECABORT Transaction discarded because of previous errors.\r\n")
             }

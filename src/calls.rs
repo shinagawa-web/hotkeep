@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::mem;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use crate::clients::Client;
 use crate::counts::{self, ERRORS, OF_COMMAND, add_to_command};
@@ -23,8 +24,8 @@ thread_local! {
     static KNOWN: RefCell<BTreeMap<Vec<u8>, usize>> = const { RefCell::new(BTreeMap::new()) };
 }
 
-#[derive(Default)]
 pub struct Tally {
+    started: Instant,
     calls: Vec<((usize, usize), u64)>,
     words: BTreeMap<String, u64>,
     last_error: Vec<u8>,
@@ -50,8 +51,8 @@ pub fn find_shown(shown: &[u8]) -> usize {
     })
 }
 
-pub fn add_time(place: usize, nanos: u64, count: u32) {
-    add_to_command(place, NANOS, nanos * u64::from(count));
+pub fn add_time(place: usize, nanos: u64, count: u64) {
+    add_to_command(place, NANOS, nanos * count);
 }
 
 fn find_error(reply: &[u8]) -> Option<&[u8]> {
@@ -92,13 +93,23 @@ pub fn note(place: usize, request: &[Key], reply: &[u8], client: &mut Client) ->
 
 pub fn note_late(place: usize, reply: &[u8]) {
     if let Some(error) = find_error(reply) {
-        add_to_command(place, DONE, 1_u64.wrapping_neg());
-        add_to_command(place, FAILED, 1);
+        let is_rejected = error.starts_with(b"-UNBLOCKED ");
+        add_to_command(place, DONE, u64::from(!is_rejected).wrapping_neg());
+        add_to_command(place, [FAILED, REJECTED][usize::from(is_rejected)], 1);
         add_errors(first_word(error), 1);
     }
 }
 
 impl Tally {
+    pub fn new() -> Tally {
+        Tally {
+            started: Instant::now(),
+            calls: Vec::new(),
+            words: BTreeMap::new(),
+            last_error: Vec::new(),
+        }
+    }
+
     pub fn note(&mut self, place: usize, answer: &Result<Vec<u8>, String>) {
         let refused = answer.as_ref().err().map(|error| format!("-{error}"));
         let kind = [FAILED, REJECTED][usize::from(refused.is_some())];
@@ -121,6 +132,9 @@ impl Tally {
     }
 
     pub fn end(self, client: &mut Client) {
+        let called = self.calls.iter().filter(|((_, kind), _)| *kind != REJECTED);
+        let called: Vec<_> = called.map(|((place, _), count)| (*place, *count)).collect();
+        measures::share_time(self.started, &called);
         for ((place, kind), count) in self.calls {
             add_to_command(place, kind, count);
         }
