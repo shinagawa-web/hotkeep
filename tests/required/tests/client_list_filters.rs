@@ -34,9 +34,9 @@ fn id(connection: &mut Connection) -> u64 {
 
 fn listed(asker: &mut Connection, filters: &str) -> Vec<u64> {
     let list = read_text(asker, &format!("CLIENT LIST {filters}"));
-    list.lines()
-        .map(|line| field(line, "id").parse().unwrap())
-        .collect()
+    let ids = list.lines();
+    let ids = ids.map(|line| field(line, "id").parse().unwrap());
+    sorted(ids.collect::<Vec<_>>())
 }
 
 fn sorted(ids: impl Into<Vec<u64>>) -> Vec<u64> {
