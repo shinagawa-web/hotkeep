@@ -212,6 +212,7 @@ const TOUCHED_TOGETHER: usize = 16;
 static ALLOCATOR: Jemalloc = Jemalloc;
 
 static DATA: [OnceLock<Box<[Shard]>>; DATABASES] = [const { OnceLock::new() }; DATABASES];
+static TURN: Mutex<()> = Mutex::new(());
 static FILLED: [Filled; DATABASES] =
     [const { [const { AtomicU64::new(0) }; SHARDS / 64] }; DATABASES];
 static DUE: [[AtomicI64; SHARDS]; DATABASES] =
@@ -272,6 +273,7 @@ struct Locks {
     missed: bool,
     idle: Option<Vec<(Key, u32)>>,
     is_noted_later: bool,
+    turn: Option<MutexGuard<'static, ()>>,
     tables: held::Tables,
     changes: Changes,
 }
@@ -281,6 +283,7 @@ struct Transaction {
     requests: VecDeque<(Key, Vec<Key>)>,
     shards: BTreeSet<usize>,
     whole: usize,
+    may_stray: bool,
     is_asking: bool,
     memory_left: u64,
     failed: bool,
@@ -394,6 +397,10 @@ impl Shard {
 
     fn try_lock(&'static self) -> Option<Locked> {
         self.0.try_lock().ok().map(Locked)
+    }
+
+    fn wait(&'static self) -> Option<Locked> {
+        wait_for(&self.0, false)?.map(Locked)
     }
 
     fn remove_ended(&'static self, now: i64) -> bool {
@@ -558,11 +565,8 @@ impl Index<&usize> for Locks {
     }
 }
 
-fn find_whole(name: &[u8], request: &[Key], keeps_to_keys: bool) -> usize {
-    if operating::changes_limit(name, request) {
-        return DATABASES;
-    }
-    database_count() * usize::from(commands::is_script(name) && !keeps_to_keys)
+fn find_whole(name: &[u8], request: &[Key]) -> usize {
+    DATABASES * usize::from(operating::changes_limit(name, request))
 }
 
 impl Transaction {
@@ -572,6 +576,7 @@ impl Transaction {
             requests: VecDeque::new(),
             shards: BTreeSet::new(),
             whole: 0,
+            may_stray: false,
             is_asking: false,
             memory_left: REQUEST_LIMIT,
             failed: false,
@@ -580,9 +585,10 @@ impl Transaction {
 
     fn add(&mut self, name: &[u8], request: &mut Vec<Key>, shards: Shards) -> Option<()> {
         let databases = keys::find_databases(name, request, self.database);
-        let keeps_to_keys = scripts::keeps_to_keys(name, request);
-        self.whole = self.whole.max(find_whole(name, request, keeps_to_keys));
-        let shards = if keeps_to_keys {
+        let is_script = commands::is_script(name);
+        self.whole = self.whole.max(find_whole(name, request));
+        self.may_stray |= is_script && !scripts::keeps_to_keys(name, request);
+        let shards = if is_script {
             commands::find_valid_keys(name, request).map_or(Shards::Nowhere, Shards::of)
         } else {
             shards
@@ -655,6 +661,14 @@ impl Transaction {
         Some([check(&compared)?, check(&used)?])
     }
 
+    fn lock(&self, held: &mut Locks) -> Option<()> {
+        if self.may_stray {
+            held.turn = Some(wait_for(&TURN, false)??);
+        }
+        keys::lock_everything(self.whole, held)?;
+        keys::lock_sorted(self.shards.iter().copied(), held)
+    }
+
     async fn run(
         mut self,
         conditions: &[Key],
@@ -672,8 +686,7 @@ impl Transaction {
             cluster::wait_to_write(self.may_change()).await;
             let mut held = Locks::new(client.database);
             held.in_multi = true;
-            keys::lock_everything(self.whole, &mut held)?;
-            keys::lock_sorted(self.shards.iter().copied(), &mut held)?;
+            self.lock(&mut held)?;
             let errors = self.check(conditions, client, &mut held)?;
             let mut found = errors.iter().flatten();
             let is_late = cluster::is_holding() && self.may_change();
@@ -713,10 +726,10 @@ impl Transaction {
         self.go_on(held, client, replies)
     }
 
-    fn resume(mut self, client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
+    fn resume(self, client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
         let mut held = Locks::new(client.database);
         held.in_multi = true;
-        keys::lock_tables(mem::take(&mut self.shards), &mut held)?;
+        self.lock(&mut held)?;
         self.go_on(held, client, replies)
     }
 
@@ -2190,17 +2203,20 @@ fn lock_table(number: usize, held: &mut Locks) -> Option<Access<'_>> {
     }
     match held.tables.find(number) {
         Ok(place) => Some(Access::Held(held.tables.at(place))),
-        Err(_) => wait_for(find_table(number)?).map(Access::Taken),
+        Err(_) => find_table(number)?.wait().map(Access::Taken),
     }
 }
 
-fn wait_for(shard: &'static Shard) -> Option<Locked> {
+fn wait_for<T>(lock: &'static Mutex<T>, gives_way: bool) -> Option<Option<MutexGuard<'static, T>>> {
     let mut tries = 0;
     loop {
-        match shard.0.try_lock() {
+        match lock.try_lock() {
             Err(TryLockError::WouldBlock) if scripts::is_busy() => {
                 scripts::REFUSED.set(true);
                 return None;
+            }
+            Err(TryLockError::WouldBlock) if gives_way && scripts::IS_STRAYING.load(Relaxed) => {
+                return Some(None);
             }
             Err(TryLockError::WouldBlock) => {
                 tries += 1;
@@ -2210,7 +2226,7 @@ fn wait_for(shard: &'static Shard) -> Option<Locked> {
                     thread::sleep(LOCK_PAUSE);
                 }
             }
-            result => return result.ok().map(Locked),
+            result => return result.ok().map(Some),
         }
     }
 }
@@ -2223,7 +2239,7 @@ fn find_table(number: usize) -> Option<&'static Shard> {
 fn open(database: usize) {
     if DATA[database].get().is_none() {
         let is_free = scripts::frozen_time().is_none();
-        let first = find_table(0).filter(|_| is_free).map(wait_for);
+        let first = find_table(0).filter(|_| is_free).map(Shard::wait);
         scripts::REFUSED.set(false);
         create(database);
         drop(first);

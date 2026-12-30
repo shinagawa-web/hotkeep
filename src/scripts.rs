@@ -176,6 +176,8 @@ const SHRINKING_COMMANDS: &[&[u8]] = &[
     b"ZREMRANGEBYSCORE",
 ];
 
+const OPENING_COMMANDS: [&[u8]; 4] = [b"COPY", b"MOVE", b"SELECT", b"SWAPDB"];
+
 const WAYS_AROUND: [&str; 4] = ["_G", "load", "loadstring", "server"];
 
 const UNKNOWN: u8 = 0;
@@ -186,6 +188,7 @@ const RUNS: u8 = 0;
 const WROTE: u8 = 1;
 const KILLED: u8 = 2;
 
+pub static IS_STRAYING: AtomicBool = AtomicBool::new(false);
 pub static WERE_RUN: AtomicBool = AtomicBool::new(false);
 static LONG: AtomicUsize = AtomicUsize::new(0);
 static LONG_FUNCTION: AtomicBool = AtomicBool::new(false);
@@ -1151,6 +1154,9 @@ impl Run<'_> {
         }
         if named.is_write && !commands::is_help(name, request) {
             self.check_write(name, request)?;
+        }
+        if self.held.turn.is_some() && OPENING_COMMANDS.contains(&name) {
+            keys::lock_tables([0].into(), self.held).ok_or(LOCK_MISSED)?;
         }
         self.note_shards(named, request);
         let mut reply = Vec::with_capacity(REPLY_ROOM);

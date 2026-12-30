@@ -226,6 +226,7 @@ pub fn cluster_keys(
         if slot != first && !cluster::is_here(slot) {
             break;
         }
+        held.let_go();
         (cursor, left) = after;
     }
     let next = if cursor < end {
