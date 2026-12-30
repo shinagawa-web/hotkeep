@@ -2902,6 +2902,9 @@ async fn answer(
             cluster::wait_to_write(changes_data()).await;
         }
         let mut held = Locks::new(client.database);
+        if transaction.is_none() {
+            scripts::lock_ahead(name, request, &mut held)?;
+        }
         let error = check_request(name, request, is_asking, client, &mut held)?;
         if error.as_deref() != Some(cluster::HELD_BACK) {
             break (error, held);
