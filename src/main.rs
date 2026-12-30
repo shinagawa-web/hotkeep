@@ -1922,6 +1922,7 @@ fn main() -> Result<()> {
     let links = links.transpose()?;
     open(0);
     saving::load()?;
+    cluster::remove_unowned();
     let mut listeners = Vec::new();
     for address in addresses {
         let listener = TcpListener::bind((address, port.get()))
