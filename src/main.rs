@@ -193,6 +193,7 @@ const SHARDS: usize = SLOTS;
 const DATABASES: usize = 16;
 const FREE: u32 = u32::MAX;
 const NO_INDEX_LIMIT: usize = 16;
+const SHORT_TEXTS: usize = 25;
 const TOUCHED_TOGETHER: usize = 16;
 
 #[global_allocator]
@@ -293,10 +294,18 @@ struct LargeList {
 }
 
 #[derive(Clone)]
-struct Field {
-    texts: Box<[u8]>,
-    name_length: u32,
-    hash: u32,
+enum Field {
+    Short {
+        hash: u32,
+        name_length: u8,
+        length: u8,
+        texts: [u8; SHORT_TEXTS],
+    },
+    Long {
+        hash: u32,
+        name_length: u32,
+        texts: Box<[u8]>,
+    },
 }
 
 #[derive(Clone)]
@@ -826,8 +835,66 @@ impl Hash {
 }
 
 impl Field {
+    fn new(hash: u32, name: &[u8], value: &[u8]) -> Field {
+        let length = name.len() + value.len();
+        if length > SHORT_TEXTS {
+            return Field::Long {
+                hash,
+                name_length: name.len() as u32,
+                texts: [name, value].concat().into(),
+            };
+        }
+        let mut texts = [0; SHORT_TEXTS];
+        texts[..name.len()].copy_from_slice(name);
+        texts[name.len()..length].copy_from_slice(value);
+        Field::Short {
+            hash,
+            name_length: name.len() as u8,
+            length: length as u8,
+            texts,
+        }
+    }
+
     fn pair(&self) -> (&[u8], &[u8]) {
-        self.texts.split_at(self.name_length as usize)
+        match self {
+            Field::Short {
+                name_length,
+                length,
+                texts,
+                ..
+            } => texts[..usize::from(*length)].split_at(usize::from(*name_length)),
+            Field::Long {
+                name_length, texts, ..
+            } => texts.split_at(*name_length as usize),
+        }
+    }
+
+    fn value_mut(&mut self) -> &mut [u8] {
+        match self {
+            Field::Short {
+                name_length,
+                length,
+                texts,
+                ..
+            } => &mut texts[usize::from(*name_length)..usize::from(*length)],
+            Field::Long {
+                name_length, texts, ..
+            } => &mut texts[*name_length as usize..],
+        }
+    }
+
+    fn memory(&self) -> usize {
+        match self {
+            Field::Short { .. } => 0,
+            Field::Long { texts, .. } => allocated(texts.len()),
+        }
+    }
+
+    fn into_texts(self) -> Key {
+        match self {
+            Field::Short { .. } => Key::default(),
+            Field::Long { texts, .. } => texts,
+        }
     }
 }
 
@@ -841,10 +908,10 @@ impl LargeHash {
         let hashes = &hashes[..names.len()];
         for (place, hash) in places.iter_mut().zip(hashes) {
             *place = self.fields.guess_place(*hash);
-            black_box(place.map(|place| self.fields.items[place].hash));
+            black_box(place.map(|place| self.fields.items[place].hash()));
         }
         for place in places.iter().flatten() {
-            black_box(self.fields.items[*place].texts.first().copied());
+            black_box(self.fields.items[*place].pair().0.first().copied());
         }
         for ((place, hash), name) in places.iter_mut().zip(hashes).zip(names) {
             let guessed = place.filter(|place| self.fields.is_at(*place, *hash, name));
@@ -854,32 +921,29 @@ impl LargeHash {
 
     fn insert(&mut self, name: &[u8], value: &[u8]) -> (usize, Option<Key>) {
         let hash = hash_member(name);
-        let length = name.len() + value.len();
         if let Some(position) = self.fields.find(hash, name) {
-            let texts = &mut self.fields.items[position].texts;
-            if texts.len() == length {
-                texts[name.len()..].copy_from_slice(value);
+            let field = &mut self.fields.items[position];
+            let before = field.value_mut();
+            if before.len() == value.len() {
+                before.copy_from_slice(value);
                 return (position, Some(Key::default()));
             }
-            self.memory += allocated(length);
-            self.memory -= allocated(texts.len());
-            let replaced = mem::replace(texts, [name, value].concat().into());
-            return (position, Some(replaced));
+            let replaced = mem::replace(field, Field::new(hash, name, value));
+            self.memory += field.memory();
+            self.memory -= replaced.memory();
+            return (position, Some(replaced.into_texts()));
         }
-        self.memory += allocated(length);
-        self.fields.push(Field {
-            texts: [name, value].concat().into(),
-            name_length: name.len() as u32,
-            hash,
-        });
+        let field = Field::new(hash, name, value);
+        self.memory += field.memory();
+        self.fields.push(field);
         (self.fields.items.len() - 1, None)
     }
 
     fn remove_at(&mut self, position: usize) -> Key {
         let field = self.fields.remove_at(position);
         self.fields.shrink();
-        self.memory -= allocated(field.texts.len());
-        field.texts
+        self.memory -= field.memory();
+        field.into_texts()
     }
 }
 
@@ -1223,7 +1287,9 @@ impl Row for Field {
     }
 
     fn hash(&self) -> u32 {
-        self.hash
+        match self {
+            Field::Short { hash, .. } | Field::Long { hash, .. } => *hash,
+        }
     }
 }
 
@@ -1262,7 +1328,7 @@ impl<T: Row> Rows<T> {
     }
 
     fn position_bits(&self) -> u32 {
-        u32::MAX >> (self.items.capacity() as u32).leading_zeros()
+        u32::MAX >> (self.index.len() as u32).leading_zeros()
     }
 
     fn slot_content(&self, hash: u32, position: usize) -> u32 {
@@ -1341,8 +1407,9 @@ impl<T: Row> Rows<T> {
 
     fn build_index(&mut self) {
         self.index = Vec::new();
-        if self.items.capacity() > NO_INDEX_LIMIT {
-            self.index = vec![FREE; self.items.capacity() * 4 / 3];
+        if self.items.len() >= NO_INDEX_LIMIT {
+            let slots = (self.items.len() + self.items.len() / 4 + 1) * 4 / 3;
+            self.index = vec![FREE; fitting::<u32>(slots)];
             for position in 0..self.items.len() {
                 let hash = self.items[position].hash();
                 let slot = self.find_slot(hash, FREE);
@@ -1353,7 +1420,11 @@ impl<T: Row> Rows<T> {
 
     fn push(&mut self, item: T) {
         if self.items.len() == self.items.capacity() {
-            self.items.reserve_exact(self.items.len() / 4 + 1);
+            let count = self.items.len();
+            let room = fitting::<T>(count + count / 8 + 1);
+            self.items.reserve_exact(room - count);
+        }
+        if self.items.len() >= NO_INDEX_LIMIT && self.items.len() * 4 / 3 >= self.index.len() {
             self.build_index();
         }
         if !self.index.is_empty() {
@@ -1870,6 +1941,10 @@ fn allocated(length: usize) -> usize {
     let least = if length > 8 { 16 } else { 8 };
     let step = (length.next_power_of_two() / 8).clamp(least, 4096);
     (length + step - 1) & !(step - 1)
+}
+
+fn fitting<T>(count: usize) -> usize {
+    allocated(count * size_of::<T>()) / size_of::<T>()
 }
 
 fn values_memory(values: &[Key]) -> usize {
