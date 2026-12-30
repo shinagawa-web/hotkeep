@@ -15,7 +15,7 @@ use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::time::{sleep, timeout};
 
-use crate::cluster_state::{Cluster, HOLD, Id, Letter, Message, Open, Place, ranges};
+use crate::cluster_state::{Cluster, HOLD, Id, Letter, Message, Open, Place};
 use crate::commands::TAKE_NO_KEYS;
 use crate::measures::hold;
 use crate::slots::{SLOTS, find_slot};
@@ -641,8 +641,8 @@ fn set_epoch(cluster: &mut Cluster, words: &[Key]) -> Result<(), String> {
 fn show_slots(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let owners = cluster.nodes.values();
     let ranges = owners.flat_map(|node| {
-        let ranges = ranges(cluster.slots_of(node.id)).into_iter();
-        ranges.map(move |(first, last)| (first, last, node))
+        let ranges = cluster.ranges_of(node.id).iter();
+        ranges.map(move |(first, last)| (*first, *last, node))
     });
     let mut ranges = ranges.collect::<Vec<_>>();
     ranges.sort_by_key(|(first, ..)| *first);
@@ -677,7 +677,7 @@ fn show_shards(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Optio
     let primaries = cluster.nodes.values().filter(|node| node.primary.is_none());
     write!(replies, "*{}\r\n", primaries.clone().count()).ok()?;
     for node in primaries {
-        let ranges = ranges(cluster.slots_of(node.id));
+        let ranges = cluster.ranges_of(node.id);
         replies.extend(map(protocol, 3).into_bytes());
         write!(replies, "$5\r\nslots\r\n*{}\r\n", ranges.len() * 2).ok()?;
         for (first, last) in ranges {
