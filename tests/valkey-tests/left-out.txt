@@ -246,9 +246,6 @@ functions: FUNCTION - test function flush will re-create the lua engine
 dump: MIGRATE cached connections are released after some time
 hashexpire: expired_fields metric increments by one when single hash field expires
 info-command: Extract version and sha1 details from info command and print
-info-command: info command with at most one sub command
-info-command: info command with one sub-section
-info-command: info command with multiple sub-sections
 info-command: info command includes used_active_time_main_thread field
 lazyfree: UNLINK can reclaim memory in background
 lazyfree: FLUSHDB ASYNC can reclaim memory in background
