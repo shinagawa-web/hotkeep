@@ -3,6 +3,7 @@ use std::fmt::{self, Display};
 use std::iter;
 use std::mem;
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::OnceLock;
 
 use crate::slots::SLOTS;
 
@@ -101,6 +102,8 @@ struct Election {
     votes: BTreeSet<Id>,
 }
 
+type Ranges = BTreeMap<Id, Vec<(usize, usize)>>;
+
 pub struct Cluster {
     pub me: Id,
     pub offset: u64,
@@ -111,6 +114,7 @@ pub struct Cluster {
     held_until: u64,
     pub nodes: BTreeMap<Id, Node>,
     pub owners: Vec<Option<Id>>,
+    ranges: OnceLock<Ranges>,
     slots: BTreeMap<Id, Slots>,
     pub open: BTreeMap<u16, Open>,
     claimed: Vec<u64>,
@@ -254,13 +258,15 @@ impl Message {
     }
 }
 
-pub fn ranges(slots: impl Iterator<Item = usize>) -> Vec<(usize, usize)> {
-    let mut found: Vec<(usize, usize)> = Vec::new();
-    for slot in slots {
-        match found.last_mut() {
-            Some((_, last)) if *last + 1 == slot => *last = slot,
-            _ => found.push((slot, slot)),
+fn find_ranges(owners: &[Option<Id>]) -> Ranges {
+    let mut found = Ranges::new();
+    let mut first = 0;
+    for owned in owners.chunk_by(|slot, next| slot == next) {
+        let next = first + owned.len();
+        if let Some(id) = owned[0] {
+            found.entry(id).or_default().push((first, next - 1));
         }
+        first = next;
     }
     found
 }
@@ -288,6 +294,7 @@ impl Cluster {
             held_until: 0,
             nodes: BTreeMap::new(),
             owners: vec![None; SLOTS],
+            ranges: OnceLock::new(),
             slots: BTreeMap::new(),
             open: own.open,
             claimed: vec![0; SLOTS],
@@ -378,6 +385,11 @@ impl Cluster {
         (0..SLOTS).filter(move |slot| self.owners[*slot] == Some(id))
     }
 
+    pub fn ranges_of(&self, id: Id) -> &[(usize, usize)] {
+        let ranges = self.ranges.get_or_init(|| find_ranges(&self.owners));
+        ranges.get(&id).map_or(&[], Vec::as_slice)
+    }
+
     pub fn has_slots(&self, id: Id) -> bool {
         self.slots.contains_key(&id)
     }
@@ -387,6 +399,7 @@ impl Cluster {
     }
 
     fn set_owner(&mut self, slot: usize, owner: Option<Id>) {
+        self.ranges.take();
         let before = mem::replace(&mut self.owners[slot], owner);
         let bit = 1 << (slot % 8);
         if let Some(slots) = before.and_then(|id| self.slots.get_mut(&id)) {
@@ -543,6 +556,7 @@ impl Cluster {
         self.me = me.id;
         self.nodes = BTreeMap::from([(me.id, me)]);
         self.owners = vec![None; SLOTS];
+        self.ranges.take();
         self.slots.clear();
         self.open.clear();
         self.taken.clear();
@@ -808,7 +822,7 @@ impl Cluster {
 
     pub fn show(&self, node: &Node) -> String {
         let is_me = usize::from(node.id == self.me);
-        let slots = ranges(self.slots_of(node.id)).into_iter();
+        let slots = self.ranges_of(node.id).iter();
         let slots = slots.map(|(first, last)| {
             [format!(" {first}-{last}"), format!(" {first}")][usize::from(first == last)].clone()
         });
