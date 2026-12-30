@@ -7,8 +7,8 @@ use crate::slots::may_leave_slot;
 use crate::sorted_set::{read_score, skip_spaces};
 use crate::whole::Shown;
 use crate::{
-    Group, Key, List, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Value, WRONG_TYPE, bulk,
-    cluster, find_shard, hash_key, keys, lock_shard, missing, parse_number,
+    Group, Key, List, Locks, NEVER, NOT_A_NUMBER, Outcome, SHARDS, SYNTAX_ERROR, Value, WRONG_TYPE,
+    bulk, cluster, find_shard, hash_key, keys, lock_shard, missing, parse_number, shard_count,
 };
 
 const NOT_A_SCORE: &str = "-ERR One or more scores can't be converted into double\r\n";
@@ -111,19 +111,47 @@ impl Options<'_> {
         Shards::of([key].into_iter().chain(target))
     }
 
+    fn lock(&self, key: &[u8], held: &mut Locks) -> Option<()> {
+        if !self.reads_other_keys() || !held.is_free() {
+            return keys::lock(self.shards(key).list().into_iter(), held);
+        }
+        let own = [key].into_iter().chain(self.target.map(|target| &**target));
+        let mut shards: Vec<_> = own.map(|key| find_shard(hash_key(key))).collect();
+        let first = held.database * SHARDS;
+        while !shards.iter().all(|shard| held.tables.has(first + shard)) {
+            held.finish();
+            keys::lock(shards.iter().copied(), held)?;
+            shards.extend(self.find_used(key, held));
+        }
+        Some(())
+    }
+
+    fn find_used(&self, key: &[u8], held: &Locks) -> Vec<usize> {
+        let hash = hash_key(key);
+        let shown = Shown::new();
+        let item = held[&find_shard(hash)].get(hash, key);
+        let group = item.and_then(|item| item.value.group().ok());
+        let elements = group.and_then(|group| list_elements(group, &shown).ok());
+        let elements = elements.unwrap_or_default();
+        let patterns = self.by.map(|pattern| &**pattern);
+        let patterns: Vec<_> = patterns.into_iter().chain(self.patterns.clone()).collect();
+        if elements.len() * patterns.len() > shard_count() / 4 {
+            return (0..shard_count()).collect();
+        }
+        let pairs = elements
+            .iter()
+            .flat_map(|element| patterns.iter().map(move |pattern| (pattern, element)));
+        let used = pairs.filter_map(|(pattern, element)| find_key(pattern, element));
+        used.map(|(key, _)| find_shard(hash_key(&key))).collect()
+    }
+
     fn select<'a>(&self, key: &[u8], shown: &'a Shown, held: &'a Locks) -> Outcome<Vec<&'a [u8]>> {
         let hash = hash_key(key);
         let Some(item) = counts::found(held[&find_shard(hash)].get(hash, key)) else {
             return Ok(Vec::new());
         };
         let group = item.value.group()?;
-        let mut elements: Vec<&[u8]> = match group {
-            Group::List(List::Small(packed)) => packed.entries(0).collect(),
-            Group::List(List::Large(large)) => large.values.iter().map(|value| &**value).collect(),
-            Group::Set(set) => set.names(shown).collect(),
-            Group::SortedSet(set) => set.in_order().map(|(name, _)| name).collect(),
-            Group::Hash(_) | Group::Paths(_) | Group::Stream(_) => return Err(WRONG_TYPE),
-        };
+        let mut elements = list_elements(group, shown)?;
         let has_order = !self.keeps_order || !matches!(group, Group::Set(_));
         let is_repeatable = self.target.is_some() || held.in_script;
         if !has_order && is_repeatable {
@@ -162,24 +190,39 @@ impl Options<'_> {
     }
 }
 
-fn find_value<'a>(pattern: &[u8], element: &'a [u8], held: &'a Locks) -> Option<&'a [u8]> {
-    if pattern == b"#" {
-        return Some(element);
-    }
+fn list_elements<'a>(group: &'a Group, shown: &'a Shown) -> Outcome<Vec<&'a [u8]>> {
+    Ok(match group {
+        Group::List(List::Small(packed)) => packed.entries(0).collect(),
+        Group::List(List::Large(large)) => large.values.iter().map(|value| &**value).collect(),
+        Group::Set(set) => set.names(shown).collect(),
+        Group::SortedSet(set) => set.in_order().map(|(name, _)| name).collect(),
+        Group::Hash(_) | Group::Paths(_) | Group::Stream(_) => return Err(WRONG_TYPE),
+    })
+}
+
+fn find_key<'a>(pattern: &'a [u8], element: &[u8]) -> Option<(Vec<u8>, Option<&'a [u8]>)> {
     let star = pattern.iter().position(|byte| *byte == b'*')?;
     let (before, after) = (&pattern[..star], &pattern[star + 1..]);
     let arrow = after.windows(2).position(|pair| pair == b"->");
     let arrow = arrow.filter(|arrow| arrow + 2 < after.len());
     let end = arrow.unwrap_or(after.len());
     let key = [before, element, &after[..end]].concat();
+    Some((key, arrow.map(|arrow| &after[arrow + 2..])))
+}
+
+fn find_value<'a>(pattern: &[u8], element: &'a [u8], held: &'a Locks) -> Option<&'a [u8]> {
+    if pattern == b"#" {
+        return Some(element);
+    }
+    let (key, field) = find_key(pattern, element)?;
     let hash = hash_key(&key);
     match (
         &counts::found(held[&find_shard(hash)].get(hash, &key))?.value,
-        arrow,
+        field,
     ) {
         (Value::Text(text), None) => Some(text),
-        (Value::Group(group), Some(arrow)) if let Group::Hash(fields) = &**group => {
-            fields.get(&after[arrow + 2..])
+        (Value::Group(group), Some(field)) if let Group::Hash(fields) = &**group => {
+            fields.get(field)
         }
         _ => None,
     }
@@ -202,7 +245,7 @@ pub fn run(
             return Some(());
         }
     };
-    keys::lock(options.shards(key).list().into_iter(), held)?;
+    options.lock(key, held)?;
     let shown = Shown::new();
     let elements = match options.select(key, &shown, held) {
         Ok(elements) => elements,
