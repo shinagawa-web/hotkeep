@@ -7,7 +7,7 @@ use crate::{
 use KeyPlaces::{
     AfterStreams, All, AllAfterFirst, AllButLast, AllNotInMulti, AllShards, Counted, CountedPairs,
     EverySecond, First, FirstAndStored, FirstTwo, Migrated, NotInMulti, Nothing, OfSubcommand,
-    Second, Sorted, TargetAndCounted, TimeoutAndCounted,
+    Sorted, TargetAndCounted, TimeoutAndCounted,
 };
 use Kind::{
     Blocking, Connections, Hashes, Keys, Lists, Nearby, Operating, Places, Scripts, Server, Sets,
@@ -63,7 +63,6 @@ pub enum KeyPlaces {
     Nothing,
     First,
     FirstAndStored,
-    Second,
     FirstTwo,
     All,
     AllAfterFirst,
@@ -408,18 +407,6 @@ commands! {
         b"FCALL_RO" => (Scripts, 3..=MANY, TimeoutAndCounted),
 }
 
-pub fn find_with_subcommand(name: &[u8]) -> Option<Command> {
-    match name {
-        b"XGROUP|CREATE" | b"XGROUP|SETID" => Some((Streams, 5..=MANY, Second)),
-        b"XGROUP|CREATECONSUMER" | b"XGROUP|DELCONSUMER" => Some((Streams, 5..=5, Second)),
-        b"XGROUP|DESTROY" => Some((Streams, 4..=4, Second)),
-        b"XINFO|CONSUMERS" => Some((Streams, 4..=4, Second)),
-        b"XINFO|GROUPS" => Some((Streams, 3..=3, Second)),
-        b"XINFO|STREAM" => Some((Streams, 3..=MANY, Second)),
-        _ => find(name),
-    }
-}
-
 pub fn split_keys<'a>(
     count: &[u8],
     arguments: &'a [Key],
@@ -703,7 +690,7 @@ fn find_keys<'a>(
     let (first, rest, step) = match places {
         Nothing | AllShards | NotInMulti => (&[][..], &[][..], 1),
         First => (&request[1..2], &[][..], 1),
-        Second | OfSubcommand => (request.get(2..3).unwrap_or_default(), &[][..], 1),
+        OfSubcommand => (request.get(2..3).unwrap_or_default(), &[][..], 1),
         FirstTwo => (&request[1..3], &[][..], 1),
         All | AllNotInMulti => (&request[1..], &[][..], 1),
         AllAfterFirst => (&request[2..], &[][..], 1),
@@ -755,7 +742,7 @@ pub fn list_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
     let is_script = matches!(kind, Scripts);
     let has_keys = match places {
         Nothing | AllShards | NotInMulti => false,
-        Second | OfSubcommand => request
+        OfSubcommand => request
             .get(1)
             .is_some_and(|word| !word.eq_ignore_ascii_case(b"HELP")),
         _ => true,
