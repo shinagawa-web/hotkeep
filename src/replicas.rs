@@ -293,7 +293,7 @@ pub fn read_addition(name: &[u8], request: &[Key], held: &mut Locks) -> Option<V
     let hash = hash_key(&request[1]);
     let number = held.database * SHARDS + find_shard(hash);
     keys::lock_tables([number].into(), held)?;
-    let table = held.tables.get(&number)?;
+    let table = held.tables.get(number)?;
     let item = &table.rows.items[table.find(hash, &request[1])?];
     let expires = item.expiry != NEVER || item.value.first_expiry() != NEVER;
     let is_whole = !expires && !table.dirty.contains(&request[1]);
@@ -302,7 +302,8 @@ pub fn read_addition(name: &[u8], request: &[Key], held: &mut Locks) -> Option<V
 
 pub fn note_addition(mut words: Vec<Key>, held: &mut Locks) -> Option<()> {
     let number = held.database * SHARDS + find_shard(hash_key(&words[1]));
-    let table = held.tables.get_mut(&number)?;
+    let place = held.tables.find(number).ok()?;
+    let table = held.tables.at(place);
     if table.dirty.remove(&words[1]) {
         if let Ok(Some(stream)) = table.stream(&words[1]) {
             words[2] = stream.last.text().into();
