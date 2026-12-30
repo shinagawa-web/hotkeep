@@ -116,6 +116,7 @@ fn create() -> [Member; 3] {
 #[test]
 fn a_primary_that_becomes_a_replica_points_to_the_new_primary() {
     let [mut primary, mut replica, mut other] = create();
+    primary.check("CONFIG SET busy-reply-threshold 60000", "+OK");
     receive(&mut primary.run_script("c", Duration::ZERO));
     let mut open = primary.server.connect("transaction: ");
     assert_eq!(ask(&mut open, "MULTI"), "+OK");
