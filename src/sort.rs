@@ -173,12 +173,16 @@ impl Options<'_> {
     fn sort<'a>(&self, elements: &mut Vec<&'a [u8]>, held: &'a Locks) -> Outcome<()> {
         let pattern = self.by.map_or(b"#".as_slice(), |pattern| pattern);
         if self.alpha {
-            elements.sort_by_cached_key(|element| find_value(pattern, element, held));
+            let is_whole = self.target.is_some();
+            elements.sort_by_cached_key(|element| {
+                let text = find_value(pattern, element, held)?;
+                Some(if is_whole { text } else { before_zero(text) })
+            });
             return Ok(());
         }
         let scored = elements.iter().map(|element| {
             let text = find_value(pattern, element, held).unwrap_or(b"0");
-            let score = read_score(skip_spaces(text)).ok_or(NOT_A_SCORE)?;
+            let score = read_score(skip_spaces(before_zero(text))).ok_or(NOT_A_SCORE)?;
             Ok((score + 0.0, *element))
         });
         let mut scored = scored.collect::<Outcome<Vec<_>>>()?;
@@ -188,6 +192,11 @@ impl Options<'_> {
         *elements = scored.into_iter().map(|(_, element)| element).collect();
         Ok(())
     }
+}
+
+fn before_zero(text: &[u8]) -> &[u8] {
+    let end = text.iter().position(|byte| *byte == 0);
+    &text[..end.unwrap_or(text.len())]
 }
 
 fn list_elements<'a>(group: &'a Group, shown: &'a Shown) -> Outcome<Vec<&'a [u8]>> {
