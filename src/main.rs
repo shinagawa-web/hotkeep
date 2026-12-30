@@ -1193,13 +1193,17 @@ impl<T: Row> Rows<T> {
         slot
     }
 
+    fn slots_between(&self, first: usize, last: usize) -> usize {
+        let missing = if last < first { self.index.len() } else { 0 };
+        last + missing - first
+    }
+
     fn free_slot(&mut self, mut free: usize) {
-        let length = self.index.len();
         let mut slot = self.next_slot(free);
         while self.index[slot] != FREE {
             let position = self.index[slot] & self.position_bits();
             let first = self.first_slot(self.items[position as usize].hash());
-            if (slot + length - first) % length >= (slot + length - free) % length {
+            if self.slots_between(first, slot) >= self.slots_between(free, slot) {
                 self.index[free] = self.index[slot];
                 free = slot;
             }
@@ -1364,25 +1368,38 @@ impl Table {
     }
 
     fn remove(&mut self, hash: u64, key: &[u8]) -> Option<Item> {
+        Some(self.remove_and_check(hash, key)?.0)
+    }
+
+    fn remove_and_check(&mut self, hash: u64, key: &[u8]) -> Option<(Item, bool)> {
         let position = self.find(hash, key)?;
-        if self.rows.items[position].value.kind() == "stream" {
+        let item = &self.rows.items[position];
+        let is_unexpired = item.is_unexpired();
+        if item.value.kind() == "stream" {
             self.note_ready(key, "stream");
         }
-        Some(self.remove_at(position))
+        let item = self.remove_known(position, is_unexpired);
+        let was_present = is_unexpired && !item.value.has_ended();
+        Some((item, was_present))
     }
 
     fn remove_at(&mut self, position: usize) -> Item {
+        let is_unexpired = self.rows.items[position].is_unexpired();
+        self.remove_known(position, is_unexpired)
+    }
+
+    fn remove_known(&mut self, position: usize, is_unexpired: bool) -> Item {
         let item = self.rows.remove_at(position);
         self.rows.shrink();
         if self.rows.items.is_empty() {
             self.note_filled();
         }
         counts::add_to(self.number / SHARDS, counts::KEYS, -1);
-        counts::add(EXPIRED, u64::from(!item.is_unexpired()));
+        counts::add(EXPIRED, u64::from(!is_unexpired));
         self.change_end(position, item.end, NEVER);
         self.change_field_end(position, item.value.first_expiry(), NEVER);
         self.move_ends(position);
-        change_stored(item.memory(), 0);
+        change_stored(item.limited_memory(), 0);
         self.mark_changed(&item.key);
         item
     }
@@ -3150,8 +3167,10 @@ fn delete(keys: &[Key], held: &mut Locks) -> Option<usize> {
 }
 
 fn delete_one(hash: u64, key: &[u8], held: &mut Locks) -> Option<usize> {
-    let removed = lock_shard(hash, held)?.remove(hash, key);
-    Some(usize::from(removed.is_some_and(|item| item.is_present())))
+    let removed = lock_shard(hash, held)?.remove_and_check(hash, key);
+    Some(usize::from(
+        removed.is_some_and(|(_, was_present)| was_present),
+    ))
 }
 
 fn lock_all(keys: impl Iterator<Item = impl AsRef<[u8]>>, held: &mut Locks) -> Option<Vec<u64>> {
@@ -3183,14 +3202,16 @@ fn get_and_remove(
 ) -> Option<()> {
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
-    match counts::found(shard.get(hash, key)).map(|item| &item.value) {
-        Some(Value::Text(text)) => {
+    let found = shard.find(hash, key);
+    let found = found.and_then(|position| Some((position, &shard.item_at(position)?.value)));
+    match counts::found(found) {
+        Some((position, Value::Text(text))) => {
             bulk(text, replies)?;
-            let removed = shard.remove(hash, key);
+            let removed = shard.remove_known(position, true);
             drop(shard);
             drop(removed);
         }
-        Some(Value::Group(_)) => replies.extend(WRONG_TYPE.as_bytes()),
+        Some((_, Value::Group(_))) => replies.extend(WRONG_TYPE.as_bytes()),
         None => missing(protocol, replies),
     }
     Some(())
