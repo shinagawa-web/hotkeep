@@ -198,6 +198,7 @@ thread_local! {
     static RUN: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
     static KNOWN: RefCell<HashMap<Key, String>> = RefCell::default();
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    static NAMED: Cell<Named> = Cell::default();
 }
 
 pub struct Script {
@@ -230,7 +231,6 @@ pub struct State {
     lua: Lua,
     start: Function,
     load: Function,
-    push_lists: Function,
     fields: [mlua::LuaString; 7],
     compiled: HashMap<String, Function>,
     protocol: Arc<AtomicU8>,
@@ -474,6 +474,7 @@ impl State {
         let run_short = unsafe { lua.create_c_function(run_short) }?;
         lua.globals().set("runshort", run_short)?;
         let push_lists = unsafe { lua.create_c_function(push_lists) }?;
+        lua.globals().set("pushlists", push_lists)?;
         script_libraries::add(&lua)?;
         let (start, load) = lua
             .load(include_str!("scripts.lua"))
@@ -493,7 +494,6 @@ impl State {
             lua,
             start,
             load,
-            push_lists,
             compiled: HashMap::new(),
             protocol,
         })
@@ -650,7 +650,8 @@ fn load(text: &[u8]) -> Option<Result<Found, Vec<u8>>> {
 }
 
 fn find(hash: &[u8]) -> Option<Option<Found>> {
-    let hash = String::from_utf8_lossy(hash).to_ascii_lowercase();
+    let hash = str::from_utf8(hash).unwrap_or_default();
+    let hash = hash.to_ascii_lowercase();
     let script = SCRIPTS.lock().ok()?.get(&hash).cloned();
     Some(script.map(|script| (hash, script)))
 }
@@ -759,7 +760,7 @@ pub fn run(
     while result.is_none() {
         let habit = script.habit.load(Relaxed);
         if !in_multi && habit == KEEPS && !measures::is_monitored() {
-            keys::lock_tables(declared.clone(), held)?;
+            keys::lock_sorted(declared.iter().copied(), held)?;
         } else if !in_multi {
             keys::lock_everything(held)?;
         }
@@ -777,7 +778,7 @@ pub fn run(
             stage: stage.clone(),
             protocol: Arc::default(),
             tally: Tally::new(),
-            named: Named::default(),
+            named: NAMED.take(),
             answer: Ok(Ok(Vec::new())),
         };
         let function =
@@ -786,6 +787,7 @@ pub fn run(
             use_state(|state| start(state, &hash, &script, names, values, function, &mut run));
         let strays = run.strays;
         let tally = run.tally;
+        NAMED.set(run.named);
         let missed = held.missed;
         client.protocol = protocol;
         held.database = database;
@@ -841,8 +843,7 @@ fn run_script(
 ) -> mlua::Result<Vec<u8>> {
     make_room(&state.lua)?;
     let words = LightUserData(ptr::from_ref(&words).cast_mut().cast());
-    let (keys, values) = state.push_lists.call::<(Table, Table)>(words)?;
-    let value = state.start.call::<Value>((script, keys, values))?;
+    let value = state.start.call::<Value>((script, words))?;
     let answer = Answer {
         protocol,
         tables: Cell::new(TABLES),

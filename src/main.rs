@@ -2163,7 +2163,8 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 let is_refused =
                     !is_quick && meter.watch(&request, transaction.is_some(), client, &mut replies);
                 fetched = usize::saturating_sub(fetched, 1);
-                if is_plain && fetched == 0 && !input.buffer().is_empty() {
+                let reads_ahead = is_plain || is_usual && is_script(&request[0]);
+                if reads_ahead && fetched == 0 && !input.buffer().is_empty() {
                     fetched = fetch_ahead(input.buffer(), client.database).unwrap_or(0);
                 }
                 scripts::REFUSED.set(false);
@@ -2322,11 +2323,18 @@ fn read_buffered(buffer: &[u8], request: &mut Vec<Key>) -> Option<usize> {
     Some(buffer.len() - rest.len())
 }
 
+fn is_script(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"EVALSHA")
+}
+
 fn buffered_key<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
     let count = buffered_number(rest, b'*', 2..=COUNT_LIMIT)?;
-    buffered_part(rest)?;
+    let place = 1 + 2 * i64::from(is_script(buffered_part(rest)?));
+    for _ in 1..place {
+        buffered_part(rest)?;
+    }
     let key = buffered_part(rest)?;
-    for _ in 2..count {
+    for _ in place + 1..count {
         buffered_part(rest)?;
     }
     Some(key)

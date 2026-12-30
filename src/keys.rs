@@ -124,7 +124,7 @@ pub fn lock_tables(numbers: BTreeSet<usize>, held: &mut Locks) -> Option<()> {
     lock_sorted(numbers.into_iter(), held)
 }
 
-fn lock_sorted(numbers: impl Iterator<Item = usize>, held: &mut Locks) -> Option<()> {
+pub fn lock_sorted(numbers: impl Iterator<Item = usize>, held: &mut Locks) -> Option<()> {
     for number in numbers {
         if let Err(place) = held.tables.find(number)
             && let Some(table) = find_table(number)
