@@ -152,7 +152,11 @@ impl Connection {
     }
 
     pub fn receive_exactly(&mut self, length: usize) -> Vec<u8> {
-        let (received, end) = self.receive(length, TIMEOUT);
+        self.receive_exactly_within(length, TIMEOUT)
+    }
+
+    pub fn receive_exactly_within(&mut self, length: usize, limit: Duration) -> Vec<u8> {
+        let (received, end) = self.receive(length, limit);
         if end != End::Full {
             self.fail(&format!(
                 "expected {length} bytes, received {} ({end:?})",
@@ -163,7 +167,11 @@ impl Connection {
     }
 
     pub fn expect_reply(&mut self, expected: &[u8]) {
-        self.expect(expected, End::Full, expected.len(), TIMEOUT);
+        self.expect_reply_within(expected, TIMEOUT);
+    }
+
+    pub fn expect_reply_within(&mut self, expected: &[u8], limit: Duration) {
+        self.expect(expected, End::Full, expected.len(), limit);
     }
 
     pub fn expect_nothing_more(&mut self) {

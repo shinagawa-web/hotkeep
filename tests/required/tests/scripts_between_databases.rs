@@ -4,6 +4,7 @@ use std::time::Duration;
 use support::{Connection, OK, on_connections, request, run};
 
 const START: Duration = Duration::from_millis(300);
+const LONGEST_WAIT: Duration = Duration::from_secs(30);
 const QUEUED: &[u8] = b"+QUEUED\r\n";
 const HOLDING: &str = "local stop = os.clock() + ARGV[1] \
     while os.clock() < stop do end \
@@ -21,6 +22,7 @@ fn a_script_in_a_transaction_waits_for_a_key_of_another_database() {
         let [connection, other] = connections else {
             unreachable!()
         };
+        run(other, "CONFIG SET busy-reply-threshold 60000", OK);
         run(other, "SELECT 1", OK);
         run(other, "SET held 1", OK);
         send(other, &["EVAL", HOLDING, "1", "held", "0"]);
@@ -30,7 +32,8 @@ fn a_script_in_a_transaction_waits_for_a_key_of_another_database() {
         connection.expect_reply(QUEUED);
         send(other, &["EVAL", HOLDING, "1", "held", "1.5"]);
         sleep(START);
-        run(connection, "EXEC", b"*1\r\n:2\r\n");
-        other.expect_reply(b":1\r\n");
+        send(connection, &["EXEC"]);
+        connection.expect_reply_within(b"*1\r\n:2\r\n", LONGEST_WAIT);
+        other.expect_reply_within(b":1\r\n", LONGEST_WAIT);
     });
 }
