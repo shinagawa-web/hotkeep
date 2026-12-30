@@ -284,7 +284,7 @@ impl Hash {
 }
 
 impl Value {
-    fn hash(&self) -> Option<&Hash> {
+    pub fn hash(&self) -> Option<&Hash> {
         match self {
             Value::Group(group) if let Group::Hash(hash) = &**group => Some(hash),
             _ => None,

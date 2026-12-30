@@ -233,7 +233,7 @@ impl Listed {
         self.flags[flag].store(is_on, Relaxed);
     }
 
-    fn has(&self, flag: usize) -> bool {
+    pub fn has(&self, flag: usize) -> bool {
         self.flags[flag].load(Relaxed)
     }
 

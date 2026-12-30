@@ -83,6 +83,7 @@ mod measures;
 mod migrate;
 mod operating;
 mod packed;
+mod parts;
 mod path_hashes;
 mod places;
 mod reader;
@@ -269,6 +270,7 @@ struct Locks {
     in_script: bool,
     missed: bool,
     idle: Option<Vec<(Key, u32)>>,
+    is_noted_later: bool,
     tables: held::Tables,
     changes: Changes,
 }
@@ -465,7 +467,7 @@ impl Locks {
     }
 
     fn let_go(&mut self) {
-        if !self.in_multi {
+        if !self.in_multi && !self.is_noted_later {
             self.finish();
         }
     }
@@ -2982,9 +2984,10 @@ fn run_noted(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let repeated = replicas::read_repeated(name, request, held);
+    let start = replies.len();
+    let command = parts::Command::read(name, request, held);
     let done = run_command(name, request, client, held, replies);
-    repeated.map(|words| replicas::note_repeated(words, held));
+    command.and_then(|command| command.note(held, &replies[start..]));
     done
 }
 
@@ -3066,6 +3069,9 @@ fn run_command(
         (b"FAILOVER", [_, words @ ..]) => failover::run(words, replies),
         (b"ROLE", [_]) => replicas::describe_role(replies)?,
         (b"WAIT", [_, count, time]) => replicas::wait(count, time, client, held, replies)?,
+        (parts::PART_OF_GROUP, [_, key, group, part]) if client.listed.has(clients::PRIMARY) => {
+            stream_groups::add_part(key, group, part, held)?
+        }
         (b"QUIT", _) => {
             replies.extend(b"+OK\r\n");
             return None;

@@ -18,6 +18,7 @@ use tokio::time::{sleep, timeout};
 use crate::clients::Client;
 use crate::commands::find_shards;
 use crate::measures::hold;
+use crate::parts::Command;
 use crate::replicas::first_of;
 use crate::sorted_set::read_float;
 use crate::{
@@ -225,7 +226,9 @@ fn answer(waiter: &Arc<Waiter>, mut held: Locks) -> Option<()> {
         if is_refused(name, request) {
             reply.extend(OUT_OF_MEMORY.as_bytes());
         } else {
+            let command = Command::read(name, request, &mut held);
             try_now(name, request, waiter.protocol, &mut held, &mut reply)?;
+            command.and_then(|command| command.note(&mut held, &reply));
         }
         drop(held);
         let _ = sender.send(reply);
