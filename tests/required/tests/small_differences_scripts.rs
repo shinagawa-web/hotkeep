@@ -50,21 +50,21 @@ fn check_caught(calls: &[(&str, &str)]) {
 fn check_unpack(count: usize, call: &str, reply: &[u8]) {
     println!("{count} values, {call}");
     let script = format!("local t = {{}} for i = 1, {count} do t[i] = i end return {call}");
-    let eval = request(&[b"EVAL", script.as_bytes(), b"1", b"unpacked"]);
+    let key = format!("unpacked {count} {call}");
+    let eval = request(&[b"EVAL", script.as_bytes(), b"1", key.as_bytes()]);
     on_connection(|connection| {
-        connection.send(&request(&[b"DEL", b"unpacked"]));
+        connection.send(&request(&[b"DEL", key.as_bytes()]));
         connection.receive_exactly(4);
         exchange(connection, &eval, reply);
     });
 }
 
 fn use_resp3(connection: &mut Connection) {
-    connection.send(&request(&[b"HELLO", b"3"]));
+    connection.send(&[request(&[b"HELLO", b"3"]), request(&[b"PING"])].concat());
     let mut reply = Vec::new();
-    while !reply.ends_with(b"master\r\n") {
+    while !reply.ends_with(b"+PONG\r\n") {
         reply.extend(connection.receive_exactly(1));
     }
-    connection.receive_for(Duration::from_millis(200));
 }
 
 fn check_touch(key: &str, touch: &[&str]) {

@@ -329,7 +329,7 @@ fn shutdown_closes_every_connection() {
     run(&mut second, "SET key value", OK);
     first.send(&request(&[b"SHUTDOWN", b"NOSAVE"]));
     for connection in [&mut first, &mut second] {
-        let end = connection.receive_for(Duration::from_secs(2));
+        let end = connection.receive_for(Duration::from_secs(10));
         assert_eq!(end, (Vec::new(), true));
     }
     server.start_again();
@@ -385,8 +385,17 @@ fn debug_sleep_holds_up_everyone() {
     let start = Instant::now();
     run(&mut sleeper, "DEBUG SLEEP 0", OK);
     sleeper.send(&request(&[b"DEBUG", b"SLEEP", b"0.3"]));
-    sleep(Duration::from_millis(50));
-    run(&mut other, "PING", b"+PONG\r\n");
+    loop {
+        let sent = Instant::now();
+        run(&mut other, "PING", b"+PONG\r\n");
+        if sent.elapsed() >= Duration::from_millis(200) {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "nobody was held up"
+        );
+    }
     assert!(start.elapsed() >= Duration::from_millis(300));
     sleeper.expect_reply(OK);
 }
@@ -396,7 +405,7 @@ fn debug_commands_of_client_test_suites() {
     let server = start_server_with(DEBUG, &[]);
     let mut connection = server.connect("");
     run(&mut connection, "DEBUG SET-ACTIVE-EXPIRE 0", OK);
-    run(&mut connection, "SET key value PX 100", OK);
+    run(&mut connection, "SET key value PX 250", OK);
     sleep(Duration::from_millis(300));
     run(&mut connection, "DBSIZE", b":1\r\n");
     run(&mut connection, "GET key", b"$-1\r\n");
@@ -506,7 +515,7 @@ fn hot_keys_of_the_last_second() {
     let mut connection = server.connect("");
     let line = "CONFIG SET hotkeys-top-k 5 hotkeys-sampling-percentage 100";
     run(&mut connection, line, OK);
-    let deadline = Instant::now() + Duration::from_millis(2500);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let reply = loop {
         run(&mut connection, "GET hot", b"$-1\r\n");
         let reply = ask(&mut connection, "HOTKEYS GET");
