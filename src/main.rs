@@ -9,7 +9,7 @@ use std::io::{self, ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::num::NonZeroU16;
 use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::task::Poll;
@@ -599,7 +599,7 @@ impl Transaction {
             }
             if client.migration.is_some() {
                 self.shards = held.tables.numbers().collect();
-                client.stopped = Some(self);
+                client.stopped = Some(Box::new(self));
                 break;
             }
         }
@@ -1636,13 +1636,14 @@ fn remove_expired() {
     }
 }
 
-async fn make_room() {
+fn is_over_limit() -> bool {
     let limit = MEMORY_LIMIT.load(Relaxed);
-    if limit == 0 || replicas::is_following() {
-        return;
-    }
+    limit > 0 && !replicas::is_following() && STORED.0.load(Relaxed) > limit
+}
+
+async fn make_room() {
     let mut tried = 0;
-    while STORED.0.load(Relaxed) > limit && !KEEPS_DATA.load(Relaxed) {
+    while is_over_limit() && !KEEPS_DATA.load(Relaxed) {
         remove_unused();
         tried += 1;
         if tried % REMOVED_TOGETHER == 0 {
@@ -1833,13 +1834,14 @@ async fn accept(listener: tokio::net::TcpListener) {
     }
 }
 
-fn start(stream: TcpStream, client: Client) {
+fn start(mut stream: TcpStream, mut client: Client) {
     counts::add(CONNECTIONS, 1);
     let task = client.task.clone();
-    task.get_or_init(|| tokio::spawn(serve(stream, client)).abort_handle());
+    let served = async move { serve(&mut stream, &mut client).await };
+    task.get_or_init(|| tokio::spawn(served).abort_handle());
 }
 
-async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
+async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
     stream.set_nodelay(true)?;
     let (input, mut output) = stream.split();
     let mut input = BufReader::new(Input(input));
@@ -1866,7 +1868,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                     });
                     if let Poll::Ready(filled) = filled.await {
                         filled?;
-                        meter.begin(Instant::now(), &client);
+                        meter.begin(Instant::now(), client);
                         break;
                     }
                 }
@@ -1881,7 +1883,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             let limit = transaction
                 .as_ref()
                 .map_or(REQUEST_LIMIT, |open| open.memory_left);
-            let mut next = pin!(read_request((&mut input).take(limit), logged_in));
+            let mut next = Box::pin(read_request((&mut input).take(limit), logged_in));
             let read = match poll_fn(|context| Poll::Ready(next.as_mut().poll(context))).await {
                 Poll::Ready(read) => read,
                 Poll::Pending => loop {
@@ -1900,27 +1902,35 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             read.map(|read| request = read)
         };
         let mut writing = None;
+        let mut is_plain = false;
         let mut answered = match read {
             Ok(()) if request.is_empty() => continue,
             Ok(()) if logged_in && cluster::is_on() && *request[0] == *cluster::MESSAGE => {
                 cluster::receive(&request[1..], input.get_ref().as_ref())
             }
             Ok(()) => {
-                writing = failover::start_write(&request, transaction.as_ref()).await;
+                let is_usual =
+                    logged_in && transaction.is_none() && client.is_usual() && is_usual();
+                if !is_usual {
+                    writing = failover::start_write(&request, transaction.as_ref()).await;
+                }
                 let before = replies.len();
-                let is_quick = meter.is_quick(&request, &client);
-                let is_refused = !is_quick
-                    && meter.watch(&request, transaction.is_some(), &mut client, &mut replies);
+                let is_quick = meter.is_quick(&request, client);
+                is_plain = is_quick && is_usual && !is_full(&request);
+                let is_refused =
+                    !is_quick && meter.watch(&request, transaction.is_some(), client, &mut replies);
                 scripts::REFUSED.set(false);
                 let answered = if is_refused {
                     Some(())
+                } else if is_plain {
+                    answer_plain(&mut request, client, &mut replies)
                 } else {
                     answer(
                         &mut request,
                         &mut logged_in,
                         &mut transaction,
                         &mut watching,
-                        &mut client,
+                        client,
                         &mut output,
                         &mut replies,
                     )
@@ -1932,14 +1942,14 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                 replies.extend(&busy[..busy.len() * usize::from(is_refused)]);
                 let answered = answered.or(is_refused.then_some(()));
                 client.is_refused |= is_refused;
-                let is_plain = is_quick && transaction.is_none();
-                if !is_plain || replies.get(before) == Some(&b'-') {
+                let is_counted = is_quick && transaction.is_none();
+                if !is_counted || replies.get(before) == Some(&b'-') {
                     let is_sent = mem::take(&mut client.is_sent);
                     let start = [before, replies.len()][usize::from(is_sent)];
                     let reply = replies.get(start..).unwrap_or_default();
                     meter.uncount(is_quick);
                     if (transaction.is_none() || reply != QUEUED)
-                        && calls::note(meter.command(), &request, reply, &mut client)
+                        && calls::note(meter.command(), &request, reply, client)
                     {
                         meter.note_rejected(is_quick);
                     }
@@ -1947,10 +1957,12 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                 let added = replies.len().saturating_sub(before);
                 if meter.is_noted(added) {
                     let is_hidden = !logged_in || meter.was_open() && transaction.is_some();
-                    meter.note(&request, &mut client, added, is_hidden);
+                    meter.note(&request, client, added, is_hidden);
                 }
-                let queued = transaction.as_ref().map(|open| open.requests.len());
-                client.listed.note_open(queued, watching.count());
+                if !is_plain {
+                    let queued = transaction.as_ref().map(|open| open.requests.len());
+                    client.listed.note_open(queued, watching.count());
+                }
                 answered
             }
             Err(error) => {
@@ -1961,40 +1973,46 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             }
         };
         blocking::serve_ready();
-        while let Some(migration) = client.migration.take() {
-            send(&mut output, &mut replies).await?;
-            Box::pin(migration.run(&mut replies)).await;
-            let stopped = client.stopped.take();
-            answered = stopped.map_or(Some(()), |rest| rest.resume(&mut client, &mut replies));
-            blocking::serve_ready();
-        }
-        drop(writing);
-        if let Some(tasks) = client.killed.take() {
-            Box::pin(clients::wait_for_end(tasks)).await;
-        }
-        if let Some(end) = client.last_reply.take() {
-            replies.truncate(end);
-            answered = None;
-        }
-        if let Some(port) = client.follower.take() {
-            send(&mut output, &mut replies).await?;
-            return Box::pin(replicas::feed(&port, &client, &mut input, &mut output)).await;
-        }
-        if let Some(wait) = client.wait.take() {
-            client.listed.set(BLOCKED, true);
-            Box::pin(wait.run(&mut input, &mut output, &mut replies)).await?;
-            client.listed.set(BLOCKED, false);
-        }
-        if let Some(saving) = client.saving.take() {
-            send(&mut output, &mut replies).await?;
-            Box::pin(saving.run(&mut replies)).await;
+        if !is_plain {
+            while let Some(migration) = client.migration.take() {
+                send(&mut output, &mut replies).await?;
+                Box::pin(migration.run(&mut replies)).await;
+                let stopped = client.stopped.take();
+                answered = stopped.map_or(Some(()), |rest| rest.resume(client, &mut replies));
+                blocking::serve_ready();
+            }
+            drop(writing);
+            if let Some(tasks) = client.killed.take() {
+                Box::pin(clients::wait_for_end(tasks)).await;
+            }
+            if let Some(end) = client.last_reply.take() {
+                replies.truncate(end);
+                answered = None;
+            }
+            if let Some(port) = client.follower.take() {
+                send(&mut output, &mut replies).await?;
+                return Box::pin(replicas::feed(&port, client, &mut input, &mut output)).await;
+            }
+            if let Some(wait) = client.wait.take() {
+                client.listed.set(BLOCKED, true);
+                Box::pin(wait.run(&mut input, &mut output, &mut replies)).await?;
+                client.listed.set(BLOCKED, false);
+            }
+            if let Some(saving) = client.saving.take() {
+                send(&mut output, &mut replies).await?;
+                Box::pin(saving.run(&mut replies)).await;
+            }
         }
         if input.buffer().is_empty() {
-            meter.end(&request, &mut client);
+            meter.end(&request, client);
         }
         request.clear();
-        request.shrink_to(KEPT_ARGUMENTS);
-        make_room().await;
+        if request.capacity() > KEPT_ARGUMENTS {
+            request.shrink_to(KEPT_ARGUMENTS);
+        }
+        if is_over_limit() {
+            make_room().await;
+        }
         if answered.is_none() {
             client.leave();
             client.subscriptions = None;
@@ -2002,6 +2020,9 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             output.shutdown().await?;
             let _ = timeout(CLOSE_LIMIT, copy(&mut input, &mut sink())).await;
             return Ok(());
+        }
+        if is_plain && replies.len() < REPLIES_LIMIT {
+            continue;
         }
         client.take_messages(REPLIES_LIMIT, &mut replies);
         let waiting = client.waiting.take();
@@ -2015,7 +2036,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             Box::pin(waiting.wait(input.get_ref(), &mut replies)).await?;
             client.listed.set(BLOCKED, false);
             calls::note_late(meter.command(), &replies);
-            meter.note(&request, &mut client, replies.len(), false);
+            meter.note(&request, client, replies.len(), false);
         }
     }
 }
@@ -2242,8 +2263,10 @@ fn check_request(
     client: &Client,
     held: &mut Locks,
 ) -> Option<Option<String>> {
-    let keys = commands::find_valid_keys(name, request).filter(|_| cluster::is_on());
-    let Some(keys) = keys else {
+    if !cluster::is_on() {
+        return Some(None);
+    }
+    let Some(keys) = commands::find_valid_keys(name, request) else {
         return Some(None);
     };
     let checked = cluster::check_keys(
@@ -2257,6 +2280,28 @@ fn check_request(
     Some(checked?.err())
 }
 
+fn is_usual() -> bool {
+    !cluster::is_on()
+        && !cluster::is_holding()
+        && !replicas::were_there()
+        && !replicas::is_following()
+        && !scripts::is_busy()
+}
+
+fn read_name(first: &[u8]) -> ([u8; NAME_LIMIT], usize) {
+    let length = first.len().min(NAME_LIMIT);
+    let mut name = [0; NAME_LIMIT];
+    name[..length].copy_from_slice(&first[..length]);
+    name[..length].make_ascii_uppercase();
+    (name, length)
+}
+
+fn answer_plain(request: &mut [Key], client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
+    let (name, length) = read_name(&request[0]);
+    let mut held = Locks::new(client.database);
+    run_command(&name[..length], request, client, &mut held, replies)
+}
+
 async fn answer(
     request: &mut Vec<Key>,
     logged_in: &mut bool,
@@ -2266,12 +2311,8 @@ async fn answer(
     output: &mut (impl AsyncWrite + Unpin),
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let first = request.first()?;
-    let mut name = [0; NAME_LIMIT];
-    let name = &mut name[..first.len().min(NAME_LIMIT)];
-    name.copy_from_slice(&first[..name.len()]);
-    name.make_ascii_uppercase();
-    let name = &*name;
+    let (name, length) = read_name(request.first()?);
+    let name = &name[..length];
     if !*logged_in {
         if let Err(error) = check_before_login(name, request) {
             client.is_refused = !matches!(name, b"AUTH" | b"HELLO");
@@ -2290,7 +2331,9 @@ async fn answer(
     }
     let runs_others = [&b"EXEC"[..], b"EVAL", b"EVALSHA"].contains(&name);
     let changes_data = || commands::is_valid_write(name, request) | runs_others;
-    cluster::wait_to_write(cluster::is_holding() && changes_data()).await;
+    if cluster::is_holding() {
+        cluster::wait_to_write(changes_data()).await;
+    }
     if name == b"EXEC" && scripts::is_busy() && transaction.take().is_some() {
         watching.end(&mut Locks::default());
         scripts::REFUSED.set(false);
@@ -2314,7 +2357,9 @@ async fn answer(
                 watching.end(&mut Locks::default())?;
                 replies.extend(b"-EXECABORT Transaction discarded because of previous errors.\r\n")
             }
-            Some(open) => open.run(&request[1..], watching, client, replies).await?,
+            Some(open) => {
+                Box::pin(open.run(&request[1..], watching, client, replies)).await?;
+            }
         }
         return Some(());
     }
@@ -2373,7 +2418,9 @@ async fn answer(
     let is_asking = mem::replace(&mut client.is_asking, name == b"ASKING") || is_asking;
     let is_asking = is_asking || name == b"RESTORE-ASKING";
     let (error, mut held) = loop {
-        cluster::wait_to_write(cluster::is_holding() && changes_data()).await;
+        if cluster::is_holding() {
+            cluster::wait_to_write(changes_data()).await;
+        }
         let mut held = Locks::new(client.database);
         let error = check_request(name, request, is_asking, client, &mut held)?;
         if error.as_deref() != Some(cluster::HELD_BACK) {
@@ -2475,6 +2522,13 @@ fn run_command(
         counts::add(COMMANDS, 1);
         return get(name, key, *protocol, held, replies);
     }
+    if let (b"PING", [_]) = (name, &*request)
+        && !client.only_listens()
+    {
+        counts::add(COMMANDS, 1);
+        replies.extend(b"+PONG\r\n");
+        return Some(());
+    }
     let found = commands::find(name);
     let is_run = |(_, lengths, _): &commands::Command| lengths.contains(&request.len());
     counts::add(COMMANDS, u64::from(found.as_ref().is_some_and(is_run)));
@@ -2528,7 +2582,6 @@ fn run_command(
             replicas::publish(name, channel, text);
             channels::publish_sharded(channel, text, replies)?
         }
-        (b"PING", [_]) => replies.extend(b"+PONG\r\n"),
         (b"PING" | b"ECHO", [_, message]) => bulk(message, replies)?,
         (b"INFO", [_, sections @ ..]) => info::show(sections, *protocol, replies)?,
         (b"REPLICAOF" | b"SLAVEOF", [_, host, port]) => replicas::follow(host, port, replies),
@@ -2646,7 +2699,7 @@ fn run_command(
             migrate::restore(key, [time, bytes], options, held, replies)?
         }
         (b"MIGRATE", words) if words.len() > 5 => match migrate::read(words) {
-            Ok(options) => client.migration = Some(options.start(held.database)),
+            Ok(options) => client.migration = Some(Box::new(options.start(held.database))),
             Err(error) => replies.extend(error.as_bytes()),
         },
         (b"SWAPDB", [_, first, second]) => keys::swap(first, second, held, replies)?,

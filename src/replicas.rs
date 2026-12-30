@@ -285,7 +285,10 @@ pub fn are_there() -> bool {
 }
 
 pub fn read_addition(name: &[u8], request: &[Key], held: &mut Locks) -> Option<Vec<Key>> {
-    let is_addition = are_there() && ADDITIONS.contains(&name) && request.len() > 2;
+    if !are_there() {
+        return None;
+    }
+    let is_addition = ADDITIONS.contains(&name) && request.len() > 2;
     let has_options = name == b"XADD" && streams::read_new_id(request.get(2)?).is_err();
     if !is_addition || has_options {
         return None;

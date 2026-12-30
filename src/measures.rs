@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Display;
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -22,7 +23,7 @@ const SHORT_TIME: i64 = 1000;
 const SPIKES: usize = 160;
 const HOT_LIMIT: usize = 10_000;
 const BUCKETS: usize = 32;
-const QUICK_LIMIT: usize = 16;
+const KNOWN_LIMIT: usize = 32;
 const BUFFER: i64 = 8192;
 const LENGTH_LINE: usize = 8;
 const KEYS_REFUSED: &[u8] = b"-ERR Replica can't interact with the keyspace\r\n";
@@ -108,10 +109,17 @@ struct Hot {
     last: Vec<(u64, HotKey)>,
 }
 
+#[derive(Default)]
+struct Kept {
+    count: usize,
+    words: Vec<(usize, usize)>,
+    bytes: Vec<u8>,
+}
+
 struct Watched {
     name: Name,
+    known: Option<usize>,
     size: usize,
-    arguments: Vec<Key>,
     is_valid: bool,
     was_open: bool,
 }
@@ -130,6 +138,8 @@ struct Counted {
     rejected: u32,
     shown: [u64; 4],
     command: usize,
+    lengths: RangeInclusive<usize>,
+    is_quick: bool,
 }
 
 #[derive(Default)]
@@ -142,7 +152,9 @@ pub struct Meter {
     command: usize,
     is_long: bool,
     is_rejected: bool,
-    quick: Vec<Counted>,
+    is_known: bool,
+    known: Vec<Counted>,
+    kept: Kept,
     watched: Option<Watched>,
 }
 
@@ -252,23 +264,42 @@ fn hide_passwords(name: &[u8], mut request: Vec<Key>) -> Vec<Key> {
     request
 }
 
+impl Kept {
+    fn keep(&mut self, request: &[Key]) {
+        self.count = request.len();
+        self.words.clear();
+        self.bytes.clear();
+        for word in request.iter().take(SHOWN_ARGUMENTS) {
+            let start = &word[..word.len().min(SHOWN_LENGTH)];
+            self.bytes.extend_from_slice(start);
+            self.words
+                .push((self.bytes.len(), word.len() - start.len()));
+        }
+    }
+
+    fn trim(&self, name: &[u8]) -> Vec<Key> {
+        let is_long = self.count > SHOWN_ARGUMENTS;
+        let count = SHOWN_ARGUMENTS - usize::from(is_long);
+        let left = self.count.saturating_sub(count);
+        let mut start = 0;
+        let words = self.words.iter().take(count).map(|&(end, left)| {
+            let word = &self.bytes[mem::replace(&mut start, end)..end];
+            let end = [String::new(), format!("... ({left} more bytes)")];
+            let end = &end[usize::from(left > 0)];
+            [word, end.as_bytes()].concat().into()
+        });
+        let end = is_long.then_some(format!("... ({left} more arguments)"));
+        hide_passwords(name, words.collect())
+            .into_iter()
+            .chain(end.map(|end| end.into_bytes().into()))
+            .collect()
+    }
+}
+
 fn trim(name: &[u8], request: &[Key]) -> Vec<Key> {
-    let is_long = request.len() > SHOWN_ARGUMENTS;
-    let count = SHOWN_ARGUMENTS - usize::from(is_long);
-    let left = request.len().saturating_sub(count);
-    let words = request.iter().take(count).map(|word| {
-        let Some((start, left)) = word.split_at_checked(SHOWN_LENGTH) else {
-            return word.clone();
-        };
-        let end = [String::new(), format!("... ({} more bytes)", left.len())];
-        let end = &end[usize::from(!left.is_empty())];
-        [start, end.as_bytes()].concat().into()
-    });
-    let end = is_long.then_some(format!("... ({left} more arguments)"));
-    hide_passwords(name, words.collect())
-        .into_iter()
-        .chain(end.map(|end| end.into_bytes().into()))
-        .collect()
+    let mut kept = Kept::default();
+    kept.keep(request);
+    kept.trim(name)
 }
 
 fn write_line(request: &[Key]) -> String {
@@ -481,7 +512,7 @@ impl Meter {
 
     pub fn note_rejected(&mut self, is_quick: bool) {
         if is_quick {
-            self.quick[self.place].rejected += 1;
+            self.known[self.place].rejected += 1;
         } else {
             self.is_rejected = true;
         }
@@ -524,45 +555,83 @@ impl Meter {
         }
         self.add_counted();
         self.last = 0;
-        if mem::take(&mut self.is_long) || self.limit == 0 {
+        self.is_known = self.find_known(word);
+        let is_watched = mem::take(&mut self.is_long) || self.limit == 0 || !self.is_known;
+        if is_watched || !self.known[self.place].is_quick {
             return false;
         }
-        let mut quick = self.quick.iter();
-        if let Some(place) = quick.position(|counted| counted.word == *word) {
-            self.place = place;
-        } else {
-            let name = find_name(word);
-            if self.quick.len() == QUICK_LIMIT || !is_quick(&name.0[..name.1]) {
-                return false;
-            }
-            let command = calls::find_shown(&name.0[..name.1].to_ascii_lowercase());
-            self.place = self.quick.len();
-            self.quick.push(Counted {
-                word: word.clone(),
-                name,
-                times: find_times(command),
-                shown: clients::pack(&name.0[..name.1]),
-                command,
-                count: 0,
-                rejected: 0,
-            });
-        }
-        client.listed.note_command(self.quick[self.place].shown);
-        self.command = self.quick[self.place].command;
+        client.listed.note_command(self.known[self.place].shown);
+        self.command = self.known[self.place].command;
         self.last = shorten_word(word);
         self.count = 1;
         true
     }
 
+    fn find_known(&mut self, word: &Key) -> bool {
+        let mut known = self.known.iter();
+        if let Some(place) = known.position(|counted| counted.word == *word) {
+            self.place = place;
+            return true;
+        }
+        let name = find_name(word);
+        let shown = &name.0[..name.1];
+        let found = commands::find(shown).filter(|_| !commands::has_subcommands(shown));
+        let Some((_, lengths, _)) = found.filter(|_| self.known.len() < KNOWN_LIMIT) else {
+            return false;
+        };
+        let command = calls::find_shown(&shown.to_ascii_lowercase());
+        self.place = self.known.len();
+        self.known.reserve_exact(1);
+        self.known.push(Counted {
+            word: word.clone(),
+            name,
+            times: find_times(command),
+            shown: clients::pack(shown),
+            command,
+            lengths,
+            is_quick: is_quick(shown),
+            count: 0,
+            rejected: 0,
+        });
+        true
+    }
+
     fn add_counted(&mut self) {
-        if let Some(counted) = self.quick.get_mut(self.place) {
+        if let Some(counted) = self.known.get_mut(self.place) {
             let count = mem::take(&mut self.count);
             counted.count += count;
             add_to_command(counted.command, calls::DONE, count.into());
         }
     }
 
-    #[cold]
+    fn recognize(&mut self, request: &[Key], was_open: bool, client: &Client) -> Watched {
+        let size = find_size(request);
+        if self.is_known {
+            let known = &self.known[self.place];
+            client.listed.note_command(known.shown);
+            self.command = known.command;
+            return Watched {
+                name: known.name,
+                known: Some(self.place),
+                size,
+                is_valid: known.lengths.contains(&request.len()),
+                was_open,
+            };
+        }
+        let found = find_name(&request[0]);
+        let name = &found.0[..found.1];
+        let shown = commands::show_name(name, request);
+        client.listed.note_command(clients::pack(&shown));
+        self.command = calls::find_place(name, request);
+        Watched {
+            name: found,
+            known: None,
+            size,
+            is_valid: commands::find(name).is_some_and(|found| found.1.contains(&request.len())),
+            was_open,
+        }
+    }
+
     #[inline(never)]
     pub fn watch(
         &mut self,
@@ -571,18 +640,9 @@ impl Meter {
         client: &mut Client,
         replies: &mut Vec<u8>,
     ) -> bool {
-        let found = find_name(&request[0]);
-        let name = &found.0[..found.1];
-        let shown = commands::show_name(name, request);
-        client.listed.note_command(clients::pack(&shown));
-        self.command = calls::find_place(name, request);
-        let watched = Watched {
-            name: found,
-            size: find_size(request),
-            arguments: trim(name, request),
-            is_valid: commands::find(name).is_some_and(|found| found.1.contains(&request.len())),
-            was_open,
-        };
+        let watched = self.recognize(request, was_open, client);
+        let name = &watched.name.0[..watched.name.1];
+        self.kept.keep(request);
         self.limit = 0;
         self.last = 0;
         let flags = FLAGS.load(Relaxed);
@@ -646,33 +706,36 @@ impl Meter {
         let values = [spent.as_micros() as u64, size as u64, reply as u64];
         let is_shown = !is_queued && watched.as_ref().is_none_or(|watched| watched.is_valid);
         if is_shown && is_over(values) {
-            let (name, arguments) = watched.map_or_else(
-                || {
-                    let name = self.quick[self.place].name;
-                    (name, trim(&name.0[..name.1], request))
-                },
-                |watched| (watched.name, watched.arguments),
-            );
-            log(client, &name.0[..name.1], values, &arguments);
+            if watched.is_none() {
+                self.kept.keep(request);
+            }
+            let name = watched.map_or_else(|| self.known[self.place].name, |watched| watched.name);
+            let name = &name.0[..name.1];
+            log(client, name, values, &self.kept.trim(name));
         }
     }
 
     fn note_times(&mut self, watched: Option<&Watched>, spent: Duration) {
-        let quick = self.quick.iter().map(|counted| counted.count).sum::<u32>();
+        let quick = self.known.iter().map(|counted| counted.count).sum::<u32>();
         let count = quick + u32::from(watched.is_some());
         let each = spent / count.max(1);
         let micros = each.as_micros() as u64;
         let bucket = (64 - micros.leading_zeros() as usize).min(BUCKETS - 1);
-        for counted in self.quick.iter_mut().filter(|counted| counted.count > 0) {
+        for counted in self.known.iter_mut().filter(|counted| counted.count > 0) {
             let count = mem::take(&mut counted.count) - mem::take(&mut counted.rejected);
             counted.times[bucket].fetch_add(count.into(), Relaxed);
             calls::add_time(counted.command, each, count);
         }
-        if let Some(Watched { name, .. }) = watched
+        if let Some(Watched { name, known, .. }) = watched
             && !mem::take(&mut self.is_rejected)
-            && commands::find(&name.0[..name.1]).is_some()
         {
-            find_times(self.command)[bucket].fetch_add(1, Relaxed);
+            if let Some(place) = *known {
+                self.known[place].times[bucket].fetch_add(1, Relaxed);
+            } else if commands::find(&name.0[..name.1]).is_some() {
+                find_times(self.command)[bucket].fetch_add(1, Relaxed);
+            } else {
+                return;
+            }
             calls::add_time(self.command, each, 1);
         }
     }
