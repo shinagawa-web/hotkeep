@@ -272,6 +272,7 @@ struct Run<'a> {
     reads_only: bool,
     is_full: bool,
     in_one_slot: bool,
+    first_slot: Option<usize>,
     slot: Option<usize>,
     strays: bool,
     stage: Arc<AtomicU8>,
@@ -847,6 +848,10 @@ pub fn run(
         }
         (held.in_multi, held.in_script, held.missed) = (true, true, false);
         let stage = Arc::new(AtomicU8::new(RUNS));
+        let slot = names
+            .first()
+            .filter(|_| cluster::is_on())
+            .map(|key| find_slot(key));
         let mut run = Run {
             client,
             held,
@@ -854,10 +859,8 @@ pub fn run(
             reads_only,
             is_full,
             in_one_slot: script.in_one_slot && cluster::is_on(),
-            slot: names
-                .first()
-                .filter(|_| cluster::is_on())
-                .map(|key| find_slot(key)),
+            first_slot: slot,
+            slot,
             strays: false,
             stage: stage.clone(),
             protocol: stage.clone(),
@@ -1150,10 +1153,14 @@ impl Run<'_> {
             let checked =
                 cluster::check_keys(name, &keys, true, is_reading, changes_data, self.held);
             let checked = checked.ok_or(LOCK_MISSED)?;
-            checked.map_err(|error| explain(&error, name))?;
+            let is_early = cluster::is_unheld(self.first_slot);
+            let error = checked.err();
+            let error = error.filter(|error| error != cluster::HELD_BACK || !is_early);
+            error.map_or(Ok(()), |error| Err(explain(&error, name)))?;
             let slot = keys.first().map(|key| find_slot(key)).or(self.slot);
             let is_other = self.in_one_slot && self.slot.is_some() && slot != self.slot;
             (!is_other).then_some(()).ok_or(OTHER_SLOT)?;
+            self.first_slot = self.first_slot.or(slot);
             self.slot = slot;
         }
         if self.reads_only && SPREADING_COMMANDS.contains(&name) {
