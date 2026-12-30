@@ -1,10 +1,12 @@
+use std::fs::File;
 use std::ops::Deref;
+use std::os::unix::fs::FileExt;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
-use std::{array, fs, io};
+use std::{array, io};
 
 use tikv_jemalloc_ctl::{epoch, stats};
 use tokio::io::{AsyncRead, ReadBuf};
@@ -39,6 +41,7 @@ const PLACES: usize = COMMANDS_START + COMMAND_NAMES * OF_COMMAND;
 const RATE_SAMPLES: usize = 16;
 const ENDS_START: i64 = 1_767_225_600_000;
 const FARTHEST: i64 = 1 << 40;
+const STATUS_LENGTH: usize = 128;
 const PAGE: usize = 4096;
 const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
 
@@ -69,6 +72,7 @@ static RATE: Mutex<Rate> = Mutex::new(Rate {
     next: 0,
 });
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+static STATUS: LazyLock<Option<File>> = LazyLock::new(|| File::open("/proc/self/statm").ok());
 pub static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 thread_local! {
@@ -243,7 +247,11 @@ pub fn measure_memory() -> Option<Memory> {
     epoch::advance().ok()?;
     let used = stats::allocated::read().ok()?;
     let mapped = stats::resident::read().ok()?;
-    let status = fs::read_to_string("/proc/self/statm").unwrap_or_default();
+    let mut status = [0; STATUS_LENGTH];
+    let read = STATUS
+        .as_ref()
+        .and_then(|file| file.read_at(&mut status, 0).ok());
+    let status = String::from_utf8_lossy(&status[..read.unwrap_or_default()]);
     let pages = status.split(' ').nth(1).and_then(|word| word.parse().ok());
     Some(Memory {
         used,
