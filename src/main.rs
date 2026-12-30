@@ -27,7 +27,7 @@ use tokio::runtime::Builder;
 use tokio::time::{sleep, timeout};
 
 use blocking::Waiter;
-use clients::Client;
+use clients::{BLOCKED, Client, MONITOR};
 use commands::Kind::{
     Blocking, Hashes, Lists, Nearby, Operating, Places, Scripts, Server, Sets, SortedSets, Streams,
     Strings,
@@ -541,6 +541,7 @@ impl Transaction {
             }
         };
         let is_changed = watching.end(&mut held)?;
+        client.listed.note_open(Some(self.requests.len()), 0);
         let [compared, used] = errors;
         let full = self.is_refused().then(|| EXEC_OUT_OF_MEMORY.into());
         let refused = if is_changed { compared } else { used.or(full) };
@@ -1725,7 +1726,7 @@ fn find_shard(hash: u64) -> usize {
 async fn accept(listener: tokio::net::TcpListener) {
     loop {
         if let Ok((stream, address)) = listener.accept().await {
-            let client = Client::new(address);
+            let client = Client::new(&stream, address);
             let task = client.task.clone();
             task.get_or_init(|| tokio::spawn(serve(stream, client)).abort_handle());
         } else {
@@ -1761,7 +1762,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                     });
                     if let Poll::Ready(filled) = filled.await {
                         filled?;
-                        meter.begin(Instant::now());
+                        meter.begin(Instant::now(), &client);
                         break;
                     }
                 }
@@ -1789,6 +1790,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                     if let Some(read) = waited.await {
                         break read;
                     }
+                    client.listed.note_use(Instant::now());
                 },
             };
             read.map(|read| request = read)
@@ -1802,7 +1804,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             Ok(()) => {
                 writing = failover::start_write(&request, transaction.as_ref()).await;
                 let before = replies.len();
-                let is_refused = !meter.is_quick(&request)
+                let is_refused = !meter.is_quick(&request, &client)
                     && meter.watch(&request, transaction.is_some(), &mut client, &mut replies);
                 scripts::REFUSED.set(false);
                 let answered = if is_refused {
@@ -1829,6 +1831,8 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                     let is_hidden = !logged_in || meter.was_open() && transaction.is_some();
                     meter.note(&request, &mut client, added, is_hidden);
                 }
+                let queued = transaction.as_ref().map(|open| open.requests.len());
+                client.listed.note_open(queued, watching.count());
                 answered
             }
             Err(error) => {
@@ -1847,12 +1851,21 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             blocking::serve_ready();
         }
         drop(writing);
+        if let Some(tasks) = client.killed.take() {
+            Box::pin(clients::wait_for_end(tasks)).await;
+        }
+        if let Some(end) = client.last_reply.take() {
+            replies.truncate(end);
+            answered = None;
+        }
         if let Some(port) = client.follower.take() {
             send(&mut output, &mut replies).await?;
             return Box::pin(replicas::feed(&port, &client, &mut input, &mut output)).await;
         }
         if let Some(wait) = client.wait.take() {
+            client.listed.set(BLOCKED, true);
             Box::pin(wait.run(&mut input, &mut output, &mut replies)).await?;
+            client.listed.set(BLOCKED, false);
         }
         if let Some(saving) = client.saving.take() {
             send(&mut output, &mut replies).await?;
@@ -1865,6 +1878,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
         request.shrink_to(KEPT_ARGUMENTS);
         make_room().await;
         if answered.is_none() {
+            client.leave();
             client.subscriptions = None;
             output.write_all(&replies).await?;
             output.shutdown().await?;
@@ -1873,11 +1887,15 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
         }
         client.take_messages(REPLIES_LIMIT, &mut replies);
         let waiting = client.waiting.take();
+        if waiting.is_some() {
+            client.listed.set(BLOCKED, true);
+        }
         if waiting.is_some() || replies.len() >= REPLIES_LIMIT {
             send(&mut output, &mut replies).await?;
         }
         if let Some(waiting) = waiting {
             Box::pin(waiting.wait(input.get_ref(), &mut replies)).await?;
+            client.listed.set(BLOCKED, false);
             meter.note(&request, &mut client, replies.len(), false);
         }
     }
@@ -2164,13 +2182,15 @@ async fn answer(
     if name == b"RESET" && request.len() == 1 {
         *logged_in = !has_password();
         client.is_monitor = false;
+        client.listed.set(MONITOR, false);
+        client.listed.note_subscriptions([0; 3]);
         *transaction = None;
         watching.end(&mut Locks::default())?;
         client.subscriptions = None;
         client.is_reading = false;
         client.leaves_idle_time = false;
-        client.change(2, Some(Key::default()))?;
-        client.select(0)?;
+        client.change(2, Some(&Key::default()));
+        client.select(0);
         replies.extend(b"+RESET\r\n");
         return Some(());
     }
@@ -2362,7 +2382,7 @@ fn run_command(
         (b"HELLO", [_]) => replies.extend(describe_server(client)),
         (b"HELLO", [_, version, options @ ..]) => match read_hello(version, options) {
             Ok((version, _, name)) => {
-                client.change(version, name.cloned())?;
+                client.change(version, name);
                 replies.extend(describe_server(client));
             }
             Err(error) => replies.extend(error),
@@ -2373,7 +2393,7 @@ fn run_command(
         }
         (b"SELECT", [_, number]) => match select(number) {
             Ok(database) => {
-                client.select(database)?;
+                client.select(database);
                 held.database = database;
                 replies.extend(b"+OK\r\n");
             }

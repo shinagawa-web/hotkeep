@@ -15,7 +15,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
 
-use crate::clients::Client;
+use crate::clients::{Client, PRIMARY as FROM_PRIMARY, REPLICA};
 use crate::{
     Item, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, blocking, bulk, bulks, cluster, commands, database_count, failover, find_shard,
@@ -357,6 +357,7 @@ pub async fn feed(
     output: &mut WriteHalf<'_>,
 ) -> Result<()> {
     let host = input.get_ref().peer_addr()?.ip().to_string();
+    client.listed.set(REPLICA, true);
     let feed = Feed::new(client.id, host, port, client.task.clone());
     let confirmed = feed.confirmed.clone();
     let reading = async {
@@ -557,6 +558,8 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     }
     let port = PORT.load(Relaxed).to_string();
     write_request(&[b"HOTKEEP.FOLLOW", port.as_bytes()], &mut greeting);
+    let mut client = Client::new(&stream, address);
+    client.listed.set(FROM_PRIMARY, true);
     let (input, mut output) = stream.split();
     output.write_all(&greeting).await?;
     let mut input = BufReader::with_capacity(PIECE, input);
@@ -568,7 +571,6 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     if mem::take(hands_over) {
         failover::note_taken();
     }
-    let mut client = Client::new(address);
     let mut transaction = None;
     loop {
         let mut request = Vec::new();

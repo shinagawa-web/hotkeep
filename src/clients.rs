@@ -1,25 +1,32 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::os::fd::AsRawFd;
+use std::slice;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
+use tokio::net::TcpStream;
 use tokio::task::AbortHandle;
+use tokio::time::{sleep, timeout};
 
-use crate::blocking::Waiting;
+use crate::blocking::{Waiter, Waiting};
 use crate::channels::Subscriptions;
+use crate::measures::hold;
 use crate::migrate::Migration;
 use crate::replicas::Wait;
 use crate::saving::Saving;
 use crate::{
-    ERROR_LIMIT, Key, SYNTAX_ERROR, Transaction, bulk, check_client_name, missing, shorten,
-    show_text,
+    CLOSE_LIMIT, ERROR_LIMIT, Key, SYNTAX_ERROR, Transaction, bulk, check_client_name,
+    database_count, missing, parse_number, shorten, show_text,
 };
 
-const SUBCOMMANDS: [(&str, usize); 10] = [
+const SUBCOMMANDS: [(&str, usize); 11] = [
     ("getname", 2),
     ("id", 2),
     ("info", 2),
+    ("kill", 3),
     ("list", 2),
     ("no-evict", 3),
     ("no-touch", 3),
@@ -29,14 +36,51 @@ const SUBCOMMANDS: [(&str, usize); 10] = [
     ("unpause", 2),
 ];
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-static CLIENTS: Mutex<BTreeMap<u64, Listed>> = Mutex::new(BTreeMap::new());
+const FLAGS: [char; 6] = ['O', 'S', 'M', 'P', 'x', 'b'];
+pub const MONITOR: usize = 0;
+pub const REPLICA: usize = 1;
+pub const PRIMARY: usize = 2;
+const SUBSCRIBED: usize = 3;
+const OPEN: usize = 4;
+pub const BLOCKED: usize = 5;
+const KNOWN_FLAGS: &[u8] = b"bcdehirtuxABEHIMNOPRSTU";
+const END_PAUSE: Duration = Duration::from_millis(1);
+const NO_CLIENT: &str = "-ERR No such client\r\n";
+const BAD_ID: &str = "-ERR client-id should be greater than 0\r\n";
 
-struct Listed {
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static CLIENTS: Mutex<BTreeMap<u64, Arc<Listed>>> = Mutex::new(BTreeMap::new());
+
+pub struct Listed {
+    id: u64,
     address: SocketAddr,
-    name: Key,
-    protocol: i64,
-    database: usize,
+    local_address: SocketAddr,
+    file: i32,
+    start: Instant,
+    task: Arc<OnceLock<AbortHandle>>,
+    names: Mutex<[Key; 3]>,
+    waiter: Mutex<Weak<Waiter>>,
+    protocol: AtomicI64,
+    database: AtomicUsize,
+    last_use: AtomicU64,
+    command: [AtomicU64; 4],
+    flags: [AtomicBool; 6],
+    subscriptions: [AtomicUsize; 3],
+    queued: AtomicI64,
+    watched: AtomicUsize,
+    is_killed: AtomicBool,
+}
+
+enum Wanted {
+    Text(Vec<u8>),
+    Flags(Vec<u8>),
+    Ids(BTreeSet<u64>),
+    Least(u64),
+}
+
+struct Filters {
+    wanted: BTreeMap<Vec<u8>, Wanted>,
+    skipped: Option<u64>,
 }
 
 pub struct Client {
@@ -57,12 +101,17 @@ pub struct Client {
     pub address: SocketAddr,
     pub is_monitor: bool,
     pub line: String,
+    pub listed: Arc<Listed>,
+    pub killed: Option<Vec<AbortHandle>>,
+    pub last_reply: Option<usize>,
 }
 
 impl Client {
-    pub fn new(address: SocketAddr) -> Client {
+    pub fn new(stream: &TcpStream, address: SocketAddr) -> Client {
         let id = NEXT_ID.fetch_add(1, Relaxed);
-        let mut client = Client {
+        let listed = Arc::new(Listed::new(id, stream, address));
+        hold(&CLIENTS).insert(id, listed.clone());
+        Client {
             id,
             protocol: 2,
             database: 0,
@@ -75,45 +124,36 @@ impl Client {
             follower: None,
             wait: None,
             saving: None,
-            task: Arc::default(),
+            task: listed.task.clone(),
             subscriptions: None,
             address,
             is_monitor: false,
             line: String::new(),
-        };
-        client.change(2, None);
-        client
-    }
-
-    pub fn change(&mut self, protocol: i64, name: Option<Key>) -> Option<()> {
-        self.protocol = protocol;
-        let mut clients = lock()?;
-        let listed = clients.entry(self.id).or_insert_with(|| Listed {
-            address: self.address,
-            name: Key::default(),
-            protocol,
-            database: 0,
-        });
-        listed.protocol = protocol;
-        if let Some(name) = name {
-            listed.name = name;
+            listed,
+            killed: None,
+            last_reply: None,
         }
-        Some(())
     }
 
-    pub fn name(&self) -> Option<Key> {
-        Some(lock()?.get(&self.id)?.name.clone())
+    pub fn change(&mut self, protocol: i64, name: Option<&Key>) {
+        self.protocol = protocol;
+        self.listed.protocol.store(protocol, Relaxed);
+        if let Some(name) = name {
+            hold(&self.listed.names)[0].clone_from(name);
+        }
     }
 
-    pub fn select(&mut self, database: usize) -> Option<()> {
+    pub fn name(&self) -> Key {
+        hold(&self.listed.names)[0].clone()
+    }
+
+    pub fn select(&mut self, database: usize) {
         self.database = database;
-        lock()?.get_mut(&self.id)?.database = database;
-        Some(())
+        self.listed.database.store(database, Relaxed);
     }
 
-    fn leave(&self) -> Option<()> {
-        lock()?.remove(&self.id);
-        Some(())
+    pub fn leave(&self) {
+        hold(&CLIENTS).remove(&self.id);
     }
 }
 
@@ -123,15 +163,306 @@ impl Drop for Client {
     }
 }
 
-fn lock() -> Option<MutexGuard<'static, BTreeMap<u64, Listed>>> {
-    CLIENTS.lock().ok()
+impl Listed {
+    fn new(id: u64, stream: &TcpStream, address: SocketAddr) -> Listed {
+        Listed {
+            id,
+            address,
+            local_address: stream.local_addr().unwrap_or(address),
+            file: stream.as_raw_fd(),
+            start: Instant::now(),
+            task: Arc::default(),
+            names: Mutex::default(),
+            waiter: Mutex::default(),
+            protocol: AtomicI64::new(2),
+            database: AtomicUsize::new(0),
+            last_use: AtomicU64::new(0),
+            command: Default::default(),
+            flags: Default::default(),
+            subscriptions: Default::default(),
+            queued: AtomicI64::new(-1),
+            watched: AtomicUsize::new(0),
+            is_killed: AtomicBool::new(false),
+        }
+    }
+
+    pub fn note_use(&self, now: Instant) {
+        self.last_use.store((now - self.start).as_secs(), Relaxed);
+    }
+
+    pub fn note_command(&self, name: [u64; 4]) {
+        for (part, new) in self.command.iter().zip(name) {
+            part.store(new, Relaxed);
+        }
+    }
+
+    pub fn note_open(&self, queued: Option<usize>, watched: usize) {
+        let was_used = self.queued.load(Relaxed) >= 0 || watched > 0;
+        let without = i64::from(was_used) - 1;
+        let count = queued.map_or(without, |count| count as i64);
+        self.queued.store(count, Relaxed);
+        self.watched.store(watched, Relaxed);
+        self.set(OPEN, queued.is_some());
+    }
+
+    pub fn note_subscriptions(&self, counts: [usize; 3]) {
+        for (count, new) in self.subscriptions.iter().zip(counts) {
+            count.store(new, Relaxed);
+        }
+        self.set(SUBSCRIBED, counts != [0; 3]);
+    }
+
+    pub fn note_waiter(&self, waiter: &Arc<Waiter>) {
+        *hold(&self.waiter) = Arc::downgrade(waiter);
+    }
+
+    pub fn set(&self, flag: usize, is_on: bool) {
+        self.flags[flag].store(is_on, Relaxed);
+    }
+
+    fn has(&self, flag: usize) -> bool {
+        self.flags[flag].load(Relaxed)
+    }
+
+    pub fn is_killed(&self) -> bool {
+        self.is_killed.load(Relaxed)
+    }
+
+    fn kill(&self) -> Option<AbortHandle> {
+        self.is_killed.store(true, Relaxed);
+        let task = self.task.get().cloned();
+        task.as_ref().inspect(|task| task.abort());
+        let waiter = hold(&self.waiter).upgrade();
+        waiter.inspect(|waiter| waiter.cut());
+        task
+    }
+
+    fn age(&self) -> u64 {
+        self.start.elapsed().as_secs()
+    }
+
+    fn idle(&self) -> u64 {
+        self.age().saturating_sub(self.last_use.load(Relaxed))
+    }
+
+    fn flags(&self) -> String {
+        let shown = FLAGS.iter().enumerate();
+        let shown = shown.filter(|(flag, _)| self.has(*flag));
+        let shown: String = shown.map(|(_, letter)| letter).collect();
+        if shown.is_empty() { "N".into() } else { shown }
+    }
+
+    fn command(&self) -> String {
+        let bytes = self.command.each_ref();
+        let bytes = bytes.map(|part| part.load(Relaxed).to_le_bytes()).concat();
+        let shown = String::from_utf8_lossy(&bytes);
+        let shown = shown.trim_end_matches('\0');
+        if shown.is_empty() { "NULL" } else { shown }.into()
+    }
+
+    fn kind(&self) -> &'static str {
+        let kinds = [
+            (PRIMARY, "primary"),
+            (REPLICA, "replica"),
+            (SUBSCRIBED, "pubsub"),
+        ];
+        let kind = kinds.iter().find(|(flag, _)| self.has(*flag));
+        kind.map_or("normal", |(_, kind)| kind)
+    }
+
+    fn describe(&self) -> String {
+        let names = hold(&self.names).clone();
+        let [name, library, version] = names.each_ref().map(|name| String::from_utf8_lossy(name));
+        let [sub, psub, ssub] = self
+            .subscriptions
+            .each_ref()
+            .map(|count| count.load(Relaxed));
+        format!(
+            "id={} addr={} laddr={} fd={} name={name} age={} idle={} flags={} db={} \
+             sub={sub} psub={psub} ssub={ssub} multi={} watch={} cmd={} user=default resp={} \
+             lib-name={library} lib-ver={version}",
+            self.id,
+            self.address,
+            self.local_address,
+            self.file,
+            self.age(),
+            self.idle(),
+            self.flags(),
+            self.database.load(Relaxed),
+            self.queued.load(Relaxed),
+            self.watched.load(Relaxed),
+            self.command(),
+            self.protocol.load(Relaxed),
+        )
+    }
+
+    fn field(&self, option: &[u8]) -> Vec<u8> {
+        match option {
+            b"ADDR" => self.address.to_string().into(),
+            b"LADDR" => self.local_address.to_string().into(),
+            b"IP" => self.address.ip().to_string().into(),
+            b"DB" => self.database.load(Relaxed).to_string().into(),
+            b"TYPE" => self.kind().into(),
+            b"NAME" => hold(&self.names)[0].to_vec(),
+            b"LIB-NAME" => hold(&self.names)[1].to_vec(),
+            b"LIB-VER" => hold(&self.names)[2].to_vec(),
+            _ => b"default".to_vec(),
+        }
+    }
+
+    fn matches(&self, option: &[u8], wanted: &Wanted) -> bool {
+        let stem = option.strip_prefix(b"NOT-").unwrap_or(option);
+        let is_same = match wanted {
+            Wanted::Text(text) => !text.is_empty() && *text == self.field(stem),
+            Wanted::Flags(flags) => {
+                let own = self.flags().into_bytes();
+                flags.iter().all(|flag| own.contains(flag))
+            }
+            Wanted::Ids(ids) => ids.contains(&self.id),
+            Wanted::Least(least) if stem == b"IDLE" => self.idle() >= *least,
+            Wanted::Least(least) => self.age() >= *least,
+        };
+        is_same == (stem == option)
+    }
+}
+
+impl Filters {
+    fn read(words: &[Key], own: u64, skips_own: bool) -> Result<Filters, Vec<u8>> {
+        let mut filters = Filters {
+            wanted: BTreeMap::new(),
+            skipped: skips_own.then_some(own),
+        };
+        let mut rest = words;
+        while let [option, after @ ..] = rest {
+            let option = option.to_ascii_uppercase();
+            if matches!(&*option, b"ID" | b"NOT-ID") && words.len() > 1 {
+                rest = filters.add_ids(option, after)?;
+                continue;
+            }
+            let [value, after @ ..] = after else {
+                return Err(SYNTAX_ERROR.into());
+            };
+            if option == b"SKIPME" {
+                filters.skipped = read_yes(value)?.then_some(own);
+            } else {
+                let wanted = read_wanted(&option, value)?;
+                filters.wanted.insert(option, wanted);
+            }
+            rest = after;
+        }
+        Ok(filters)
+    }
+
+    fn add_ids<'a>(&mut self, option: Vec<u8>, words: &'a [Key]) -> Result<&'a [Key], Vec<u8>> {
+        let mut ids = BTreeSet::new();
+        let mut rest = words;
+        while let [word, after @ ..] = rest
+            && let Some(id) = parse_number(word, i64::MIN..=i64::MAX)
+        {
+            (id > 0).then_some(()).ok_or(BAD_ID)?;
+            ids.insert(id as u64);
+            rest = after;
+        }
+        if let Some(Wanted::Ids(before)) = self.wanted.get(&option) {
+            ids.extend(before);
+        }
+        self.wanted.insert(option, Wanted::Ids(ids));
+        Ok(rest)
+    }
+
+    fn find(&self) -> Vec<Arc<Listed>> {
+        let clients = hold(&CLIENTS);
+        let found = clients.values().filter(|client| {
+            let mut wanted = self.wanted.iter();
+            self.skipped != Some(client.id)
+                && wanted.all(|(option, wanted)| client.matches(option, wanted))
+        });
+        found.cloned().collect()
+    }
+}
+
+pub fn pack(name: &[u8]) -> [u64; 4] {
+    let mut parts = [[0; 8]; 4];
+    let name = name.to_ascii_lowercase();
+    for (part, bytes) in parts.iter_mut().zip(name.chunks(8)) {
+        part[..bytes.len()].copy_from_slice(bytes);
+    }
+    parts.map(u64::from_le_bytes)
+}
+
+pub async fn wait_for_end(tasks: Vec<AbortHandle>) {
+    let ended = async {
+        while !tasks.iter().all(AbortHandle::is_finished) {
+            sleep(END_PAUSE).await;
+        }
+    };
+    let _ = timeout(CLOSE_LIMIT, ended).await;
+}
+
+fn read_yes(value: &[u8]) -> Result<bool, Vec<u8>> {
+    let is_yes = value.eq_ignore_ascii_case(b"YES");
+    let is_known = is_yes || value.eq_ignore_ascii_case(b"NO");
+    is_known.then_some(is_yes).ok_or(SYNTAX_ERROR.into())
+}
+
+fn read_wanted(option: &[u8], value: &[u8]) -> Result<Wanted, Vec<u8>> {
+    let stem = option.strip_prefix(b"NOT-").unwrap_or(option);
+    let shown = shorten(value, value.len());
+    match stem {
+        b"TYPE" => read_kind(value)
+            .map(|kind| Wanted::Text(kind.into()))
+            .ok_or([b"-ERR Unknown client type '", &*shown, b"'\r\n"].concat()),
+        b"USER" if value != b"default" => Err([b"-ERR No such user '", &*shown, b"'\r\n"].concat()),
+        b"FLAGS" if !value.iter().all(|flag| KNOWN_FLAGS.contains(flag)) => {
+            let place = ["NOT-FLAGS", "provided"][usize::from(stem == option)];
+            let start = format!("-ERR Unknown flags found in the {place} filter: ");
+            Err([start.as_bytes(), &*shown, b"\r\n"].concat())
+        }
+        b"FLAGS" => Ok(Wanted::Flags(value.into())),
+        b"DB" => read_database(option, value),
+        b"ADDR" | b"LADDR" | b"IP" | b"USER" | b"NAME" | b"LIB-NAME" | b"LIB-VER" => {
+            Ok(Wanted::Text(value.into()))
+        }
+        b"MAXAGE" | b"IDLE" if stem == option => read_seconds(option, value),
+        _ => Err(SYNTAX_ERROR.into()),
+    }
+}
+
+fn read_kind(value: &[u8]) -> Option<&'static str> {
+    match &*value.to_ascii_lowercase() {
+        b"normal" => Some("normal"),
+        b"pubsub" => Some("pubsub"),
+        b"primary" | b"master" => Some("primary"),
+        b"replica" | b"slave" => Some("replica"),
+        _ => None,
+    }
+}
+
+fn read_database(option: &[u8], value: &[u8]) -> Result<Wanted, Vec<u8>> {
+    let option = String::from_utf8_lossy(option);
+    let number = parse_number(value, i32::MIN.into()..=i32::MAX.into())
+        .ok_or_else(|| format!("-ERR {option} is not an integer or out of range\r\n"))?;
+    let last = database_count() as i64 - 1;
+    (0..=last)
+        .contains(&number)
+        .then_some(Wanted::Text(value.into()))
+        .ok_or(format!("-ERR {option} number should be between 0 and {last}\r\n").into())
+}
+
+fn read_seconds(option: &[u8], value: &[u8]) -> Result<Wanted, Vec<u8>> {
+    let option = String::from_utf8_lossy(option).to_lowercase();
+    let seconds = parse_number(value, i64::MIN..=i64::MAX)
+        .ok_or_else(|| format!("-ERR {option} is not an integer or out of range\r\n"))?;
+    (seconds > 0)
+        .then_some(Wanted::Least(seconds as u64))
+        .ok_or(format!("-ERR {option} should be greater than 0\r\n").into())
 }
 
 pub fn check(subcommand: &[u8], count: usize) -> Result<&'static str, Vec<u8>> {
     let mut known = SUBCOMMANDS.iter();
     match known.find(|(name, _)| subcommand.eq_ignore_ascii_case(name.as_bytes())) {
         Some((name, expected)) if *expected == count => Ok(name),
-        Some((name @ "tracking", least)) if *least < count => Ok(name),
+        Some((name @ ("tracking" | "list" | "kill"), least)) if *least < count => Ok(name),
         Some((name, _)) => {
             let error = format!("-ERR wrong number of arguments for 'client|{name}' command\r\n");
             Err(error.into_bytes())
@@ -147,7 +478,7 @@ pub fn check(subcommand: &[u8], count: usize) -> Result<&'static str, Vec<u8>> {
 pub fn run(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
     let changed = match check(&request[1], request.len()) {
         Ok("getname") => {
-            let name = client.name()?;
+            let name = client.name();
             if name.is_empty() {
                 missing(client.protocol, replies);
                 return Some(());
@@ -158,16 +489,28 @@ pub fn run(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Optio
             replies.extend(format!(":{}\r\n", client.id).into_bytes());
             return Some(());
         }
-        Ok("info") => return show(client.id, client.id, client.protocol, replies),
-        Ok("list") => return show(0, u64::MAX, client.protocol, replies),
+        Ok("info") => {
+            return show(slice::from_ref(&client.listed), client.protocol, replies);
+        }
+        Ok("list") => match Filters::read(&request[2..], client.id, false) {
+            Ok(filters) => return show(&filters.find(), client.protocol, replies),
+            Err(error) => Err(error),
+        },
+        Ok("kill") => {
+            replies.extend(kill(&request[2..], client).unwrap_or_else(|error| error));
+            let end = client.listed.is_killed().then_some(replies.len());
+            client.last_reply = client.last_reply.or(end);
+            return Some(());
+        }
         Ok("setname") => match check_client_name(&request[2]) {
             Ok(()) => {
-                client.change(client.protocol, Some(request[2].clone()))?;
+                client.change(client.protocol, Some(&request[2]));
                 Ok(())
             }
             Err(error) => Err(error.into()),
         },
-        Ok("setinfo") => check_information(&request[2], &request[3]),
+        Ok("setinfo") => check_information(&request[2], &request[3])
+            .map(|place| hold(&client.listed.names)[place].clone_from(&request[3])),
         Ok("tracking") => match &request[2..] {
             [option] if option.eq_ignore_ascii_case(b"OFF") => Ok(()),
             _ => Err(SYNTAX_ERROR.into()),
@@ -185,34 +528,49 @@ pub fn run(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Optio
     Some(())
 }
 
-fn show(first: u64, last: u64, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+fn kill(words: &[Key], client: &mut Client) -> Result<Vec<u8>, Vec<u8>> {
+    let mut old_words = [Key::from(*b"ADDR"), Key::default()];
+    let is_old = words.len() == 1;
+    old_words[1].clone_from(&words[0]);
+    let words = [words, &old_words][usize::from(is_old)];
+    let filters = Filters::read(words, client.id, !is_old)?;
+    let mut found = filters.find();
+    found.retain(|one| one.task.get().is_some());
+    for one in &found {
+        hold(&CLIENTS).remove(&one.id);
+    }
+    let (own, others): (Vec<_>, Vec<_>) = found.iter().partition(|one| one.id == client.id);
+    own.iter()
+        .for_each(|own| own.is_killed.store(true, Relaxed));
+    let tasks = others.iter().filter_map(|other| other.kill());
+    client.killed.get_or_insert_default().extend(tasks);
+    if is_old {
+        let reply = [NO_CLIENT, "+OK\r\n"][usize::from(!found.is_empty())];
+        return Ok(reply.into());
+    }
+    Ok(format!(":{}\r\n", found.len()).into())
+}
+
+fn show(clients: &[Arc<Listed>], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let mut text = String::new();
-    for (id, listed) in lock()?.range(first..=last) {
-        let name = String::from_utf8_lossy(&listed.name);
-        let Listed {
-            address,
-            protocol,
-            database,
-            ..
-        } = listed;
-        let line = format!("id={id} addr={address} name={name} db={database} resp={protocol}");
-        writeln!(text, "{line}").ok()?;
+    for client in clients {
+        writeln!(text, "{}", client.describe()).ok()?;
     }
     show_text(&text, protocol, replies)
 }
 
-fn check_information(option: &[u8], value: &[u8]) -> Result<(), Vec<u8>> {
+fn check_information(option: &[u8], value: &[u8]) -> Result<usize, Vec<u8>> {
     let shown = shorten(option, option.len());
-    let is_known = [b"LIB-NAME".as_slice(), b"LIB-VER"]
-        .iter()
-        .any(|known| option.eq_ignore_ascii_case(known));
-    if !is_known {
-        return Err([b"-ERR Unrecognized option '", &*shown, b"'\r\n"].concat());
-    }
+    let place = match &*option.to_ascii_uppercase() {
+        b"LIB-NAME" => 1,
+        b"LIB-VER" => 2,
+        _ => return Err([b"-ERR Unrecognized option '", &*shown, b"'\r\n"].concat()),
+    };
     check_client_name(value).map_err(|_| {
         let end = b" cannot contain spaces, newlines or special characters.\r\n";
         [b"-ERR ", &*shown, end].concat()
-    })
+    })?;
+    Ok(place)
 }
 
 fn check_switch(value: &[u8]) -> Result<(), Vec<u8>> {
