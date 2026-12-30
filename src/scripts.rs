@@ -1176,7 +1176,7 @@ impl Run<'_> {
             let checked = checked.ok_or(LOCK_MISSED)?;
             let is_early = cluster::is_unheld(self.first_slot);
             let error = checked.err();
-            let error = error.filter(|error| error != cluster::HELD_BACK || !is_early);
+            let error = error.filter(|error| (error != cluster::HELD_BACK) | !is_early);
             error.map_or(Ok(()), |error| Err(explain(&error, name)))?;
             let slot = keys.first().map(|key| find_slot(key)).or(self.slot);
             let is_other = self.in_one_slot && self.slot.is_some() && slot != self.slot;
