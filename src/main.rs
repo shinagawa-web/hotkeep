@@ -2976,9 +2976,9 @@ fn run_noted(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let addition = replicas::read_addition(name, request, held);
+    let repeated = replicas::read_repeated(name, request, held);
     let done = run_command(name, request, client, held, replies);
-    addition.map(|words| replicas::note_addition(words, held));
+    repeated.map(|words| replicas::note_repeated(words, held));
     done
 }
 

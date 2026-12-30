@@ -32,7 +32,10 @@ const NO_LINK: &str = "-NOMASTERLINK This replica has no whole copy yet.\r\n";
 const BAD_PORT: &str = "-ERR Invalid master port\r\n";
 const NO_WAIT: &str = "-ERR WAIT cannot be used with replica instances. \
     Writes to a replica are refused, so that there is nothing to wait for.\r\n";
-const ADDITIONS: [&[u8]; 6] = [b"HSET", b"LPUSH", b"RPUSH", b"SADD", b"XADD", b"ZADD"];
+const REPEATED: [&[u8]; 11] = [
+    b"HDEL", b"HSET", b"LPOP", b"LPUSH", b"RPOP", b"RPUSH", b"SADD", b"SREM", b"XADD", b"ZADD",
+    b"ZREM",
+];
 const QUEUE_LIMIT: usize = 256 * 1024 * 1024;
 const POSITION_PAUSE: Duration = Duration::from_secs(1);
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
@@ -286,13 +289,13 @@ pub fn are_there() -> bool {
     ARE_THERE.load(Relaxed)
 }
 
-pub fn read_addition(name: &[u8], request: &[Key], held: &mut Locks) -> Option<Vec<Key>> {
+pub fn read_repeated(name: &[u8], request: &[Key], held: &mut Locks) -> Option<Vec<Key>> {
     if !are_there() {
         return None;
     }
-    let is_addition = ADDITIONS.contains(&name) && request.len() > 2;
+    let is_repeated = REPEATED.contains(&name) && request.len() > 1;
     let has_options = name == b"XADD" && streams::read_new_id(request.get(2)?).is_err();
-    if !is_addition || has_options {
+    if !is_repeated || has_options {
         return None;
     }
     let hash = hash_key(&request[1]);
@@ -305,7 +308,7 @@ pub fn read_addition(name: &[u8], request: &[Key], held: &mut Locks) -> Option<V
     is_whole.then(|| [&[name.into()], &request[1..]].concat())
 }
 
-pub fn note_addition(mut words: Vec<Key>, held: &mut Locks) -> Option<()> {
+pub fn note_repeated(mut words: Vec<Key>, held: &mut Locks) -> Option<()> {
     let number = held.database * SHARDS + find_shard(hash_key(&words[1]));
     let place = held.tables.find(number).ok()?;
     let table = held.tables.at(place);
