@@ -17,6 +17,7 @@ const ASK_VOTE_BY_HAND: u8 = 5;
 const VOTE: u8 = 6;
 pub const HOLD: u8 = 7;
 const READY: u8 = 8;
+const LET_GO: u8 = 9;
 const LEAST_GOSSIP: usize = 3;
 const MEETING_TIME: u64 = 10_000;
 const FORGET_TIME: u64 = 60_000;
@@ -111,7 +112,7 @@ pub struct Cluster {
     election: Election,
     by_hand_until: u64,
     goal: u64,
-    held_until: u64,
+    held: BTreeMap<Id, u64>,
     pub nodes: BTreeMap<Id, Node>,
     pub owners: Vec<Option<Id>>,
     ranges: OnceLock<Ranges>,
@@ -291,7 +292,7 @@ impl Cluster {
             election: Election::default(),
             by_hand_until: 0,
             goal: 0,
-            held_until: 0,
+            held: BTreeMap::new(),
             nodes: BTreeMap::new(),
             owners: vec![None; SLOTS],
             ranges: OnceLock::new(),
@@ -329,7 +330,7 @@ impl Cluster {
     }
 
     pub fn is_holding(&self) -> bool {
-        self.held_until > 0
+        !self.held.is_empty()
     }
 
     pub fn follow(&mut self, id: Id) -> Option<()> {
@@ -337,7 +338,7 @@ impl Cluster {
         let me = self.nodes.get_mut(&self.me)?;
         (me.primary, me.shard) = (Some(id), shard);
         self.open.clear();
-        self.held_until = 0;
+        self.held.clear();
         self.by_hand_until = 0;
         self.election = Election::default();
         Some(())
@@ -561,7 +562,7 @@ impl Cluster {
         self.open.clear();
         self.taken.clear();
         self.by_hand_until = 0;
-        self.held_until = 0;
+        self.held.clear();
         self.meeting.clear();
         self.forgotten.clear();
         Some(())
@@ -659,8 +660,9 @@ impl Cluster {
         let has_vote = self.has_slots(self.me);
         let is_newest = self.find_newer(message).is_empty() & (epoch == self.epoch);
         let primary = self.nodes.get_mut(&message.primary?)?;
-        let is_allowed = primary.failed | (message.kind == ASK_VOTE_BY_HAND);
-        let has_waited = now > primary.voted + 2 * self.timeout;
+        let is_by_hand = message.kind == ASK_VOTE_BY_HAND;
+        let is_allowed = primary.failed | is_by_hand;
+        let has_waited = is_by_hand | (now > primary.voted + 2 * self.timeout);
         let votes = has_vote & is_newest & is_allowed & has_waited & (epoch > self.last_vote);
         votes.then_some(())?;
         primary.voted = now;
@@ -677,6 +679,14 @@ impl Cluster {
         let is_elected = self.election.votes.len() > voters.len() / 2;
         is_elected.then_some(())?;
         self.take_over(epoch, now)
+    }
+
+    fn give_up(&mut self, now: u64) -> Option<(Place, u8)> {
+        let is_over = self.by_hand_until > 0 && now >= self.by_hand_until;
+        let place = self.my_primary().filter(|_| is_over)?.place;
+        self.by_hand_until = 0;
+        self.election = Election::default();
+        Some((place, LET_GO))
     }
 
     fn ask_votes(&mut self, now: u64) -> Option<Vec<(Place, u8)>> {
@@ -760,10 +770,11 @@ impl Cluster {
                 let won = self.count_vote(&message, now);
                 letters.extend(won.map_or(Vec::new(), |()| self.tell_all()));
             }
-            HOLD => {
+            HOLD if is_mine => {
                 let until = now + BY_HAND_TIME + 2 * self.timeout;
-                self.held_until = until * u64::from(is_mine);
+                self.held.insert(from, until);
             }
+            LET_GO => self.held.retain(|holder, _| *holder != from),
             READY => self.goal = [self.goal, message.offset][usize::from(is_followed)],
             _ => {}
         }
@@ -772,7 +783,7 @@ impl Cluster {
 
     pub fn tick(&mut self, now: u64) -> Vec<Letter> {
         self.meeting.retain(|_, until| *until >= now);
-        self.held_until *= u64::from(now < self.held_until);
+        self.held.retain(|_, until| now < *until);
         let meeting = self.meeting.keys().map(|place| (*place, MEET));
         let mut wanted = meeting.collect::<Vec<_>>();
         let primaries = self.primaries();
@@ -790,6 +801,7 @@ impl Cluster {
                 wanted.push((node.place, PING));
             }
         }
+        wanted.extend(self.give_up(now));
         wanted.extend(self.ask_votes(now).unwrap_or_default());
         self.letters(wanted)
     }
