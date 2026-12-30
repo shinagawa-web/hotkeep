@@ -311,11 +311,18 @@ fn launch(memory_limit: Option<&str>) -> Result<Server, String> {
 }
 
 fn start() -> Result<Server, String> {
-    let server = launch(MAX_MEMORY.get().copied())?;
-    if let Err(error) = server.wait_until_it_answers() {
+    let deadline = Instant::now() + TIMEOUT;
+    let server = loop {
+        let server = launch(MAX_MEMORY.get().copied())?;
+        let Err(error) = server.wait_until_it_answers() else {
+            break server;
+        };
+        let is_taken = String::from_utf8_lossy(&server.log()).contains(PORT_TAKEN);
         server.stop();
-        return Err(error);
-    }
+        if !is_taken || Instant::now() > deadline {
+            return Err(error);
+        }
+    };
     if unsafe { atexit(stop_at_exit) } != 0 {
         server.stop();
         return Err("cannot register the stop of the server".into());
