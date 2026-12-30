@@ -1,14 +1,13 @@
-use std::borrow::Cow;
-
 use crate::stream::{Id, Stream};
 use crate::streams::{find_new_id, read_streams};
 use crate::{
     Group, Item, Key, Locks, NEVER, SHARDS, Table, Value, commands, find_shard, hash_key, keys,
-    lists, parse_number, read_buffered, replicas,
+    lists, parse_number, read_buffered,
+    replicas::{self, write_request},
 };
 
 pub const PART_OF_GROUP: &[u8] = b"HOTKEEP.GROUP";
-const REPEATED: [&[u8]; 28] = [
+const REPEATED: [&[u8]; 27] = [
     b"APPEND",
     b"HDEL",
     b"HSET",
@@ -28,7 +27,6 @@ const REPEATED: [&[u8]; 28] = [
     b"SETRANGE",
     b"SREM",
     b"XACK",
-    b"XADD",
     b"XDEL",
     b"ZADD",
     b"ZPOPMAX",
@@ -38,7 +36,7 @@ const REPEATED: [&[u8]; 28] = [
     b"ZREMRANGEBYRANK",
     b"ZREMRANGEBYSCORE",
 ];
-const REWRITTEN: [&[u8]; 19] = [
+const REWRITTEN: [&[u8]; 20] = [
     b"BLMOVE",
     b"BLMPOP",
     b"BLPOP",
@@ -54,6 +52,7 @@ const REWRITTEN: [&[u8]; 19] = [
     b"RPOPLPUSH",
     b"SMOVE",
     b"SPOP",
+    b"XADD",
     b"XREADGROUP",
     b"ZINCRBY",
     b"ZMPOP",
@@ -64,6 +63,7 @@ const EXPIRING: [&[u8]; 4] = [b"EXPIRE", b"EXPIREAT", b"PEXPIRE", b"PEXPIREAT"];
 
 pub struct Command {
     words: Vec<Key>,
+    written: Option<Vec<u8>>,
     keys: Vec<Before>,
 }
 
@@ -148,9 +148,29 @@ impl Before {
     }
 }
 
-fn join(name: &[u8], words: &[&[u8]]) -> Option<Cow<'static, [Key]>> {
-    let words = [name].into_iter().chain(words.iter().copied());
-    Some(Cow::Owned(words.map(Key::from).collect()))
+fn join(name: &[u8], words: &[&[u8]]) -> Option<Vec<u8>> {
+    let mut request = Vec::new();
+    write_request(&[&[name], words].concat(), &mut request);
+    Some(request)
+}
+
+fn write(name: &[u8], request: &[Key]) -> Vec<u8> {
+    let mut words: Vec<_> = request.iter().map(|word| &**word).collect();
+    words[0] = name;
+    let mut written = Vec::new();
+    write_request(&words, &mut written);
+    written
+}
+
+fn lock(mut numbers: impl Iterator<Item = usize>, held: &mut Locks) -> Option<()> {
+    let first = numbers.next()?;
+    match numbers.next() {
+        None => keys::lock_sorted([first].into_iter(), held),
+        Some(second) => {
+            let numbers = [first, second].into_iter().chain(numbers);
+            keys::lock_tables(numbers.collect(), held)
+        }
+    }
 }
 
 fn read_members(reply: &[u8]) -> Option<Vec<Key>> {
@@ -181,21 +201,30 @@ impl Command {
         let keys: Vec<_> = commands::find_valid_keys(name, request)?.collect();
         let first = held.database * SHARDS;
         let number = |key: &Key| first + find_shard(hash_key(key));
-        keys::lock_tables(keys.iter().map(|key| number(key)).collect(), held)?;
+        lock(keys.iter().map(|key| number(key)), held)?;
         let known = keys.iter().filter_map(|key| {
             let table = held.tables.get(number(key))?;
             Before::read(table, key, name, request)
         });
         let keys: Vec<_> = known.collect();
         held.is_noted_later = !keys.is_empty();
-        held.is_noted_later.then(|| Command {
-            words: [&[name.into()], &request[1..]].concat(),
-            keys,
+        held.is_noted_later.then(|| {
+            let written = REPEATED.contains(&name).then(|| write(name, request));
+            let words = match written {
+                Some(_) => Vec::new(),
+                None => [&[name.into()], &request[1..]].concat(),
+            };
+            Command {
+                words,
+                written,
+                keys,
+            }
         })
     }
 
-    pub fn note(&self, held: &mut Locks, reply: &[u8]) -> Option<()> {
+    pub fn note(mut self, held: &mut Locks, reply: &[u8]) -> Option<()> {
         held.is_noted_later = false;
+        let mut written = self.written.take();
         for before in &self.keys {
             let hash = hash_key(&before.key);
             let number = held.database * SHARDS + find_shard(hash);
@@ -203,21 +232,31 @@ impl Command {
             let table = held.tables.at(place);
             if table.dirty.contains(&before.key)
                 && let Some(position) = table.find(hash, &before.key)
-                && let Some(words) = self.shorten(before, &table.rows.items[position], reply)
+                && let Some(request) =
+                    self.shorten(before, &table.rows.items[position], reply, &mut written)
             {
                 table.dirty.remove(&before.key);
-                let words: Vec<_> = words.iter().map(|word| &**word).collect();
                 held.changes.select(held.database);
-                held.changes.add(&words);
+                held.changes.add_written(request);
             }
         }
         Some(())
     }
 
-    fn shorten(&self, before: &Before, item: &Item, reply: &[u8]) -> Option<Cow<'_, [Key]>> {
+    fn shorten(
+        &self,
+        before: &Before,
+        item: &Item,
+        reply: &[u8],
+        written: &mut Option<Vec<u8>>,
+    ) -> Option<Vec<u8>> {
         let (words, key, value) = (&self.words, &before.key, &item.value);
-        let is_same = EXPIRING.contains(&&*words[0]) || item.expiry() == before.expiry;
+        let changes_expiry = |name: &Key| EXPIRING.contains(&&**name);
+        let is_same = item.expiry() == before.expiry || words.first().is_some_and(changes_expiry);
         is_same.then_some(())?;
+        if written.is_some() {
+            return written.take();
+        }
         match &*words[0] {
             b"EXPIRE" | b"EXPIREAT" | b"PEXPIRE" | b"PEXPIREAT" => {
                 join(b"PEXPIREAT", &[key, item.expiry().to_string().as_bytes()])
@@ -230,8 +269,12 @@ impl Command {
             }
             b"XREADGROUP" => self.read_group(before, value),
             b"SPOP" => {
-                let start = [(*b"SREM").into(), key.clone()];
-                Some(Cow::Owned([&start, &*read_members(reply)?].concat()))
+                let members = read_members(reply)?;
+                let members = members.iter().map(|member| &**member);
+                join(
+                    b"SREM",
+                    &[&**key].into_iter().chain(members).collect::<Vec<_>>(),
+                )
             }
             b"SMOVE" => {
                 let name = [&b"SADD"[..], b"SREM"][usize::from(*key == words[1])];
@@ -243,14 +286,11 @@ impl Command {
             b"ZINCRBY" => join(b"ZADD", &[key, &find_new(value, words, false)?, &words[3]]),
             b"LMOVE" | b"BLMOVE" | b"RPOPLPUSH" | b"BRPOPLPUSH" => self.move_value(key, value),
             b"LMPOP" | b"BLMPOP" | b"ZMPOP" | b"BZMPOP" => pop(find_pop(words)?, before, value),
-            name @ (b"BLPOP" | b"BRPOP" | b"BZPOPMIN" | b"BZPOPMAX") => {
-                pop(&name[1..], before, value)
-            }
-            _ => Some(Cow::Borrowed(words)),
+            name => pop(&name[1..], before, value),
         }
     }
 
-    fn add_entry(&self, stream: &Stream) -> Option<Cow<'_, [Key]>> {
+    fn add_entry(&self, stream: &Stream) -> Option<Vec<u8>> {
         let (start, words) = self.words.split_at(2);
         let new = find_new_id(words)?;
         let (id, length) = (stream.last.text(), stream.length.to_string());
@@ -260,7 +300,7 @@ impl Command {
         join(&start[0], &[&[&*start[1]], trim, &[&*id], &pairs].concat())
     }
 
-    fn expire_fields(&self, before: &Before, value: &Value) -> Option<Cow<'_, [Key]>> {
+    fn expire_fields(&self, before: &Before, value: &Value) -> Option<Vec<u8>> {
         let hash = value.hash().filter(|hash| hash.len() == before.length)?;
         let expiry = |field: &Key| Some(hash.expiry(hash.find(field)?));
         let fields = find_fields(&self.words)?.iter();
@@ -272,14 +312,14 @@ impl Command {
         join(b"HPEXPIREAT", &[&start, &*fields].concat())
     }
 
-    fn read_group(&self, before: &Before, value: &Value) -> Option<Cow<'_, [Key]>> {
+    fn read_group(&self, before: &Before, value: &Value) -> Option<Vec<u8>> {
         let [name, consumer] = read_streams(b"XREADGROUP", &self.words).ok()?.group?;
         let group = stream(value)?.groups.get(&**name)?;
         let part = group.part(consumer, before.last)?;
         join(PART_OF_GROUP, &[&before.key, name, &part])
     }
 
-    fn move_value(&self, key: &Key, value: &Value) -> Option<Cow<'_, [Key]>> {
+    fn move_value(&self, key: &Key, value: &Value) -> Option<Vec<u8>> {
         let words = &self.words;
         let [from_front, to_front] = match &*words[0] {
             b"RPOPLPUSH" | b"BRPOPLPUSH" => [false, true],
@@ -299,7 +339,7 @@ impl Command {
     }
 }
 
-fn pop(name: &[u8], before: &Before, value: &Value) -> Option<Cow<'static, [Key]>> {
+fn pop(name: &[u8], before: &Before, value: &Value) -> Option<Vec<u8>> {
     let count = before.length.checked_sub(length(value))?.to_string();
     join(name, &[&before.key, count.as_bytes()])
 }

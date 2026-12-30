@@ -22,10 +22,10 @@ use crate::counts::Input;
 use crate::parts::PART_OF_GROUP;
 use crate::reader::Reader;
 use crate::{
-    Item, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
-    Transaction, Value, blocking, bulk, bulks, cluster, commands, database_count, failover,
-    find_shard, functions, hash_key, hold, keys, operating, parse_number, random, read_buffered,
-    read_line, read_request, send, shard_count, values, write_integer,
+    BULK_EXTRA, Item, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REQUEST_LIMIT, Result,
+    SHARDS, Table, Transaction, Value, blocking, bulk, bulks, cluster, commands, database_count,
+    failover, find_shard, functions, hash_key, hold, keys, operating, parse_number, random,
+    read_buffered, read_line, read_request, send, shard_count, values, write_integer,
 };
 
 pub const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
@@ -58,13 +58,18 @@ thread_local! {
     static IS_APPLYING: Cell<bool> = const { Cell::new(false) };
 }
 
-type Message = (u64, Arc<Vec<u8>>);
 pub type Address = (String, u16);
+
+struct Message {
+    position: u64,
+    databases: Option<[usize; 2]>,
+    bytes: Vec<u8>,
+}
 
 struct Replica {
     host: String,
     port: String,
-    queue: UnboundedSender<Message>,
+    queue: UnboundedSender<Arc<Message>>,
     waiting: Arc<AtomicUsize>,
     confirmed: Arc<AtomicU64>,
     is_copied: Arc<AtomicBool>,
@@ -73,11 +78,12 @@ struct Replica {
 
 struct Feed {
     id: u64,
-    queue: UnboundedReceiver<Message>,
+    queue: UnboundedReceiver<Arc<Message>>,
     waiting: Arc<AtomicUsize>,
     confirmed: Arc<AtomicU64>,
     is_copied: Arc<AtomicBool>,
     position: u64,
+    database: usize,
 }
 
 struct Primary {
@@ -101,7 +107,7 @@ pub struct Wait {
 pub struct Changes {
     bytes: Vec<u8>,
     count: usize,
-    selected: Option<usize>,
+    databases: Option<[usize; 2]>,
     texts: Vec<u8>,
     text_count: usize,
 }
@@ -119,11 +125,21 @@ impl Changes {
     }
 
     pub fn select(&mut self, database: usize) {
-        if self.selected != Some(database) {
+        let [first, last] = self.databases.unwrap_or([database; 2]);
+        if last != database {
             self.write_texts();
-            self.selected = Some(database);
-            let number = database.to_string();
-            write_request(&[b"SELECT", number.as_bytes()], &mut self.bytes);
+            write_select(database, &mut self.bytes);
+        }
+        self.databases = Some([first, database]);
+    }
+
+    pub fn add_written(&mut self, mut request: Vec<u8>) {
+        self.write_texts();
+        self.count += 1;
+        if self.bytes.is_empty() {
+            self.bytes = request;
+        } else {
+            self.bytes.append(&mut request);
         }
     }
 
@@ -196,7 +212,7 @@ impl Changes {
             self.bytes = bytes;
         }
         if self.count > 0 {
-            send_to_all(self.bytes);
+            send_to_all(self.bytes, self.databases);
         }
     }
 }
@@ -245,6 +261,7 @@ impl Feed {
             confirmed: Arc::default(),
             is_copied: Arc::default(),
             position: 0,
+            database: 0,
         };
         let replica = Replica {
             host,
@@ -263,12 +280,18 @@ impl Feed {
         feed
     }
 
-    fn take(&mut self, first: Option<Message>, limit: usize, bytes: &mut Vec<u8>) {
+    fn take(&mut self, first: Option<Arc<Message>>, limit: usize, bytes: &mut Vec<u8>) {
         let mut next = first;
-        while let Some((position, message)) = next {
-            self.waiting.fetch_sub(message.len(), Relaxed);
-            self.position = position;
-            bytes.extend(&*message);
+        while let Some(message) = next {
+            self.waiting.fetch_sub(message.bytes.len(), Relaxed);
+            self.position = message.position;
+            if let Some([first, last]) = message.databases {
+                if first != self.database {
+                    write_select(first, bytes);
+                }
+                self.database = last;
+            }
+            bytes.extend(&message.bytes);
             let has_room = bytes.len() < limit;
             next = has_room.then(|| self.queue.try_recv().ok()).flatten();
         }
@@ -282,8 +305,10 @@ impl Feed {
         let mut changes = Changes::default();
         let first = self.queue.try_recv().ok();
         self.take(first, usize::MAX, &mut changes.bytes);
+        changes.databases = Some([self.database; 2]);
         for table in held.tables.values() {
-            changes.select(table.number / SHARDS);
+            self.database = table.number / SHARDS;
+            changes.select(self.database);
             table.rows.items.iter().for_each(|item| changes.put(item));
         }
         changes.write_texts();
@@ -292,6 +317,7 @@ impl Feed {
 
     async fn write(mut self, output: &mut WriteHalf<'_>) -> io::Result<()> {
         let mut bytes = Vec::new();
+        write_select(self.database, &mut bytes);
         write_request(&[b"FLUSHALL"], &mut bytes);
         let dump = functions::dump().ok_or(ErrorKind::Other)?;
         write_request(&[b"FUNCTION", b"RESTORE", &dump, b"FLUSH"], &mut bytes);
@@ -311,8 +337,14 @@ impl Feed {
     }
 }
 
-fn write_request(words: &[&[u8]], bytes: &mut Vec<u8>) {
+pub fn write_request(words: &[&[u8]], bytes: &mut Vec<u8>) {
+    let lengths = words.iter().map(|word| word.len() + BULK_EXTRA);
+    bytes.reserve(BULK_EXTRA + lengths.sum::<usize>());
     bulks('*', words.len(), words.iter(), bytes);
+}
+
+fn write_select(database: usize, bytes: &mut Vec<u8>) {
+    write_request(&[b"SELECT", database.to_string().as_bytes()], bytes);
 }
 
 fn change_replicas<T>(change: impl FnOnce(&mut BTreeMap<u64, Replica>) -> T) -> Option<T> {
@@ -322,13 +354,18 @@ fn change_replicas<T>(change: impl FnOnce(&mut BTreeMap<u64, Replica>) -> T) -> 
     Some(result)
 }
 
-fn send_to_all(message: Vec<u8>) {
-    let (length, message) = (message.len(), Arc::new(message));
+fn send_to_all(bytes: Vec<u8>, databases: Option<[usize; 2]>) {
+    let length = bytes.len();
     change_replicas(|replicas| {
         let position = POSITION.fetch_add(length as u64, Relaxed) + length as u64;
+        let message = Arc::new(Message {
+            position,
+            databases,
+            bytes,
+        });
         replicas.retain(|_, replica| {
             let waiting = replica.waiting.fetch_add(length, Relaxed);
-            let _ = replica.queue.send((position, message.clone()));
+            let _ = replica.queue.send(message.clone());
             waiting <= QUEUE_LIMIT
         });
     });
