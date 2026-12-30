@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use crate::hashes::{WRONG_COUNT, read_fields};
 use crate::{
     Group, Hash, Item, Key, Locks, NEVER, Outcome, REMOVED_TOGETHER, SYNTAX_ERROR, Table, Value,
-    WRONG_TYPE, allocated, change_expiry, change_group_at, change_stored, keys, lists, now,
-    read_expiry, write_integer,
+    WRONG_TYPE, allocated, change_group_at, change_stored, fitting, keys, lists, now, read_expiry,
+    write_integer,
 };
 
 type Show<'a> = dyn FnMut(&[u8], &[u8]) -> Option<()> + 'a;
@@ -18,17 +18,50 @@ const CHANGED: i64 = 1;
 const REMOVED: i64 = 2;
 
 const EXPIRING_MEMORY: usize = 80;
-const ORDER_MEMORY: usize = 34;
+const ORDER_MEMORY: usize = 26;
 
 pub fn is_past(expiry: i64, now: i64) -> bool {
     expiry != NEVER && expiry <= now
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Due {
+    high: i32,
+    low: u32,
+    position: u32,
+}
+
+impl Due {
+    fn new(expiry: i64, position: usize) -> Due {
+        Due {
+            high: (expiry >> 32) as i32,
+            low: expiry as u32,
+            position: position as u32,
+        }
+    }
+
+    fn expiry(self) -> i64 {
+        i64::from(self.high) << 32 | i64::from(self.low)
+    }
+}
+
+fn change_due(order: &mut BTreeSet<Due>, position: usize, before: i64, after: i64) {
+    if before == after {
+        return;
+    }
+    if before != NEVER {
+        order.remove(&Due::new(before, position));
+    }
+    if after != NEVER {
+        order.insert(Due::new(after, position));
+    }
 }
 
 #[derive(Clone)]
 pub struct ExpiringHash {
     pub fields: Hash,
     times: Vec<i64>,
-    order: BTreeSet<(i64, u32)>,
+    order: BTreeSet<Due>,
 }
 
 impl ExpiringHash {
@@ -38,7 +71,7 @@ impl ExpiringHash {
     }
 
     fn first(&self) -> i64 {
-        self.order.first().map_or(NEVER, |(expiry, _)| *expiry)
+        self.order.first().map_or(NEVER, |due| due.expiry())
     }
 
     pub fn visit(&self, now: i64, show: &mut Show) -> Option<()> {
@@ -54,14 +87,16 @@ impl ExpiringHash {
 
     fn change(&mut self, position: usize, expiry: i64) {
         let before = mem::replace(&mut self.times[position], expiry);
-        change_expiry(&mut self.order, position, before, expiry);
+        change_due(&mut self.order, position, before, expiry);
     }
 
     pub fn insert(&mut self, pair: &mut [Key; 2]) -> (usize, Option<Key>) {
         let (position, replaced) = self.fields.insert(pair);
         if replaced.is_none() {
             if self.times.len() == self.times.capacity() {
-                self.times.reserve_exact(self.times.len() / 4 + 1);
+                let count = self.times.len();
+                let room = fitting::<i64>(count + count / 8 + 1);
+                self.times.reserve_exact(room - count);
             }
             self.times.push(NEVER);
         }
@@ -72,8 +107,8 @@ impl ExpiringHash {
         let last = self.times.len() - 1;
         let moved = self.times[last];
         let expiry = self.times.swap_remove(position);
-        change_expiry(&mut self.order, position, expiry, moved);
-        change_expiry(&mut self.order, last, moved, NEVER);
+        change_due(&mut self.order, position, expiry, moved);
+        change_due(&mut self.order, last, moved, NEVER);
         if self.times.len() < self.times.capacity() / 4 {
             self.times.shrink_to(self.times.len() * 2);
         }
@@ -143,9 +178,9 @@ impl Hash {
     }
 
     pub fn keep_times(&mut self, times: Vec<i64>) {
-        let order = times.iter().copied().zip(0..);
+        let order = times.iter().enumerate().filter(|(_, time)| **time != NEVER);
         *self = Hash::Expiring(Box::new(ExpiringHash {
-            order: order.filter(|(time, _)| *time != NEVER).collect(),
+            order: order.map(|(place, time)| Due::new(*time, place)).collect(),
             times,
             fields: mem::take(self),
         }));
@@ -204,8 +239,8 @@ impl Hash {
             Hash::Timed(packed) => packed.times().position(|time| is_past(time, now)),
             Hash::Expiring(expiring) => {
                 let first = expiring.order.first();
-                let first = first.filter(|(expiry, _)| *expiry <= now);
-                first.map(|(_, position)| *position as usize)
+                let first = first.filter(|due| due.expiry() <= now);
+                first.map(|due| due.position as usize)
             }
             _ => None,
         }
@@ -216,8 +251,8 @@ impl Hash {
         if let Hash::Timed(packed) = self {
             last = packed.times().filter(|time| is_past(*time, now)).max();
         } else if let Hash::Expiring(expiring) = self {
-            let expired = expiring.order.range(..=(now, u32::MAX)).next_back();
-            last = expired.map(|(expiry, _)| *expiry);
+            let expired = expiring.order.range(..Due::new(now + 1, 0)).next_back();
+            last = expired.map(|due| due.expiry());
         }
         last
     }
@@ -231,7 +266,7 @@ impl Hash {
             Hash::Expiring(expiring) => {
                 let last = expiring.order.last();
                 expiring.order.len() == expiring.times.len()
-                    && last.is_some_and(|(expiry, _)| *expiry <= now())
+                    && last.is_some_and(|due| due.expiry() <= now())
             }
             _ => false,
         }
