@@ -1399,7 +1399,11 @@ impl Table {
         self.change_end(position, item.end, NEVER);
         self.change_field_end(position, item.value.first_expiry(), NEVER);
         self.move_ends(position);
-        change_stored(item.limited_memory(), 0);
+        let memory = match item.value {
+            Value::Text(_) => item.limited_memory(),
+            Value::Group(_) => item.memory(),
+        };
+        change_stored(memory, 0);
         self.mark_changed(&item.key);
         item
     }
