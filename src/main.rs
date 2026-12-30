@@ -1361,7 +1361,7 @@ impl Item {
 
     fn is_unexpired(&self) -> bool {
         let expiry = self.expiry();
-        expiry == NEVER || expiry > now()
+        expiry == NEVER || expiry > now() || replicas::is_applying()
     }
 
     fn is_unexpired_at(&self, now: i64) -> bool {
