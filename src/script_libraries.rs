@@ -1,8 +1,12 @@
 use std::borrow::Cow;
+use std::io::Write;
 use std::iter::once;
+use std::ptr::null_mut;
 use std::slice;
 
-use mlua::{Error, Lua, MultiValue, Result, Table, Value, ffi, ffi::lua_State};
+use mlua::{
+    Error, FromLuaMulti, IntoLuaMulti, Lua, MultiValue, Result, Table, Value, ffi, ffi::lua_State,
+};
 
 const JSON_DEPTH: usize = 1000;
 const PACKED_DEPTH: usize = 16;
@@ -15,6 +19,17 @@ const BAD_ESCAPE: &str = "Expected value but found invalid escape code";
 const OPEN_TEXT: &str = "Expected value but found unexpected end of string";
 const ONE_ARGUMENT: &str = "bad argument #1 to '?' (expected 1 argument)";
 const SHORT_DATA: &str = "bad argument #2 to '?' (data string too short)";
+const KINDS: &[&str] = &[
+    "nil",
+    "boolean",
+    "lightuserdata",
+    "number",
+    "string",
+    "table",
+    "function",
+    "userdata",
+    "thread",
+];
 const TOKENS: &[(&str, &str)] = &[
     ("{", "T_OBJ_BEGIN"),
     ("}", "T_OBJ_END"),
@@ -40,6 +55,7 @@ struct Shape {
 struct Reader<'a> {
     text: &'a [u8],
     place: usize,
+    found: Vec<u8>,
 }
 
 struct Part {
@@ -54,7 +70,7 @@ fn error(text: impl Into<String>) -> Error {
 }
 
 fn require(is_true: bool, text: &str) -> Result<()> {
-    is_true.then_some(()).ok_or(error(text))
+    is_true.then_some(()).ok_or_else(|| error(text))
 }
 
 fn wrong_type(values: &[Value], place: usize, wanted: &str) -> Error {
@@ -90,16 +106,14 @@ fn string(lua: &Lua, bytes: &[u8]) -> Result<Value> {
 }
 
 pub fn number(value: &Value) -> Option<f64> {
-    match value {
-        Value::Integer(number) => Some(*number as f64),
-        value => value.as_f64(),
-    }
+    let whole = value.as_integer().unwrap_or(0) as f64;
+    value.as_f64().or(value.is_integer().then_some(whole))
 }
 
-fn whole(value: &Value) -> Option<i64> {
+fn whole(number: f64) -> Option<i64> {
     let range = -2f64.powi(63)..2f64.powi(63);
-    let number = number(value).filter(|number| number.fract() == 0.0 && range.contains(number));
-    number.map(|number| number as i64)
+    let is_whole = number.fract() == 0.0 && range.contains(&number);
+    is_whole.then_some(number as i64)
 }
 
 fn take<'a>(rest: &mut &'a [u8], count: usize, text: &'static str) -> Raw<&'a [u8]> {
@@ -117,7 +131,7 @@ impl Shape {
         }
     }
 
-    fn add(&mut self, key: &Value) {
+    fn add(&mut self, key: f64) {
         let place = whole(key).unwrap_or(0).max(0) as usize;
         self.is_list &= place > 0;
         self.count += 1;
@@ -125,13 +139,45 @@ impl Shape {
     }
 }
 
-fn find_shape(table: &Table) -> Result<Shape> {
+unsafe fn find_raw_shape(state: *mut lua_State) -> Shape {
     let mut shape = Shape::new();
-    table.for_each(|key: Value, _: Value| {
-        shape.add(&key);
-        Ok(())
-    })?;
-    Ok(shape)
+    unsafe {
+        ffi::lua_pushnil(state);
+        while ffi::lua_next(state, -2) != 0 {
+            let is_number = ffi::lua_type(state, -2) == ffi::LUA_TNUMBER;
+            shape.add(if is_number {
+                ffi::lua_tonumber(state, -2)
+            } else {
+                0.0
+            });
+            ffi::lua_pop(state, 1);
+        }
+    }
+    shape
+}
+
+fn run_raw<R: FromLuaMulti>(
+    lua: &Lua,
+    values: impl IntoLuaMulti,
+    action: impl FnOnce(*mut lua_State) -> Result<()>,
+) -> Result<R> {
+    let mut result = Ok(());
+    let value = unsafe {
+        lua.exec_raw(values, |state| {
+            result = action(state);
+            ffi::lua_settop(state, 1);
+        })
+    }?;
+    result?;
+    Ok(value)
+}
+
+unsafe fn read_raw_text<'a>(state: *mut lua_State, place: i32) -> &'a [u8] {
+    let mut length = 0;
+    unsafe {
+        let start = ffi::lua_tolstring(state, place, &mut length);
+        slice::from_raw_parts(start.cast::<u8>(), length)
+    }
 }
 
 fn write_json_text(text: &[u8], output: &mut Vec<u8>) {
@@ -151,65 +197,116 @@ fn write_json_text(text: &[u8], output: &mut Vec<u8>) {
     output.push(b'"');
 }
 
-fn write_json(lua: &Lua, value: &Value, depth: usize, output: &mut Vec<u8>) -> Result<()> {
+fn write_json_number(number: f64, output: &mut Vec<u8>) -> Result<()> {
+    require(
+        number.is_finite(),
+        "Cannot serialise number: must not be NaN or Inf",
+    )?;
+    let whole = number as i64;
+    if (whole as f64).to_bits() == number.to_bits() && whole.unsigned_abs() < 100_000_000_000_000 {
+        return Ok(write!(output, "{whole}")?);
+    }
+    let mut shown = [0; 32];
+    let start = shown.as_mut_ptr().cast();
+    let length = unsafe { libc::snprintf(start, shown.len(), c"%.14g".as_ptr(), number) };
+    output.extend(&shown[..length as usize]);
+    Ok(())
+}
+
+unsafe fn write_json(state: *mut lua_State, depth: usize, output: &mut Vec<u8>) -> Result<()> {
     require(output.len() < SIZE, "the result is too large")?;
-    match value {
-        Value::Boolean(is_true) => output.extend(is_true.to_string().into_bytes()),
-        Value::Integer(_) | Value::Number(_) => {
-            require(
-                number(value).is_some_and(f64::is_finite),
-                "Cannot serialise number: must not be NaN or Inf",
-            )?;
-            output.extend(text(lua, slice::from_ref(value), 0)?);
-        }
-        Value::String(text) => write_json_text(&text.as_bytes(), output),
-        Value::Table(table) => write_json_table(lua, table, depth + 1, output)?,
-        value => {
-            let kind = value.type_name();
-            require(
-                value.is_nil() || value.is_null(),
-                &format!("Cannot serialise {kind}: type not supported"),
-            )?;
-            output.extend(b"null");
+    unsafe {
+        match ffi::lua_type(state, -1) {
+            ffi::LUA_TNIL | ffi::LUA_TLIGHTUSERDATA => output.extend(b"null"),
+            ffi::LUA_TBOOLEAN if ffi::lua_toboolean(state, -1) == 0 => output.extend(b"false"),
+            ffi::LUA_TBOOLEAN => output.extend(b"true"),
+            ffi::LUA_TNUMBER => write_json_number(ffi::lua_tonumber(state, -1), output)?,
+            ffi::LUA_TSTRING => write_json_text(read_raw_text(state, -1), output),
+            ffi::LUA_TTABLE => write_json_table(state, depth + 1, output)?,
+            kind => {
+                let kind = KINDS[kind as usize];
+                let text = format!("Cannot serialise {kind}: type not supported");
+                return Err(error(text));
+            }
         }
     }
     Ok(())
 }
 
-fn write_json_table(lua: &Lua, table: &Table, depth: usize, output: &mut Vec<u8>) -> Result<()> {
+unsafe fn write_json_table(
+    state: *mut lua_State,
+    depth: usize,
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    if depth > JSON_DEPTH {
+        let text = format!("Cannot serialise, excessive nesting ({depth})");
+        return Err(error(text));
+    }
+    unsafe {
+        ffi::luaL_checkstack(state, 4, c"".as_ptr());
+        let shape = find_raw_shape(state);
+        if shape.is_list && shape.count > 0 {
+            return write_json_list(state, &shape, depth, output);
+        }
+        write_json_fields(state, depth, output)
+    }
+}
+
+unsafe fn write_json_list(
+    state: *mut lua_State,
+    shape: &Shape,
+    depth: usize,
+    output: &mut Vec<u8>,
+) -> Result<()> {
     require(
-        depth <= JSON_DEPTH,
-        &format!("Cannot serialise, excessive nesting ({depth})"),
+        shape.last <= 10 || shape.last <= shape.count.saturating_mul(2),
+        "Cannot serialise table: excessively sparse array",
     )?;
-    let shape = find_shape(table)?;
-    if shape.is_list && shape.count > 0 {
-        require(
-            shape.last <= 10 || shape.last <= shape.count.saturating_mul(2),
-            "Cannot serialise table: excessively sparse array",
-        )?;
-        for place in 1..=shape.last {
-            output.push(if place == 1 { b'[' } else { b',' });
-            write_json(lua, &table.raw_get(place)?, depth, output)?;
+    for place in 1..=shape.last {
+        output.push(if place == 1 { b'[' } else { b',' });
+        unsafe {
+            ffi::lua_rawgeti(state, -1, place as _);
+            write_json(state, depth, output)?;
+            ffi::lua_pop(state, 1);
         }
-        output.push(b']');
-        return Ok(());
     }
-    output.push(b'{');
-    for (place, pair) in table.pairs::<Value, Value>().enumerate() {
-        let (key, value) = pair?;
-        let kind = key.type_name();
-        require(
-            number(&key).is_some() || key.is_string(),
-            &format!("Cannot serialise {kind}: table key must be a number or string"),
-        )?;
-        if place > 0 {
-            output.push(b',');
+    output.push(b']');
+    Ok(())
+}
+
+unsafe fn write_json_key(state: *mut lua_State, output: &mut Vec<u8>) -> Result<()> {
+    let kind = unsafe { ffi::lua_type(state, -2) };
+    if kind != ffi::LUA_TNUMBER && kind != ffi::LUA_TSTRING {
+        let kind = KINDS[kind as usize];
+        let text = format!("Cannot serialise {kind}: table key must be a number or string");
+        return Err(error(text));
+    }
+    unsafe {
+        ffi::lua_pushvalue(state, -2);
+        write_json_text(read_raw_text(state, -1), output);
+        ffi::lua_pop(state, 1);
+    }
+    Ok(())
+}
+
+unsafe fn write_json_fields(
+    state: *mut lua_State,
+    depth: usize,
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    let mut mark = b'{';
+    unsafe {
+        ffi::lua_pushnil(state);
+        while ffi::lua_next(state, -2) != 0 {
+            output.push(mark);
+            write_json_key(state, output)?;
+            output.push(b':');
+            write_json(state, depth, output)?;
+            ffi::lua_pop(state, 1);
+            mark = b',';
         }
-        write_json_text(&text(lua, &[key], 0)?, output);
-        output.push(b':');
-        write_json(lua, &value, depth, output)?;
     }
-    output.push(b'}');
+    output.extend(if mark == b'{' { &b"{}"[..] } else { b"}" });
     Ok(())
 }
 
@@ -217,18 +314,22 @@ fn count_digits(text: &[u8]) -> usize {
     text.iter().take_while(|byte| byte.is_ascii_digit()).count()
 }
 
+fn starts_like(text: &[u8], word: &str) -> bool {
+    let start = text.get(..word.len()).unwrap_or(text);
+    start.eq_ignore_ascii_case(word.as_bytes())
+}
+
 fn read_number(text: &[u8]) -> Option<(f64, usize)> {
     let signs = usize::from(text.starts_with(b"-") || text.starts_with(b"+"));
     let sign = if text.starts_with(b"-") { -1.0 } else { 1.0 };
     let body = &text[signs..];
-    let start = body[..body.len().min(8)].to_ascii_lowercase();
     for word in ["infinity", "inf", "nan"] {
-        if start.starts_with(word.as_bytes()) {
+        if starts_like(body, word) {
             let number = word.parse::<f64>().ok()?;
             return Some((sign * number, signs + word.len()));
         }
     }
-    if start.starts_with(b"0x") {
+    if starts_like(body, "0x") {
         let digits = body[2..]
             .iter()
             .map_while(|byte| (*byte as char).to_digit(16));
@@ -249,8 +350,8 @@ fn read_number(text: &[u8]) -> Option<(f64, usize)> {
     Some((sign * number, signs + end))
 }
 
-impl Reader<'_> {
-    fn rest(&self) -> &[u8] {
+impl<'a> Reader<'a> {
+    fn rest(&self) -> &'a [u8] {
         &self.text[self.place..]
     }
 
@@ -267,7 +368,9 @@ impl Reader<'_> {
 
     fn expect(&mut self, word: &str, wanted: &str) -> Result<()> {
         let is_there = self.starts(word);
-        is_there.then_some(()).ok_or(self.unexpected(wanted))
+        is_there
+            .then_some(())
+            .ok_or_else(|| self.unexpected(wanted))
     }
 
     fn unexpected(&self, wanted: &str) -> Error {
@@ -302,97 +405,130 @@ impl Reader<'_> {
         Some((char::from_u32(first)?, 6))
     }
 
-    fn read_text(&mut self) -> Result<Vec<u8>> {
-        let mut text = Vec::new();
+    fn read_text(&mut self) -> Result<()> {
+        self.found.clear();
         loop {
             match *self.rest() {
                 [] | [0, ..] => return Err(self.fail_here(OPEN_TEXT)),
                 [b'"', ..] => {
                     self.place += 1;
-                    return Ok(text);
+                    return Ok(());
                 }
                 [b'\\', b'u', ..] => {
-                    let letter = self.read_letter().ok_or(self.fail_here(BAD_UNICODE));
+                    let letter = self
+                        .read_letter()
+                        .ok_or_else(|| self.fail_here(BAD_UNICODE));
                     let (letter, length) = letter?;
-                    text.extend(letter.encode_utf8(&mut [0; 4]).as_bytes());
+                    self.found
+                        .extend(letter.encode_utf8(&mut [0; 4]).as_bytes());
                     self.place += length;
                 }
                 [b'\\', ref rest @ ..] => {
                     let mut known = b"\"\\/bfnrt".iter().zip(b"\"\\/\x08\x0c\n\r\t");
                     let found = known.find(|(mark, _)| rest.first() == Some(mark));
-                    let (_, byte) = found.ok_or(self.fail_here(BAD_ESCAPE))?;
-                    text.push(*byte);
+                    let (_, byte) = found.ok_or_else(|| self.fail_here(BAD_ESCAPE))?;
+                    self.found.push(*byte);
                     self.place += 2;
                 }
-                [byte, ..] => {
-                    text.push(byte);
-                    self.place += 1;
+                ref rest => {
+                    let is_plain = |byte: &&u8| !matches!(byte, 0 | b'"' | b'\\');
+                    let length = rest.iter().take_while(is_plain).count();
+                    self.found.extend(&rest[..length]);
+                    self.place += length;
                 }
             }
         }
     }
 
     fn check_depth(&self, depth: usize) -> Result<()> {
-        let text = format!("Found too many nested data structures ({depth})");
-        let error = error(format!("{text} at character {}", self.place));
-        (depth <= JSON_DEPTH).then_some(()).ok_or(error)
+        if depth > JSON_DEPTH {
+            let text = format!("Found too many nested data structures ({depth})");
+            return Err(error(format!("{text} at character {}", self.place)));
+        }
+        Ok(())
     }
 
-    fn read_value(&mut self, lua: &Lua, depth: usize) -> Result<Value> {
-        if self.starts("{") {
-            return self.read_fields(lua, depth + 1);
-        }
-        if self.starts("[") {
-            return self.read_list(lua, depth + 1);
-        }
-        if self.starts("\"") {
-            return string(lua, &self.read_text()?);
-        }
-        for (word, value) in [
-            ("null", Value::NULL),
-            ("true", Value::Boolean(true)),
-            ("false", Value::Boolean(false)),
-        ] {
-            if self.starts(word) {
-                return Ok(value);
+    unsafe fn push_text(&mut self, state: *mut lua_State) -> Result<()> {
+        self.read_text()?;
+        let start = self.found.as_ptr().cast();
+        unsafe { ffi::lua_pushlstring(state, start, self.found.len()) };
+        Ok(())
+    }
+
+    unsafe fn push_value(&mut self, state: *mut lua_State, depth: usize) -> Result<()> {
+        unsafe {
+            if self.starts("{") {
+                return self.push_fields(state, depth + 1);
+            }
+            if self.starts("[") {
+                return self.push_list(state, depth + 1);
+            }
+            if self.starts("\"") {
+                return self.push_text(state);
+            }
+            if self.starts("null") {
+                ffi::lua_pushlightuserdata(state, null_mut());
+                return Ok(());
+            }
+            for (word, value) in [("true", 1), ("false", 0)] {
+                if self.starts(word) {
+                    ffi::lua_pushboolean(state, value);
+                    return Ok(());
+                }
             }
         }
         let number = read_number(self.rest());
-        let (number, length) = number.ok_or(self.unexpected("value"))?;
+        let (number, length) = number.ok_or_else(|| self.unexpected("value"))?;
         self.place += length;
-        Ok(Value::Number(number))
+        unsafe { ffi::lua_pushnumber(state, number) };
+        Ok(())
     }
 
-    fn read_fields(&mut self, lua: &Lua, depth: usize) -> Result<Value> {
+    unsafe fn push_table(&self, state: *mut lua_State, depth: usize) -> Result<()> {
         self.check_depth(depth)?;
-        let table = lua.create_table()?;
+        unsafe {
+            ffi::luaL_checkstack(state, 4, c"".as_ptr());
+            ffi::lua_newtable(state);
+        }
+        Ok(())
+    }
+
+    unsafe fn push_fields(&mut self, state: *mut lua_State, depth: usize) -> Result<()> {
+        unsafe { self.push_table(state, depth)? };
         if self.starts("}") {
-            return Ok(Value::Table(table));
+            return Ok(());
         }
         loop {
             self.expect("\"", "object key string")?;
-            let key = string(lua, &self.read_text()?)?;
+            unsafe { self.push_text(state)? };
             self.expect(":", "colon")?;
-            table.raw_set(key, self.read_value(lua, depth)?)?;
+            unsafe {
+                self.push_value(state, depth)?;
+                ffi::lua_rawset(state, -3);
+            }
             if self.starts("}") {
-                return Ok(Value::Table(table));
+                return Ok(());
             }
             self.expect(",", "comma or object end")?;
         }
     }
 
-    fn read_list(&mut self, lua: &Lua, depth: usize) -> Result<Value> {
-        self.check_depth(depth)?;
-        let table = lua.create_table()?;
+    unsafe fn push_list(&mut self, state: *mut lua_State, depth: usize) -> Result<()> {
+        unsafe { self.push_table(state, depth)? };
         if self.starts("]") {
-            return Ok(Value::Table(table));
+            return Ok(());
         }
+        let mut place = 1;
         loop {
-            table.raw_push(self.read_value(lua, depth)?)?;
+            unsafe {
+                self.push_value(state, depth)?;
+                ffi::lua_rawseti(state, -2, place);
+            }
             if self.starts("]") {
-                return Ok(Value::Table(table));
+                return Ok(());
             }
             self.expect(",", "comma or array end")?;
+            place += 1;
         }
     }
 }
@@ -400,7 +536,9 @@ impl Reader<'_> {
 fn encode(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
     require(values.len() == 1, ONE_ARGUMENT)?;
     let mut output = Vec::new();
-    write_json(lua, &values[0], 0, &mut output)?;
+    run_raw::<()>(lua, &values[0], |state| unsafe {
+        write_json(state, 0, &mut output)
+    })?;
     Ok(vec![string(lua, &output)?])
 }
 
@@ -410,11 +548,14 @@ fn decode(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
     let mut reader = Reader {
         text: &text,
         place: 0,
+        found: Vec::new(),
     };
-    let value = reader.read_value(lua, 0)?;
+    let value = run_raw(lua, (), |state| unsafe { reader.push_value(state, 0) })?;
     reader.starts("");
     let is_done = reader.rest().is_empty();
-    is_done.then_some(()).ok_or(reader.unexpected("the end"))?;
+    is_done
+        .then_some(())
+        .ok_or_else(|| reader.unexpected("the end"))?;
     Ok(vec![value])
 }
 
@@ -429,7 +570,7 @@ fn write_length(count: usize, few: (usize, u8), marks: [u8; 3], output: &mut Vec
 }
 
 fn write_number(number: f64, output: &mut Vec<u8>) {
-    let Some(whole) = whole(&Value::Number(number)) else {
+    let Some(whole) = whole(number) else {
         let short = number as f32;
         if f64::from(short) == number {
             output.push(0xca);
@@ -455,20 +596,6 @@ fn write_number(number: f64, output: &mut Vec<u8>) {
     output.extend(&whole.to_be_bytes()[8 - length..]);
 }
 
-unsafe fn find_raw_shape(state: *mut lua_State) -> Shape {
-    let mut shape = Shape::new();
-    unsafe {
-        ffi::lua_pushnil(state);
-        while ffi::lua_next(state, -2) != 0 {
-            let is_number = ffi::lua_type(state, -2) == ffi::LUA_TNUMBER;
-            let number = is_number.then(|| ffi::lua_tonumber(state, -2));
-            shape.add(&number.map_or(Value::Nil, Value::Number));
-            ffi::lua_pop(state, 1);
-        }
-    }
-    shape
-}
-
 unsafe fn write_packed(state: *mut lua_State, depth: usize, output: &mut Vec<u8>) -> Raw<()> {
     let has_room = output.len() < SIZE;
     has_room.then_some(()).ok_or("the result is too large")?;
@@ -477,10 +604,9 @@ unsafe fn write_packed(state: *mut lua_State, depth: usize, output: &mut Vec<u8>
             ffi::LUA_TBOOLEAN => output.push(0xc2 + ffi::lua_toboolean(state, -1) as u8),
             ffi::LUA_TNUMBER => write_number(ffi::lua_tonumber(state, -1), output),
             ffi::LUA_TSTRING => {
-                let mut length = 0;
-                let start = ffi::lua_tolstring(state, -1, &mut length);
-                write_length(length, (32, 0xa0), [0xd9, 0xda, 0xdb], output);
-                output.extend(slice::from_raw_parts(start.cast::<u8>(), length));
+                let text = read_raw_text(state, -1);
+                write_length(text.len(), (32, 0xa0), [0xd9, 0xda, 0xdb], output);
+                output.extend(text);
             }
             ffi::LUA_TTABLE if depth < PACKED_DEPTH => {
                 write_packed_table(state, depth + 1, output)?;
@@ -517,15 +643,10 @@ unsafe fn write_packed_table(state: *mut lua_State, depth: usize, output: &mut V
 }
 
 fn write_packed_value(lua: &Lua, value: &Value, output: &mut Vec<u8>) -> Result<()> {
-    let mut result = Ok(());
-    unsafe {
-        lua.exec_raw::<()>(value, |state| {
-            ffi::luaL_checkstack(state, 4 * PACKED_DEPTH as i32, c"".as_ptr());
-            result = write_packed(state, 0, output);
-            ffi::lua_settop(state, 0);
-        })
-    }?;
-    result.map_err(error)
+    run_raw(lua, value, |state| unsafe {
+        ffi::luaL_checkstack(state, 4 * PACKED_DEPTH as i32, c"".as_ptr());
+        write_packed(state, 0, output).map_err(error)
+    })
 }
 
 fn read_whole(bytes: &[u8], is_signed: bool) -> f64 {
@@ -623,16 +744,10 @@ unsafe fn push_packed_fields(
 }
 
 fn read_packed(lua: &Lua, rest: &mut &[u8]) -> Result<Value> {
-    let mut result = Ok(());
-    let value = unsafe {
-        lua.exec_raw((), |state| {
-            ffi::luaL_checkstack(state, 3 * READ_DEPTH as i32, c"".as_ptr());
-            result = push_packed(state, rest, 0);
-            ffi::lua_settop(state, 1);
-        })
-    }?;
-    result.map_err(error)?;
-    Ok(value)
+    run_raw(lua, (), |state| unsafe {
+        ffi::luaL_checkstack(state, 3 * READ_DEPTH as i32, c"".as_ptr());
+        push_packed(state, rest, 0).map_err(error)
+    })
 }
 
 fn pack(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
@@ -835,7 +950,7 @@ fn struct_unpack(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
                 end.ok_or(error("unfinished string in data"))?
             }
             (b'c', 0) => {
-                let size = found.pop().as_ref().and_then(whole);
+                let size = found.pop().as_ref().and_then(number).and_then(whole);
                 size.ok_or(error("format 'c0' needs a previous size"))? as usize
             }
             (_, size) => size,
