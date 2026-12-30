@@ -466,12 +466,12 @@ fn is_late(rest: u64) -> bool {
     now() as u64 > CONTACT_UNTIL.load(Relaxed).saturating_add(rest)
 }
 
-pub fn is_holding() -> bool {
-    IS_HOLDING.load(Relaxed) || migrate::is_holding()
+pub fn is_holding(name: &[u8]) -> bool {
+    IS_HOLDING.load(Relaxed) || migrate::is_holding(name)
 }
 
-pub async fn wait_to_write(changes_data: bool) {
-    while changes_data && is_holding() {
+pub async fn wait_to_write(name: &[u8], changes_data: bool) {
+    while changes_data && is_holding(name) {
         Box::pin(sleep(HOLD_PAUSE)).await;
     }
 }

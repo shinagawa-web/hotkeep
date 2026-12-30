@@ -73,8 +73,8 @@ struct Target {
     limit: Duration,
 }
 
-pub fn is_holding() -> bool {
-    HOLDING.load(Relaxed) > 0
+pub fn is_holding(name: &[u8]) -> bool {
+    HOLDING.load(Relaxed) > 0 && !name.starts_with(b"RESTORE")
 }
 
 pub fn dump(key: &[u8], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
