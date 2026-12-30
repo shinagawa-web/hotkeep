@@ -13,6 +13,7 @@ const DEFAULT_COUNT: usize = 10;
 const MOST_IN_STEP: usize = 10_000;
 pub const MOST_IN_LOCK: usize = 1000;
 const SLOTS_LIKE_ITEM: usize = 16;
+const SLOTS_FOR_ITEM: usize = 6;
 
 pub const BAD_CURSOR: &str = "-ERR invalid cursor\r\n";
 const BAD_CLUSTER_CURSOR: &str = "-ERR Invalid cursor\r\n";
@@ -111,23 +112,31 @@ impl<T: Row> Rows<T> {
             return Some((1 << 32, self.items.len()));
         }
         let first = self.first_slot(from);
-        let last = slots.min(first + count * 4 / 3);
-        let next = ((last as u64) << 32).div_ceil(slots as u64);
-        let hashes = u64::from(from)..next;
+        let mut last = slots.min(first + count * SLOTS_FOR_ITEM);
         let mut looked = 0;
         let mut slot = first;
-        while slot < first + slots && (slot < last || self.index[slot % slots] != FREE) {
-            let content = self.index[slot % slots];
-            slot += 1;
+        loop {
+            let place = if slot < slots { slot } else { slot - slots };
+            let content = self.index[place];
+            if slot >= last && content == FREE {
+                break;
+            }
             if content != FREE {
-                looked += 1;
+                if looked >= count {
+                    last = last.min(slot);
+                }
                 let position = (content & self.position_bits()) as usize;
                 let item = &self.items[position];
-                if hashes.contains(&item.hash().into()) {
+                let wanted = self.first_slot(item.hash());
+                let is_in_turn = (wanted <= place) == (slot < slots);
+                if item.hash() >= from && wanted < last && is_in_turn {
                     show(position, item)?;
+                    looked += 1;
                 }
             }
+            slot += 1;
         }
+        let next = ((last as u64) << 32).div_ceil(slots as u64);
         Some((next, looked.max((last - first).div_ceil(SLOTS_LIKE_ITEM))))
     }
 }
