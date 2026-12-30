@@ -155,7 +155,7 @@ impl State {
     }
 }
 
-fn build(words: &[&[u8]]) -> Option<Vec<u8>> {
+pub fn build(words: &[&[u8]]) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     bulks('*', words.len(), words.iter(), &mut bytes)?;
     Some(bytes)
@@ -182,8 +182,9 @@ async fn write(
             let password = hold(&PASSWORD).clone();
             let login = build(&[b"AUTH", &password]);
             let login = login.filter(|_| !password.is_empty());
-            stream.write_all(&login.unwrap_or_default()).await?;
-            stream
+            let start = [&login.unwrap_or_default(), bytes].concat();
+            stream.write_all(&start).await?;
+            return Ok(stream);
         }
     };
     stream.write_all(bytes).await?;

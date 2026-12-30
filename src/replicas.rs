@@ -558,7 +558,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     }
     let port = PORT.load(Relaxed).to_string();
     write_request(&[b"HOTKEEP.FOLLOW", port.as_bytes()], &mut greeting);
-    let mut client = Client::new(&stream, address);
+    let mut client = Client::new(&stream, address, usize::MAX).ok_or("refused")?;
     client.listed.set(FROM_PRIMARY, true);
     let (input, mut output) = stream.split();
     output.write_all(&greeting).await?;

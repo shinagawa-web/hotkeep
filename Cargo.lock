@@ -73,6 +73,7 @@ dependencies = [
 name = "hotkeep"
 version = "0.2.0"
 dependencies = [
+ "libc",
  "mlua",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
