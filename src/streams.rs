@@ -419,6 +419,12 @@ pub fn read_new(
     reply_error(done, replies)
 }
 
+pub fn meets_another_type(key: &[u8], keys: &[Key], held: &mut Locks) -> bool {
+    let is_stream = look(key, held, |stream| Ok(stream.map(|_| ())));
+    let mut keys = keys.iter();
+    is_stream == Ok(Some(())) && keys.any(|key| look(key, held, |_| Ok(Some(()))).is_err())
+}
+
 pub fn set_ends(request: &mut [Key], count: usize, held: &mut Locks) -> Option<()> {
     let (before, ids) = request.split_at_mut(request.len() - count);
     let keys = &before[before.len() - count..];
