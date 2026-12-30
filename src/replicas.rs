@@ -16,6 +16,7 @@ use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
 
 use crate::clients::{Client, PRIMARY as FROM_PRIMARY, REPLICA};
+use crate::copies::Copy;
 use crate::counts::Input;
 use crate::reader::Reader;
 use crate::{
@@ -104,7 +105,7 @@ pub struct Changes {
     text_count: usize,
 }
 
-struct Arrived {
+pub struct Arrived {
     changes: Transaction,
     shards: Vec<usize>,
     memory: u64,
@@ -276,6 +277,7 @@ impl Feed {
         let mut held = Locks::default();
         let numbers = (0..database_count()).map(|database| database * SHARDS + shard);
         keys::lock_tables(numbers.collect(), &mut held)?;
+        (!self.queue.is_closed()).then_some(())?;
         let mut changes = Changes::default();
         let first = self.queue.try_recv().ok();
         self.take(first, usize::MAX, &mut changes.bytes);
@@ -389,6 +391,14 @@ pub fn position() -> u64 {
 
 pub fn is_following() -> bool {
     ROUND.load(Relaxed) != 0
+}
+
+pub fn is_current(round: u64) -> bool {
+    ROUND.load(Relaxed) == round
+}
+
+pub fn send_all_away() {
+    drop(change_replicas(mem::take));
 }
 
 pub fn publish(name: &[u8], channel: &[u8], text: &[u8]) {
@@ -637,6 +647,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     if mem::take(hands_over) {
         failover::note_taken();
     }
+    let mut copy = Some(Copy::start(&mut client).await);
     let mut arrived = Arrived::new(client.database);
     loop {
         let mut request = Vec::new();
@@ -650,6 +661,10 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
             [name, position, primary_name] if **name == *b"POSITION" => {
                 let position = parse_number(position, 0..=i64::MAX).ok_or("no position")?;
                 arrived.apply(round, &mut client).ok_or("not applied")?;
+                if let Some(copy) = copy.take() {
+                    copy.finish(round, &mut client).ok_or("not applied")?;
+                    arrived = Arrived::new(client.database);
+                }
                 update_primary(round, |primary| {
                     primary.is_linked = true;
                     primary.is_whole = true;
@@ -658,6 +673,9 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
                 });
                 let mut confirmed = format!("{position}\r\n").into_bytes();
                 send(&mut output, &mut confirmed).await?;
+            }
+            _ if let Some(copy) = &mut copy => {
+                copy.add(request, round, &mut client).ok_or("not applied")?;
             }
             _ => {
                 arrived.add(request).ok_or("unknown change")?;
@@ -670,7 +688,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
 }
 
 impl Arrived {
-    fn new(database: usize) -> Arrived {
+    pub fn new(database: usize) -> Arrived {
         Arrived {
             changes: Transaction::new(database),
             shards: Vec::new(),
@@ -679,11 +697,11 @@ impl Arrived {
         }
     }
 
-    fn is_full(&self) -> bool {
+    pub fn is_full(&self) -> bool {
         !self.in_multi && self.memory >= APPLIED_TOGETHER
     }
 
-    fn add(&mut self, request: Vec<Key>) -> Option<()> {
+    pub fn add(&mut self, request: Vec<Key>) -> Option<()> {
         match &*request {
             [name] if **name == *b"MULTI" => self.in_multi = true,
             [name] if **name == *b"EXEC" => self.in_multi = false,
@@ -716,7 +734,7 @@ impl Arrived {
         self.changes.queue(&name, request)
     }
 
-    fn apply(&mut self, round: u64, client: &mut Client) -> Option<()> {
+    pub fn apply(&mut self, round: u64, client: &mut Client) -> Option<()> {
         if self.changes.requests.is_empty() {
             return Some(());
         }
@@ -733,7 +751,7 @@ impl Arrived {
         held.in_multi = true;
         held.tables.reserve(shards.len());
         keys::lock_sorted(shards.into_iter(), &mut held)?;
-        (ROUND.load(Relaxed) == round).then_some(())?;
+        is_current(round).then_some(())?;
         let applied = changes.go_on(held, client, &mut Vec::new());
         blocking::forget_ready();
         applied

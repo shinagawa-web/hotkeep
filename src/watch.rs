@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::{
-    CHANGES, Key, Locks, NEVER, REQUEST_LIMIT, SHARDS, Table, find_shard, find_table, hash_key,
-    lock_table, now, replicas, scripts, wait_for,
+    CHANGES, Key, Locks, NEVER, REQUEST_LIMIT, SHARDS, Table, copies, find_shard, find_table,
+    hash_key, lock_table, now, replicas, scripts, wait_for,
 };
 
 const WATCH_MEMORY: u64 = 256;
@@ -100,7 +100,7 @@ impl Table {
     }
 
     pub fn note_dirty(&mut self, key: &[u8]) {
-        if replicas::are_there() {
+        if replicas::are_there() && !copies::is_beside(self.number / SHARDS) {
             self.dirty.insert(key.into());
         }
     }
