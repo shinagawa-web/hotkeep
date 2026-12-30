@@ -602,6 +602,11 @@ impl Transaction {
         requests.any(|(name, _)| commands::is_write(name))
     }
 
+    fn may_change(&self) -> bool {
+        let mut requests = self.requests.iter();
+        requests.any(|(name, words)| commands::is_write(name) || scripts::may_change(name, words))
+    }
+
     fn is_refused(&self) -> bool {
         let mut requests = self.requests.iter();
         requests.any(|(name, request)| is_refused(name, request))
@@ -658,14 +663,15 @@ impl Transaction {
             .extend(keys.map(|key| client.database * SHARDS + find_shard(hash_key(key))));
         self.shards.extend(watching.shards());
         let (errors, mut held) = loop {
-            cluster::wait_to_write(self.changes_data()).await;
+            cluster::wait_to_write(self.may_change()).await;
             let mut held = Locks::new(client.database);
             held.in_multi = true;
             keys::lock_everything(self.whole, &mut held)?;
             keys::lock_sorted(self.shards.iter().copied(), &mut held)?;
             let errors = self.check(conditions, client, &mut held)?;
             let mut found = errors.iter().flatten();
-            if found.all(|error| error != cluster::HELD_BACK) {
+            let is_late = cluster::is_holding() && self.may_change();
+            if !is_late && found.all(|error| error != cluster::HELD_BACK) {
                 break (errors, held);
             }
         };
@@ -2831,10 +2837,13 @@ async fn answer(
         channels::refuse(name, request, replies);
         return Some(());
     }
-    let runs_others = [&b"EXEC"[..], b"EVAL", b"EVALSHA"].contains(&name);
-    let changes_data = || commands::is_valid_write(name, request) | runs_others;
+    let may_change = || {
+        commands::is_valid_write(name, request)
+            || name == b"EXEC"
+            || scripts::may_change(name, request)
+    };
     if cluster::is_holding() {
-        cluster::wait_to_write(changes_data()).await;
+        cluster::wait_to_write(may_change()).await;
     }
     if name == b"EXEC" && scripts::is_busy() && transaction.take().is_some() {
         watching.end(&mut Locks::default());
@@ -2920,14 +2929,15 @@ async fn answer(
     let is_asking = is_asking || name == b"RESTORE-ASKING";
     let (error, mut held) = loop {
         if cluster::is_holding() {
-            cluster::wait_to_write(changes_data()).await;
+            cluster::wait_to_write(may_change()).await;
         }
         let mut held = Locks::new(client.database);
         if transaction.is_none() {
             scripts::lock_ahead(name, request, &mut held)?;
         }
         let error = check_request(name, request, is_asking, client, &mut held)?;
-        if error.as_deref() != Some(cluster::HELD_BACK) {
+        let is_late = cluster::is_holding() && may_change();
+        if !is_late && error.as_deref() != Some(cluster::HELD_BACK) {
             break (error, held);
         }
     };

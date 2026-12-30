@@ -114,6 +114,7 @@ impl State {
     fn note(&mut self, work: impl FnOnce(&mut Cluster) -> Option<Vec<Letter>>) -> Option<()> {
         let letters = work(&mut self.cluster)?;
         self.renew();
+        IS_HOLDING.fetch_or(self.cluster.is_holding(), Relaxed);
         let version = self.next.version;
         let letters = letters.into_iter().map(|letter| (version, letter));
         self.waiting.extend(letters);
@@ -345,7 +346,6 @@ fn apply(version: u64, held: &mut Locks) -> Option<()> {
     let state = STATE.get()?.lock().ok()?;
     let count = SLOTS * usize::from(state.applied < version);
     let states = state.saved.states.clone();
-    IS_HOLDING.fetch_or(state.cluster.is_holding(), Relaxed);
     drop(state);
     let states = OWNERS.iter().zip(&states).take(count).enumerate();
     let changed = states.filter(|(_, (before, after))| before.load(Relaxed) != **after);
@@ -359,7 +359,8 @@ fn apply(version: u64, held: &mut Locks) -> Option<()> {
     let mut state = STATE.get()?.lock().ok()?;
     state.follow()?;
     state.settle(version);
-    IS_HOLDING.store(state.cluster.is_holding(), Relaxed);
+    let is_behind = state.applied < state.next.version;
+    IS_HOLDING.store(is_behind | state.cluster.is_holding(), Relaxed);
     state.deliver()
 }
 

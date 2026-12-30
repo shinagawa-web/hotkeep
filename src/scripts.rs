@@ -643,6 +643,13 @@ pub fn adds_data(name: &[u8], text: &[u8]) -> bool {
     find_known(name, text).is_some_and(|(_, script)| script.adds_data)
 }
 
+pub fn may_change(name: &[u8], request: &[Key]) -> bool {
+    if !commands::is_script(name) || name.ends_with(b"_RO") || request.len() < 3 {
+        return false;
+    }
+    !find_known(name, &request[1]).is_some_and(|(_, script)| script.reads_only)
+}
+
 fn read_script(text: &[u8]) -> Result<Script, String> {
     let has_flags = text.starts_with(b"#!");
     let flags = has_flags.then(|| read_flags(text)).transpose()?;
