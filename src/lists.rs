@@ -6,13 +6,14 @@ use crate::blocking::nothing;
 use crate::commands::split_keys;
 use crate::counts;
 use crate::keys::NO_KEY;
+use crate::long_float::LongFloat;
 use crate::sets::{COUNT_OUT_OF_RANGE, check_length, choose_positions};
-use crate::sorted_set::{NOT_A_FLOAT, read_float};
+use crate::sorted_set::NOT_A_FLOAT;
 use crate::{
     Field, Group, Hash, Key, LargeList, List, Locks, NOT_A_COUNT, NOT_A_NUMBER, Outcome,
-    SYNTAX_ERROR, WRONG_TYPE, allocated, bulk, bulks, change_group, change_list, decimal,
-    find_range, from_start, hash_key, lock_all, lock_shard, missing, parse_number, push, random,
-    read_list, read_positions, take, trim, wrong_number,
+    SYNTAX_ERROR, WRONG_TYPE, allocated, bulk, bulks, change_group, change_list, find_range,
+    from_start, hash_key, lock_all, lock_shard, missing, parse_number, push, random, read_list,
+    read_positions, take, trim, wrong_number,
 };
 
 const STEP_NOT_FINITE: &str = "-ERR value is NaN or Infinity\r\n";
@@ -194,12 +195,10 @@ pub fn add_float(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let near_step = match read_float(step) {
+    let step = match LongFloat::read(step) {
         Some(step) if step.is_finite() => step,
-        Some(_) if !step.iter().any(u8::is_ascii_digit) => {
-            return reply_text(STEP_NOT_FINITE, replies);
-        }
-        _ => return reply_text(NOT_A_FLOAT, replies),
+        Some(_) => return reply_text(STEP_NOT_FINITE, replies),
+        None => return reply_text(NOT_A_FLOAT, replies),
     };
     let new = || Group::Hash(Hash::default());
     let changed = change_group(key, Some(new), held, |group| {
@@ -207,8 +206,8 @@ pub fn add_float(
             return Err(WRONG_TYPE);
         };
         let before = hash.get(field).unwrap_or(b"0");
-        let near = read_float(before).ok_or(VALUE_NOT_A_FLOAT)? + near_step;
-        let sum = decimal::add(before, step, near)?;
+        let before = LongFloat::read(before).ok_or(VALUE_NOT_A_FLOAT)?;
+        let sum = before.show_sum(step)?;
         hash.set(&mut [mem::take(field), sum.as_bytes().into()], None);
         Ok((sum, 1))
     })?;
