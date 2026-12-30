@@ -182,12 +182,8 @@ pub fn forget_ready() {
 }
 
 pub fn serve_ready() {
-    loop {
-        let ready = READY.take();
-        if ready.is_empty() {
-            return;
-        }
-        for (database, key) in ready {
+    while READY.with_borrow(|list| !list.is_empty()) {
+        for (database, key) in READY.take() {
             while serve_first(database, &key).is_some() {}
             meet_waiters(database, &key);
         }

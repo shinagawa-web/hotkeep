@@ -160,6 +160,10 @@ impl Client {
         self.listed.database.store(database, Relaxed);
     }
 
+    pub fn is_usual(&self) -> bool {
+        self.subscriptions.is_none() && !self.is_asking && !self.leaves_idle_time
+    }
+
     pub fn leave(&self) {
         hold(&CLIENTS).remove(&self.id);
     }

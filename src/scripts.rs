@@ -289,6 +289,9 @@ pub fn is_busy() -> bool {
 }
 
 pub fn is_refused(name: &[u8], request: &[Key]) -> bool {
+    if !is_busy() {
+        return false;
+    }
     let has = |wanted: &[u8]| {
         let mut words = request[1..].iter();
         words.any(|word| word.eq_ignore_ascii_case(wanted))
@@ -296,7 +299,7 @@ pub fn is_refused(name: &[u8], request: &[Key]) -> bool {
     let is_function = LONG_FUNCTION.load(Relaxed);
     let stopping = [b"SCRIPT", &b"FUNCTION"[..]][usize::from(is_function)];
     let is_allowed = name == stopping && has(b"KILL") || name == b"FUNCTION" && has(b"STATS");
-    is_busy() && !is_allowed && !NEVER_REFUSED.contains(&name) && commands::is_valid(name, request)
+    !is_allowed && !NEVER_REFUSED.contains(&name) && commands::is_valid(name, request)
 }
 
 pub fn frozen_time() -> Option<Duration> {
