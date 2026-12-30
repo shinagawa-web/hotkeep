@@ -144,6 +144,8 @@ const BULK_EXTRA: usize = 32;
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 const SPINS: usize = 200;
 const LOCK_STARTS: usize = 8;
+const LATE_TRIES: usize = 1000;
+const NOT_AWAITED: usize = usize::MAX;
 const LOCK_PAUSE: Duration = Duration::from_micros(20);
 const STACK: usize = 8 * 1024 * 1024;
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
@@ -282,6 +284,7 @@ struct Locks {
     in_multi: bool,
     in_script: bool,
     missed: bool,
+    has_effect: bool,
     idle: Option<Vec<(Key, u32)>>,
     is_noted_later: bool,
     turn: Option<MutexGuard<'static, ()>>,
@@ -2315,7 +2318,7 @@ fn wait_for<T>(lock: &'static Mutex<T>, gives_way: bool) -> Option<Option<MutexG
                 scripts::REFUSED.set(true);
                 return None;
             }
-            Err(TryLockError::WouldBlock) if gives_way && scripts::IS_STRAYING.load(Relaxed) => {
+            Err(TryLockError::WouldBlock) if gives_way && scripts::is_straying() => {
                 return Some(None);
             }
             Err(TryLockError::WouldBlock) => {

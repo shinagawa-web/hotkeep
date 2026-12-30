@@ -9,11 +9,11 @@ use std::{mem, thread};
 use crate::clients::Client;
 use crate::watch::count_changes;
 use crate::{
-    DATA, DATABASES, DUE, Item, Key, LOCK_PAUSE, LOCK_STARTS, Locked, Locks, MEMORY_LIMIT, NEVER,
-    NO_DATABASE, NOT_A_NUMBER, Outcome, Row, Rows, SHARDS, SPINS, STORED, SYNTAX_ERROR, Shard,
-    Table, bulk, change_stored, cluster, find_shard, find_table, hash_key, let_others_run,
-    lock_shard, lock_table, missing, now, parse_number, random, room, run_noted, scan, select,
-    shard_count, shorten, wait_for,
+    DATA, DATABASES, DUE, Item, Key, LATE_TRIES, LOCK_PAUSE, LOCK_STARTS, Locked, Locks,
+    MEMORY_LIMIT, NEVER, NO_DATABASE, NOT_A_NUMBER, NOT_AWAITED, Outcome, Row, Rows, SHARDS, SPINS,
+    STORED, SYNTAX_ERROR, Shard, TURN, Table, bulk, change_stored, cluster, find_shard, find_table,
+    hash_key, let_others_run, lock_shard, lock_table, missing, now, parse_number, random, room,
+    run_noted, scan, select, shard_count, shorten, wait_for,
 };
 use crate::{commands, copies, counts, operating, replicas, scripts};
 
@@ -193,9 +193,9 @@ pub fn lock_sorted(numbers: impl Iterator<Item = usize>, held: &mut Locks) -> Op
                 lock_in_order(number, held)?;
                 continue;
             }
-            let table = match held.turn {
-                Some(_) => lock_first(table),
-                None => table.try_lock(),
+            let table = match held.has_effect {
+                true => lock_late(table, number, held),
+                false => lock_or_miss(table, number, held),
             };
             held.missed |= table.is_none();
             held.tables.insert(place, number, table?);
@@ -204,11 +204,33 @@ pub fn lock_sorted(numbers: impl Iterator<Item = usize>, held: &mut Locks) -> Op
     Some(())
 }
 
-fn lock_first(table: &'static Shard) -> Option<Locked> {
+fn lock_or_miss(table: &'static Shard, number: usize, held: &Locks) -> Option<Locked> {
+    match held.turn {
+        Some(_) => lock_first(table, number),
+        None => table.try_lock(),
+    }
+}
+
+fn lock_late(table: &'static Shard, number: usize, held: &mut Locks) -> Option<Locked> {
+    let mut found = lock_or_miss(table, number, held);
+    let mut tries = 0;
+    scripts::LATE.fetch_add(1, Relaxed);
+    while found.is_none() && tries < LATE_TRIES {
+        thread::sleep(LOCK_PAUSE);
+        held.turn = TURN.try_lock().ok();
+        found = lock_or_miss(table, number, held);
+        let is_awaited = held.tables.has(scripts::AWAITED.load(Relaxed));
+        tries = (tries + 1) * usize::from(is_awaited);
+    }
+    scripts::LATE.fetch_sub(1, Relaxed);
+    found
+}
+
+fn lock_first(table: &'static Shard, number: usize) -> Option<Locked> {
     table.try_lock().or_else(|| {
-        scripts::IS_STRAYING.store(true, Relaxed);
+        scripts::AWAITED.store(number, Relaxed);
         let table = table.lock();
-        scripts::IS_STRAYING.store(false, Relaxed);
+        scripts::AWAITED.store(NOT_AWAITED, Relaxed);
         table
     })
 }
