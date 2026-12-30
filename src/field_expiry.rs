@@ -238,9 +238,8 @@ impl Hash {
         match self {
             Hash::Timed(packed) => packed.times().position(|time| is_past(time, now)),
             Hash::Expiring(expiring) => {
-                let first = expiring.order.first();
-                let first = first.filter(|due| due.expiry() <= now);
-                first.map(|due| due.position as usize)
+                let expired = expiring.order.range(..Due::new(now + 1, 0)).next_back();
+                expired.map(|due| due.position as usize)
             }
             _ => None,
         }

@@ -9,7 +9,9 @@ use std::io::{self, ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::num::NonZeroU16;
 use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed,
+};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
@@ -142,6 +144,8 @@ const FETCH_TOGETHER: usize = 16;
 const FETCH_AHEAD: usize = 8;
 const FETCH_LEAST: usize = 32 * 1024;
 const REMOVED_TOGETHER: usize = 16;
+const REMOVED_IN_TURN: usize = 4;
+const REMOVE_ROUNDS: usize = 16;
 const CLOCK_START: u32 = 1 << 31;
 const REMOVE_PAUSE: Duration = Duration::from_millis(100);
 
@@ -202,6 +206,8 @@ static ALLOCATOR: Jemalloc = Jemalloc;
 static DATA: [OnceLock<Box<[Shard]>>; DATABASES] = [const { OnceLock::new() }; DATABASES];
 static FILLED: [Filled; DATABASES] =
     [const { [const { AtomicU64::new(0) }; SHARDS / 64] }; DATABASES];
+static DUE: [[AtomicI64; SHARDS]; DATABASES] =
+    [const { [const { AtomicI64::new(0) }; SHARDS] }; DATABASES];
 static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 static MEMORY_LIMIT: AtomicUsize = AtomicUsize::new(0);
 static KEEPS_DATA: AtomicBool = AtomicBool::new(false);
@@ -375,6 +381,21 @@ impl Shard {
 
     fn try_lock(&'static self) -> Option<Locked> {
         self.0.try_lock().ok().map(Locked)
+    }
+
+    fn remove_ended(&'static self, now: i64) -> bool {
+        let removed = self.lock().map(|mut table| {
+            let replaced = mem::take(&mut table.replaced);
+            let items = table.remove_expired(now);
+            let fields = table.remove_expired_fields(now);
+            let first = table.first_due();
+            table.due().store(first, Relaxed);
+            if table.is_unused() {
+                room::note_unused(table.number);
+            }
+            (first <= now, items, fields, replaced)
+        });
+        removed.is_some_and(|(has_more, ..)| has_more)
     }
 }
 
@@ -1547,6 +1568,9 @@ impl Table {
         if before != after {
             room::change(self.number, before, after);
         }
+        if after == 0 {
+            self.due().store(NEVER, Relaxed);
+        }
     }
 
     fn note_filled(&self) {
@@ -1661,6 +1685,7 @@ impl Table {
 
     fn hold_end(&mut self, position: usize, before: End, after: i64) -> End {
         change_expiry(&mut self.expiries, position, before.held(), after);
+        self.note_due(after);
         End::new(after)
     }
 
@@ -1673,8 +1698,32 @@ impl Table {
         }
     }
 
+    fn due(&self) -> &'static AtomicI64 {
+        &DUE[self.number / SHARDS][self.number % SHARDS]
+    }
+
+    fn first_due(&self) -> i64 {
+        let firsts = [self.expiries.first(), self.field_expiries.first()];
+        let firsts = firsts.into_iter().flatten().map(|(time, _)| *time);
+        firsts.min().unwrap_or(i64::MAX)
+    }
+
+    fn note_due(&self, time: i64) {
+        if time != NEVER && time < self.due().load(Relaxed) {
+            self.due().store(time, Relaxed);
+        }
+    }
+
+    fn drop_later(&mut self, replaced: Option<Item>) {
+        if replaced.is_some() {
+            self.due().store(NEVER, Relaxed);
+        }
+        self.replaced.extend(replaced);
+    }
+
     fn change_field_end(&mut self, position: usize, before: i64, after: i64) {
         change_expiry(&mut self.field_expiries, position, before, after);
+        self.note_due(after);
         counts::change_field_end(self.number / SHARDS, before, after);
     }
 
@@ -1877,28 +1926,32 @@ fn remove_expired() -> ! {
     loop {
         let time = start.elapsed().as_millis() / REMOVE_PAUSE.as_millis();
         CLOCK.store(CLOCK_START.wrapping_add(time as u32), Relaxed);
-        let now = operating::removal_time();
-        let mut more = false;
-        let opened = DATA.iter().filter_map(OnceLock::get);
-        for shard in opened.flat_map(|shards| shards.iter()) {
-            let removed = shard.lock().map(|mut table| {
-                let replaced = mem::take(&mut table.replaced);
-                let items = table.remove_expired(now);
-                let fields = table.remove_expired_fields(now);
-                if table.is_unused() {
-                    room::note_unused(table.number);
-                }
-                more |= table.first_held(now).is_some() || fields.len() >= REMOVED_TOGETHER;
-                (items, fields, replaced)
-            });
-            drop(removed);
-        }
-        if !more {
+        if !remove_due(operating::removal_time()) {
             counts::sample_rate();
             counts::measure_memory();
             thread::sleep(REMOVE_PAUSE);
         }
     }
+}
+
+fn find_due(now: i64) -> Vec<&'static Shard> {
+    let opened = DATA.iter().zip(&DUE);
+    let opened = opened.filter_map(|(shards, due)| Some((shards.get()?, due)));
+    let shards = opened.flat_map(|(shards, due)| shards.iter().zip(due));
+    let due = shards.filter(|(_, due)| due.load(Relaxed) <= now);
+    due.map(|(shard, _)| shard).collect()
+}
+
+fn remove_due(now: i64) -> bool {
+    let mut due = find_due(now);
+    for _ in 0..REMOVE_ROUNDS {
+        due.retain(|shard| (0..REMOVED_IN_TURN).all(|_| shard.remove_ended(now)));
+        if due.is_empty() {
+            return false;
+        }
+        thread::sleep(LOCK_PAUSE);
+    }
+    true
 }
 
 fn is_over_limit() -> bool {
@@ -3332,7 +3385,7 @@ fn change_group_at<T>(
             return Some(Ok(None));
         };
         let expired = shard.insert(hash, key.into(), Value::Group(Box::new(new())), NEVER);
-        shard.replaced.extend(expired);
+        shard.drop_later(expired);
     }
     let position = current.or_else(|| shard.find(hash, key))?;
     let item = &mut shard.rows.items[position];

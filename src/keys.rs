@@ -54,6 +54,7 @@ impl Table {
         self.note_move();
         self.note_room(room);
         self.note_filled();
+        self.note_due(self.first_due());
         self.mark_all_changed();
         let marks = self.watched.values_mut().flatten();
         marks.for_each(|(_, start)| *start = now());
