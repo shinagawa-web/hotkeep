@@ -267,7 +267,7 @@ fn change(held: &mut Locks, work: impl FnOnce(&mut Cluster) -> Option<Vec<Letter
     let states = OWNERS.iter().zip(&state.states).take(count).enumerate();
     let changed = states.filter(|(_, (before, after))| before.load(Relaxed) != **after);
     let changed = changed.map(|(slot, _)| slot);
-    let (first, rest): (Vec<_>, Vec<_>) = changed.partition(|slot| held.tables.contains_key(slot));
+    let (first, rest): (Vec<_>, Vec<_>) = changed.partition(|slot| held.tables.has(*slot));
     IS_HOLDING.fetch_or(state.cluster.is_holding(), Relaxed);
     CONTACT_UNTIL.store(state.cluster.contact_until(), Relaxed);
     drop(state);

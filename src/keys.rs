@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::collections::btree_map::Entry;
 use std::io::Write;
 use std::mem;
 use std::sync::atomic::Ordering::Relaxed;
@@ -66,12 +65,19 @@ impl<T: Row + Clone> Clone for Rows<T> {
 
 pub fn lock(shards: impl Iterator<Item = usize>, held: &mut Locks) -> Option<()> {
     let first = held.database * SHARDS;
-    lock_tables(shards.map(|shard| first + shard).collect(), held)
+    let mut numbers: Vec<_> = shards.map(|shard| first + shard).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    lock_sorted(numbers.into_iter(), held)
 }
 
 pub fn lock_tables(numbers: BTreeSet<usize>, held: &mut Locks) -> Option<()> {
+    lock_sorted(numbers.into_iter(), held)
+}
+
+fn lock_sorted(numbers: impl Iterator<Item = usize>, held: &mut Locks) -> Option<()> {
     for number in numbers {
-        if let Entry::Vacant(place) = held.tables.entry(number)
+        if let Err(place) = held.tables.find(number)
             && let Some(table) = find_table(number)
         {
             let table = if held.in_script {
@@ -80,7 +86,7 @@ pub fn lock_tables(numbers: BTreeSet<usize>, held: &mut Locks) -> Option<()> {
                 wait_for(table)
             };
             held.missed |= table.is_none();
-            place.insert(table?);
+            held.tables.insert(place, number, table?);
         }
     }
     Some(())
@@ -429,7 +435,8 @@ pub fn remove_all(
     held.note(&[name]);
     emptied.for_each(counts::forget_database);
     let mut removed = Vec::new();
-    for (_, table) in held.tables.range_mut(numbers) {
+    let tables = held.tables.values_mut();
+    for table in tables.filter(|table| numbers.contains(&table.number)) {
         if MEMORY_LIMIT.load(Relaxed) > 0 {
             let items = table.rows.items.iter();
             change_stored(items.map(|item| item.memory()).sum(), 0);

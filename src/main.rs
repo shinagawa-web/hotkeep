@@ -65,6 +65,7 @@ mod functions;
 mod geo;
 mod geo_search;
 mod hashes;
+mod held;
 mod hyperloglog;
 mod info;
 mod keys;
@@ -240,7 +241,7 @@ struct Locks {
     in_multi: bool,
     in_script: bool,
     missed: bool,
-    tables: BTreeMap<usize, Locked>,
+    tables: held::Tables,
     changes: Changes,
 }
 
@@ -446,7 +447,8 @@ impl Index<&usize> for Locks {
     type Output = Table;
 
     fn index(&self, shard: &usize) -> &Table {
-        &self.tables[&(self.database * SHARDS + shard)]
+        let number = self.database * SHARDS + shard;
+        self.tables.get(number).expect("a held shard")
     }
 }
 
@@ -593,7 +595,7 @@ impl Transaction {
                 inner.note(&name, &request, client, replies.len() - before);
             }
             if client.migration.is_some() {
-                self.shards = held.tables.keys().copied().collect();
+                self.shards = held.tables.numbers().collect();
                 client.stopped = Some(self);
                 break;
             }
@@ -1694,12 +1696,12 @@ fn lock_shard(hash: u64, held: &mut Locks) -> Option<Access<'_>> {
 }
 
 fn lock_table(number: usize, held: &mut Locks) -> Option<Access<'_>> {
-    if held.in_script && !held.tables.contains_key(&number) {
+    if held.in_script && !held.tables.has(number) {
         keys::lock_tables([number].into(), held)?;
     }
-    match held.tables.get_mut(&number) {
-        Some(table) => Some(Access::Held(table)),
-        None => wait_for(find_table(number)?).map(Access::Taken),
+    match held.tables.find(number) {
+        Ok(place) => Some(Access::Held(held.tables.at(place))),
+        Err(_) => wait_for(find_table(number)?).map(Access::Taken),
     }
 }
 
@@ -2543,15 +2545,7 @@ fn run_command(
         }
         (b"CLUSTERSCAN", [_, _, ..]) => replies.extend(cluster::DISABLED.as_bytes()),
         (b"DEL" | b"UNLINK", [_, _, ..]) => {
-            if request.len() > 2 {
-                lock_all(request[1..].iter(), held)?;
-            }
-            let mut deleted = 0;
-            for key in &request[1..] {
-                let hash = hash_key(key);
-                let removed = lock_shard(hash, held)?.remove(hash, key);
-                deleted += usize::from(removed.is_some_and(|item| item.is_present()));
-            }
+            let deleted = delete(&request[1..], held)?;
             replies.extend(format!(":{deleted}\r\n").into_bytes());
         }
         (b"TYPE", [_, key]) => {
@@ -2996,21 +2990,38 @@ fn set(
     Some(())
 }
 
-fn lock_all(keys: impl Iterator<Item = impl AsRef<[u8]>>, held: &mut Locks) -> Option<()> {
-    let shards = keys.map(|key| find_shard(hash_key(key.as_ref())));
-    keys::lock(shards, held)
+fn delete(keys: &[Key], held: &mut Locks) -> Option<usize> {
+    if let [key] = keys {
+        return delete_one(hash_key(key), key, held);
+    }
+    let hashes = lock_all(keys.iter(), held)?;
+    let mut deleted = 0;
+    for (hash, key) in hashes.into_iter().zip(keys) {
+        deleted += delete_one(hash, key, held)?;
+    }
+    Some(deleted)
+}
+
+fn delete_one(hash: u64, key: &[u8], held: &mut Locks) -> Option<usize> {
+    let removed = lock_shard(hash, held)?.remove(hash, key);
+    Some(usize::from(removed.is_some_and(|item| item.is_present())))
+}
+
+fn lock_all(keys: impl Iterator<Item = impl AsRef<[u8]>>, held: &mut Locks) -> Option<Vec<u64>> {
+    let hashes: Vec<_> = keys.map(|key| hash_key(key.as_ref())).collect();
+    keys::lock(hashes.iter().map(|hash| find_shard(*hash)), held)?;
+    Some(hashes)
 }
 
 fn set_all(pairs: &mut [[Key; 2]], only_new: bool, held: &mut Locks) -> Option<bool> {
-    lock_all(pairs.iter().map(|[key, _]| key), held)?;
-    for [key, _] in pairs.iter().filter(|_| only_new) {
-        let hash = hash_key(key);
+    let hashes = lock_all(pairs.iter().map(|[key, _]| key), held)?;
+    let hashed = hashes.iter().copied().zip(pairs.iter());
+    for (hash, [key, _]) in hashed.filter(|_| only_new) {
         if lock_shard(hash, held)?.get(hash, key).is_some() {
             return Some(false);
         }
     }
-    for [key, value] in pairs {
-        let hash = hash_key(key);
+    for (hash, [key, value]) in hashes.into_iter().zip(pairs) {
         let value = Value::Text(mem::take(value));
         lock_shard(hash, held)?.insert(hash, mem::take(key), value, NEVER);
     }
