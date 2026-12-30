@@ -4,7 +4,7 @@ local native = native
 local unpack, concat = unpack, table.concat
 local find, gsub, rep, sub, tonumber = string.find, string.gsub, string.rep, string.sub, tonumber
 local lower, find_version, next = string.lower, string.match, next
-local globals, inner, server, runner = _G, {}, {}, nil
+local globals, inner, server, run_request = _G, {}, {}, runrequest
 
 local contents = { [globals] = inner }
 
@@ -175,7 +175,7 @@ inner.pairs = function(...)
 end
 
 local function pass(...)
-    return runner({ ... }, select('#', ...))
+    return run_request({ ... }, select('#', ...))
 end
 
 server.pcall = pass
@@ -423,7 +423,7 @@ local loading = only_known({ redis = while_loading, server = while_loading })
 
 for name in pairs(inner) do globals[name] = nil end
 for _, name in ipairs({ 'collectgarbage', 'dofile', 'gcinfo', 'getfenv', 'loadfile', 'module', 'pairs',
-    'newproxy', 'print', 'require', 'setfenv', 'searchtext', 'isknown', 'ownversion', 'redisversion', 'native', 'findplace', 'setmetatable', 'checkrun', 'coroutinesmade', 'sha1hex', 'setresp', 'package', 'io', 'debug' }) do
+    'newproxy', 'print', 'require', 'setfenv', 'searchtext', 'isknown', 'runrequest', 'ownversion', 'redisversion', 'native', 'findplace', 'setmetatable', 'checkrun', 'coroutinesmade', 'sha1hex', 'setresp', 'package', 'io', 'debug' }) do
     globals[name] = nil
 end
 local searched = {
@@ -440,9 +440,9 @@ local function explain(problem)
     return { err = place and text .. ' script: on ' .. place .. '.' or text }
 end
 
-local function start(script, keys, values, run)
+local function start(script, keys, values)
     registered, searched.__index = nil, inner
-    inner.KEYS, inner.ARGV, runner = keys, values, run
+    inner.KEYS, inner.ARGV = keys, values
     local succeeded, result = run_guarded(script, explain)
     if succeeded or type(result) == 'table' then return result end
     return { err = 'ERR ' .. tostring(result) }
