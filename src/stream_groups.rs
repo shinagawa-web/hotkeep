@@ -89,6 +89,7 @@ struct Pending {
 struct Consumer {
     seen: i64,
     active: Option<i64>,
+    pending: usize,
 }
 
 struct Claim {
@@ -147,7 +148,7 @@ impl Stream {
         }
         if *references == References::Delete {
             for group in self.groups.values_mut() {
-                group.pending.remove(&id);
+                group.take_pending(&id);
             }
         }
         if self.remove(id) { 1 } else { -1 }
@@ -194,6 +195,7 @@ impl Readers {
             let consumer = Consumer {
                 seen: values::read_signed(rest)?,
                 active: read_optional(rest)?,
+                pending: 0,
             };
             group.consumers.insert(name.clone(), consumer);
             names.push(name);
@@ -206,7 +208,7 @@ impl Readers {
                 time: values::read_signed(rest)?,
                 count: values::read_signed(rest)? as u64,
             };
-            group.pending.insert(id, pending);
+            group.put_pending(id, pending);
         }
         Some(group)
     }
@@ -234,10 +236,16 @@ impl Readers {
     fn add_part(&mut self, part: Readers) {
         self.last = part.last;
         self.read = part.read;
-        self.pending.extend(part.pending);
         for (name, consumer) in part.consumers {
             self.add_consumer(&name);
-            self.consumers.insert(name, consumer);
+            let known = self.consumers.entry(name);
+            known.and_modify(|known| {
+                known.seen = consumer.seen;
+                known.active = consumer.active;
+            });
+        }
+        for (id, pending) in part.pending {
+            self.put_pending(id, pending);
         }
     }
 
@@ -247,6 +255,7 @@ impl Readers {
             let consumer = Consumer {
                 seen: now(),
                 active: None,
+                pending: 0,
             };
             self.names_memory += allocated(name.len());
             self.consumers.insert(name.into(), consumer);
@@ -280,12 +289,25 @@ impl Readers {
         pending.filter(move |(_, pending)| *pending.consumer == *name)
     }
 
-    fn count_pending(&self) -> BTreeMap<&[u8], usize> {
-        let mut counts = BTreeMap::new();
-        for pending in self.pending.values() {
-            *counts.entry(&*pending.consumer).or_default() += 1;
+    fn put_pending(&mut self, id: Id, pending: Pending) {
+        self.change_count(&pending.consumer, 1);
+        if let Some(replaced) = self.pending.insert(id, pending) {
+            self.change_count(&replaced.consumer, -1);
         }
-        counts
+    }
+
+    fn take_pending(&mut self, id: &Id) -> bool {
+        let taken = self.pending.remove(id);
+        if let Some(pending) = &taken {
+            self.change_count(&pending.consumer, -1);
+        }
+        taken.is_some()
+    }
+
+    fn change_count(&mut self, name: &[u8], change: isize) {
+        if let Some(consumer) = self.consumers.get_mut(name) {
+            consumer.pending = consumer.pending.wrapping_add_signed(change);
+        }
     }
 
     fn deliver(
@@ -297,6 +319,7 @@ impl Readers {
     ) -> Option<usize> {
         let entries = stream.range(self.last.next()?, Id::LAST, count);
         let first = stream.first_entry().map(|first| first.id);
+        let time = now();
         for entry in &entries {
             let can_count = self.last > stream.deleted && Some(self.last) >= first;
             self.read = match self.read {
@@ -304,13 +327,14 @@ impl Readers {
                 _ => stream.position(entry.id),
             };
             self.last = entry.id;
-            let pending = consumer.map(|consumer| Pending {
-                consumer: consumer.clone(),
-                time: now(),
-                count: 1,
-            });
-            self.pending
-                .extend(pending.map(|pending| (entry.id, pending)));
+            if let Some(consumer) = consumer {
+                let pending = Pending {
+                    consumer: consumer.clone(),
+                    time,
+                    count: 1,
+                };
+                self.put_pending(entry.id, pending);
+            }
             entry.write(texts)?;
         }
         Some(entries.len())
@@ -353,7 +377,7 @@ impl Readers {
         let exists = stream.find(id).is_some();
         let count = match self.pending.get(&id) {
             Some(_) if !exists => {
-                self.pending.remove(&id);
+                self.take_pending(&id);
                 return Some(false);
             }
             Some(pending) if now().saturating_sub(pending.time) >= claim.least_idle => {
@@ -368,7 +392,7 @@ impl Readers {
             time: claim.time,
             count,
         };
-        self.pending.insert(id, pending);
+        self.put_pending(id, pending);
         self.note_active(consumer);
         Some(true)
     }
@@ -503,16 +527,14 @@ fn write_groups(stream: &Stream, protocol: i64, replies: &mut Vec<u8>) -> Option
 }
 
 fn write_consumers(group: &Readers, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
-    let counts = group.count_pending();
     let now = now();
     write_length(group.consumers.len(), replies)?;
     for (name, consumer) in &group.consumers {
-        let count = counts.get(&**name).copied().unwrap_or(0);
         let inactive = consumer.active.map_or(-1, |active| (now - active).max(0));
         write_fields(4, protocol, replies)?;
         bulk(b"name", replies)?;
         bulk(name, replies)?;
-        write_field("pending", count as i64, replies)?;
+        write_field("pending", consumer.pending as i64, replies)?;
         write_field("idle", (now - consumer.seen).max(0), replies)?;
         write_field("inactive", inactive, replies)?;
     }
@@ -544,16 +566,16 @@ pub fn write_all(
         bulk(b"consumers", replies)?;
         write_length(group.consumers.len(), replies)?;
         for (name, consumer) in &group.consumers {
-            let own: Vec<_> = group.pending_of(name).collect();
+            let shown = consumer.pending.min(count);
             write_fields(5, protocol, replies)?;
             bulk(b"name", replies)?;
             bulk(name, replies)?;
             write_field("seen-time", consumer.seen, replies)?;
             write_field("active-time", consumer.active.unwrap_or(-1), replies)?;
-            write_field("pel-count", own.len() as i64, replies)?;
+            write_field("pel-count", consumer.pending as i64, replies)?;
             bulk(b"pending", replies)?;
-            write_length(own.len().min(count), replies)?;
-            for (id, pending) in own.into_iter().take(count) {
+            write_length(shown, replies)?;
+            for (id, pending) in group.pending_of(name).take(shown) {
                 replies.extend(b"*3\r\n");
                 bulk(&id.text(), replies)?;
                 write_number(pending.time, replies)?;
@@ -757,7 +779,7 @@ fn acknowledge(
 ) -> Answer<Option<()>> {
     let removed = change_readers(key, name, held, |group, _| {
         let ids = read_ids(ids)?;
-        let removed = ids.iter().filter(|id| group.pending.remove(id).is_some());
+        let removed = ids.iter().filter(|id| group.take_pending(id));
         let count = removed.count();
         Ok((count, count))
     })?;
@@ -799,9 +821,9 @@ fn delete(
         Some(name) => change_readers(key, name, held, |group, stream| {
             let results = read_ids(ids)?;
             let before = stream.count_parts();
-            let results = results.iter().map(|id| match group.pending.remove(id) {
-                Some(_) => stream.delete(*id, &references).max(1),
-                None => -1,
+            let results = results.iter().map(|id| match group.take_pending(id) {
+                true => stream.delete(*id, &references).max(1),
+                false => -1,
             });
             let results: Vec<_> = results.collect();
             let acknowledged = results.iter().filter(|result| **result > 0).count();
@@ -835,12 +857,13 @@ fn write_summary(group: &Readers, protocol: i64, replies: &mut Vec<u8>) -> Optio
     };
     bulk(&first.text(), replies)?;
     bulk(&last.text(), replies)?;
-    let counts = group.count_pending();
-    write_length(counts.len(), replies)?;
-    for (name, count) in counts {
+    let owners = group.consumers.iter();
+    let owners = owners.filter(|(_, consumer)| consumer.pending > 0);
+    write_length(owners.clone().count(), replies)?;
+    for (name, consumer) in owners {
         replies.extend(b"*2\r\n");
         bulk(name, replies)?;
-        bulk(count.to_string().as_bytes(), replies)?;
+        bulk(consumer.pending.to_string().as_bytes(), replies)?;
     }
     Some(())
 }
