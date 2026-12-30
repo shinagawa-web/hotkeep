@@ -318,7 +318,7 @@ fn describe_commands(
         let command = commands::find(name.to_ascii_uppercase().as_bytes());
         match (command, descriptions::find_subcommand(&name)) {
             (Some(command), _) => describe_command(&name, command, protocol, replies)?,
-            (_, Some(found)) => descriptions::write_subcommand(&found, protocol, replies)?,
+            (_, Some(found)) => descriptions::write_subcommand(found, protocol, replies)?,
             _ => missing(protocol, replies),
         }
     }

@@ -1,9 +1,29 @@
+use std::collections::HashMap;
 use std::io::Write;
+use std::sync::LazyLock;
 
 use crate::{bulk, bulks, set_kind};
 
 type Group = [&'static str; 3];
 type Subcommand = (String, i64, Group);
+
+static KNOWN_GROUPS: LazyLock<HashMap<&str, Group>> = LazyLock::new(|| {
+    let groups = GROUPS.lines().filter_map(read_group);
+    let named = groups.flat_map(|(group, names)| names.split(' ').map(move |name| (name, group)));
+    named.collect()
+});
+static KNOWN_TIPS: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
+    let groups = TIPS.lines().filter_map(|group| group.split_once('|'));
+    let named = groups.flat_map(|(tips, names)| names.split(' ').map(move |name| (name, tips)));
+    named.collect()
+});
+static KNOWN_SUBCOMMANDS: LazyLock<HashMap<&str, Vec<Subcommand>>> = LazyLock::new(|| {
+    let groups = SUBCOMMANDS.lines().filter_map(read_group);
+    let commands = groups.filter_map(|(_, names)| Some(names.split_once(' ')?.0));
+    commands
+        .map(|command| (command, list_subcommands(command)))
+        .collect()
+});
 
 const NOTES: [&str; 10] = [
     "Condition keys are determined by EXEC condition tokens.",
@@ -338,9 +358,7 @@ fn write_places(text: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> 
 }
 
 fn write_tips(name: &str, kind: char, replies: &mut Vec<u8>) -> Option<()> {
-    let groups = TIPS.lines().filter_map(|group| group.split_once('|'));
-    let mut groups = groups.filter(|(_, names)| names.split(' ').any(|known| known == name));
-    let tips = groups.next().map_or("", |(tips, _)| tips);
+    let tips = KNOWN_TIPS.get(name).copied().unwrap_or_default();
     let tips: Vec<_> = tips.split_whitespace().collect();
     bulks(kind, tips.len(), tips.iter(), replies)
 }
@@ -366,9 +384,9 @@ fn list_subcommands(command: &str) -> Vec<Subcommand> {
     found
 }
 
-pub fn find_subcommand(name: &str) -> Option<Subcommand> {
+pub fn find_subcommand(name: &str) -> Option<&'static Subcommand> {
     let (command, _) = name.split_once('|')?;
-    let mut known = list_subcommands(command).into_iter();
+    let mut known = KNOWN_SUBCOMMANDS.get(command)?.iter();
     known.find(|(known, ..)| known == name)
 }
 
@@ -407,12 +425,10 @@ pub fn write_subcommand(
 }
 
 pub fn write(name: &str, numbers: [i64; 4], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
-    let mut groups = GROUPS.lines().filter_map(read_group);
-    let (group, _) = groups.find(|(_, names)| names.split(' ').any(|known| known == name))?;
-    write_entry(name, numbers, group, protocol, replies)?;
-    let subcommands = list_subcommands(name);
+    write_entry(name, numbers, *KNOWN_GROUPS.get(name)?, protocol, replies)?;
+    let subcommands = KNOWN_SUBCOMMANDS.get(name).map_or(&[][..], |known| known);
     write!(replies, "*{}\r\n", subcommands.len()).ok()?;
-    for subcommand in &subcommands {
+    for subcommand in subcommands {
         write_subcommand(subcommand, protocol, replies)?;
     }
     Some(())
