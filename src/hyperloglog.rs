@@ -9,6 +9,7 @@ use crate::{
 };
 
 const MARK: &[u8] = b"HLL:";
+const COUNTED: &[u8] = b"HLL=";
 const REGISTERS: usize = 16384;
 const REGISTER_BITS: u32 = REGISTERS.ilog2();
 const RANK_BITS: u32 = 6;
@@ -41,7 +42,8 @@ fn split(entry: Entry) -> (usize, u8) {
 }
 
 fn check(text: &[u8]) -> Outcome<()> {
-    let content = text.strip_prefix(MARK).ok_or(NOT_VALID)?;
+    let content = text.strip_prefix(MARK).or(text.strip_prefix(COUNTED));
+    let content = content.ok_or(NOT_VALID)?;
     let is_large = text.len() == LARGE_LENGTH;
     let starts_well = is_large || content.first().is_none_or(|byte| *byte < FIRST_BYTES);
     starts_well.then_some(()).ok_or(NOT_VALID)?;
@@ -189,6 +191,9 @@ fn add(key: &mut Key, elements: &[Key], held: &mut Locks) -> Option<Outcome<bool
         let (register, rank) = find_place(element);
         raised += usize::from(raise(&mut bytes, register, rank));
     }
+    if raised > 0 {
+        bytes[..MARK.len()].copy_from_slice(MARK);
+    }
     *text = bytes.into();
     change_stored(memory, item.memory());
     if raised > 0 {
@@ -224,6 +229,19 @@ fn store(key: &mut Key, highest: &[u8], held: &mut Locks) -> Option<Option<Item>
     Some(shard.insert(hash, mem::take(key), text, expiry))
 }
 
+fn note_counted(key: &[u8], held: &mut Locks) -> Option<()> {
+    let hash = hash_key(key);
+    let mut shard = lock_shard(hash, held)?;
+    if let Some(position) = shard.get(hash, key).and(shard.find(hash, key))
+        && let Value::Text(text) = &mut shard.rows.items[position].value
+        && text.starts_with(MARK)
+    {
+        text[..MARK.len()].copy_from_slice(COUNTED);
+        shard.mark_changed(key);
+    }
+    Some(())
+}
+
 pub fn run(name: &[u8], keys: &mut [Key], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let result = if let (b"PFADD", [key, elements @ ..]) = (name, &mut *keys) {
         add(key, elements, held)?.map(|is_changed| format!(":{}\r\n", i32::from(is_changed)))
@@ -233,6 +251,9 @@ pub fn run(name: &[u8], keys: &mut [Key], held: &mut Locks, replies: &mut Vec<u8
         let mut replaced = None;
         if let (b"PFMERGE", Ok(highest)) = (name, &result) {
             replaced = store(&mut keys[0], highest, held)?;
+        }
+        if let (b"PFCOUNT", [key], Ok(_)) = (name, &*keys, &result) {
+            note_counted(key, held)?;
         }
         held.let_go();
         drop(replaced);

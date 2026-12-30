@@ -131,6 +131,11 @@ impl Stream {
         Some((self.added as i64).wrapping_sub(read))
     }
 
+    fn count_parts(&self) -> usize {
+        let pending = self.groups.values().map(|group| group.pending.len());
+        self.length + pending.sum::<usize>()
+    }
+
     fn delete(&mut self, id: Id, references: &References) -> i64 {
         let mut groups = self.groups.values();
         if *references == References::Acknowledged
@@ -380,16 +385,16 @@ fn change_readers<T>(
     key: &[u8],
     name: &[u8],
     held: &mut Locks,
-    work: impl FnOnce(&mut Readers, &mut Stream) -> Outcome<(T, bool)>,
+    work: impl FnOnce(&mut Readers, &mut Stream) -> Outcome<(T, usize)>,
 ) -> Outcome<Option<Option<T>>> {
     let changed = change(key, false, held, |stream| {
         let Some((name, mut group)) = stream.groups.remove_entry(name) else {
-            return Ok((None, false));
+            return Ok((None, 0));
         };
         let done = work(&mut group, stream);
         stream.groups.insert(name, group);
-        let (result, is_changed) = done?;
-        Ok((Some(result), is_changed))
+        let (result, changes) = done?;
+        Ok((Some(result), changes))
     })?;
     Ok(changed.map(Option::flatten))
 }
@@ -577,7 +582,7 @@ fn change_groups(
         let changed = change(key, creates, held, |stream| {
             let is_new = action == b"CREATE";
             if !is_new && !stream.groups.contains_key(name) {
-                return Ok((None, false));
+                return Ok((None, 0));
             }
             let last = id?.unwrap_or(stream.last);
             if is_new && stream.groups.contains_key(name) {
@@ -588,7 +593,7 @@ fn change_groups(
             }
             let group = stream.groups.get_mut(name);
             let group = group.map(|group| (group.last, group.read) = (last, read));
-            Ok((group, true))
+            Ok((group, 1))
         })?;
         let found = changed.map(|found| found.ok_or(NO_STREAM)).transpose()?;
         let group = found.map(|group| group.ok_or_else(|| no_group_for_key(key, name)));
@@ -599,8 +604,8 @@ fn change_groups(
     need_stream(key, NO_STREAM, held)?;
     let number = if action == b"DESTROY" {
         let removed = change(key, false, held, |stream| {
-            let is_removed = stream.groups.remove(name).is_some();
-            Ok((Some(usize::from(is_removed)), is_removed))
+            let removed = usize::from(stream.groups.remove(name).is_some());
+            Ok((Some(removed), removed))
         })?;
         let removed = removed.map(Option::flatten);
         if removed == Some(Some(1)) {
@@ -610,11 +615,11 @@ fn change_groups(
     } else {
         change_readers(key, name, held, |group, _| {
             if action == b"CREATECONSUMER" {
-                let is_new = group.add_consumer(&words[0]);
-                return Ok((usize::from(is_new), is_new));
+                let added = usize::from(group.add_consumer(&words[0]));
+                return Ok((added, added));
             }
             let removed = group.remove_consumer(&words[0]);
-            Ok((removed.unwrap_or(0), removed.is_some()))
+            Ok((removed.unwrap_or(0), usize::from(removed.is_some())))
         })?
     };
     let number = number.map(|number| number.ok_or_else(|| no_group_for_key(key, name)));
@@ -678,7 +683,7 @@ fn read(
                 write_length(count, &mut shown);
                 shown.extend(texts);
             }
-            Ok(((), is_new || count > 0))
+            Ok(((), usize::from(is_new) + usize::from(count > 0)))
         })?;
         done = done.and(written.map(drop));
     }
@@ -700,7 +705,9 @@ pub fn meet(request: &[Key], held: &mut Locks) {
     let named = read.and_then(|read| Some((read.keys, read.group?)));
     if let Some((keys, [name, consumer])) = named {
         for key in keys {
-            let _ = change_readers(key, name, held, |group, _| Ok(((), group.see(consumer).1)));
+            let _ = change_readers(key, name, held, |group, _| {
+                Ok(((), usize::from(group.see(consumer).1)))
+            });
         }
     }
 }
@@ -716,7 +723,7 @@ fn acknowledge(
         let ids = read_ids(ids)?;
         let removed = ids.iter().filter(|id| group.pending.remove(id).is_some());
         let count = removed.count();
-        Ok((count, count > 0))
+        Ok((count, count))
     })?;
     Ok(removed.and_then(|count| write_number(count.unwrap_or(0) as i64, replies)))
 }
@@ -755,19 +762,21 @@ fn delete(
     let changed = match name {
         Some(name) => change_readers(key, name, held, |group, stream| {
             let results = read_ids(ids)?;
+            let before = stream.count_parts();
             let results = results.iter().map(|id| match group.pending.remove(id) {
                 Some(_) => stream.delete(*id, &references).max(1),
                 None => -1,
             });
             let results: Vec<_> = results.collect();
-            let is_changed = results.iter().any(|result| *result > 0);
-            Ok((results, is_changed))
+            let acknowledged = results.iter().filter(|result| **result > 0).count();
+            Ok((results, acknowledged + before - stream.count_parts()))
         })?,
         None => change(key, false, held, |stream| {
             let results = read_ids(ids)?;
+            let before = stream.count_parts();
             let results = results.iter().map(|id| stream.delete(*id, &references));
             let results: Vec<_> = results.collect();
-            Ok((results, references == References::Delete))
+            Ok((results, before - stream.count_parts()))
         })?,
     };
     Ok(changed.and_then(|results| {
@@ -917,17 +926,21 @@ fn claim(
     let read = read_claim(least_idle, words);
     let claimed = change_readers(key, name, held, |group, stream| {
         let Ok((claim, ids, last)) = &read else {
-            return Ok((None, false));
+            return Ok((None, 0));
         };
         let (consumer, is_new) = group.see(consumer);
         let is_moved = *last > group.last;
         group.last = group.last.max(*last);
-        let before = group.pending.len();
         let mut claimed = ids.clone();
-        claimed.retain(|id| group.claim(stream, *id, &consumer, claim) == Some(true));
-        let is_changed = is_new || is_moved || !claimed.is_empty() || before != group.pending.len();
+        let mut taken = 0;
+        claimed.retain(|id| {
+            let result = group.claim(stream, *id, &consumer, claim);
+            taken += usize::from(result.is_some());
+            result == Some(true)
+        });
+        let changes = usize::from(is_new) + taken.max(usize::from(is_moved));
         let written = write_claimed(&claimed, stream, claim.only_ids, replies);
-        Ok((written, is_changed))
+        Ok((written, changes))
     })?;
     let claimed = claimed.map(|found| found.ok_or_else(|| no_group(key, name, "")));
     let claimed = claimed.transpose()?.flatten();
@@ -986,8 +999,8 @@ fn claim_next(
         let written = bulk(&next.text(), replies)
             .and_then(|()| write_claimed(&claimed, stream, claim.only_ids, replies))
             .and_then(|()| write_claimed(&deleted, stream, true, replies));
-        let is_changed = is_new || claimed.len() + deleted.len() > 0;
-        Ok((written, is_changed))
+        let changes = usize::from(is_new) + claimed.len() + deleted.len();
+        Ok((written, changes))
     })?;
     let claimed = claimed.map(|found| found.ok_or_else(|| no_group(key, name, "")));
     Ok(claimed.transpose()?.flatten())

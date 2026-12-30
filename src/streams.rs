@@ -227,7 +227,7 @@ pub fn change<T>(
     key: &[u8],
     creates: bool,
     held: &mut Locks,
-    change: impl FnOnce(&mut Stream) -> Outcome<(T, bool)>,
+    change: impl FnOnce(&mut Stream) -> Outcome<(T, usize)>,
 ) -> Outcome<Option<Option<T>>> {
     let new = creates.then_some((|| Group::Stream(Box::default())) as fn() -> Group);
     let changed = change_group(key, new, held, |group| {
@@ -235,7 +235,7 @@ pub fn change<T>(
         if let Group::Stream(stream) = group {
             changed = change(stream);
         }
-        changed.map(|(result, is_changed)| (result, usize::from(is_changed)))
+        changed
     });
     changed.transpose()
 }
@@ -272,7 +272,7 @@ fn add(
         let id = stream.next_id(&wanted)?;
         stream.add(id, pairs);
         stream.trim(&trim);
-        Ok((id, true))
+        Ok((id, 1))
     })?;
     note_news(key, held);
     Ok(added.and_then(|id| match id {
@@ -290,7 +290,7 @@ fn remove(
     replies: &mut Vec<u8>,
     remove: impl FnOnce(&mut Stream) -> Outcome<usize>,
 ) -> Outcome<Option<()>> {
-    let removed = change(key, false, held, |stream| Ok((remove(stream)?, false)))?;
+    let removed = change(key, false, held, |stream| Ok((remove(stream)?, 0)))?;
     Ok(removed.and_then(|count| write!(replies, ":{}\r\n", count.unwrap_or(0)).ok()))
 }
 
@@ -476,7 +476,7 @@ fn set_last(
         stream.last = last;
         stream.added = added.map_or(stream.added, |added| added as u64);
         stream.deleted = deleted.unwrap_or(stream.deleted);
-        Ok(((), true))
+        Ok(((), 1))
     })?;
     if matches!(changed, Some(None)) {
         return Err(NO_KEY);
