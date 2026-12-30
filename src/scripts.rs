@@ -27,9 +27,10 @@ use crate::measures::{self, SETTINGS};
 use crate::script_libraries::read_raw_text;
 use crate::slots::find_slot;
 use crate::{
-    ALL_KEYS, ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, OUT_OF_MEMORY, Outcome, POLICY,
-    REDIS_VERSION, SHARDS, STORED, bulk, cluster, database_count, find_shard, functions, hash_key,
-    is_full, keys, missing, parse_number, replicas, script_libraries, select, shorten, split_words,
+    ALL_KEYS, ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, NOT_AWAITED, OUT_OF_MEMORY,
+    Outcome, POLICY, REDIS_VERSION, SHARDS, STORED, TURN, bulk, cluster, database_count,
+    find_shard, functions, hash_key, is_full, keys, missing, parse_number, replicas,
+    script_libraries, select, shorten, split_words, wait_for,
 };
 
 const BUSY: &str =
@@ -188,7 +189,8 @@ const RUNS: u8 = 0;
 const WROTE: u8 = 1;
 const KILLED: u8 = 2;
 
-pub static IS_STRAYING: AtomicBool = AtomicBool::new(false);
+pub static AWAITED: AtomicUsize = AtomicUsize::new(NOT_AWAITED);
+pub static LATE: AtomicUsize = AtomicUsize::new(0);
 pub static WERE_RUN: AtomicBool = AtomicBool::new(false);
 static LONG: AtomicUsize = AtomicUsize::new(0);
 static LONG_FUNCTION: AtomicBool = AtomicBool::new(false);
@@ -300,6 +302,13 @@ impl Script {
             adds_data: has_flags && !has("allow-oom") && !has("no-writes"),
             names_all_keys: str::from_utf8(text).is_ok_and(names_all_keys),
             habit: AtomicU8::new(UNKNOWN),
+        }
+    }
+
+    fn expected_habit(&self) -> u8 {
+        match self.names_all_keys {
+            true => KEEPS,
+            false => self.habit.load(Relaxed),
         }
     }
 }
@@ -595,6 +604,10 @@ fn skip_first_line(text: &[u8]) -> &[u8] {
     &text[end.unwrap_or(text.len())..]
 }
 
+pub fn is_straying() -> bool {
+    AWAITED.load(Relaxed) != NOT_AWAITED || LATE.load(Relaxed) > 0
+}
+
 pub fn use_state<T>(action: impl FnOnce(&mut State) -> T) -> Option<T> {
     STATE.with_borrow_mut(|state| {
         if state.is_none() {
@@ -785,9 +798,16 @@ pub fn lock_ahead(name: &[u8], request: &[Key], held: &mut Locks) -> Option<()> 
         return Some(());
     }
     let known = find_known(name, &request[1]);
-    let keeps = known.is_some_and(|(_, script)| script.habit.load(Relaxed) == KEEPS);
-    let count = database_count() * usize::from(!keeps || measures::is_monitored());
-    keys::lock_everything(count, held)
+    let habit = known.map_or(UNKNOWN, |(_, script)| script.expected_habit());
+    lock_before(habit, held)
+}
+
+fn lock_before(habit: u8, held: &mut Locks) -> Option<()> {
+    let locks_all = habit == UNKNOWN || measures::is_monitored();
+    if locks_all || habit == STRAYS {
+        held.turn = Some(wait_for(&TURN, false)??);
+    }
+    keys::lock_everything(database_count() * usize::from(locks_all), held)
 }
 
 pub fn run(
@@ -840,13 +860,14 @@ pub fn run(
     let mut result = None;
     while result.is_none() {
         let habit = script.habit.load(Relaxed);
-        let is_locked = !held.is_free() || habit == KEEPS && !measures::is_monitored();
-        if !in_multi && is_locked {
+        if held.is_free() && held.turn.is_none() {
+            lock_before(script.expected_habit(), held)?;
+        }
+        if !in_multi {
             keys::lock_sorted(declared.iter().copied(), held)?;
-        } else if !in_multi {
-            keys::lock_everything(database_count(), held)?;
         }
         (held.in_multi, held.in_script, held.missed) = (true, true, false);
+        held.has_effect = false;
         let stage = Arc::new(AtomicU8::new(RUNS));
         let slot = names
             .first()
@@ -872,10 +893,10 @@ pub fn run(
             is_function.then(|| (String::from_utf8_lossy(text).into(), request.to_vec()));
         let reply =
             use_state(|state| start(state, &hash, &script, names, values, function, &mut run));
-        let strays = run.strays;
-        let tally = run.tally;
+        let (strays, tally) = (run.strays, run.tally);
         NAMED.set(run.named);
         let missed = held.missed;
+        let strays = strays || missed;
         client.protocol = protocol;
         held.database = database;
         (held.in_multi, held.in_script, held.missed) = (in_multi, false, false);
@@ -885,7 +906,7 @@ pub fn run(
                 .habit
                 .store([KEEPS, STRAYS][usize::from(strays)], Relaxed);
         }
-        if !missed | in_multi | (stage.load(Relaxed) == WROTE) {
+        if !missed | in_multi | held.has_effect {
             tally.end(client);
             result = Some(reply??);
         }
@@ -1172,7 +1193,8 @@ impl Run<'_> {
         if self.held.turn.is_some() && OPENING_COMMANDS.contains(&name) {
             keys::lock_tables([0].into(), self.held).ok_or(LOCK_MISSED)?;
         }
-        self.note_shards(named, request);
+        self.note_shards(named, request).ok_or(LOCK_MISSED)?;
+        self.held.has_effect |= named.is_write || SPREADING_COMMANDS.contains(&name);
         let mut reply = Vec::with_capacity(REPLY_ROOM);
         measures::show_line(self.client, self.client.database, self.client.address);
         let inner = measures::watch_inner(name, request, 0, self.client);
@@ -1217,12 +1239,12 @@ impl Run<'_> {
         self.declared.binary_search(&number).is_ok()
     }
 
-    fn note_shards(&mut self, named: &Named, request: &[Key]) {
+    fn note_shards(&mut self, named: &Named, request: &[Key]) -> Option<()> {
         if named.has_one_key {
             let shard = find_shard(hash_key(&request[1]));
             let number = self.held.database * SHARDS + shard;
             self.strays |= !self.is_declared(number);
-            return;
+            return keys::lock_sorted([number].into_iter(), self.held);
         }
         let name = &*named.name;
         let databases = keys::find_databases(name, request, self.held.database);
@@ -1233,6 +1255,7 @@ impl Run<'_> {
             }),
             shards => matches!(shards, Some(Shards::All)),
         };
+        Some(())
     }
 }
 
