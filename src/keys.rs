@@ -55,6 +55,7 @@ impl Table {
         self.note_move();
         self.note_room(room);
         self.note_filled();
+        self.note_ending();
         self.note_due(self.first_due());
         self.mark_all_changed();
         let marks = self.watched.values_mut().flatten();
@@ -701,7 +702,10 @@ pub fn change_memory_limit(limit: usize, held: &mut Locks) -> Option<()> {
     let items = held.tables.values().flat_map(|table| &table.rows.items);
     STORED.0.store(items.map(Item::memory).sum(), Relaxed);
     MEMORY_LIMIT.store(limit, Relaxed);
-    held.tables.values().for_each(|table| table.note_filled());
+    held.tables.values().for_each(|table| {
+        table.note_filled();
+        table.note_ending();
+    });
     Some(())
 }
 
