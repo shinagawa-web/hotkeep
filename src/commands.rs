@@ -14,6 +14,25 @@ use Kind::{
     SortedSets, Streams, Strings,
 };
 
+const CONTAINERS: [&[u8]; 17] = [
+    b"ACL",
+    b"CLIENT",
+    b"CLUSTER",
+    b"COMMAND",
+    b"COMMANDLOG",
+    b"CONFIG",
+    b"FUNCTION",
+    b"HOTKEYS",
+    b"LATENCY",
+    b"MEMORY",
+    b"MODULE",
+    b"OBJECT",
+    b"PUBSUB",
+    b"SCRIPT",
+    b"SLOWLOG",
+    b"XGROUP",
+    b"XINFO",
+];
 const MANY: usize = usize::MAX;
 pub const TAKE_NO_KEYS: [&[u8]; 4] = [b"CLUSTERSCAN", b"SPUBLISH", b"SSUBSCRIBE", b"SUNSUBSCRIBE"];
 const NO_KEYS: &str = "-ERR numkeys should be greater than 0\r\n";
@@ -445,6 +464,14 @@ fn find_valid(name: &[u8], request: &[Key]) -> Option<KeyPlaces> {
     let is_valid =
         lengths.contains(&request.len()) && check_subcommand(&kind, name, request).is_ok();
     is_valid.then_some(places)
+}
+
+pub fn show_name(name: &[u8], request: &[Key]) -> Vec<u8> {
+    let has_subcommand = CONTAINERS.contains(&name) && request.len() > 1;
+    let words = &request[..1 + usize::from(has_subcommand)];
+    let is_shown = find(name).is_some() && (!has_subcommand || is_known(request));
+    let shown = words[..words.len() * usize::from(is_shown)].join(&b'|');
+    shown.to_ascii_lowercase()
 }
 
 pub fn is_known(request: &[Key]) -> bool {

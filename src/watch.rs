@@ -50,6 +50,10 @@ impl Watching {
         Some(())
     }
 
+    pub fn count(&self) -> usize {
+        self.keys.len()
+    }
+
     pub fn shards(&self) -> impl Iterator<Item = usize> {
         self.keys.iter().map(|(number, _)| *number)
     }
