@@ -122,9 +122,9 @@ impl Member {
     }
 }
 
-fn run_long(connection: &mut Connection, time: Duration) {
+fn run_long(connection: &mut Connection, key: &str, time: Duration) {
     let time = time.as_millis().to_string();
-    send(connection, &["EVAL", LONG_SCRIPT, "0", FIRST_KEY, &time]);
+    send(connection, &["EVAL", LONG_SCRIPT, "0", key, &time]);
 }
 
 fn create() -> [Member; 3] {
@@ -169,7 +169,7 @@ fn find_apart(primary: &Member, replica: &mut Member) -> [Connection; 2] {
     for left in (0..TRIES).rev() {
         let mut next = primary.start_with(&["PING"]);
         assert_eq!(receive(&mut next), "+PONG");
-        run_long(&mut next, SHORT_SCRIPT);
+        run_long(&mut next, FIRST_KEY, SHORT_SCRIPT);
         sleep(START);
         ask(&mut replica.connection, &format!("PUBLISH news <{left}>"));
         let (news, _) = listener.receive_for(SOON);
@@ -204,14 +204,14 @@ fn while_failover_starts(words: &[&str], is_in_multi: bool) {
     primary.load(WRITE);
     primary.load_library();
     let [mut long, mut waiting] = find_apart(&primary, &mut replica);
-    let mut last = words;
+    let (mut last, mut key) = (words, FIRST_KEY);
     if is_in_multi {
         assert_eq!(ask(&mut waiting, "MULTI"), "+OK");
         send(&mut waiting, words);
         assert_eq!(receive(&mut waiting), "+QUEUED");
-        last = &["EXEC"];
+        (last, key) = (&["EXEC"], "foo");
     }
-    run_long(&mut long, LONG_WAIT);
+    run_long(&mut long, key, LONG_WAIT);
     sleep(START);
     send(&mut waiting, last);
     sleep(START);
