@@ -137,7 +137,8 @@ const REMOVE_PAUSE: Duration = Duration::from_millis(100);
 
 const SAMPLES: usize = 8;
 const ENTRY_MEMORY: usize = 65;
-const EXPIRY_MEMORY: usize = 58;
+const EXPIRY_MEMORY: usize = 35;
+const FIELD_EXPIRY_MEMORY: usize = 55;
 const GROUP_MEMORY: usize = 32;
 const HASH_MEMORY: usize = 64;
 const LIST_MEMORY: usize = 48;
@@ -217,7 +218,7 @@ struct Rows<T> {
 struct Table {
     number: usize,
     rows: Rows<Item>,
-    expiries: BTreeSet<(i64, Key)>,
+    expiries: BTreeSet<(i64, u32)>,
     field_expiries: BTreeSet<(i64, Key)>,
     watched: BTreeMap<Key, Vec<Mark>>,
     waiting: BTreeMap<Key, Vec<Arc<Waiter>>>,
@@ -1061,13 +1062,14 @@ impl Value {
 impl Item {
     fn memory(&self) -> usize {
         let key = allocated(self.key.len());
-        let expiries =
-            usize::from(self.expiry != NEVER) + usize::from(self.value.first_expiry() != NEVER);
+        let expiry = usize::from(self.expiry != NEVER) * EXPIRY_MEMORY;
+        let has_ending_fields = self.value.first_expiry() != NEVER;
+        let field_expiry = usize::from(has_ending_fields) * (FIELD_EXPIRY_MEMORY + key);
         let value = match &self.value {
             Value::Text(text) => allocated(text.len()),
             Value::Group(group) => group.memory(),
         };
-        ENTRY_MEMORY + key + value + expiries * (EXPIRY_MEMORY + key)
+        ENTRY_MEMORY + key + value + expiry + field_expiry
     }
 
     fn is_present(&self) -> bool {
@@ -1270,7 +1272,8 @@ impl Table {
             hash: hash as u32,
         };
         let before = found.map_or(NEVER, |position| self.rows.items[position].expiry);
-        self.change_end(&item.key, before, expiry);
+        let position = found.unwrap_or(self.rows.items.len());
+        self.change_end(position, before, expiry);
         let before = found.map_or(NEVER, |position| {
             self.rows.items[position].value.first_expiry()
         });
@@ -1335,7 +1338,8 @@ impl Table {
         }
         counts::add_to(self.number / SHARDS, counts::KEYS, -1);
         counts::add(EXPIRED, u64::from(!item.is_unexpired()));
-        self.change_end(&item.key, item.expiry, NEVER);
+        self.change_end(position, item.expiry, NEVER);
+        self.move_end(position);
         let first = item.value.first_expiry();
         self.change_field_end(&item.key, first, NEVER);
         change_stored(item.memory(), 0);
@@ -1357,28 +1361,38 @@ impl Table {
         Some(removed)
     }
 
-    fn change_end(&mut self, key: &[u8], before: i64, after: i64) {
-        change_expiry(&mut self.expiries, key, before, after);
+    fn change_end(&mut self, position: usize, before: i64, after: i64) {
+        change_expiry(&mut self.expiries, || position as u32, before, after);
         counts::change_end(self.number / SHARDS, before, after);
     }
 
+    fn move_end(&mut self, position: usize) {
+        let moved = self.rows.items.get(position);
+        if let Some(item) = moved.filter(|item| item.expiry != NEVER) {
+            let last = self.rows.items.len() as u32;
+            self.expiries.remove(&(item.expiry, last));
+            self.expiries.insert((item.expiry, position as u32));
+        }
+    }
+
     fn change_field_end(&mut self, key: &[u8], before: i64, after: i64) {
-        change_expiry(&mut self.field_expiries, key, before, after);
+        change_expiry(&mut self.field_expiries, || key.into(), before, after);
         counts::change_field_end(self.number / SHARDS, before, after);
     }
 
     fn expire(&mut self, hash: u64, key: &[u8], expiry: i64) -> bool {
-        let found = self
-            .find(hash, key)
-            .map(|position| &mut self.rows.items[position]);
-        let Some(item) = found.filter(|item| item.is_present()) else {
+        let Some(position) = self.find(hash, key) else {
             return false;
         };
+        let item = &mut self.rows.items[position];
+        if !item.is_present() {
+            return false;
+        }
         let memory = item.memory();
         item.mark_used();
         let before = mem::replace(&mut item.expiry, expiry);
         change_stored(memory, item.memory());
-        self.change_end(key, before, expiry);
+        self.change_end(position, before, expiry);
         self.mark_changed(key);
         true
     }
@@ -1386,10 +1400,10 @@ impl Table {
     fn remove_expired(&mut self, now: i64) -> Vec<Item> {
         let mut removed = Vec::new();
         while removed.len() < REMOVED_TOGETHER
-            && let Some((_, key)) = self.expiries.first().filter(|(expiry, _)| *expiry <= now)
+            && let Some((expiry, position)) = self.expiries.first()
+            && *expiry <= now
         {
-            let position = self.find(hash_key(key), key);
-            removed.extend(position.map(|position| self.remove_at(position)));
+            removed.push(self.remove_at(*position as usize));
         }
         removed
     }
@@ -1654,15 +1668,20 @@ fn now() -> i64 {
     time.as_millis() as i64
 }
 
-fn change_expiry(expiries: &mut BTreeSet<(i64, Key)>, key: &[u8], before: i64, after: i64) {
+fn change_expiry<T: Ord>(
+    expiries: &mut BTreeSet<(i64, T)>,
+    name: impl Fn() -> T,
+    before: i64,
+    after: i64,
+) {
     if before == after {
         return;
     }
     if before != NEVER {
-        expiries.remove(&(before, key.into()));
+        expiries.remove(&(before, name()));
     }
     if after != NEVER {
-        expiries.insert((after, key.into()));
+        expiries.insert((after, name()));
     }
 }
 
