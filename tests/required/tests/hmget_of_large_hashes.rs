@@ -31,7 +31,9 @@ fn present_missing_and_repeated_fields() {
         fill(connection, b"plain");
         for start in (0..FIELDS).step_by(TOGETHER) {
             let numbers = start..start + TOGETHER;
-            let numbers: Vec<_> = numbers.flat_map(|number| [number, FIELDS + number]).collect();
+            let numbers: Vec<_> = numbers
+                .flat_map(|number| [number, FIELDS + number])
+                .collect();
             hmget(connection, b"plain", &numbers);
         }
         hmget(connection, b"plain", &[7, 7, FIELDS, FIELDS, 7]);
