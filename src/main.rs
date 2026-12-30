@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fmt::NumBuffer;
 use std::future::{pending, poll_fn};
-use std::hash::BuildHasher;
+use std::hash::{BuildHasher, Hasher};
 use std::hint::{black_box, spin_loop};
 use std::io::{self, ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
@@ -121,6 +121,7 @@ const LIST_PIECE: usize = 4096;
 const NAME_LIMIT: usize = 21;
 const QUEUED: &[u8] = b"+QUEUED\r\n";
 const KEPT_ARGUMENTS: usize = 16;
+const LEAST_PART: usize = b"$0\r\n\r\n".len();
 const LINE_LIMIT: u64 = 65536;
 const COUNT_LIMIT: i64 = 2147483647;
 const LENGTH_LIMIT: i64 = 536870912;
@@ -725,7 +726,7 @@ impl Hash {
                     }
                     return (count, None);
                 };
-                packed.replace(place + 1..place + 2, &pair[1..]);
+                packed.put(place + 1, &pair[1]);
                 (place / 2, Some(Key::default()))
             }
             Hash::Large(large) => large.insert(&pair[0], &pair[1]),
@@ -1296,14 +1297,18 @@ impl Table {
         });
         let after = item.value.first_expiry();
         self.change_field_end(position, before, after);
-        let memory = item.memory();
+        let is_limited = MEMORY_LIMIT.load(Relaxed) > 0;
         if let Some(position) = found {
             let replaced = mem::replace(&mut self.rows.items[position], item);
-            change_stored(replaced.memory(), memory);
+            if is_limited {
+                change_stored(replaced.memory(), self.rows.items[position].memory());
+            }
             counts::add(EXPIRED, u64::from(!replaced.is_unexpired()));
             return Some(replaced);
         }
-        change_stored(0, memory);
+        if is_limited {
+            change_stored(0, item.memory());
+        }
         self.rows.push(item);
         counts::add_to(self.number / SHARDS, counts::KEYS, 1);
         if self.rows.items.len() == 1 {
@@ -1806,7 +1811,7 @@ fn create(database: usize) {
 }
 
 fn hash_key(key: &[u8]) -> u64 {
-    let hash = HASHER.hash_one(key);
+    let hash = hash_bytes(key);
     if cluster::is_on() {
         return hash & 0xffff_ffff | (find_slot(key) as u64) << 32;
     }
@@ -1814,7 +1819,13 @@ fn hash_key(key: &[u8]) -> u64 {
 }
 
 fn hash_member(name: &[u8]) -> u32 {
-    HASHER.hash_one(name) as u32
+    hash_bytes(name) as u32
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = HASHER.build_hasher();
+    hasher.write(bytes);
+    hasher.finish()
 }
 
 fn shard_count() -> usize {
@@ -2075,6 +2086,8 @@ async fn let_others_read() {
 fn read_buffered(buffer: &[u8], request: &mut Vec<Key>) -> Option<usize> {
     let mut rest = buffer;
     let count = buffered_number(&mut rest, b'*', i64::MIN..=COUNT_LIMIT)?;
+    let most = rest.len() / LEAST_PART;
+    request.reserve(usize::try_from(count).map_or(0, |count| count.min(most)));
     for _ in 0..count {
         request.push(buffered_part(&mut rest)?.into());
     }
@@ -2088,8 +2101,29 @@ fn buffered_part<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
     Some(part)
 }
 
+#[inline(always)]
 fn buffered_number(rest: &mut &[u8], kind: u8, allowed: RangeInclusive<i64>) -> Option<i64> {
     let line = rest.strip_prefix(&[kind])?;
+    let (number, after) = match line {
+        [ones @ b'1'..=b'9', b'\r', b'\n', after @ ..] => (ones - b'0', after),
+        [
+            tens @ b'1'..=b'9',
+            ones @ b'0'..=b'9',
+            b'\r',
+            b'\n',
+            after @ ..,
+        ] => ((tens - b'0') * 10 + ones - b'0', after),
+        _ => return buffered_long_number(rest, line, allowed),
+    };
+    *rest = after;
+    Some(i64::from(number)).filter(|number| allowed.contains(number))
+}
+
+fn buffered_long_number<'a>(
+    rest: &mut &'a [u8],
+    line: &'a [u8],
+    allowed: RangeInclusive<i64>,
+) -> Option<i64> {
     let end = line.iter().position(|byte| *byte == b'\r')?;
     let (digits, after) = line.split_at(end);
     *rest = after.strip_prefix(b"\r\n")?;
@@ -2417,7 +2451,7 @@ async fn answer(
     {
         counts::add(COMMANDS, 1);
         let mut is_sent = false;
-        replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
+        write_integer(b'*', request.len() as i64 - 1, replies);
         let mut keys = &request[1..];
         while !keys.is_empty() {
             let together = &keys[..keys.len().min(READ_TOGETHER)];
@@ -2651,7 +2685,7 @@ fn run_command(
                     item.map(Item::mark_used);
                 }
             }
-            replies.extend(format!(":{found}\r\n").into_bytes());
+            write_integer(b':', found as i64, replies);
         }
         (b"SCAN", [_, cursor, options @ ..]) => scan::keys(cursor, options, held, replies)?,
         (b"CLUSTERSCAN", [_, cursor, options @ ..]) if cluster::is_on() => {
@@ -2660,7 +2694,7 @@ fn run_command(
         (b"CLUSTERSCAN", [_, _, ..]) => replies.extend(cluster::DISABLED.as_bytes()),
         (b"DEL" | b"UNLINK", [_, _, ..]) => {
             let deleted = delete(&request[1..], held)?;
-            replies.extend(format!(":{deleted}\r\n").into_bytes());
+            write_integer(b':', deleted as i64, replies);
         }
         (b"TYPE", [_, key]) => {
             let shard = lock_shard(hash_key(key), held)?;
@@ -3432,16 +3466,24 @@ fn shorten(bytes: &[u8], limit: usize) -> Vec<u8> {
 }
 
 fn write_integer(kind: u8, number: i64, replies: &mut Vec<u8>) {
-    replies.push(kind);
-    replies.extend(number.format_into(&mut NumBuffer::new()).as_bytes());
-    replies.extend(b"\r\n");
+    let digit = |digit: i64| digit as u8 + b'0';
+    match number {
+        0..10 => replies.extend_from_slice(&[kind, digit(number), b'\r', b'\n']),
+        10..100 => {
+            let (tens, ones) = (digit(number / 10), digit(number % 10));
+            replies.extend_from_slice(&[kind, tens, ones, b'\r', b'\n']);
+        }
+        _ => {
+            replies.push(kind);
+            replies.extend_from_slice(number.format_into(&mut NumBuffer::new()).as_bytes());
+            replies.extend_from_slice(b"\r\n");
+        }
+    }
 }
 
 fn bulk(bytes: &[u8], replies: &mut Vec<u8>) -> Option<()> {
     replies.reserve(bytes.len() + BULK_EXTRA);
-    replies.push(b'$');
-    replies.extend(bytes.len().format_into(&mut NumBuffer::new()).as_bytes());
-    replies.extend(b"\r\n");
+    write_integer(b'$', bytes.len() as i64, replies);
     replies.extend(bytes);
     replies.extend(b"\r\n");
     Some(())
@@ -3453,7 +3495,7 @@ fn bulks(
     values: impl Iterator<Item = impl AsRef<[u8]>>,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    write!(replies, "{kind}{count}\r\n").ok()?;
+    write_integer(kind as u8, count as i64, replies);
     for value in values {
         bulk(value.as_ref(), replies)?;
     }

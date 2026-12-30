@@ -120,6 +120,7 @@ struct Watched {
     name: Name,
     known: Option<usize>,
     size: usize,
+    is_kept: bool,
     is_valid: bool,
     was_open: bool,
 }
@@ -140,6 +141,7 @@ struct Counted {
     command: usize,
     lengths: RangeInclusive<usize>,
     is_quick: bool,
+    is_unchanged: bool,
 }
 
 #[derive(Default)]
@@ -590,6 +592,7 @@ impl Meter {
             command,
             lengths,
             is_quick: is_quick(shown),
+            is_unchanged: is_quick_inside(shown) && !commands::is_write(shown),
             count: 0,
             rejected: 0,
         });
@@ -614,6 +617,7 @@ impl Meter {
                 name: known.name,
                 known: Some(self.place),
                 size,
+                is_kept: !known.is_unchanged,
                 is_valid: known.lengths.contains(&request.len()),
                 was_open,
             };
@@ -627,6 +631,7 @@ impl Meter {
             name: found,
             known: None,
             size,
+            is_kept: true,
             is_valid: commands::find(name).is_some_and(|found| found.1.contains(&request.len())),
             was_open,
         }
@@ -642,7 +647,9 @@ impl Meter {
     ) -> bool {
         let watched = self.recognize(request, was_open, client);
         let name = &watched.name.0[..watched.name.1];
-        self.kept.keep(request);
+        if watched.is_kept {
+            self.kept.keep(request);
+        }
         self.limit = 0;
         self.last = 0;
         let flags = FLAGS.load(Relaxed);
@@ -706,7 +713,7 @@ impl Meter {
         let values = [spent.as_micros() as u64, size as u64, reply as u64];
         let is_shown = !is_queued && watched.as_ref().is_none_or(|watched| watched.is_valid);
         if is_shown && is_over(values) {
-            if watched.is_none() {
+            if watched.as_ref().is_none_or(|watched| !watched.is_kept) {
                 self.kept.keep(request);
             }
             let name = watched.map_or_else(|| self.known[self.place].name, |watched| watched.name);

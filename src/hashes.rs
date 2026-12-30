@@ -83,7 +83,7 @@ pub fn run(
                 for pair in fields.as_chunks_mut().0 {
                     let (is_new, before) = hash.set(pair, Some(NEVER));
                     added += i64::from(is_new);
-                    replaced.extend(before);
+                    replaced.extend(before.filter(|before| !before.is_empty()));
                 }
                 Ok((name == b"HSET").then_some(added))
             })?;

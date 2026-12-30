@@ -68,6 +68,7 @@ pub fn lock(shards: impl Iterator<Item = usize>, held: &mut Locks) -> Option<()>
     let mut numbers: Vec<_> = shards.map(|shard| first + shard).collect();
     numbers.sort_unstable();
     numbers.dedup();
+    held.tables.reserve(numbers.len());
     lock_sorted(numbers.into_iter(), held)
 }
 

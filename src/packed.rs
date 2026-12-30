@@ -1,6 +1,7 @@
 use std::ops::Range;
+use std::slice;
 
-use crate::{NEVER, allocated};
+use crate::{Key, NEVER, allocated};
 
 const COUNT_LIMIT: usize = 128;
 const ENTRY_LIMIT: usize = 128;
@@ -78,6 +79,15 @@ impl Packed {
         let place = self.bytes(0..position).end;
         rotate(&mut self.0, bytes, place);
         rotate(&mut self.0[table..], range, position);
+    }
+
+    pub fn put(&mut self, position: usize, entry: &Key) {
+        let bytes = self.bytes(position..position + 1);
+        if bytes.len() == entry.len() {
+            self.0[bytes].copy_from_slice(entry);
+        } else {
+            self.replace(position..position + 1, slice::from_ref(entry));
+        }
     }
 
     pub fn replace(&mut self, range: Range<usize>, added: &[impl AsRef<[u8]>]) {
