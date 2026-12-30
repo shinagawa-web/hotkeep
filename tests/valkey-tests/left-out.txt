@@ -204,19 +204,9 @@ scripting: SPOP: We can call scripts rewriting client->argv from Lua
 scripting: MGET: mget shouldn't be propagated in Lua
 scripting: EXPIRE: We can call scripts rewriting client->argv from Lua
 
-# Other reply: INCREX BYFLOAT where the number gets too large
-type/incr: INCREX BYFLOAT positive arithmetic overflow returns [curr_val, 0]
-type/incr: INCREX BYFLOAT negative arithmetic overflow returns [curr_val, 0]
-type/incr: INCREX BYFLOAT overflow preserves existing TTL
-type/incr: INCREX BYFLOAT overflow does not apply the command's expiration
-type/incr: INCREX LBOUND, UBOUND, SATURATE in float mode
-type/incr: INCREX BYFLOAT applied delta Infinity errors
-type/incr: INCREX BYFLOAT overflow with PERSIST preserves existing TTL
-
 # Needs CONFIG RESETSTAT
 type/list: Blocking command accounted only once in commandstats after timeout
 type/string: MSETEX active expire with all expiration options
-expire: EXPIRE / EXPIREAT / PEXPIRE / PEXPIREAT Expiration time is already expired
 hashexpire: HGETEX EX 0/past time works correctly with 1 field
 hashexpire: HGETEX PX 0/past time works correctly with 1 field
 hashexpire: HGETEX EXAT 0/past time works correctly with 1 field
