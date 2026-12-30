@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
@@ -80,6 +81,8 @@ const LINK_LIMIT: Duration = Duration::from_secs(1);
 const LINK_REST: Duration = Duration::from_secs(60);
 const LINK_QUEUE: usize = 10_000;
 const SLOTS_AT_ONCE: usize = 64;
+const REMOVED_TOGETHER: usize = 256;
+const REMOVE_PAUSE: Duration = Duration::from_micros(50);
 
 pub struct Settings {
     pub bus_port: Option<u16>,
@@ -92,6 +95,7 @@ pub struct Settings {
 struct Picture {
     bytes: Vec<u8>,
     states: Vec<u8>,
+    mine: Vec<bool>,
     health: Option<(bool, bool)>,
     primary: Option<(String, u16)>,
     version: u64,
@@ -105,6 +109,9 @@ struct State {
     is_serving: bool,
     applied: u64,
     applying: usize,
+    mine: Vec<bool>,
+    lost: BTreeSet<usize>,
+    is_removing: bool,
     waiting: VecDeque<(u64, Letter)>,
     links: BTreeMap<(IpAddr, u16), Sender<Arc<Vec<u8>>>>,
     runtime: Handle,
@@ -130,6 +137,7 @@ impl State {
             self.next = Picture {
                 bytes,
                 states: self.find_states(!is_ok, is_holding),
+                mine: self.find_mine(),
                 health,
                 primary: self.cluster.my_primary().map(show_place),
                 version: self.next.version + 1,
@@ -149,6 +157,28 @@ impl State {
             [state, STOPPED][usize::from(is_stopped)] * u8::from(owner.is_some())
         });
         states.collect()
+    }
+
+    fn find_mine(&self) -> Vec<bool> {
+        let me = Some(self.cluster.me);
+        let owners = self.cluster.owners.iter();
+        owners.map(|owner| *owner == me).collect()
+    }
+
+    fn has_changed(&self, slot: usize) -> bool {
+        let is_same = OWNERS[slot].load(Relaxed) == self.saved.states[slot];
+        !is_same | (self.mine[slot] != self.saved.mine[slot])
+    }
+
+    fn note_owner(&mut self, slot: usize) -> bool {
+        let (state, is_mine) = (self.saved.states[slot], self.saved.mine[slot]);
+        let was_mine = mem::replace(&mut self.mine[slot], is_mine);
+        let is_taken = was_mine & !is_mine & (state != NOBODY);
+        let is_lost = self.lost.remove(&slot) | is_taken;
+        let is_lost = is_lost & self.saved.primary.is_none();
+        let can_wait = !is_mine & [ELSEWHERE, STOPPED].contains(&state);
+        self.lost.extend((is_lost & can_wait).then_some(slot));
+        is_lost & !can_wait
     }
 
     fn follow(&self) -> Option<()> {
@@ -264,6 +294,9 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
         is_serving: false,
         applied: 0,
         applying: 0,
+        mine: Vec::new(),
+        lost: BTreeSet::new(),
+        is_removing: false,
         waiting: VecDeque::new(),
         links: BTreeMap::new(),
         runtime: runtime.handle().clone(),
@@ -276,6 +309,7 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
     for (slot, state) in OWNERS.iter().zip(&state.saved.states) {
         slot.store(*state, Relaxed);
     }
+    state.mine = state.saved.mine.clone();
     state.settle(1);
     CONTACT_UNTIL.store(state.cluster.contact_until(), Relaxed);
     TIMEOUT.store(settings.timeout, Relaxed);
@@ -345,11 +379,10 @@ fn apply(version: u64, held: &mut Locks) -> Option<()> {
     write_changes()?;
     let state = STATE.get()?.lock().ok()?;
     let count = SLOTS * usize::from(state.applied < version);
-    let states = state.saved.states.clone();
+    let changed = (0..count).filter(|slot| state.has_changed(*slot));
+    let changed: Vec<_> = changed.collect();
     drop(state);
-    let states = OWNERS.iter().zip(&states).take(count).enumerate();
-    let changed = states.filter(|(_, (before, after))| before.load(Relaxed) != **after);
-    let changed = changed.map(|(slot, _)| slot);
+    let changed = changed.into_iter();
     let (first, rest): (Vec<_>, Vec<_>) = changed.partition(|slot| held.tables.has(*slot));
     change_slots(&first, held)?;
     held.let_go();
@@ -361,7 +394,54 @@ fn apply(version: u64, held: &mut Locks) -> Option<()> {
     state.settle(version);
     let is_behind = state.applied < state.next.version;
     IS_HOLDING.store(is_behind | state.cluster.is_holding(), Relaxed);
+    let is_first = !state.lost.is_empty() & !state.is_removing;
+    state.is_removing |= is_first;
+    is_first.then(|| state.runtime.spawn_blocking(remove_lost));
     state.deliver()
+}
+
+pub fn remove_unowned() -> Option<()> {
+    let state = STATE.get()?.lock().ok()?;
+    let is_primary = state.saved.primary.is_none();
+    let is_foreign = |slot: &usize| {
+        let is_open = state.cluster.open.contains_key(&(*slot as u16));
+        is_primary & !is_open & !state.mine[*slot] & (state.saved.states[*slot] != NOBODY)
+    };
+    let slots: Vec<_> = (0..SLOTS).filter(is_foreign).collect();
+    drop(state);
+    let mut held = Locks::new(0);
+    for slot in slots {
+        keys::remove_from(slot, usize::MAX, &mut held)?;
+    }
+    Some(())
+}
+
+fn find_lost() -> Option<usize> {
+    let mut state = hold(STATE.get()?);
+    let slot = state.lost.first().copied();
+    state.is_removing = slot.is_some();
+    slot
+}
+
+fn remove_lost() {
+    while let Some(slot) = find_lost() {
+        remove_part(slot);
+        thread::sleep(REMOVE_PAUSE);
+    }
+}
+
+fn remove_part(slot: usize) -> Option<()> {
+    let mut held = Locks::new(0);
+    keys::lock([slot].into_iter(), &mut held)?;
+    let is_lost = hold(STATE.get()?).lost.contains(&slot) && !replicas::is_following();
+    let count = REMOVED_TOGETHER * usize::from(is_lost);
+    let removed = keys::remove_from(slot, count, &mut held)?;
+    if removed.len() < REMOVED_TOGETHER {
+        hold(STATE.get()?).lost.remove(&slot);
+    }
+    drop(held);
+    drop(removed);
+    Some(())
 }
 
 fn is_late(rest: u64) -> bool {
@@ -380,11 +460,16 @@ pub async fn wait_to_write(changes_data: bool) {
 
 fn change_slots(slots: &[usize], held: &mut Locks) -> Option<()> {
     keys::lock(slots.iter().copied(), held)?;
-    let state = STATE.get()?.lock().ok()?;
+    let mut state = STATE.get()?.lock().ok()?;
+    let mut counts = Vec::new();
     for slot in slots {
         OWNERS[*slot].store(state.saved.states[*slot], Relaxed);
+        counts.push(usize::MAX * usize::from(state.note_owner(*slot)));
     }
     drop(state);
+    for (slot, count) in slots.iter().zip(counts) {
+        keys::remove_from(*slot, count, held)?;
+    }
     for slot in slots {
         let state = OWNERS[*slot].load(Relaxed);
         if [ELSEWHERE, NOBODY, FOLLOWED].contains(&state) {

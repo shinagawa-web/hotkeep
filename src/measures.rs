@@ -380,6 +380,15 @@ fn is_quick(name: &[u8]) -> bool {
             | b"ZADD"
             | b"ZSCORE"
             | b"ZINCRBY"
+            | b"HEXISTS"
+            | b"HLEN"
+            | b"LLEN"
+            | b"PTTL"
+            | b"SCARD"
+            | b"STRLEN"
+            | b"TYPE"
+            | b"ZCARD"
+            | b"ZRANK"
     )
 }
 

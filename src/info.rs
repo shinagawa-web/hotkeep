@@ -7,7 +7,7 @@ use libc::{RUSAGE_SELF, getrusage, timeval, uname};
 
 use crate::counts::{self, shorten_size};
 use crate::{
-    DATA, KEEPS_DATA, Key, MEMORY_LIMIT, POLICY_NAMES, REDIS_VERSION, blocking, calls, channels,
+    DATA, Key, MEMORY_LIMIT, POLICY, POLICY_NAMES, REDIS_VERSION, blocking, calls, channels,
     clients, cluster, database_count, limits, mode, replicas, saving, show_text,
 };
 
@@ -16,6 +16,7 @@ const GROUPS: [&[u8]; 3] = [b"all", b"everything", b"default"];
 const NOT_IN_DEFAULT: [&[u8]; 2] = [b"commandstats", b"latencystats"];
 
 static RUN_ID: LazyLock<String> = LazyLock::new(|| cluster::new_id().to_string());
+static SYSTEM: LazyLock<String> = LazyLock::new(describe_system);
 
 type Describe = fn() -> Option<String>;
 
@@ -36,8 +37,8 @@ const SECTIONS: [(&[u8], Describe); 12] = [
 
 fn write_section(title: &str, fields: &[(&str, String)]) -> Option<String> {
     let lines = fields.iter();
-    let lines = lines.map(|(name, value)| format!("{name}:{value}\r\n"));
-    Some(format!("# {title}\r\n{}", lines.collect::<String>()))
+    let lines = lines.flat_map(|(name, value)| [*name, ":", value, "\r\n"]);
+    Some(["# ", title, "\r\n"].into_iter().chain(lines).collect())
 }
 
 fn read_text(text: &[c_char]) -> String {
@@ -58,7 +59,7 @@ fn describe_server() -> Option<String> {
         ("redis_version", REDIS_VERSION.into()),
         ("hotkeep_version", env!("CARGO_PKG_VERSION").into()),
         ("server_mode", mode().into()),
-        ("os", describe_system()),
+        ("os", SYSTEM.clone()),
         ("process_id", process::id().to_string()),
         ("run_id", RUN_ID.clone()),
         ("tcp_port", replicas::PORT.load(Relaxed).to_string()),
@@ -80,7 +81,7 @@ fn describe_clients() -> Option<String> {
 fn describe_memory() -> Option<String> {
     let memory = counts::measure_memory()?;
     let limit = MEMORY_LIMIT.load(Relaxed);
-    let policy = POLICY_NAMES[usize::from(KEEPS_DATA.load(Relaxed))];
+    let policy = POLICY_NAMES[usize::from(POLICY.load(Relaxed))];
     let ratio = memory.resident as f64 / memory.used as f64;
     let fields = [
         ("used_memory", memory.used.to_string()),

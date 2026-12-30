@@ -6,6 +6,7 @@ use support::{Connection, OK, exchange, get, request, run, start_cluster, start_
 
 const ROUNDS: usize = 150;
 const CLIENTS: usize = 6;
+const CHOICE: usize = 16;
 const LONG: &str = "local start = os.clock() while os.clock() - start < tonumber(ARGV[1]) do end \
     return redis.call('INCR', KEYS[1])";
 
@@ -32,19 +33,35 @@ fn expect_all(connection: &mut Connection, requests: &[Vec<u8>], replies: &str) 
     exchange(connection, &transaction(requests), expected.as_bytes());
 }
 
+fn find_served(clients: &mut Vec<Connection>, text: &str) -> Connection {
+    for client in clients.iter_mut() {
+        client.send(&request(&[b"ECHO", text.as_bytes()]));
+    }
+    loop {
+        for place in 0..clients.len() {
+            let (reply, _) = clients[place].receive_for(Duration::from_millis(10));
+            if String::from_utf8_lossy(&reply).contains(text) {
+                return clients.remove(place);
+            }
+        }
+    }
+}
+
 #[test]
 fn a_script_waits_for_a_key_after_a_change() {
     let server = start_server();
     let mut long = server.connect("a long script: ");
-    let mut straying = server.connect("a transaction with a script: ");
-    let mut whole = server.connect("a transaction with all keys: ");
+    let clients = (0..CHOICE).map(|number| server.connect(&format!("client {number}: ")));
+    let mut clients: Vec<_> = clients.collect();
     let both = "for _, key in ipairs({KEYS[1], KEYS[2], ARGV[1]}) do redis.call('INCR', key) end \
         return redis.call('GET', ARGV[1])";
     exchange(&mut long, &eval(LONG, &["busy"], &["0"]), b":1\r\n");
-    long.send(&eval(LONG, &["busy"], &["0.9"]));
+    long.send(&eval(LONG, &["busy"], &["1.5"]));
     sleep(Duration::from_millis(250));
+    let mut straying = find_served(&mut clients, "first");
     straying.send(&transaction(&[eval(both, &["one", "two"], &["busy"])]));
     sleep(Duration::from_millis(250));
+    let mut whole = find_served(&mut clients, "second");
     whole.send(&transaction(&[
         request(&[b"KEYS", b"none"]),
         request(&[b"EXISTS", b"one", b"two"]),

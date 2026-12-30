@@ -56,6 +56,7 @@ impl Table {
         self.note_move();
         self.note_room(room);
         self.note_filled();
+        self.note_ending();
         self.note_due(self.first_due());
         self.mark_all_changed();
         let marks = self.watched.values_mut().flatten();
@@ -86,6 +87,14 @@ impl Table {
             }
         }
         Some(count)
+    }
+
+    fn remove_last(&mut self, count: usize) -> Vec<Item> {
+        let items = self.rows.items.iter().enumerate().rev();
+        let kept = items.filter(|(_, item)| !self.leaving.contains(&item.key));
+        let places: Vec<_> = kept.take(count).map(|(place, _)| place).collect();
+        let removed = places.into_iter().map(|place| self.remove_at(place));
+        removed.collect()
     }
 
     fn mark_all_changed(&mut self) {
@@ -673,6 +682,11 @@ fn read_present_at<T>(
     }
 }
 
+pub fn remove_from(slot: usize, count: usize, held: &mut Locks) -> Option<Vec<Item>> {
+    let mut table = lock_shard((slot as u64) << 32, held)?;
+    Some(table.remove_last(count))
+}
+
 pub fn remove_all(
     name: &[u8],
     options: &[Key],
@@ -731,7 +745,10 @@ pub fn change_memory_limit(limit: usize, held: &mut Locks) -> Option<()> {
     let items = held.tables.values().flat_map(|table| &table.rows.items);
     STORED.0.store(items.map(Item::memory).sum(), Relaxed);
     MEMORY_LIMIT.store(limit, Relaxed);
-    held.tables.values().for_each(|table| table.note_filled());
+    held.tables.values().for_each(|table| {
+        table.note_filled();
+        table.note_ending();
+    });
     Some(())
 }
 
