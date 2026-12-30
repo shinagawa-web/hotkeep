@@ -44,6 +44,7 @@ use replicas::Changes;
 use slots::{SLOTS, find_slot};
 use sorted_set::SortedSet;
 use stream::Stream;
+use unused::{Candidate, SAMPLES};
 use watch::{Mark, Watching};
 use whole::{Whole, read_whole};
 
@@ -104,6 +105,7 @@ mod stream_groups;
 mod streams;
 mod strings;
 mod strings_with_options;
+mod unused;
 mod values;
 mod watch;
 mod whole;
@@ -155,8 +157,7 @@ const REMOVE_ROUNDS: usize = 16;
 const CLOCK_START: u32 = 1 << 31;
 const REMOVE_PAUSE: Duration = Duration::from_millis(100);
 
-const SAMPLES: usize = 8;
-const GUESSES: usize = 8;
+const LOOKS: usize = 16;
 const ENTRY_MEMORY: usize = 65;
 const EXPIRY_MEMORY: usize = 35;
 const FIELD_EXPIRY_MEMORY: usize = 35;
@@ -1824,13 +1825,44 @@ impl Table {
         item
     }
 
-    fn sample(&mut self, policy: u8) -> Option<(i64, usize)> {
-        let position = match policy {
-            ALL_KEYS => random() % self.rows.items.len().max(1),
-            SOONEST => self.find_soonest()?,
-            _ => self.choose_ending()?,
+    fn sample(&mut self, policy: u8) -> (usize, [Option<Candidate>; SAMPLES]) {
+        let mut found = [None; SAMPLES];
+        if policy == SOONEST {
+            let soonest = self.find_soonest();
+            found[0] = soonest.and_then(|position| self.candidate(position, policy));
+            return (self.expiries.len(), found);
+        }
+        let (count, all) = (self.expiries.len(), self.rows.items.len());
+        let seen = if policy != ALL_KEYS && count * LOOKS < all {
+            let (before, after) = (self.expiries.iter(), self.expiries.iter());
+            let places = after
+                .skip(random() % count.max(1))
+                .chain(before)
+                .take(count);
+            self.choose(places.map(|(_, place)| *place as usize), policy, &mut found)
+        } else {
+            let start = random() % all.max(1);
+            let places = (start..all).chain(0..start).take(SAMPLES * LOOKS);
+            self.choose(places, policy, &mut found)
         };
-        Some((self.rank(position, policy)?, position))
+        (seen, found)
+    }
+
+    fn choose(
+        &self,
+        places: impl Iterator<Item = usize>,
+        policy: u8,
+        found: &mut [Option<Candidate>],
+    ) -> usize {
+        let candidates = places.filter_map(|position| self.candidate(position, policy));
+        let places = found.iter_mut().zip(candidates);
+        places
+            .map(|(place, candidate)| *place = Some(candidate))
+            .count()
+    }
+
+    fn candidate(&self, position: usize, policy: u8) -> Option<Candidate> {
+        Some((self.rank(position, policy)?, self.number, position))
     }
 
     fn rank(&self, position: usize, policy: u8) -> Option<i64> {
@@ -1852,18 +1884,6 @@ impl Table {
             }
             self.hold_whole_end(position);
         }
-    }
-
-    fn choose_ending(&self) -> Option<usize> {
-        let items = &self.rows.items;
-        let count = self.expiries.len();
-        if count * GUESSES < items.len() {
-            let mut ending = self.expiries.iter();
-            let chosen = ending.nth(random() % count.max(1));
-            return chosen.map(|(_, position)| *position as usize);
-        }
-        let mut guesses = (0..4 * GUESSES).map(|_| random() % items.len().max(1));
-        guesses.find(|position| self.rank(*position, SOONEST).is_some())
     }
 
     fn remove_sample(&mut self, rank: i64, position: usize, policy: u8) -> Option<Item> {
@@ -2191,29 +2211,11 @@ async fn make_room() {
         if !can_remove(policy) {
             return;
         }
-        remove_unused(policy);
+        unused::remove(policy);
         tried += 1;
         if tried % REMOVED_TOGETHER == 0 {
             let_others_read().await;
         }
-    }
-}
-
-fn remove_unused(policy: u8) {
-    let filled = [&ENDING, &FILLED][usize::from(policy == ALL_KEYS)];
-    let databases = DATA.iter().zip(filled);
-    let opened = databases.filter_map(|(shards, filled)| Some((shards.get()?, filled)));
-    let samples = opened.flat_map(|database| [database; SAMPLES]);
-    let samples = samples.filter_map(|(shards, filled)| {
-        let shard = &shards[choose_filled(filled)?];
-        let (rank, position) = shard.try_lock()?.sample(policy)?;
-        Some((rank, position, shard))
-    });
-    if let Some((rank, position, shard)) = samples.min_by_key(|(rank, ..)| *rank) {
-        let removed = shard
-            .try_lock()
-            .map(|mut table| table.remove_sample(rank, position, policy));
-        drop(removed);
     }
 }
 
