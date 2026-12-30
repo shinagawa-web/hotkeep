@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::hint::spin_loop;
 use std::io::Write;
 use std::iter::successors;
+use std::ops::Range;
 use std::sync::atomic::Ordering::Relaxed;
 use std::{mem, thread};
 
@@ -706,13 +707,9 @@ pub fn remove_all(
         held.database..held.database + 1
     };
     let numbers = databases.start * SHARDS..databases.end * SHARDS;
-    let opened = databases.filter(|database| DATA[*database].get().is_some());
-    let emptied = opened.clone();
-    let shards =
-        opened.flat_map(|database| (0..shard_count()).map(move |shard| database * SHARDS + shard));
-    lock_sorted(shards, held)?;
+    lock_opened(databases.clone(), held)?;
     held.note(&[name]);
-    emptied.for_each(counts::forget_database);
+    find_opened(databases).for_each(counts::forget_database);
     let mut removed = Vec::new();
     let tables = held.tables.values_mut();
     let tables = tables.filter(|table| numbers.contains(&table.number));
@@ -732,12 +729,24 @@ pub fn remove_all(
 }
 
 pub fn lock_everything(count: usize, held: &mut Locks) -> Option<()> {
-    let databases = (0..count).filter(|database| DATA[*database].get().is_some());
-    let numbers = databases.flat_map(|database| {
-        let first = database * SHARDS;
-        first..first + shard_count()
-    });
-    lock_tables(numbers.collect(), held)
+    lock_opened(0..count, held)
+}
+
+fn find_opened(databases: Range<usize>) -> impl Iterator<Item = usize> {
+    databases.filter(|database| DATA[*database].get().is_some())
+}
+
+fn lock_opened(databases: Range<usize>, held: &mut Locks) -> Option<()> {
+    let mut locked = 0;
+    while locked < find_opened(databases.clone()).count() {
+        locked = find_opened(databases.clone()).count();
+        let numbers = find_opened(databases.clone()).flat_map(|database| {
+            let first = database * SHARDS;
+            first..first + shard_count()
+        });
+        lock_sorted(numbers, held)?;
+    }
+    Some(())
 }
 
 pub fn change_memory_limit(limit: usize, held: &mut Locks) -> Option<()> {
