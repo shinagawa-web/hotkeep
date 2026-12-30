@@ -678,10 +678,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
                 copy.add(request, round, &mut client).ok_or("not applied")?;
             }
             _ => {
-                arrived.add(request).ok_or("unknown change")?;
-                if arrived.is_full() {
-                    arrived.apply(round, &mut client).ok_or("not applied")?;
-                }
+                arrived.take(request, round, &mut client).ok_or("not applied")?;
             }
         }
     }
@@ -697,11 +694,19 @@ impl Arrived {
         }
     }
 
-    pub fn is_full(&self) -> bool {
+    fn is_full(&self) -> bool {
         !self.in_multi && self.memory >= APPLIED_TOGETHER
     }
 
-    pub fn add(&mut self, request: Vec<Key>) -> Option<()> {
+    pub fn take(&mut self, request: Vec<Key>, round: u64, client: &mut Client) -> Option<()> {
+        self.add(request)?;
+        if self.is_full() {
+            self.apply(round, client)?;
+        }
+        Some(())
+    }
+
+    fn add(&mut self, request: Vec<Key>) -> Option<()> {
         match &*request {
             [name] if **name == *b"MULTI" => self.in_multi = true,
             [name] if **name == *b"EXEC" => self.in_multi = false,

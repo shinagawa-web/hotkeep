@@ -48,10 +48,7 @@ impl Copy {
                 }
             }
             b"FUNCTION" => self.functions.push(request),
-            _ => self.arrived.add(request)?,
-        }
-        if self.arrived.is_full() {
-            self.arrived.apply(round, client)?;
+            _ => self.arrived.take(request, round, client)?,
         }
         Some(())
     }
