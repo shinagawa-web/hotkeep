@@ -17,6 +17,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::clients::Client;
 use crate::commands::find_shards;
+use crate::measures::hold;
 use crate::replicas::first_of;
 use crate::sorted_set::read_float;
 use crate::{
@@ -90,6 +91,10 @@ impl Table {
 }
 
 impl Waiter {
+    pub fn cut(&self) {
+        hold(&self.sender).take();
+    }
+
     fn leave(self: &Arc<Waiter>, held: &mut Locks) -> Option<Sender<Vec<u8>>> {
         let sender = self.sender.lock().ok()?.take();
         for key in &self.keys {
@@ -355,6 +360,8 @@ pub fn run(
         database: held.database,
         sender: Mutex::new(Some(sender)),
     });
+    client.listed.note_waiter(&waiter);
+    hold(&waiter.sender).take_if(|_| client.listed.is_killed());
     for key in &waiter.keys {
         let mut table = lock_shard(hash_key(key), held)?;
         let waiters = table.waiting.entry(key.clone()).or_default();

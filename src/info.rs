@@ -45,7 +45,7 @@ fn describe_server() -> Option<String> {
 
 fn describe_clients() -> Option<String> {
     let fields = [
-        ("connected_clients", clients::count()?.to_string()),
+        ("connected_clients", clients::count().to_string()),
         ("blocked_clients", blocking::count().to_string()),
     ];
     write_section("Clients", &fields)

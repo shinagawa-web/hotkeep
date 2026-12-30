@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 use std::{array, mem, thread};
 
-use crate::clients::Client;
+use crate::clients::{self, Client};
 use crate::commands::{self, Shards};
 use crate::{Key, NAME_LIMIT, PASSWORD, REPLIES_LIMIT, channels, parse_number, random};
 
@@ -122,6 +122,7 @@ struct Counted {
     name: Name,
     times: Arc<Times>,
     count: u32,
+    shown: [u64; 4],
 }
 
 #[derive(Default)]
@@ -164,7 +165,7 @@ impl Setting {
     }
 }
 
-pub fn hold<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
+pub fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -461,8 +462,9 @@ impl Meter {
         self.last = 0;
     }
 
-    pub fn begin(&mut self, now: Instant) {
+    pub fn begin(&mut self, now: Instant, client: &Client) {
         self.started = Some(now);
+        client.listed.note_use(now);
         let large = LARGE.load(Relaxed);
         self.limit = match FLAGS.load(Relaxed) {
             0 if large as u64 >= BUFFER as u64 => (large as usize).min(REPLIES_LIMIT),
@@ -472,19 +474,19 @@ impl Meter {
     }
 
     #[inline(always)]
-    pub fn is_quick(&mut self, request: &[Key]) -> bool {
+    pub fn is_quick(&mut self, request: &[Key], client: &Client) -> bool {
         let word = shorten_word(&request[0]);
         if word != 0 && word == self.last {
             self.count += 1;
             return true;
         }
-        self.turn(&request[0])
+        self.turn(&request[0], client)
     }
 
     #[inline(never)]
-    fn turn(&mut self, word: &Key) -> bool {
+    fn turn(&mut self, word: &Key, client: &Client) -> bool {
         if self.started.is_none() {
-            self.begin(Instant::now());
+            self.begin(Instant::now(), client);
         }
         self.add_counted();
         self.last = 0;
@@ -504,9 +506,11 @@ impl Meter {
                 word: word.clone(),
                 name,
                 times: find_times(name),
+                shown: clients::pack(&name.0[..name.1]),
                 count: 0,
             });
         }
+        client.listed.note_command(self.quick[self.place].shown);
         self.last = shorten_word(word);
         self.count = 1;
         true
@@ -529,6 +533,8 @@ impl Meter {
     ) -> bool {
         let found = find_name(&request[0]);
         let name = &found.0[..found.1];
+        let shown = commands::show_name(name, request);
+        client.listed.note_command(clients::pack(&shown));
         let watched = Watched {
             name: found,
             size: find_size(request),
@@ -591,7 +597,7 @@ impl Meter {
         let watched = self.watched.take();
         let now = Instant::now();
         let spent = now - self.started.unwrap_or(now);
-        self.begin(now);
+        self.begin(now, client);
         self.note_times(watched.as_ref(), spent);
         note_spike(spent);
         let size = watched.as_ref().map_or(0, |watched| watched.size);
@@ -641,7 +647,7 @@ fn log(client: &Client, name: &[u8], values: [u64; 3], arguments: &[Key]) {
                 value,
                 arguments: arguments.to_vec(),
                 address: client.address.to_string(),
-                client: client.name().unwrap_or_default(),
+                client: client.name(),
             });
             log.next += 1;
         }

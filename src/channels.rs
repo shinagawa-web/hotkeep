@@ -9,7 +9,7 @@ use std::task::Poll;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
 
-use crate::clients::Client;
+use crate::clients::{Client, MONITOR};
 use crate::measures::{MONITORED, change_flag, hold};
 use crate::{ERROR_LIMIT, Key, REPLIES_LIMIT, bulk, bulks, missing, scan, shorten};
 
@@ -166,6 +166,7 @@ pub fn start_monitor(client: &mut Client) {
     change_flag(MONITORED, true);
     client.subscriptions = subscriptions;
     client.is_monitor = true;
+    client.listed.set(MONITOR, true);
 }
 
 pub fn tell_monitors(line: Vec<u8>) {
@@ -216,6 +217,9 @@ pub fn change(
         }
         write!(replies, ":{}\r\n", all.count(group)).ok()?;
     }
+    client
+        .listed
+        .note_subscriptions(all.names.each_ref().map(BTreeSet::len));
     client.subscriptions = subscriptions;
     Some(())
 }
