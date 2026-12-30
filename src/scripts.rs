@@ -280,6 +280,8 @@ pub type Loaded<T> = Result<T, Box<dyn Error>>;
 
 struct LongRun(Arc<AtomicU8>);
 
+pub struct Frozen(Option<Duration>);
+
 impl Script {
     pub fn new(text: &[u8], has_flags: bool, has: impl Fn(&str) -> bool) -> Script {
         Script {
@@ -291,6 +293,12 @@ impl Script {
             adds_data: has_flags && !has("allow-oom") && !has("no-writes"),
             habit: AtomicU8::new(UNKNOWN),
         }
+    }
+}
+
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        TIME.set(self.0);
     }
 }
 
@@ -338,6 +346,12 @@ pub fn is_refused(name: &[u8], request: &[Key]) -> bool {
     let stopping = [b"SCRIPT", &b"FUNCTION"[..]][usize::from(is_function)];
     let is_allowed = name == stopping && has(b"KILL") || name == b"FUNCTION" && has(b"STATS");
     !is_allowed && !NEVER_REFUSED.contains(&name) && commands::is_valid(name, request)
+}
+
+pub fn freeze_time() -> Frozen {
+    let before = TIME.get();
+    TIME.set(before.or_else(|| SystemTime::UNIX_EPOCH.elapsed().ok()));
+    Frozen(before)
 }
 
 pub fn frozen_time() -> Option<Duration> {

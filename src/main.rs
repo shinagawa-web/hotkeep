@@ -208,6 +208,7 @@ static KEEPS_DATA: AtomicBool = AtomicBool::new(false);
 static PASSWORD: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static STORED: Stored = Stored(AtomicUsize::new(0));
 static CHANGES: [AtomicU64; SHARDS] = [const { AtomicU64::new(0) }; SHARDS];
+static MOVES: [AtomicU64; SHARDS] = [const { AtomicU64::new(0) }; SHARDS];
 static CLOCK: AtomicU32 = AtomicU32::new(CLOCK_START);
 
 #[repr(align(128))]
@@ -1495,6 +1496,9 @@ impl Table {
         let before = found.map(|position| &self.rows.items[position]);
         let before = before.filter(|item| item.is_present());
         let before = before.map(|item| item.value.kind());
+        if before.is_none() {
+            self.note_move();
+        }
         if before.is_none_or(|kind| kind == "stream") {
             self.note_ready(&key, before.unwrap_or(value.kind()));
         }
@@ -1532,6 +1536,10 @@ impl Table {
             self.note_filled();
         }
         None
+    }
+
+    fn note_move(&self) {
+        MOVES[self.number % SHARDS].fetch_add(1, Relaxed);
     }
 
     fn note_room(&self, before: usize) {
@@ -1609,6 +1617,7 @@ impl Table {
     }
 
     fn remove_known(&mut self, position: usize, is_unexpired: bool) -> Item {
+        self.note_move();
         let item = self.rows.remove_at(position);
         let room = self.rows.items.capacity();
         self.rows.shrink();
@@ -3052,29 +3061,56 @@ fn show_text(text: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
 }
 
 fn count_present(keys: &[Key], marks: bool, held: &mut Locks) -> Option<usize> {
-    if let [key] = keys {
-        return is_there(hash_key(key), key, marks, held).map(usize::from);
-    }
-    let is_free = held.is_free();
-    let most = if is_free { FETCH_TOGETHER } else { keys.len() };
-    let mut found = 0;
-    for keys in keys.chunks(most) {
-        found += count_together(keys, marks, held)?;
-        if is_free {
-            held.finish();
-        }
-    }
+    let found = match keys {
+        [key] => usize::from(is_there(hash_key(key), key, marks, held)?),
+        _ => count_at_once(keys, marks, held)?,
+    };
+    counts::add(counts::HITS, found as u64);
+    counts::add(counts::MISSES, (keys.len() - found) as u64);
     Some(found)
 }
 
-fn count_together(keys: &[Key], marks: bool, held: &mut Locks) -> Option<usize> {
-    let hashes = hash_all(keys, false, held)?;
+fn count_at_once(keys: &[Key], marks: bool, held: &mut Locks) -> Option<usize> {
+    if held.is_free()
+        && keys.len() > FETCH_TOGETHER
+        && let Some(found) = count_in_groups(keys, marks, held)?
+    {
+        return Some(found);
+    }
+    let hashes = lock_all(keys.iter(), held)?;
+    let frozen = scripts::freeze_time();
     let mut found = 0;
     for (hashes, keys) in in_groups(&hashes, keys) {
-        held.fetch(hashes);
-        for (hash, key) in hashes.iter().zip(keys) {
-            found += usize::from(is_there(*hash, key, marks, held)?);
-        }
+        found += count_held(hashes, keys, marks, held)?;
+    }
+    drop(frozen);
+    Some(found)
+}
+
+fn count_in_groups(keys: &[Key], marks: bool, held: &mut Locks) -> Option<Option<usize>> {
+    let hashes: Vec<_> = keys.iter().map(|key| hash_key(key)).collect();
+    let before = count_moves(&hashes);
+    let frozen = scripts::freeze_time();
+    let mut found = 0;
+    for (hashes, keys) in in_groups(&hashes, keys) {
+        keys::lock(hashes.iter().map(|hash| find_shard(*hash)), held)?;
+        found += count_held(hashes, keys, marks, held)?;
+        held.finish();
+    }
+    drop(frozen);
+    Some((count_moves(&hashes) == before).then_some(found))
+}
+
+fn count_moves(hashes: &[u64]) -> u64 {
+    let moves = hashes.iter().map(|hash| &MOVES[find_shard(*hash)]);
+    moves.map(|moves| moves.load(Relaxed)).sum()
+}
+
+fn count_held(hashes: &[u64], keys: &[Key], marks: bool, held: &mut Locks) -> Option<usize> {
+    held.fetch(hashes);
+    let mut found = 0;
+    for (hash, key) in hashes.iter().zip(keys) {
+        found += usize::from(is_there(*hash, key, marks, held)?);
     }
     Some(found)
 }
@@ -3083,7 +3119,7 @@ fn is_there(hash: u64, key: &[u8], marks: bool, held: &mut Locks) -> Option<bool
     let shard = lock_shard(hash, held)?;
     let position = shard.find(hash, key);
     let item = position.map(|position| &shard.rows.items[position]);
-    let item = counts::found(item.filter(|item| item.is_present()));
+    let item = item.filter(|item| item.is_present());
     if marks {
         item.map(Item::mark_used);
     }

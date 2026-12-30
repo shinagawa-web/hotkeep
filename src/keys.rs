@@ -51,6 +51,7 @@ impl Table {
     }
 
     fn note_exchanged(&mut self, room: usize) {
+        self.note_move();
         self.note_room(room);
         self.note_filled();
         self.mark_all_changed();
