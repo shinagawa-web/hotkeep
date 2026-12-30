@@ -45,6 +45,7 @@ use slots::{SLOTS, find_slot};
 use sorted_set::SortedSet;
 use stream::Stream;
 use watch::{Mark, Watching};
+use whole::{Whole, read_whole};
 
 mod bit_fields;
 mod bit_operations;
@@ -103,6 +104,7 @@ mod strings;
 mod strings_with_options;
 mod values;
 mod watch;
+mod whole;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Key = Box<[u8]>;
@@ -157,6 +159,7 @@ const GROUP_MEMORY: usize = 32;
 const HASH_MEMORY: usize = 64;
 const LIST_MEMORY: usize = 48;
 const SET_MEMORY: usize = 64;
+const _: () = assert!(size_of::<Group>() <= GROUP_MEMORY);
 
 const PASSWORD_NEEDED: &str =
     "set the environment variable PASSWORD to listen on an address that is not loopback";
@@ -324,6 +327,7 @@ struct Member {
 #[derive(Clone)]
 enum Set {
     Small(Packed),
+    Whole(Whole),
     Large(Box<LargeSet>),
 }
 
@@ -1083,6 +1087,7 @@ impl Set {
     fn len(&self) -> usize {
         match self {
             Set::Small(packed) => packed.len(),
+            Set::Whole(whole) => whole.len(),
             Set::Large(large) => large.members.items.len(),
         }
     }
@@ -1090,6 +1095,7 @@ impl Set {
     fn memory(&self) -> usize {
         match self {
             Set::Small(packed) => packed.memory(),
+            Set::Whole(whole) => whole.memory(),
             Set::Large(large) => SET_MEMORY + large.members.room() + large.memory,
         }
     }
@@ -1097,6 +1103,7 @@ impl Set {
     fn contains(&self, name: &[u8]) -> bool {
         match self {
             Set::Small(packed) => packed.find::<1>(name).is_some(),
+            Set::Whole(whole) => read_whole(name).is_some_and(|number| whole.find(number).is_ok()),
             Set::Large(large) => large.find(name).is_some(),
         }
     }
@@ -1104,6 +1111,7 @@ impl Set {
     fn write(&self, kind: char, replies: &mut Vec<u8>) -> Option<()> {
         match self {
             Set::Small(packed) => bulks(kind, packed.len(), packed.entries(0), replies),
+            Set::Whole(whole) => whole.write(kind, replies),
             Set::Large(large) => {
                 let names = large.members.items.iter().map(|member| &member.name);
                 bulks(kind, names.len(), names, replies)
@@ -1111,20 +1119,56 @@ impl Set {
         }
     }
 
-    fn reserve(&mut self, added: &[Key]) {
-        if let Set::Small(packed) = self {
-            packed.reserve(added);
+    fn begin(&mut self, added: &[Key]) -> usize {
+        let Set::Small(packed) = self else {
+            return 0;
+        };
+        if packed.len() > 0 {
+            return 0;
         }
+        let Some((whole, taken)) = Whole::read(added) else {
+            packed.reserve(added);
+            return 0;
+        };
+        *self = Set::Whole(whole);
+        taken
+    }
+
+    fn with_texts(whole: &Whole) -> Self {
+        if whole.was_large() {
+            let mut large = LargeSet::default();
+            for name in whole.all() {
+                large.add(&mut name[..].into());
+            }
+            return Set::Large(Box::new(large));
+        }
+        let mut packed = Packed::default();
+        packed.insert(0, &whole.all().collect::<Vec<_>>());
+        Set::Small(packed)
     }
 
     fn add(&mut self, name: &mut Key) -> bool {
+        if self.begin(slice::from_ref(name)) > 0 {
+            return true;
+        }
         match self {
+            Set::Whole(whole) => {
+                if let Some(is_new) = whole.add(name) {
+                    return is_new;
+                }
+                *self = Set::with_texts(whole);
+                self.add(name)
+            }
             Set::Small(packed) => {
                 let is_new = packed.find::<1>(name).is_none();
                 let added = slice::from_ref(name);
                 if is_new && packed.has_room(added) {
                     packed.insert(packed.len(), added);
                 } else if is_new {
+                    if let Some(whole) = Whole::read_large(packed.entries(0)) {
+                        *self = Set::Whole(whole);
+                        return self.add(name);
+                    }
                     let mut large = LargeSet::default();
                     for name in packed.entries(0) {
                         large.add(&mut name.into());
@@ -1144,6 +1188,10 @@ impl Set {
                 packed.remove(packed.find::<1>(name)?, 1);
                 Some(Key::default())
             }
+            Set::Whole(whole) => {
+                whole.remove(whole.find(read_whole(name)?).ok()?);
+                Some(Key::default())
+            }
             Set::Large(large) => Some(large.remove_at(large.find(name)?)),
         }
     }
@@ -1155,6 +1203,7 @@ impl Set {
                 packed.remove(position, 1);
                 name
             }
+            Set::Whole(whole) => whole.remove(position)[..].into(),
             Set::Large(large) => large.remove_at(position),
         }
     }

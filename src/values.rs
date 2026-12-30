@@ -77,6 +77,9 @@ fn write_group(group: &Group, bytes: &mut Vec<u8>) {
         Group::Set(Set::Small(packed)) => {
             packed.entries(0).for_each(|name| write_bytes(name, bytes));
         }
+        Group::Set(Set::Whole(whole)) => {
+            whole.all().for_each(|name| write_bytes(&name, bytes));
+        }
         Group::Set(Set::Large(large)) => {
             let members = large.members.items.iter();
             members.for_each(|member| write_bytes(&member.name, bytes));

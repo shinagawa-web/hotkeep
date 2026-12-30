@@ -5,6 +5,7 @@ use std::mem;
 use crate::commands::split_keys;
 use crate::counts;
 use crate::lists::{limit, reply_number};
+use crate::whole::Shown;
 use crate::{
     Group, Key, Locks, NEVER, NOT_A_COUNT, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Set, Value,
     WRONG_TYPE, bulk, bulks, change_set, find_shard, hash_key, lock_all, lock_shard, missing,
@@ -21,16 +22,21 @@ const TOO_FEW_KEYS: &str = "-ERR Number of keys can't be greater than number of 
 const NEGATIVE_LIMIT: &str = "-ERR LIMIT can't be negative\r\n";
 
 impl Set {
-    fn name_at(&self, position: usize) -> &[u8] {
+    fn write_at(&self, position: usize, replies: &mut Vec<u8>) -> Option<()> {
         match self {
-            Set::Small(packed) => packed.entry(position),
-            Set::Large(large) => &large.members.items[position].name,
+            Set::Small(packed) => bulk(packed.entry(position), replies),
+            Set::Whole(whole) => bulk(&whole.digits(position), replies),
+            Set::Large(large) => bulk(&large.members.items[position].name, replies),
         }
     }
 
-    pub fn names(&self) -> Box<dyn Iterator<Item = &[u8]> + '_> {
+    pub fn names<'a>(&'a self, shown: &'a Shown) -> Box<dyn Iterator<Item = &'a [u8]> + 'a> {
         match self {
             Set::Small(packed) => Box::new(packed.entries(0)),
+            Set::Whole(whole) => {
+                let shown = shown.get_or_init(|| whole.all().collect());
+                Box::new(shown.iter().map(|name| &**name))
+            }
             Set::Large(large) => Box::new(large.members.items.iter().map(|member| &*member.name)),
         }
     }
@@ -69,7 +75,7 @@ pub fn random_members(
         let Some(count) = count else {
             match set.len() {
                 0 => missing(protocol, replies),
-                length => bulk(set.name_at(random() % length), replies)?,
+                length => set.write_at(random() % length, replies)?,
             }
             return Some(());
         };
@@ -77,7 +83,7 @@ pub fn random_members(
         let positions = choose_positions(count, set.len())?;
         write!(replies, "*{}\r\n", positions.len()).ok()?;
         for position in positions {
-            bulk(set.name_at(position), replies)?;
+            set.write_at(position, replies)?;
             check_length(count, start, replies)?;
         }
         Some(())
@@ -168,8 +174,9 @@ pub fn combine(
     let sets = sources
         .iter()
         .map(|key| Ok(counts::found(find_set(key, held)?).unwrap_or(&empty)));
+    let shown = vec![Shown::new(); sources.len()];
     let names = match sets.collect::<Outcome<Vec<_>>>() {
-        Ok(sets) => combine_names(command, sets)?,
+        Ok(sets) => combine_names(command, sets, &shown)?,
         Err(error) => {
             replies.extend(error.as_bytes());
             return Some(());
@@ -197,9 +204,14 @@ pub fn combine(
     write!(replies, ":{count}\r\n").ok()
 }
 
-fn combine_names<'a>(command: &[u8], mut sets: Vec<&'a Set>) -> Option<Vec<&'a [u8]>> {
+fn combine_names<'a>(
+    command: &[u8],
+    mut sets: Vec<&'a Set>,
+    shown: &'a [Shown],
+) -> Option<Vec<&'a [u8]>> {
     if command.starts_with(b"SUNION") {
-        let names = sets.iter().flat_map(|set| set.names());
+        let names = sets.iter().zip(shown);
+        let names = names.flat_map(|(set, shown)| set.names(shown));
         return Some(names.collect::<HashSet<_>>().into_iter().collect());
     }
     let is_inter = command.starts_with(b"SINTER");
@@ -208,7 +220,7 @@ fn combine_names<'a>(command: &[u8], mut sets: Vec<&'a Set>) -> Option<Vec<&'a [
     }
     let (first, others) = sets.split_first()?;
     let is_wanted = |name: &&[u8]| others.iter().all(|set| set.contains(name) == is_inter);
-    Some(first.names().filter(is_wanted).collect())
+    Some(first.names(&shown[0]).filter(is_wanted).collect())
 }
 
 fn count_shared(
@@ -249,7 +261,9 @@ fn count_names(sources: &[Key], most: usize, held: &Locks) -> Outcome<usize> {
     let mut sets = sets.collect::<Outcome<Vec<_>>>()?;
     sets.sort_by_key(|set| set.len());
     let is_shared = |name: &&[u8]| sets[1..].iter().all(|set| set.contains(name));
-    Ok(sets[0].names().filter(is_shared).take(most).count())
+    let shown = Shown::new();
+    let names = sets[0].names(&shown);
+    Ok(names.filter(is_shared).take(most).count())
 }
 
 fn find_set<'a>(key: &[u8], held: &'a Locks) -> Outcome<Option<&'a Set>> {
@@ -274,11 +288,12 @@ pub fn run(
             let mut removed = Vec::new();
             let changed = change_set(key, name == b"SADD", held, |set| {
                 if name == b"SADD" {
-                    set.reserve(names);
-                    return names
-                        .iter_mut()
-                        .map(|name| usize::from(set.add(name)))
-                        .sum();
+                    let before = set.len();
+                    let taken = set.begin(names);
+                    for name in &mut names[taken..] {
+                        set.add(name);
+                    }
+                    return set.len() - before;
                 }
                 removed.extend(names.iter().filter_map(|name| set.remove(name)));
                 removed.len()

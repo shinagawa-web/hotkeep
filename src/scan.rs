@@ -319,6 +319,8 @@ pub fn fields(
         next = walked.0 % (1 << 32);
     } else if let Group::Set(Set::Small(packed)) = group {
         packed.entries(0).try_for_each(|name| show(name, b""))?;
+    } else if let Group::Set(Set::Whole(whole)) = group {
+        whole.all().try_for_each(|name| show(&name, b""))?;
     } else if let Group::Hash(fields) = group {
         next = fields.walk(cursor, count, show)?;
     }

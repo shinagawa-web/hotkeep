@@ -8,6 +8,7 @@ use crate::counts;
 use crate::lists::read_pick;
 use crate::sets::{check_length, choose_positions};
 use crate::sorted_set::{SortedSet, change, read, read_score, reply_score};
+use crate::whole::Shown;
 use crate::{
     Group, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Set, Value, WRONG_TYPE, bulk,
     find_shard, hash_key, lock_all, lock_shard, missing, parse_number, random, wrong_number,
@@ -23,7 +24,7 @@ type Scored<'a> = (&'a [u8], f64);
 #[derive(Clone, Copy)]
 enum Source<'a> {
     Missing,
-    Plain(&'a Set),
+    Plain(&'a Set, &'a Shown),
     Sorted(&'a SortedSet),
 }
 
@@ -35,11 +36,11 @@ struct Options {
 }
 
 impl<'a> Source<'a> {
-    fn find(key: &[u8], held: &'a Locks) -> Outcome<Self> {
+    fn find(key: &[u8], shown: &'a Shown, held: &'a Locks) -> Outcome<Self> {
         let hash = hash_key(key);
         let item = counts::found(held[&find_shard(hash)].get(hash, key));
         match item.map(|item| item.value.group()).transpose()? {
-            Some(Group::Set(set)) => Ok(Source::Plain(set)),
+            Some(Group::Set(set)) => Ok(Source::Plain(set, shown)),
             Some(Group::SortedSet(set)) => Ok(Source::Sorted(set)),
             Some(_) => Err(WRONG_TYPE),
             None => Ok(Source::Missing),
@@ -49,7 +50,7 @@ impl<'a> Source<'a> {
     fn len(self) -> usize {
         match self {
             Source::Missing => 0,
-            Source::Plain(set) => set.len(),
+            Source::Plain(set, _) => set.len(),
             Source::Sorted(set) => set.len(),
         }
     }
@@ -57,7 +58,7 @@ impl<'a> Source<'a> {
     fn score(self, name: &[u8]) -> Option<f64> {
         match self {
             Source::Missing => None,
-            Source::Plain(set) => set.contains(name).then_some(1.0),
+            Source::Plain(set, _) => set.contains(name).then_some(1.0),
             Source::Sorted(set) => set.score(name),
         }
     }
@@ -65,7 +66,7 @@ impl<'a> Source<'a> {
     fn members(self) -> Box<dyn Iterator<Item = Scored<'a>> + 'a> {
         match self {
             Source::Missing => Box::new([].into_iter()),
-            Source::Plain(set) => Box::new(set.names().map(|name| (name, 1.0))),
+            Source::Plain(set, shown) => Box::new(set.names(shown).map(|name| (name, 1.0))),
             Source::Sorted(set) => set.members(),
         }
     }
@@ -95,7 +96,9 @@ fn combine(
         }
     };
     lock_all(target.as_deref().into_iter().chain(keys), held)?;
-    let sources = keys.iter().map(|key| Source::find(key, held));
+    let shown = vec![Shown::new(); keys.len()];
+    let sources = keys.iter().zip(&shown);
+    let sources = sources.map(|(key, shown)| Source::find(key, shown, held));
     let sources = sources.collect::<Outcome<Vec<_>>>();
     let read = sources.and_then(|found| Ok((found, read_options(command, options, keys.len())?)));
     let (sources, options) = match read {
