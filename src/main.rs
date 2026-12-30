@@ -1425,6 +1425,7 @@ fn main() -> Result<()> {
     }
 
     let mut workers = Vec::new();
+    let mut accepting = Vec::new();
     for _ in 0..thread::available_parallelism()?.get() {
         let runtime = Builder::new_multi_thread()
             .worker_threads(1)
@@ -1436,7 +1437,7 @@ fn main() -> Result<()> {
             let listener = listener.try_clone()?;
             let listener =
                 runtime.block_on(async { tokio::net::TcpListener::from_std(listener) })?;
-            runtime.spawn(accept(listener));
+            accepting.push((runtime.handle().clone(), listener));
         }
         workers.push(runtime);
     }
@@ -1444,6 +1445,9 @@ fn main() -> Result<()> {
         let entered = workers[0].enter();
         replicas::follow_from_start(&host, &port)?;
         drop(entered);
+    }
+    for (runtime, listener) in accepting {
+        runtime.spawn(accept(listener));
     }
     thread::scope(|scope| {
         for runtime in workers.into_iter().chain(links) {
