@@ -732,9 +732,12 @@ fn start(
     watch(&state.lua, stage.clone(), function, Duration::MAX).ok()?;
     let protocol = run.client.protocol;
     let result = state.lua.scope(|scope| {
-        let call = scope.create_function_mut(|lua, words: Vec<mlua::LuaString>| {
-            let words = words.iter().map(|word| (*word.as_bytes()).into()).collect();
-            match run.call(words) {
+        let call = scope.create_function_mut(|lua, words: mlua::Table| {
+            let words = (1..=words.raw_len()).map(|place| {
+                let word = words.raw_get::<mlua::LuaString>(place)?;
+                Ok(Key::from(&*word.as_bytes()))
+            });
+            match run.call(words.collect::<mlua::Result<_>>()?) {
                 Ok(reply) => read_reply(lua, &mut &*reply),
                 Err(error) => wrap(lua, "err", error),
             }
@@ -1063,7 +1066,14 @@ fn write_table(
 ) -> mlua::Result<()> {
     for (name, kind) in [("err", b'-'), ("ok", b'+')] {
         if let Value::String(text) = table.raw_get(name)? {
-            write_line(kind, &text.as_bytes(), reply);
+            let text = text.as_bytes();
+            let mut shown = &*text;
+            while kind == b'-'
+                && let [rest @ .., b'\r' | b'\n'] = shown
+            {
+                shown = rest;
+            }
+            write_line(kind, shown, reply);
             return Ok(());
         }
     }

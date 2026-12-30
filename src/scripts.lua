@@ -122,6 +122,10 @@ getmetatable('').__metatable = false
 
 inner.unpack = native(function(...)
     local values, first, last = ...
+    if type(values) ~= 'table' then
+        local found = select('#', ...) == 0 and 'no value' or type(values)
+        error("bad argument #1 to 'unpack' (table expected, got " .. found .. ')', 3)
+    end
     local room = 8000 - select('#', ...)
     if not ((last or #values) - (first or 1) < room) then error('too many results to unpack', 3) end
     return unpack(...)
