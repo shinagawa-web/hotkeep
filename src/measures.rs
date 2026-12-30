@@ -391,6 +391,7 @@ fn is_quick(name: &[u8]) -> bool {
             | b"TYPE"
             | b"ZCARD"
             | b"ZRANK"
+            | b"OBJECT"
     )
 }
 
