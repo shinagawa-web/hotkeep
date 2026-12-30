@@ -4,7 +4,7 @@ use support::{Connection, OK, OwnServer, free_port, request, run, start_server_w
 
 const LIMIT: Duration = Duration::from_secs(20);
 const PAUSE: Duration = Duration::from_millis(10);
-const REFUSED: &[u8] = b"-ERR max number of clients reached\r\n";
+const REFUSED: &[u8] = b"-ERR max number of clients + cluster connections reached\r\n";
 
 fn start_member() -> (OwnServer, u16) {
     let cluster_port = free_port().unwrap();
