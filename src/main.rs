@@ -103,6 +103,7 @@ const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
     [--cluster-allow-replica-migration yes|no] [--enable-debug-command yes|no] \
     [--replicaof <host> <port>]";
+const REDIS_VERSION: &str = "7.2.4";
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
 const ARGUMENT_MEMORY: u64 = 56;
 const COUNT_LIMIT_BEFORE_LOGIN: i64 = 10;
@@ -2460,7 +2461,11 @@ fn info(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let mut shown = Vec::new();
     if shows(b"server") {
         let mode = mode();
-        shown.push(format!("# Server\r\nserver_mode:{mode}\r\n"));
+        let version = env!("CARGO_PKG_VERSION");
+        let versions = format!("redis_version:{REDIS_VERSION}\r\nhotkeep_version:{version}");
+        shown.push(format!(
+            "# Server\r\n{versions}\r\nserver_mode:{mode}\r\n"
+        ));
     }
     if shows(b"clients") {
         let blocked = blocking::count();

@@ -237,11 +237,14 @@ server.acl_check_cmd = function(...)
     return true
 end
 
-local major, minor, patch = find_version(ownversion, '(%d+)%.(%d+)%.(%d+)')
+local function number_of(version)
+    local major, minor, patch = find_version(version, '(%d+)%.(%d+)%.(%d+)')
+    return major * 65536 + minor * 256 + patch
+end
 server.SERVER_NAME = 'hotkeep'
-server.REDIS_VERSION, server.VALKEY_VERSION = ownversion, ownversion
-server.REDIS_VERSION_NUM = major * 65536 + minor * 256 + patch
-server.VALKEY_VERSION_NUM = server.REDIS_VERSION_NUM
+server.REDIS_VERSION, server.VALKEY_VERSION = redisversion, ownversion
+server.REDIS_VERSION_NUM = number_of(redisversion)
+server.VALKEY_VERSION_NUM = number_of(ownversion)
 
 local create, wrap, running, check_run = coroutine.create, coroutine.wrap, coroutine.running, checkrun
 local threads = coroutinesmade
@@ -389,7 +392,7 @@ inner.server = inner.redis
 inner._G = globals
 for name in pairs(inner) do globals[name] = nil end
 for _, name in ipairs({ 'collectgarbage', 'dofile', 'gcinfo', 'getfenv', 'loadfile', 'module', 'pairs',
-    'newproxy', 'print', 'require', 'setfenv', 'searchtext', 'isknown', 'ownversion', 'native', 'findplace', 'setmetatable', 'checkrun', 'coroutinesmade', 'sha1hex', 'setresp', 'package', 'io', 'debug' }) do
+    'newproxy', 'print', 'require', 'setfenv', 'searchtext', 'isknown', 'ownversion', 'redisversion', 'native', 'findplace', 'setmetatable', 'checkrun', 'coroutinesmade', 'sha1hex', 'setresp', 'package', 'io', 'debug' }) do
     globals[name] = nil
 end
 setmetatable(inner, {
