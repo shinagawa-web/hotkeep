@@ -352,8 +352,8 @@ fn change(
                 None => MISSING,
             });
         let results = results.collect::<Vec<_>>();
-        let is_changed = results.iter().any(|result| *result > REFUSED);
-        Ok((results, is_changed))
+        let changes = results.iter().filter(|result| **result > REFUSED).count();
+        Ok((results, changes))
     })?;
     Some(changed.map(|results| results.unwrap_or_else(|| vec![MISSING; fields.len()])))
 }

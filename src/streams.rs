@@ -235,7 +235,7 @@ pub fn change<T>(
         if let Group::Stream(stream) = group {
             changed = change(stream);
         }
-        changed
+        changed.map(|(result, is_changed)| (result, usize::from(is_changed)))
     });
     changed.transpose()
 }

@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
+use std::ffi::CStr;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -21,6 +22,7 @@ use crate::clients::Client;
 use crate::commands::{self, Shards};
 use crate::lua_patterns::{Part, Search};
 use crate::measures::{self, SETTINGS};
+use crate::script_libraries::{read_raw_text, run_raw};
 use crate::slots::find_slot;
 use crate::{
     ENTRY_MEMORY, KEEPS_DATA, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, OUT_OF_MEMORY, Outcome,
@@ -38,6 +40,7 @@ const UNKILLABLE: &str = "-UNKILLABLE Sorry the script already executed write co
     the SHUTDOWN NOSAVE command.\r\n";
 const KILLED_REPLY: &str = "-ERR Script killed by user with SCRIPT KILL.";
 const KILLED_FUNCTION: &str = "-ERR Script killed by user with FUNCTION KILL.";
+const BAD_WORDS: &str = "ERR Command arguments must be strings or integers";
 const BAD_COUNT: &str = "-ERR Bad number of keys provided\r\n";
 const LOCK_MISSED: &str = "ERR Script used a key it did not declare while that key was busy";
 const NO_CLUSTER: &str = "-ERR Can not run script on cluster, 'no-cluster' flag is set.\r\n";
@@ -739,13 +742,12 @@ fn start(
     watch(&state.lua, stage.clone(), function, Duration::MAX).ok()?;
     let protocol = run.client.protocol;
     let result = state.lua.scope(|scope| {
-        let call = scope.create_function_mut(|lua, words: mlua::Table| {
-            let words = (1..=words.raw_len()).map(|place| {
-                let word = words.raw_get::<mlua::LuaString>(place)?;
-                Ok(Key::from(&*word.as_bytes()))
-            });
-            match run.call_counted(words.collect::<mlua::Result<_>>()?) {
-                Ok(reply) => read_reply(lua, &mut &*reply),
+        let call = scope.create_function_mut(|lua, (words, count): (Table, usize)| {
+            let Some(request) = read_request(lua, words, count)? else {
+                return wrap(lua, "err", BAD_WORDS);
+            };
+            match run.call_counted(request) {
+                Ok(reply) => read_reply(lua, &reply),
                 Err(error) => wrap(lua, "err", error),
             }
         })?;
@@ -921,7 +923,7 @@ impl Run<'_> {
         if self.reads_only && SPREADING_COMMANDS.contains(&name) {
             return Err(ONLY_READS.into());
         }
-        if commands::is_write(name) {
+        if commands::is_write(name) && !commands::is_help(name, &request) {
             self.check_write(name, &request)?;
         }
         self.note_shards(name, &request);
@@ -991,7 +993,19 @@ fn wrap(lua: &Lua, name: &str, value: impl IntoLua) -> mlua::Result<Value> {
     Ok(Value::Table(table))
 }
 
-fn read_reply(lua: &Lua, rest: &mut &[u8]) -> mlua::Result<Value> {
+unsafe fn wrap_last(state: *mut lua_State, name: &CStr) {
+    unsafe {
+        ffi::lua_newtable(state);
+        ffi::lua_insert(state, -2);
+        ffi::lua_setfield(state, -2, name.as_ptr());
+    }
+}
+
+unsafe fn push_text(state: *mut lua_State, text: &[u8]) {
+    unsafe { ffi::lua_pushlstring(state, text.as_ptr().cast(), text.len()) };
+}
+
+fn read_line<'a>(rest: &mut &'a [u8]) -> (u8, &'a [u8], f64) {
     let end = rest.iter().position(|byte| *byte == b'\r');
     let (line, after) = rest.split_at(end.unwrap_or(0));
     let (kind, text) = line.split_first().unwrap_or((&b'_', b""));
@@ -999,39 +1013,106 @@ fn read_reply(lua: &Lua, rest: &mut &[u8]) -> mlua::Result<Value> {
     let number = str::from_utf8(text)
         .ok()
         .and_then(|text| text.parse::<f64>().ok());
-    let count = number.unwrap_or_default();
-    match kind {
-        b'+' => wrap(lua, "ok", lua.create_string(text)?),
-        b'-' => wrap(lua, "err", lua.create_string(text)?),
-        b':' => Ok(Value::Number(count)),
-        b',' => wrap(lua, "double", count),
-        b'$' | b'*' if count < 0.0 => Ok(Value::Boolean(false)),
-        b'$' => {
-            let (text, after) = rest.split_at(count as usize);
-            *rest = &after[2..];
+    (*kind, text, number.unwrap_or_default())
+}
+
+unsafe fn push_reply(state: *mut lua_State, rest: &mut &[u8]) {
+    let (kind, text, count) = read_line(rest);
+    unsafe {
+        ffi::luaL_checkstack(state, 4, c"".as_ptr());
+        match kind {
+            b'+' | b'-' => {
+                push_text(state, text);
+                wrap_last(state, [c"ok", c"err"][usize::from(kind == b'-')]);
+            }
+            b':' | b',' => {
+                ffi::lua_pushnumber(state, count);
+                if kind == b',' {
+                    wrap_last(state, c"double");
+                }
+            }
+            b'$' | b'*' if count < 0.0 => ffi::lua_pushboolean(state, 0),
+            b'$' => {
+                let (text, after) = rest.split_at_checked(count as usize).unwrap_or_default();
+                *rest = after.get(2..).unwrap_or_default();
+                push_text(state, text);
+            }
+            b'*' => push_list(state, rest, count as usize),
+            b'%' | b'~' => {
+                push_fields(state, rest, count as usize, kind == b'%');
+                wrap_last(state, [c"set", c"map"][usize::from(kind == b'%')]);
+            }
+            _ => ffi::lua_pushnil(state),
+        }
+    }
+}
+
+unsafe fn push_list(state: *mut lua_State, rest: &mut &[u8], count: usize) {
+    unsafe {
+        ffi::lua_newtable(state);
+        for place in 1..=count {
+            push_reply(state, rest);
+            ffi::lua_rawseti(state, -2, place as _);
+        }
+    }
+}
+
+unsafe fn push_fields(state: *mut lua_State, rest: &mut &[u8], count: usize, is_map: bool) {
+    unsafe {
+        ffi::lua_newtable(state);
+        for _ in 0..count {
+            push_reply(state, rest);
+            ffi::lua_pushboolean(state, 1);
+            if is_map {
+                ffi::lua_pop(state, 1);
+                push_reply(state, rest);
+            }
+            ffi::lua_rawset(state, -3);
+        }
+    }
+}
+
+fn read_reply(lua: &Lua, mut reply: &[u8]) -> mlua::Result<Value> {
+    let mut rest = reply;
+    match read_line(&mut rest) {
+        (b':', _, count) => Ok(Value::Number(count)),
+        (b'$', _, count) if count < 0.0 => Ok(Value::Boolean(false)),
+        (b'$', ..) => {
+            let text = rest.strip_suffix(b"\r\n").unwrap_or(rest);
             Ok(Value::String(lua.create_string(text)?))
         }
-        b'*' => {
-            let table = lua.create_table()?;
-            for place in 0..count as usize {
-                table.raw_set(place + 1, read_reply(lua, rest)?)?;
-            }
-            Ok(Value::Table(table))
-        }
-        b'%' | b'~' => {
-            let table = lua.create_table()?;
-            for _ in 0..count as usize {
-                let key = read_reply(lua, rest)?;
-                let mut value = Value::Boolean(true);
-                for _ in 0..usize::from(*kind == b'%') {
-                    value = read_reply(lua, rest)?;
-                }
-                table.raw_set(key, value)?;
-            }
-            wrap(lua, ["set", "map"][usize::from(*kind == b'%')], table)
-        }
-        _ => Ok(Value::Nil),
+        _ => run_raw(lua, (), |state| unsafe {
+            push_reply(state, &mut reply);
+            Ok(())
+        }),
     }
+}
+
+unsafe fn read_word(state: *mut lua_State) -> Option<Key> {
+    match unsafe { ffi::lua_type(state, -1) } {
+        ffi::LUA_TSTRING => Some(unsafe { read_raw_text(state, -1) }.into()),
+        ffi::LUA_TNUMBER => {
+            let mut shown = [0; 32];
+            let start = shown.as_mut_ptr().cast();
+            let number = unsafe { ffi::lua_tonumber(state, -1) };
+            let length = unsafe { libc::snprintf(start, shown.len(), c"%.17g".as_ptr(), number) };
+            Some(shown[..length as usize].into())
+        }
+        _ => None,
+    }
+}
+
+fn read_request(lua: &Lua, words: Table, count: usize) -> mlua::Result<Option<Vec<Key>>> {
+    let mut request = Vec::with_capacity(count);
+    run_raw::<()>(lua, words, |state| unsafe {
+        for place in 1..=count {
+            ffi::lua_rawgeti(state, 1, place as _);
+            request.extend(read_word(state));
+            ffi::lua_pop(state, 1);
+        }
+        Ok(())
+    })?;
+    Ok((request.len() == count).then_some(request))
 }
 
 fn join_lines(text: &[u8]) -> Vec<u8> {

@@ -184,19 +184,19 @@ fn add(key: &mut Key, elements: &[Key], held: &mut Locks) -> Option<Outcome<bool
         return Some(Err(error));
     }
     let mut bytes = mem::take(text).into_vec();
-    let mut is_changed = is_new;
+    let mut raised = 0;
     for element in elements {
         let (register, rank) = find_place(element);
-        is_changed |= raise(&mut bytes, register, rank);
+        raised += usize::from(raise(&mut bytes, register, rank));
     }
     *text = bytes.into();
     change_stored(memory, item.memory());
-    if is_changed {
-        shard.mark_changed(key);
+    if raised > 0 {
+        shard.mark_changes(key, raised);
     }
     drop(shard);
     drop(replaced);
-    Some(Ok(is_changed))
+    Some(Ok(is_new || raised > 0))
 }
 
 fn merge_all(keys: &[Key], held: &Locks) -> Outcome<Vec<u8>> {
