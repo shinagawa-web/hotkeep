@@ -5,7 +5,7 @@ use std::mem;
 use crate::counts;
 use crate::{
     Item, Key, Locks, NEVER, Outcome, Value, WRONG_TYPE, change_stored, find_shard, hash_key,
-    lock_all, lock_shard,
+    in_groups, lock_all, lock_shard,
 };
 
 const MARK: &[u8] = b"HLL:";
@@ -623,15 +623,18 @@ fn add(key: &mut Key, elements: &[Key], held: &mut Locks) -> Option<Outcome<bool
     Some(Ok(is_new || raised > 0))
 }
 
-fn check_all<'a>(keys: &[Key], held: &'a Locks) -> Outcome<Vec<&'a [u8]>> {
+fn check_all<'a>(hashes: &[u64], keys: &[Key], held: &'a Locks) -> Outcome<Vec<&'a [u8]>> {
     let mut texts = Vec::with_capacity(keys.len());
-    for key in keys {
-        let hash = hash_key(key);
-        let item = counts::found(held[&find_shard(hash)].get(hash, key));
-        match item.map(|item| &item.value) {
-            Some(Value::Text(text)) => texts.push(check(text)?),
-            Some(Value::Group(_)) => return Err(WRONG_TYPE),
-            None => {}
+    for (hashes, keys) in in_groups(hashes, keys) {
+        let items = held.fetch(hashes);
+        items.iter().flatten().for_each(|item| item.touch_value());
+        for (hash, key) in hashes.iter().zip(keys) {
+            let item = counts::found(held[&find_shard(*hash)].get(*hash, key));
+            match item.map(|item| &item.value) {
+                Some(Value::Text(text)) => texts.push(check(text)?),
+                Some(Value::Group(_)) => return Err(WRONG_TYPE),
+                None => {}
+            }
         }
     }
     Ok(texts)
@@ -688,8 +691,8 @@ pub fn run(name: &[u8], keys: &mut [Key], held: &mut Locks, replies: &mut Vec<u8
     } else if let (b"PFCOUNT", [key]) = (name, &*keys) {
         count(key, held)?.map(|count| format!(":{count}\r\n"))
     } else if name == b"PFMERGE" {
-        lock_all(keys.iter(), held)?;
-        let merged = check_all(keys, held).map(|texts| pack_merged(&texts));
+        let hashes = lock_all(keys.iter(), held)?;
+        let merged = check_all(&hashes, keys, held).map(|texts| pack_merged(&texts));
         let mut replaced = None;
         if let Ok(merged) = &merged {
             replaced = store(&mut keys[0], merged, held)?;
@@ -698,8 +701,8 @@ pub fn run(name: &[u8], keys: &mut [Key], held: &mut Locks, replies: &mut Vec<u8
         drop(replaced);
         merged.map(|_| "+OK\r\n".to_string())
     } else {
-        lock_all(keys.iter(), held)?;
-        let merged = check_all(keys, held).map(|texts| merge_texts(&texts));
+        let hashes = lock_all(keys.iter(), held)?;
+        let merged = check_all(&hashes, keys, held).map(|texts| merge_texts(&texts));
         held.let_go();
         merged.map(|merged| format!(":{}\r\n", add_up_merged(&merged).estimate()))
     };
