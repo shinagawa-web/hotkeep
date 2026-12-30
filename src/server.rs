@@ -7,16 +7,14 @@ use std::time::SystemTime;
 
 use crate::commands::{self, Command, KeyPlaces::*, NAMES};
 use crate::slots::find_slot;
-use crate::sorted_set::SortedSet;
 use crate::{
-    CLOCK, ERROR_LIMIT, Group, Item, Key, List, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome, POLICY,
-    POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk, bulks, channels, cluster,
-    counts, database_count, descriptions, functions, hash_key, lock_shard, measures, missing,
-    operating, parse_number, replicas, saving, scan, scripts, shorten, wrong_number,
+    CLOCK, ERROR_LIMIT, Item, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome, POLICY,
+    POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, channels, cluster, counts,
+    database_count, descriptions, functions, hash_key, lock_shard, measures, missing, operating,
+    parse_number, replicas, saving, scan, scripts, shorten, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
-const SHORT: usize = 44;
 const PASSWORD_SETTINGS: [&[u8]; 2] = [b"primaryauth", b"masterauth"];
 const PATTERN_BYTES: &[u8] = b"*?[";
 const OTHER_SETTINGS: [&str; 8] = [
@@ -60,30 +58,6 @@ impl Table {
     pub fn look_at(&self, key: &[u8]) -> Option<&Item> {
         let item = &self.rows.items[self.find(hash_key(key), key)?];
         item.is_present().then_some(item)
-    }
-}
-
-impl Value {
-    pub fn encoding(&self) -> &'static str {
-        let group = match self {
-            Value::Text(text) if parse_number(text, i64::MIN..=i64::MAX).is_some() => return "int",
-            Value::Text(text) if text.len() <= SHORT => return "embstr",
-            Value::Text(_) => return "raw",
-            Value::Group(group) => &**group,
-        };
-        let (is_small, large) = match group {
-            Group::Hash(hash) => (hash.is_short(), "hashtable"),
-            Group::List(list) => (matches!(list, List::Small(_)), "quicklist"),
-            Group::Set(Set::Whole(whole)) => (!whole.was_large(), "hashtable"),
-            Group::Set(set) => (matches!(set, Set::Small(_)), "hashtable"),
-            Group::SortedSet(set) => (
-                matches!(set, SortedSet::Small(packed) if packed.is_short()),
-                "skiplist",
-            ),
-            Group::Paths(_) => (false, "pathhash"),
-            Group::Stream(_) => (false, "stream"),
-        };
-        [large, "listpack"][usize::from(is_small)]
     }
 }
 
@@ -182,7 +156,7 @@ fn describe_key(
     let answer = match subcommand {
         b"ENCODING" => {
             match item {
-                Some(item) => bulk(item.value.encoding().as_bytes(), replies)?,
+                Some(item) => bulk(item.encoding().as_bytes(), replies)?,
                 None => missing(protocol, replies),
             }
             return Some(());

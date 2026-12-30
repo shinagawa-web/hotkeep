@@ -34,6 +34,7 @@ use commands::Kind::{
 use commands::Shards;
 use conditions::Condition;
 use counts::{COMMANDS, CONNECTIONS, EVICTED, EXPIRED, SENT};
+use encodings::{LONGEST, MOST_FIELDS, MOST_MEMBERS};
 use ends::End;
 use field_expiry::ExpiringHash;
 use measures::{Meter, has_password, hold};
@@ -62,6 +63,7 @@ mod conditions;
 mod copies;
 mod counts;
 mod descriptions;
+mod encodings;
 mod ends;
 mod failover;
 mod field_expiry;
@@ -309,6 +311,7 @@ enum Hash {
 struct LargeHash {
     fields: Rows<Field>,
     memory: usize,
+    was_large: bool,
 }
 
 #[derive(Clone)]
@@ -355,6 +358,7 @@ enum Set {
 struct LargeSet {
     members: Rows<Member>,
     memory: usize,
+    was_large: bool,
 }
 
 #[derive(Clone)]
@@ -785,13 +789,6 @@ impl Hash {
         }
     }
 
-    fn is_short(&self) -> bool {
-        match self {
-            Hash::Small(packed) => packed.is_short(),
-            _ => matches!(self, Hash::Timed(_)),
-        }
-    }
-
     fn memory(&self) -> usize {
         match self {
             Hash::Small(packed) | Hash::Timed(packed) => packed.memory(),
@@ -1043,6 +1040,7 @@ impl LargeHash {
                 before.copy_from_slice(value);
                 return (position, Some(Key::default()));
             }
+            self.was_large |= value.len() > LONGEST;
             let replaced = mem::replace(field, Field::new(hash, name, value));
             self.memory += field.memory();
             self.memory -= replaced.memory();
@@ -1051,7 +1049,9 @@ impl LargeHash {
         let field = Field::new(hash, name, value);
         self.memory += field.memory();
         self.fields.push(field);
-        (self.fields.items.len() - 1, None)
+        let count = self.fields.items.len();
+        self.was_large |= count > MOST_FIELDS || name.len().max(value.len()) > LONGEST;
+        (count - 1, None)
     }
 
     fn remove_at(&mut self, position: usize) -> Key {
@@ -1314,7 +1314,9 @@ impl LargeSet {
         if is_new {
             self.memory += allocated(name.len());
             let name = mem::take(name);
+            self.was_large |= name.len() > LONGEST;
             self.members.push(Member { name, hash });
+            self.was_large |= self.members.items.len() > MOST_MEMBERS;
         }
         is_new
     }
