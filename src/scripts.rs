@@ -923,7 +923,7 @@ impl Run<'_> {
         if self.reads_only && SPREADING_COMMANDS.contains(&name) {
             return Err(ONLY_READS.into());
         }
-        if commands::is_write(name) {
+        if commands::is_write(name) && !commands::is_help(name, &request) {
             self.check_write(name, &request)?;
         }
         self.note_shards(name, &request);

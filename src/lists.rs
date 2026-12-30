@@ -171,7 +171,7 @@ fn change_present<T>(
     change: impl FnOnce(&mut List) -> Outcome<T>,
 ) -> Option<Outcome<Option<T>>> {
     change_group(key, None, held, |group| match group {
-        Group::List(list) => Ok((change(list)?, true)),
+        Group::List(list) => Ok((change(list)?, 1)),
         _ => Err(WRONG_TYPE),
     })
 }
@@ -210,7 +210,7 @@ pub fn add_float(
         let near = read_float(before).ok_or(VALUE_NOT_A_FLOAT)? + near_step;
         let sum = decimal::add(before, step, near)?;
         hash.set(&mut [mem::take(field), sum.as_bytes().into()], None);
-        Ok((sum, true))
+        Ok((sum, 1))
     })?;
     match changed {
         Ok(sum) => bulk(sum?.as_bytes(), replies),
@@ -440,6 +440,7 @@ pub fn move_value(
         match taken {
             Ok(Some(mut taken)) => {
                 bulk(&taken[0], replies)?;
+                lock_shard(hash_key(source), held)?.count_changes(-1);
                 change_list(target, true, held, |list| list.push(&mut taken, to_front))?
             }
             Ok(None) => Ok(None),

@@ -164,13 +164,13 @@ fn use_paths(
     creates: bool,
     held: &mut Locks,
     replies: &mut Vec<u8>,
-    mut act: impl FnMut(&mut PathHash, &mut Vec<u8>) -> Option<bool>,
+    mut act: impl FnMut(&mut PathHash, &mut Vec<u8>) -> Option<usize>,
 ) -> Option<()> {
     let new = creates.then_some((|| Group::Paths(Box::default())) as fn() -> Group);
     let used = change_group(key, new, held, |group| match group {
         Group::Paths(paths) => {
             let changed = act(paths, replies);
-            Ok((changed.map(drop), changed == Some(true)))
+            Ok((changed.map(drop), changed.unwrap_or(0)))
         }
         _ => Err(WRONG_TYPE),
     })?;
@@ -239,7 +239,7 @@ fn set(
             let mut names = words[3..].iter().step_by(2);
             if !names.all(|name| is_present(name) == wanted) {
                 missing(protocol, replies);
-                return Some(false);
+                return Some(0);
             }
         }
         for group in &groups {
@@ -247,7 +247,7 @@ fn set(
             replaced.extend(paths.set(path, &mut words[2..]));
         }
         replies.extend(b"+OK\r\n");
-        Some(true)
+        Some(groups.iter().map(|group| (group.len() - 3) / 2).sum())
     }))
 }
 
@@ -291,7 +291,7 @@ fn show_prefixes(
                 None => {}
             }
         }
-        Some(false)
+        Some(0)
     }))
 }
 
@@ -328,7 +328,7 @@ fn scan_paths(
             }
         }
         found.write(&cursor, replies)?;
-        Some(false)
+        Some(0)
     }))
 }
 
@@ -355,7 +355,7 @@ fn scan_fields(
             })
         })?;
         found.write(next.to_string().as_bytes(), replies)?;
-        Some(false)
+        Some(0)
     }))
 }
 
@@ -385,7 +385,7 @@ fn delete(
         }
         let count = removed.len() + removed_fields.len();
         write!(replies, ":{count}\r\n").ok()?;
-        Some(count > 0)
+        Some(count)
     }))
 }
 
@@ -407,23 +407,23 @@ fn answer(
                     let (path, words) = words[group.clone()].split_first()?;
                     show_some(paths.paths.get(path), &words[2..], protocol, replies)?;
                 }
-                Some(false)
+                Some(0)
             })
         }
         (b"PHGET", [path, names @ ..]) => use_paths(key, false, held, replies, |paths, replies| {
             write!(replies, "*{}\r\n", names.len()).ok()?;
             show_some(paths.paths.get(path), names, protocol, replies)?;
-            Some(false)
+            Some(0)
         }),
         (b"PHGETALL", [path]) => use_paths(key, false, held, replies, |paths, replies| {
             let none = Hash::default();
             show_all(paths.paths.get(path).unwrap_or(&none), protocol, replies)?;
-            Some(false)
+            Some(0)
         }),
         (b"PHPATHEXISTS", [path]) => use_paths(key, false, held, replies, |paths, replies| {
             let found = i32::from(paths.paths.contains_key(path));
             write!(replies, ":{found}\r\n").ok()?;
-            Some(false)
+            Some(0)
         }),
         (b"PHDEL" | b"PHPATHDEL", [path, words @ ..]) => {
             delete(name, key, path, words, held, replies)?
@@ -440,7 +440,7 @@ fn answer(
                     paths.starting_with(&given.0[1]).count()
                 });
                 write!(replies, ":{count}\r\n").ok()?;
-                Some(false)
+                Some(0)
             })
         }
     })

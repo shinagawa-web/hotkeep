@@ -83,6 +83,10 @@ impl Watching {
     }
 }
 
+pub fn count_changes(shard: usize, count: i64) {
+    CHANGES[shard].fetch_add(count as u64, Relaxed);
+}
+
 impl Drop for Watching {
     fn drop(&mut self) {
         self.end(&mut Locks::default());
@@ -101,8 +105,16 @@ impl Table {
         }
     }
 
+    pub fn count_changes(&self, count: i64) {
+        count_changes(self.number % SHARDS, count);
+    }
+
     pub fn mark_changed(&mut self, key: &[u8]) {
-        CHANGES[self.number % SHARDS].fetch_add(1, Relaxed);
+        self.mark_changes(key, 1);
+    }
+
+    pub fn mark_changes(&mut self, key: &[u8], count: usize) {
+        self.count_changes(count as i64);
         self.note_dirty(key);
         if !self.watched.is_empty() {
             for (mark, _) in self.watched.remove(key).unwrap_or_default() {
