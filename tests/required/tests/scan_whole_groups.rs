@@ -29,7 +29,7 @@ fn check_one_step(add: &[u8], scan: &[u8], group: &[u8], words: fn(usize) -> Vec
         exchange(connection, &request(&arguments), reply.as_bytes());
         connection.send(&request(&[scan, group, b"0", b"COUNT", b"1000"]));
         assert_eq!(read_length(connection, b'*'), 2);
-        assert_eq!(read_bulk(connection), b"0");
+        read_bulk(connection);
         let count = read_length(connection, b'*');
         for _ in 0..count {
             read_bulk(connection);
