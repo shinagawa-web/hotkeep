@@ -88,6 +88,14 @@ impl Table {
         Some(count)
     }
 
+    fn remove_last(&mut self, count: usize) -> Vec<Item> {
+        let items = self.rows.items.iter().enumerate().rev();
+        let kept = items.filter(|(_, item)| !self.leaving.contains(&item.key));
+        let places: Vec<_> = kept.take(count).map(|(place, _)| place).collect();
+        let removed = places.into_iter().map(|place| self.remove_at(place));
+        removed.collect()
+    }
+
     fn mark_all_changed(&mut self) {
         if self.watched.is_empty() && self.waiting.is_empty() {
             return;
@@ -642,6 +650,11 @@ fn read_present_at<T>(
         }
         removed.extend(expired);
     }
+}
+
+pub fn remove_from(slot: usize, count: usize, held: &mut Locks) -> Option<Vec<Item>> {
+    let mut table = lock_shard((slot as u64) << 32, held)?;
+    Some(table.remove_last(count))
 }
 
 pub fn remove_all(

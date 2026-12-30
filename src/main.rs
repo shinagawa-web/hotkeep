@@ -259,6 +259,7 @@ struct Table {
     waiting: BTreeMap<Key, Vec<Arc<Waiter>>>,
     replaced: Vec<Item>,
     dirty: BTreeSet<Key>,
+    ended: Vec<(Key, Vec<Key>)>,
     leaving: BTreeSet<Key>,
     counted: usize,
 }
@@ -435,7 +436,7 @@ impl DerefMut for Locked {
 impl Drop for Locked {
     fn drop(&mut self) {
         room::count_keys(self.number / SHARDS, self.count_new());
-        if !self.dirty.is_empty() {
+        if !self.dirty.is_empty() || !self.ended.is_empty() {
             let mut changes = Changes::default();
             changes.collect(self);
             changes.send();
@@ -770,6 +771,13 @@ impl Hash {
         }
     }
 
+    fn is_short(&self) -> bool {
+        match self {
+            Hash::Small(packed) => packed.is_short(),
+            _ => matches!(self, Hash::Timed(_)),
+        }
+    }
+
     fn memory(&self) -> usize {
         match self {
             Hash::Small(packed) | Hash::Timed(packed) => packed.memory(),
@@ -792,11 +800,13 @@ impl Hash {
 
     fn find_together(&self, names: &[Key]) -> FoundPlaces {
         let mut places = [None; TOUCHED_TOGETHER];
-        if let Hash::Large(large) = self.plain() {
-            large.find_together(names, &mut places);
-        } else {
-            for (place, name) in places.iter_mut().zip(names) {
-                *place = self.find(name);
+        match self.plain() {
+            Hash::Small(packed) => packed.find_pairs(names, &mut places),
+            Hash::Large(large) => large.find_together(names, &mut places),
+            _ => {
+                for (place, name) in places.iter_mut().zip(names) {
+                    *place = self.find(name);
+                }
             }
         }
         places
@@ -869,7 +879,11 @@ impl Hash {
 
     fn insert(&mut self, pair: &mut [Key; 2]) -> (usize, Option<Key>) {
         match self {
-            Hash::Small(packed) if !packed.has_room(pair) => self.enlarge(),
+            Hash::Small(packed) if !packed.has_room_for_pair(pair) => {
+                if !packed.widen_for(pair) {
+                    self.enlarge();
+                }
+            }
             Hash::Timed(packed) if !packed.has_room_beside(packed.len() / 3, pair) => {
                 let times = packed.times().collect();
                 self.enlarge();
@@ -1641,6 +1655,7 @@ impl Table {
         let before = before.map(|item| item.value.kind());
         if before.is_none() {
             self.note_move();
+            self.note_replaced(found, &key);
         }
         if before.is_none_or(|kind| kind == "stream") {
             self.note_ready(&key, before.unwrap_or(value.kind()));
@@ -1965,6 +1980,7 @@ fn main() -> Result<()> {
     let links = links.transpose()?;
     open(0);
     saving::load()?;
+    cluster::remove_unowned();
     let mut listeners = Vec::new();
     for address in addresses {
         let listener = TcpListener::bind((address, port.get()))
@@ -3474,7 +3490,9 @@ fn read_hash(
         }
         None => None,
     };
-    let now = fields.map_or(NEVER, Hash::reading_time);
+    let counts_ended = name == b"HLEN" && replicas::is_following();
+    let now = fields.filter(|_| !counts_ended);
+    let now = now.map_or(NEVER, Hash::reading_time);
     let fields = fields.filter(|fields| request.len() > 2 || !fields.has_ended(|| now));
     let count = || fields.map_or(0, |fields| fields.count_unexpired(now));
     let find = |field: &Key| fields.and_then(|fields| fields.get_at(field, now));

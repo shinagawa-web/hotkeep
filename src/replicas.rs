@@ -24,7 +24,7 @@ use crate::reader::Reader;
 use crate::{
     BULK_EXTRA, Item, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REQUEST_LIMIT, Result,
     SHARDS, Table, Transaction, Value, blocking, bulk, bulks, cluster, commands, database_count,
-    failover, find_shard, functions, hash_key, hold, keys, operating, parse_number, random,
+    failover, find_shard, functions, hash_key, hold, keys, now, operating, parse_number, random,
     read_buffered, read_line, read_request, send, shard_count, values, write_integer,
 };
 
@@ -188,7 +188,21 @@ impl Changes {
         }
     }
 
+    pub fn collect_ended(&mut self, table: &mut Table) {
+        if table.ended.is_empty() {
+            return;
+        }
+        self.select(table.number / SHARDS);
+        for (key, fields) in mem::take(&mut table.ended) {
+            let name = [&b"HDEL"[..], b"DEL"][usize::from(fields.is_empty())];
+            let fields = fields.iter().map(|field| &**field);
+            let words: Vec<_> = [name, &key].into_iter().chain(fields).collect();
+            self.add(&words);
+        }
+    }
+
     pub fn collect(&mut self, table: &mut Table) {
+        self.collect_ended(table);
         if table.dirty.is_empty() {
             return;
         }
@@ -389,6 +403,10 @@ pub fn is_following() -> bool {
 
 pub fn is_applying() -> bool {
     IS_APPLYING.get()
+}
+
+pub fn field_time() -> i64 {
+    if is_applying() { NEVER } else { now() }
 }
 
 pub fn is_current(round: u64) -> bool {

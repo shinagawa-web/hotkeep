@@ -33,7 +33,7 @@ struct Search {
 }
 
 impl Hash {
-    fn pair(&self, position: usize) -> Option<(&[u8], &[u8])> {
+    pub fn pair(&self, position: usize) -> Option<(&[u8], &[u8])> {
         match self {
             Hash::Small(packed) | Hash::Timed(packed) if position < self.len() => {
                 let place = position * 2;
