@@ -10,8 +10,8 @@ use crate::saving::{self, After, Saving};
 use crate::{
     ERROR_LIMIT, KEEPS_DATA, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR,
     Value, bulk, bulks, calls, channels, commands, hash_key, keys, limits, lock_shard, missing,
-    now, parse_number, read_memory_limit, read_memory_policy, set_kind, shorten, show_text,
-    wrong_number,
+    now, parse_number, read_memory_limit, read_memory_policy, replicas, set_kind, shorten,
+    show_text, wrong_number,
 };
 
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
@@ -45,7 +45,8 @@ const HOT_KEYS_HELP: &str = "*3\r\n\
     +RESET: forget the counted keys\r\n";
 
 pub fn removal_time() -> i64 {
-    [NEVER, now()][usize::from(REMOVES_EXPIRED.load(Relaxed))]
+    let removes = REMOVES_EXPIRED.load(Relaxed) && !replicas::is_following();
+    [NEVER, now()][usize::from(removes)]
 }
 
 pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
