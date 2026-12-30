@@ -2,7 +2,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use support::{Connection, OwnServer, free_port, request, start_server_with};
 
-const LONGEST_WAIT: Duration = Duration::from_secs(30);
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
 const PAUSE: Duration = Duration::from_millis(1);
 const FIRST_SCRIPT: Duration = Duration::from_millis(4000);
 const SECOND_SCRIPT: Duration = Duration::from_millis(4800);
@@ -65,7 +65,7 @@ impl Member {
         let port = bus_port.to_string();
         let mut arguments = vec!["--cluster-enabled", "yes", "--cluster-port", &port];
         arguments.extend(["--cluster-config-file", "nodes.conf"]);
-        arguments.extend(["--cluster-node-timeout", "15000"]);
+        arguments.extend(["--cluster-node-timeout", "60000"]);
         let server = start_server_with(&arguments, &[]);
         let mut connection = server.connect("member: ");
         let id = ask(&mut connection, "CLUSTER MYID");

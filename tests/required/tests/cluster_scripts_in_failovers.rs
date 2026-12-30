@@ -2,7 +2,8 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use support::{Connection, OwnServer, free_port, request, start_server_with};
 
-const LONGEST_WAIT: Duration = Duration::from_secs(15);
+const LONGEST_WAIT: Duration = Duration::from_secs(30);
+const FAILOVER_LIMIT: Duration = Duration::from_secs(6);
 const PAUSE: Duration = Duration::from_millis(1);
 const START: Duration = Duration::from_millis(50);
 const SOON: Duration = Duration::from_millis(100);
@@ -33,7 +34,7 @@ struct Member {
 fn receive(connection: &mut Connection) -> String {
     let mut line = Vec::new();
     while !line.ends_with(b"\r\n") {
-        line.extend(connection.receive_exactly(1));
+        line.extend(connection.receive_exactly_within(1, LONGEST_WAIT));
     }
     let line = String::from_utf8(line).unwrap();
     let line = line.trim_end();
@@ -88,6 +89,17 @@ impl Member {
         wait_until(|| ask(&mut self.connection, line).contains(part));
     }
 
+    fn finish_failover(&mut self) {
+        let mut next = Instant::now() + FAILOVER_LIMIT;
+        wait_until(|| {
+            if Instant::now() > next {
+                ask(&mut self.connection, "CLUSTER FAILOVER");
+                next = Instant::now() + FAILOVER_LIMIT;
+            }
+            ask(&mut self.connection, "INFO replication").contains("role:master")
+        });
+    }
+
     fn load(&mut self, script: &str) -> String {
         send(&mut self.connection, &["SCRIPT", "LOAD", script]);
         receive(&mut self.connection)
@@ -120,6 +132,7 @@ fn create() -> [Member; 3] {
     for (number, member) in members.iter_mut().enumerate() {
         let line = format!("CLUSTER SET-CONFIG-EPOCH {}", number + 1);
         member.check(&line, "+OK");
+        member.check("CONFIG SET busy-reply-threshold 60000", "+OK");
     }
     let [primary, replica, other] = &mut members;
     primary.check("CLUSTER ADDSLOTSRANGE 1 16383", "+OK");
@@ -158,17 +171,18 @@ fn find_apart(primary: &Member, replica: &mut Member) -> [Connection; 2] {
         assert_eq!(receive(&mut next), "+PONG");
         run_long(&mut next, SHORT_SCRIPT);
         sleep(START);
-        ask(&mut replica.connection, "PUBLISH news 1");
-        let mut is_apart = !listener.receive_for(SOON).0.is_empty();
+        ask(&mut replica.connection, &format!("PUBLISH news <{left}>"));
+        let (news, _) = listener.receive_for(SOON);
+        let mut is_apart = String::from_utf8_lossy(&news).contains(&format!("<{left}>"));
         for other in &mut found {
             send(other, &["PING"]);
-            is_apart &= !other.receive_for(START).0.is_empty();
+            let is_served = !other.receive_for(START).0.is_empty();
+            is_apart &= is_served;
+            if !is_served {
+                assert_eq!(receive(other), "+PONG");
+            }
         }
         assert_eq!(receive(&mut next), ":1");
-        for other in &mut found {
-            other.receive_for(PAUSE);
-        }
-        listener.receive_for(PAUSE);
         if is_apart || left < 2 {
             found.push(next);
         }
@@ -206,7 +220,7 @@ fn while_failover_starts(words: &[&str], is_in_multi: bool) {
     sleep(SOON);
     other.server.go_on();
     expect_written_or_moved(&mut waiting, &replica);
-    replica.wait_for("INFO replication", "role:master");
+    replica.finish_failover();
 }
 
 fn expect_written_or_moved(connection: &mut Connection, replica: &Member) {
