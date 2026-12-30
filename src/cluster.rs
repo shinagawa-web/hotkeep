@@ -16,7 +16,7 @@ use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 
-use crate::cluster_state::{Cluster, HOLD, Id, Letter, Message, Open, Place};
+use crate::cluster_state::{Cluster, HOLD, Id, Letter, Message, Node, Open, Place};
 use crate::commands::TAKE_NO_KEYS;
 use crate::measures::hold;
 use crate::slots::{SLOTS, find_slot};
@@ -93,6 +93,7 @@ struct Picture {
     bytes: Vec<u8>,
     states: Vec<u8>,
     health: Option<(bool, bool)>,
+    primary: Option<(String, u16)>,
     version: u64,
 }
 
@@ -129,6 +130,7 @@ impl State {
                 bytes,
                 states: self.find_states(!is_ok, is_holding),
                 health,
+                primary: self.cluster.my_primary().map(show_place),
                 version: self.next.version + 1,
             };
         }
@@ -146,6 +148,13 @@ impl State {
             [state, STOPPED][usize::from(is_stopped)] * u8::from(owner.is_some())
         });
         states.collect()
+    }
+
+    fn follow(&self) -> Option<()> {
+        let primary = self.saved.primary.clone();
+        let is_due = primary.is_none() || !(0..SLOTS).any(is_here);
+        is_due.then(|| replicas::follow_in_cluster(primary));
+        Some(())
     }
 
     fn settle(&mut self, version: u64) {
@@ -260,6 +269,7 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
     };
     state.renew();
     STATE.get_or_init(|| Mutex::new(state));
+    let entered = runtime.enter();
     write_changes().ok_or("cannot write the file of the cluster")?;
     let mut state = STATE.get().map(hold).ok_or("the cluster has no state")?;
     for (slot, state) in OWNERS.iter().zip(&state.saved.states) {
@@ -270,8 +280,6 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
     TIMEOUT.store(settings.timeout, Relaxed);
     drop(state);
     IS_ON.store(true, Relaxed);
-    let entered = runtime.enter();
-    follow(true);
     drop(entered);
     let pause = Duration::from_millis((settings.timeout / 10).clamp(1, LONGEST_BEAT));
     runtime.spawn(beat(pause));
@@ -325,7 +333,11 @@ fn write_changes() -> Option<()> {
     state.waiting.truncate(kept);
     written.ok()?;
     state.saved = next;
-    Some(())
+    state.follow()
+}
+
+fn show_place(node: &Node) -> (String, u16) {
+    (node.place.show_address(), node.place.port)
 }
 
 fn apply(version: u64, held: &mut Locks) -> Option<()> {
@@ -339,26 +351,16 @@ fn apply(version: u64, held: &mut Locks) -> Option<()> {
     let changed = states.filter(|(_, (before, after))| before.load(Relaxed) != **after);
     let changed = changed.map(|(slot, _)| slot);
     let (first, rest): (Vec<_>, Vec<_>) = changed.partition(|slot| held.tables.has(*slot));
-    follow(false)?;
     change_slots(&first, held)?;
     held.let_go();
     for slots in rest.chunks(SLOTS_AT_ONCE) {
         change_slots(slots, &mut Locks::new(0))?;
     }
-    follow(true)?;
     let mut state = STATE.get()?.lock().ok()?;
+    state.follow()?;
     state.settle(version);
     IS_HOLDING.store(state.cluster.is_holding(), Relaxed);
     state.deliver()
-}
-
-fn follow(is_replica: bool) -> Option<()> {
-    let state = STATE.get()?.lock().ok()?;
-    let place = state.cluster.my_primary().map(|primary| primary.place);
-    let address = place.map(|place| (place.show_address(), place.port));
-    let is_due = address.is_some() == is_replica;
-    is_due.then(|| replicas::follow_in_cluster(address));
-    Some(())
 }
 
 fn is_late(rest: u64) -> bool {

@@ -199,6 +199,13 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     Ok(())
 }
 
+pub fn changes_limit(name: &[u8], request: &[Key]) -> bool {
+    let is_limit = |pair: &[Key]| pair[0].eq_ignore_ascii_case(b"maxmemory");
+    name == b"CONFIG"
+        && request[1].eq_ignore_ascii_case(b"SET")
+        && request[2..].chunks(2).any(is_limit)
+}
+
 fn show_log(kind: usize, count: &[u8], replies: &mut Vec<u8>) -> Outcome<()> {
     let count = parse_number(count, -1..=i64::MAX).ok_or(BAD_COUNT)?;
     let logs = measures::logs();

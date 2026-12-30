@@ -183,6 +183,7 @@ const NO_PASSWORD: &str = "-ERR AUTH <password> called without any password conf
     default user. Are you sure your configuration is correct?\r\n";
 
 const OUT_OF_MEMORY: &str = "-OOM command not allowed when used memory > 'maxmemory'.\r\n";
+const DISCARDED: &str = "-EXECABORT Transaction discarded because of previous errors.\r\n";
 const EXEC_OUT_OF_MEMORY: &str = "-EXECABORT Transaction discarded because of: \
     OOM command not allowed when used memory > 'maxmemory'.\r\n";
 const POLICIES: [&str; 6] = [
@@ -279,6 +280,7 @@ struct Transaction {
     database: usize,
     requests: VecDeque<(Key, Vec<Key>)>,
     shards: BTreeSet<usize>,
+    whole: usize,
     is_asking: bool,
     memory_left: u64,
     failed: bool,
@@ -556,12 +558,20 @@ impl Index<&usize> for Locks {
     }
 }
 
+fn find_whole(name: &[u8], request: &[Key]) -> usize {
+    if operating::changes_limit(name, request) {
+        return DATABASES;
+    }
+    database_count() * usize::from(commands::is_script(name))
+}
+
 impl Transaction {
     fn new(database: usize) -> Transaction {
         Transaction {
             database,
             requests: VecDeque::new(),
             shards: BTreeSet::new(),
+            whole: 0,
             is_asking: false,
             memory_left: REQUEST_LIMIT,
             failed: false,
@@ -570,6 +580,7 @@ impl Transaction {
 
     fn add(&mut self, name: &[u8], request: &mut Vec<Key>, shards: Shards) -> Option<()> {
         let databases = keys::find_databases(name, request, self.database);
+        self.whole = self.whole.max(find_whole(name, request));
         let shards = shards.list();
         for database in &databases {
             let numbers = shards.iter().map(|shard| database * SHARDS + shard);
@@ -650,6 +661,7 @@ impl Transaction {
             cluster::wait_to_write(self.changes_data()).await;
             let mut held = Locks::new(client.database);
             held.in_multi = true;
+            keys::lock_everything(self.whole, &mut held)?;
             keys::lock_sorted(self.shards.iter().copied(), &mut held)?;
             let errors = self.check(conditions, client, &mut held)?;
             let mut found = errors.iter().flatten();
@@ -662,7 +674,13 @@ impl Transaction {
         let [compared, used] = errors;
         let full = self.is_refused().then(|| EXEC_OUT_OF_MEMORY.into());
         client.is_refused = !is_changed && full.is_some();
-        let refused = if is_changed { compared } else { used.or(full) };
+        let reads_only = replicas::is_following() && self.changes_data();
+        client.is_refused |= reads_only;
+        let refused = match (reads_only, is_changed) {
+            (true, _) => used.or(Some(DISCARDED.into())),
+            (_, true) => compared,
+            _ => used.or(full),
+        };
         let error = match (refused, read) {
             (Some(error), _) => Some(error),
             _ if is_changed => None,
@@ -2837,10 +2855,9 @@ async fn answer(
         counts::add(COMMANDS, 1);
         match transaction.take() {
             None => replies.extend(b"-ERR EXEC without MULTI\r\n"),
-            Some(open) if open.failed || replicas::is_following() && open.changes_data() => {
-                client.is_refused = !open.failed;
+            Some(open) if open.failed => {
                 watching.end(&mut Locks::default())?;
-                replies.extend(b"-EXECABORT Transaction discarded because of previous errors.\r\n")
+                replies.extend(DISCARDED.as_bytes())
             }
             Some(open) => {
                 Box::pin(open.run(&request[1..], watching, client, replies)).await?;
