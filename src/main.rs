@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering:
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
-use std::{env, mem, slice, thread};
+use std::{env, iter, mem, slice, thread};
 
 use tikv_jemallocator::Jemalloc;
 use tokio::io::{
@@ -138,6 +138,7 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 const NEVER: i64 = i64::MIN;
 const READ_TOGETHER: usize = 1024;
 const FETCH_TOGETHER: usize = 16;
+const FETCH_AHEAD: usize = 8;
 const FETCH_LEAST: usize = 32 * 1024;
 const REMOVED_TOGETHER: usize = 16;
 const CLOCK_START: u32 = 1 << 31;
@@ -452,6 +453,15 @@ impl Locks {
 }
 
 impl Locks {
+    fn try_shard(&mut self, hash: u64) -> Option<&Table> {
+        let number = self.database * SHARDS + find_shard(hash);
+        if let Err(place) = self.tables.find(number) {
+            let table = find_table(number)?.try_lock()?;
+            self.tables.insert(place, number, table);
+        }
+        self.tables.get(number)
+    }
+
     fn fetch(&self, hashes: &[u64]) -> [Option<&Item>; FETCH_TOGETHER] {
         let mut tables = [None; FETCH_TOGETHER];
         let mut items = [None; FETCH_TOGETHER];
@@ -1183,7 +1193,8 @@ impl Item {
         black_box(self.key.first().copied());
     }
 
-    fn touch_text(&self) {
+    fn touch_value(&self) {
+        black_box(self.value.kind());
         if let Value::Text(text) = &self.value {
             black_box(text.first().copied());
         }
@@ -2007,6 +2018,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
     let mut replies = Vec::new();
     let mut request = Vec::new();
     let mut meter = Meter::default();
+    let mut fetched = 0;
     loop {
         if input.buffer().is_empty() {
             if !replies.is_empty() {
@@ -2063,6 +2075,10 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 is_plain = is_quick && is_usual && !is_full(&request);
                 let is_refused =
                     !is_quick && meter.watch(&request, transaction.is_some(), client, &mut replies);
+                fetched = usize::saturating_sub(fetched, 1);
+                if is_plain && fetched == 0 && !input.buffer().is_empty() {
+                    fetched = fetch_ahead(input.buffer(), client.database).unwrap_or(0);
+                }
                 scripts::REFUSED.set(false);
                 let answered = if is_refused {
                     Some(())
@@ -2217,6 +2233,33 @@ fn read_buffered(buffer: &[u8], request: &mut Vec<Key>) -> Option<usize> {
         request.push(buffered_part(&mut rest)?.into());
     }
     Some(buffer.len() - rest.len())
+}
+
+fn buffered_key<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let count = buffered_number(rest, b'*', 2..=COUNT_LIMIT)?;
+    buffered_part(rest)?;
+    let key = buffered_part(rest)?;
+    for _ in 2..count {
+        buffered_part(rest)?;
+    }
+    Some(key)
+}
+
+fn fetch_ahead(mut buffer: &[u8], database: usize) -> Option<usize> {
+    let first = hash_key(buffered_key(&mut buffer)?);
+    if !Locks::new(database).try_shard(first)?.is_large() {
+        return Some(READ_TOGETHER);
+    }
+    let others = iter::from_fn(|| buffered_key(&mut buffer)).map(hash_key);
+    let hashes = iter::once(first).chain(others).take(FETCH_AHEAD);
+    let hashes: Vec<_> = hashes.collect();
+    let mut held = Locks::new(database);
+    for hash in &hashes {
+        held.try_shard(*hash);
+    }
+    let items = held.fetch(&hashes);
+    items.iter().flatten().for_each(|item| item.touch_value());
+    Some(hashes.len())
 }
 
 fn buffered_part<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
@@ -2997,7 +3040,7 @@ fn get_together(keys: &[Key], client: &Client, replies: &mut Vec<u8>) -> Option<
         if count % FETCH_TOGETHER == 0 {
             let end = keys.len().min(count + FETCH_TOGETHER);
             let items = held.fetch(&hashes[count..end]);
-            items.iter().flatten().for_each(|item| item.touch_text());
+            items.iter().flatten().for_each(|item| item.touch_value());
         }
         let (hash, key) = (hashes[count], &keys[count]);
         get_hashed(b"MGET", hash, key, client.protocol, &mut held, replies)?;
