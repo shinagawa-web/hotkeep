@@ -504,8 +504,11 @@ pub fn receive(words: &[Key], stream: &TcpStream) -> Option<()> {
             let (from, is_hold) = (message.from, message.kind == HOLD);
             let here = stream.local_addr().ok()?.ip().to_canonical();
             let there = stream.peer_addr().ok()?.ip().to_canonical();
-            let work =
-                |cluster: &mut Cluster| cluster.receive(message, [here, there], now() as u64);
+            let offset = replicas::find_offset();
+            let work = |cluster: &mut Cluster| {
+                cluster.offset = offset;
+                cluster.receive(message, [here, there], now() as u64)
+            };
             if !is_hold {
                 step(work);
             } else {
@@ -958,7 +961,9 @@ pub fn run(
                     _ => change_owners(cluster, subcommand, words),
                 };
                 reply = done.err().unwrap_or(mem::take(&mut reply));
-                Some(cluster.tell_all())
+                let mut letters = cluster.tell_all();
+                letters.extend(cluster.ask(now() as u64));
+                Some(letters)
             })?;
             if subcommand == b"RESET" && reply == "+OK\r\n" {
                 keys::remove_all(b"FLUSHALL", &[], held, &mut Vec::new())?;

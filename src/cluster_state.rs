@@ -25,6 +25,7 @@ const LEFT_TIME: u64 = 2000;
 const RELEASE_TIME: u64 = 1000;
 const TAKEN_TIME: u64 = 10_000;
 const BY_HAND_TIME: u64 = 5000;
+const ASK_AGAIN_PAUSE: u64 = 100;
 const ELECTION_PAUSE: u64 = 500;
 const RANK_PAUSE: u64 = 1000;
 const NO_SLOTS: [u8; SLOTS / 8] = [0; SLOTS / 8];
@@ -723,6 +724,19 @@ impl Cluster {
         Some((place, LET_GO))
     }
 
+    fn find_patience(&self, is_by_hand: bool) -> u64 {
+        let begun = self.by_hand_until.saturating_sub(BY_HAND_TIME);
+        let spent = self.election.start.saturating_sub(begun);
+        let by_hand = ASK_AGAIN_PAUSE + u64::from(self.me.0[0]) + spent / 2;
+        let longest = 2 * self.timeout;
+        [longest, by_hand.min(longest)][usize::from(is_by_hand)]
+    }
+
+    pub fn ask(&mut self, now: u64) -> Vec<Letter> {
+        let wanted = self.ask_votes(now).unwrap_or_default();
+        self.letters(wanted)
+    }
+
     fn ask_votes(&mut self, now: u64) -> Option<Vec<(Place, u8)>> {
         let primary = self.my_primary()?;
         let (id, place, failed) = (primary.id, primary.place, primary.failed);
@@ -732,7 +746,9 @@ impl Cluster {
         }
         let is_ready = is_by_hand & (self.offset >= self.goal);
         let is_wanted = (is_ready | failed) & (self.offset > 0) & self.has_slots(id);
-        if !is_wanted || now > self.election.start + 2 * self.timeout {
+        let mut epochs = self.nodes.values().map(|node| node.epoch);
+        let is_lost = is_ready & epochs.any(|epoch| epoch >= self.election.epoch);
+        if !is_wanted || is_lost || now > self.election.start + self.find_patience(is_ready) {
             self.election = Election::default();
         }
         is_wanted.then_some(())?;
@@ -810,7 +826,12 @@ impl Cluster {
             LET_GO => {
                 self.held.remove(&from);
             }
-            READY => self.goal = [self.goal, message.offset][usize::from(is_followed)],
+            PONG | READY => {
+                let is_ready = message.kind == READY;
+                self.goal = [self.goal, message.offset][usize::from(is_followed & is_ready)];
+                let asks = is_ready | (self.election.epoch > 0);
+                letters.extend(asks.then(|| self.ask(now)).into_iter().flatten());
+            }
             _ => {}
         }
         Some(letters)
