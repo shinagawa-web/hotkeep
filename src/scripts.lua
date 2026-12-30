@@ -1,7 +1,7 @@
 local pcall, error, type, tostring, select = pcall, error, type, tostring, select
 local pairs, setmetatable, getmetatable, rawset, loadstring, ipairs = pairs, setmetatable, getmetatable, rawset, loadstring, ipairs
 local native = native
-local unpack, format, concat = unpack, string.format, table.concat
+local unpack, concat = unpack, table.concat
 local find, gsub, rep, sub, tonumber = string.find, string.gsub, string.rep, string.sub, tonumber
 local lower, find_version, next = string.lower, string.match, next
 local globals, inner, server, runner = _G, {}, {}, nil
@@ -175,16 +175,7 @@ inner.pairs = function(...)
 end
 
 local function pass(...)
-    local words = { ... }
-    for position = 1, select('#', ...) do
-        local kind = type(words[position])
-        if kind == 'number' then
-            words[position] = format('%.17g', words[position])
-        elseif kind ~= 'string' then
-            return { err = 'ERR Command arguments must be strings or integers' }
-        end
-    end
-    return runner(words)
+    return runner({ ... }, select('#', ...))
 end
 
 server.pcall = pass

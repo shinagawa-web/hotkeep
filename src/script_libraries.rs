@@ -156,7 +156,7 @@ unsafe fn find_raw_shape(state: *mut lua_State) -> Shape {
     shape
 }
 
-fn run_raw<R: FromLuaMulti>(
+pub fn run_raw<R: FromLuaMulti>(
     lua: &Lua,
     values: impl IntoLuaMulti,
     action: impl FnOnce(*mut lua_State) -> Result<()>,
@@ -172,7 +172,7 @@ fn run_raw<R: FromLuaMulti>(
     Ok(value)
 }
 
-unsafe fn read_raw_text<'a>(state: *mut lua_State, place: i32) -> &'a [u8] {
+pub unsafe fn read_raw_text<'a>(state: *mut lua_State, place: i32) -> &'a [u8] {
     let mut length = 0;
     unsafe {
         let start = ffi::lua_tolstring(state, place, &mut length);
