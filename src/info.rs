@@ -7,8 +7,8 @@ use libc::{RUSAGE_SELF, getrusage, timeval, uname};
 
 use crate::counts::{self, shorten_size};
 use crate::{
-    KEEPS_DATA, Key, MEMORY_LIMIT, POLICY_NAMES, REDIS_VERSION, blocking, calls, channels, clients,
-    cluster, database_count, limits, mode, replicas, saving, show_text,
+    DATA, KEEPS_DATA, Key, MEMORY_LIMIT, POLICY_NAMES, REDIS_VERSION, blocking, calls, channels,
+    clients, cluster, database_count, limits, mode, replicas, saving, show_text,
 };
 
 const DAY: u64 = 24 * 60 * 60;
@@ -149,7 +149,8 @@ fn describe_cluster() -> Option<String> {
 }
 
 fn describe_keyspace() -> Option<String> {
-    let databases = (0..database_count()).filter_map(counts::describe_database);
+    let opened = (0..database_count()).filter(|database| DATA[*database].get().is_some());
+    let databases = opened.filter_map(counts::describe_database);
     Some(format!("# Keyspace\r\n{}", databases.collect::<String>()))
 }
 

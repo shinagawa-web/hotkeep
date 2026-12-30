@@ -4,10 +4,11 @@ use std::sync::LazyLock;
 use crate::cluster::{self, NOT_A_SLOT, read_slot};
 use crate::counts;
 use crate::field_expiry::is_past;
+use crate::keys::next_shard;
 use crate::slots::{SLOTS, find_slot};
 use crate::{
     ERROR_LIMIT, FREE, Group, Hash, Key, Locks, NOT_A_NUMBER, Outcome, Row, Rows, SYNTAX_ERROR,
-    Set, WRONG_TYPE, bulk, hash_key, lock_shard, parse_number, shard_count, shorten,
+    Set, WRONG_TYPE, bulk, hash_key, lock_shard, now, parse_number, shard_count, shorten,
 };
 
 const DEFAULT_COUNT: usize = 10;
@@ -58,6 +59,7 @@ impl Options<'_> {
         &self,
         cursor: u64,
         left: usize,
+        now: i64,
         held: &mut Locks,
         found: &mut Found,
     ) -> Option<(u64, usize)> {
@@ -67,9 +69,9 @@ impl Options<'_> {
         let (next, looked) = table.rows.walk(cursor as u32, count, |_, item| {
             let is_wanted =
                 self.kind.is_none_or(|kind| kind == item.value.kind()) && self.matches(&item.key);
-            if is_wanted && !item.is_unexpired() {
+            if is_wanted && !item.is_unexpired_at(now) {
                 expired.push(item.key.clone());
-            } else if is_wanted && item.is_present() {
+            } else if is_wanted && !item.value.has_ended() {
                 found.add(&item.key)?;
             }
             Some(())
@@ -179,11 +181,19 @@ pub fn keys(cursor: &[u8], options: &[Key], held: &mut Locks, replies: &mut Vec<
     let mut found = Found::default();
     let mut left = options.count;
     let end = (shard_count() as u64) << 32;
+    let now = now();
+    cursor = skip_unused(cursor, held);
     while cursor < end && left > 0 {
-        (cursor, left) = options.walk_table(cursor, left, held, &mut found)?;
+        (cursor, left) = options.walk_table(cursor, left, now, held, &mut found)?;
+        cursor = skip_unused(cursor, held);
     }
     let next = if cursor < end { cursor } else { 0 };
     found.write(next.to_string().as_bytes(), replies)
+}
+
+fn skip_unused(cursor: u64, held: &Locks) -> u64 {
+    let shard = next_shard((cursor >> 32) as usize, held);
+    cursor.max((shard as u64) << 32)
 }
 
 pub fn cluster_keys(
@@ -209,8 +219,9 @@ pub fn cluster_keys(
     let mut cursor = ((first as u64) << 32) + position;
     let end = (last as u64 + 1) << 32;
     let mut left = options.count;
+    let now = now();
     while cursor < end && left > 0 {
-        let after = options.walk_table(cursor, left, held, &mut found)?;
+        let after = options.walk_table(cursor, left, now, held, &mut found)?;
         let slot = (cursor >> 32) as usize;
         if slot != first && !cluster::is_here(slot) {
             break;

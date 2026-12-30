@@ -7,12 +7,14 @@ const SIZES: usize = 33;
 #[repr(align(128))]
 struct Room {
     opened: Filled,
+    used: Filled,
     sizes: [AtomicU32; SIZES],
 }
 
 static ROOM: [Room; DATABASES] = [const {
     Room {
         opened: [const { AtomicU64::new(0) }; SHARDS / 64],
+        used: [const { AtomicU64::new(0) }; SHARDS / 64],
         sizes: [const { AtomicU32::new(0) }; SIZES],
     }
 }; DATABASES];
@@ -36,7 +38,29 @@ pub fn change(number: usize, before: usize, after: usize) {
         word.fetch_and(!bit, Relaxed);
     } else {
         word.fetch_or(bit, Relaxed);
+        room.used[shard / 64].fetch_or(bit, Relaxed);
     }
+}
+
+pub fn note_unused(number: usize) {
+    let shard = number % SHARDS;
+    let (word, bit) = (&ROOM[number / SHARDS].used[shard / 64], 1 << (shard % 64));
+    if word.load(Relaxed) & bit != 0 {
+        word.fetch_and(!bit, Relaxed);
+    }
+}
+
+pub fn next_used(database: usize, from: usize) -> usize {
+    let mut wanted = u64::MAX << (from % 64);
+    let words = ROOM[database].used.iter().enumerate();
+    for (place, word) in words.skip(from / 64) {
+        let used = word.load(Relaxed) & wanted;
+        if used != 0 {
+            return place * 64 + used.trailing_zeros() as usize;
+        }
+        wanted = u64::MAX;
+    }
+    SHARDS
 }
 
 pub fn most(database: usize) -> usize {
