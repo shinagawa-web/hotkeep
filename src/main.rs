@@ -765,6 +765,13 @@ impl Hash {
         }
     }
 
+    fn is_short(&self) -> bool {
+        match self {
+            Hash::Small(packed) => packed.is_short(),
+            _ => matches!(self, Hash::Timed(_)),
+        }
+    }
+
     fn memory(&self) -> usize {
         match self {
             Hash::Small(packed) | Hash::Timed(packed) => packed.memory(),
@@ -787,11 +794,13 @@ impl Hash {
 
     fn find_together(&self, names: &[Key]) -> FoundPlaces {
         let mut places = [None; TOUCHED_TOGETHER];
-        if let Hash::Large(large) = self.plain() {
-            large.find_together(names, &mut places);
-        } else {
-            for (place, name) in places.iter_mut().zip(names) {
-                *place = self.find(name);
+        match self.plain() {
+            Hash::Small(packed) => packed.find_pairs(names, &mut places),
+            Hash::Large(large) => large.find_together(names, &mut places),
+            _ => {
+                for (place, name) in places.iter_mut().zip(names) {
+                    *place = self.find(name);
+                }
             }
         }
         places
@@ -864,7 +873,11 @@ impl Hash {
 
     fn insert(&mut self, pair: &mut [Key; 2]) -> (usize, Option<Key>) {
         match self {
-            Hash::Small(packed) if !packed.has_room(pair) => self.enlarge(),
+            Hash::Small(packed) if !packed.has_room_for_pair(pair) => {
+                if !packed.widen_for(pair) {
+                    self.enlarge();
+                }
+            }
             Hash::Timed(packed) if !packed.has_room_beside(packed.len() / 3, pair) => {
                 let times = packed.times().collect();
                 self.enlarge();

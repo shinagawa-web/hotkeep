@@ -5,8 +5,13 @@ use crate::field_expiry::is_past;
 use crate::{Key, NEVER, allocated};
 
 const COUNT_LIMIT: usize = 128;
+const PAIR_COUNT_LIMIT: usize = 256;
 const ENTRY_LIMIT: usize = 128;
 const SIZE_LIMIT: usize = 1536;
+const PAIR_SIZE_LIMIT: usize = 4096;
+const WIDE: u8 = u8::MAX;
+const SUMMED: usize = 128;
+const FILTER: usize = 64;
 const TIME: usize = size_of::<i64>();
 
 #[derive(Clone, Default)]
@@ -14,23 +19,69 @@ pub struct Packed(Vec<u8>);
 
 impl Packed {
     pub fn len(&self) -> usize {
-        self.0.last().copied().unwrap_or(0).into()
+        match self.0[..] {
+            [.., pairs, WIDE] => usize::from(pairs) * 2,
+            [.., count] => count.into(),
+            [] => 0,
+        }
     }
 
     pub fn memory(&self) -> usize {
         allocated(self.0.capacity())
     }
 
+    pub fn is_short(&self) -> bool {
+        self.0.last() != Some(&WIDE)
+    }
+
     pub fn has_room(&self, added: &[impl AsRef<[u8]>]) -> bool {
-        self.has_room_beside(0, added)
+        let (count, bytes) = self.limits();
+        self.has_room_within(count, bytes, added)
+    }
+
+    pub fn has_room_for_pair(&self, pair: &[Key; 2]) -> bool {
+        let (count, bytes) = self.limits();
+        let is_put = self.len() == count && self.find::<2>(&pair[0]).is_some();
+        self.has_room_within(count + 2 * usize::from(is_put), bytes, pair)
+    }
+
+    pub fn widen_for(&mut self, added: &[impl AsRef<[u8]>]) -> bool {
+        let can_widen = self.is_short() && self.fits_wide(added);
+        if can_widen {
+            let pairs = self.len() / 2;
+            self.0.pop();
+            self.grow(self.0.len() + 2);
+            self.0.extend([pairs as u8, WIDE]);
+        }
+        can_widen
+    }
+
+    fn fits_wide(&self, added: &[impl AsRef<[u8]>]) -> bool {
+        self.has_room_within(PAIR_COUNT_LIMIT, PAIR_SIZE_LIMIT, added)
+    }
+
+    fn limits(&self) -> (usize, usize) {
+        if self.is_short() {
+            (COUNT_LIMIT, SIZE_LIMIT)
+        } else {
+            (PAIR_COUNT_LIMIT, PAIR_SIZE_LIMIT)
+        }
+    }
+
+    fn end(&self) -> usize {
+        1 + usize::from(!self.is_short())
     }
 
     pub fn has_room_beside(&self, times: usize, added: &[impl AsRef<[u8]>]) -> bool {
-        self.len() + added.len() <= COUNT_LIMIT + times
+        self.has_room_within(COUNT_LIMIT + times, SIZE_LIMIT + times * (TIME + 1), added)
+    }
+
+    fn has_room_within(&self, count: usize, bytes: usize, added: &[impl AsRef<[u8]>]) -> bool {
+        self.len() + added.len() <= count
             && added
                 .iter()
                 .all(|entry| entry.as_ref().len() <= ENTRY_LIMIT)
-            && self.0.len() + added.len() + size(added) < SIZE_LIMIT + times * (TIME + 1)
+            && self.0.len() + added.len() + size(added) < bytes
     }
 
     pub fn can_hold(count: usize, size: usize) -> bool {
@@ -38,8 +89,9 @@ impl Packed {
     }
 
     pub fn reserve(&mut self, added: &[impl AsRef<[u8]>]) {
-        if self.len() == 0 && self.has_room(added) {
-            self.grow(1 + added.len() + size(added));
+        if self.len() == 0 && self.fits_wide(added) {
+            let end = 1 + usize::from(!self.has_room(added));
+            self.grow(end + added.len() + size(added));
         }
     }
 
@@ -59,6 +111,44 @@ impl Packed {
             start += sum(lengths);
         }
         None
+    }
+
+    pub fn find_pairs(&self, wanted: &[Key], places: &mut [Option<usize>]) {
+        let mut filter = [0_u32; FILTER];
+        for (number, name) in wanted.iter().enumerate() {
+            filter[mark(name)] |= 1 << number;
+        }
+        let mut start = 0;
+        for (position, lengths) in self.lengths().as_chunks::<2>().0.iter().enumerate() {
+            let name = &self.0[start..][..usize::from(lengths[0])];
+            let mut numbers = filter[mark(name)];
+            while numbers > 0 {
+                let number = numbers.trailing_zeros() as usize;
+                if *wanted[number] == *name {
+                    places[number] = Some(position);
+                }
+                numbers &= numbers - 1;
+            }
+            start += sum(lengths);
+        }
+    }
+
+    pub fn pairs_before<'a>(&'a self, is_before: impl Fn(&'a [u8], &'a [u8]) -> bool) -> usize {
+        let pairs = self.lengths().as_chunks::<2>().0;
+        let (mut start, mut first, mut end) = (0, 0, pairs.len());
+        while first < end {
+            let middle = first.midpoint(end);
+            let place = start + sum(pairs[first..middle].as_flattened());
+            let [name, value] = pairs[middle].map(usize::from);
+            let (name, after) = self.0[place..].split_at(name);
+            if is_before(name, &after[..value]) {
+                start = place + name.len() + value;
+                first = middle + 1;
+            } else {
+                end = middle;
+            }
+        }
+        first
     }
 
     pub fn entries(&self, first: usize) -> impl Iterator<Item = &[u8]> {
@@ -97,23 +187,23 @@ impl Packed {
 
     pub fn replace(&mut self, range: Range<usize>, added: &[impl AsRef<[u8]>]) {
         let count = self.len() + added.len() - range.len();
-        let table = self.table();
+        let (table, end) = (self.table(), self.end());
         let bytes = self.bytes(range.clone());
-        let after = table - bytes.len() + size(added) + count + 1;
+        let after = table - bytes.len() + size(added) + count + end;
         self.grow(after);
         if self.0.is_empty() {
             self.0.push(0);
         }
         self.resize(table + range.start..table + range.end, added.len());
         self.resize(bytes.clone(), size(added));
-        let table = after - count - 1;
+        let table = after - count - end;
         let mut start = bytes.start;
         for (position, entry) in added.iter().map(AsRef::as_ref).enumerate() {
             self.0[start..][..entry.len()].copy_from_slice(entry);
             self.0[table + range.start + position] = entry.len() as u8;
             start += entry.len();
         }
-        self.0[after - 1] = count as u8;
+        self.0[after - end] = (count / end) as u8;
         if allocated(after) < self.0.capacity() / 2 {
             self.0.shrink_to(allocated(after));
         }
@@ -156,7 +246,7 @@ impl Packed {
     }
 
     fn table(&self) -> usize {
-        self.0.len().saturating_sub(self.len() + 1)
+        self.0.len().saturating_sub(self.len() + self.end())
     }
 
     fn lengths(&self) -> &[u8] {
@@ -195,7 +285,13 @@ fn rotate(bytes: &mut [u8], range: Range<usize>, place: usize) {
 }
 
 fn sum(lengths: &[u8]) -> usize {
-    lengths.iter().map(|length| usize::from(*length)).sum()
+    let add = |lengths: &[u8]| lengths.iter().copied().map(u16::from).sum::<u16>();
+    lengths.chunks(SUMMED).map(add).map(usize::from).sum()
+}
+
+fn mark(name: &[u8]) -> usize {
+    let last = name.last().copied().unwrap_or(0);
+    ((name.len() * 8) ^ usize::from(last)) % FILTER
 }
 
 fn size(entries: &[impl AsRef<[u8]>]) -> usize {
