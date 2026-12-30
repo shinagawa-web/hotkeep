@@ -190,17 +190,20 @@ pub fn get_and_expire(
         }
     };
     let hash = hash_key(key);
+    let mut removed = None;
     let mut shard = lock_shard(hash, held)?;
     match counts::found(shard.get(hash, key)).map(|item| (&item.value, item.expiry())) {
         Some((Value::Text(text), before)) => {
             bulk(text, replies)?;
             if let Some(expiry) = expiry.filter(|expiry| before.max(*expiry) != NEVER) {
-                shard.expire(hash, key, expiry);
+                (_, removed) = shard.expire_unless_past(hash, key, expiry, now());
             }
         }
         Some((Value::Group(_), _)) => replies.extend(WRONG_TYPE.as_bytes()),
         None => missing(protocol, replies),
     }
+    drop(shard);
+    drop(removed);
     Some(())
 }
 

@@ -144,9 +144,10 @@ pub fn allows([nx, xx, gt, lt]: [bool; 4], before: i64, expiry: i64) -> bool {
     }
 }
 
-pub fn expire(
+pub fn expire_since(
     key: &[u8],
     expiry: i64,
+    now: i64,
     options: &[Key],
     held: &mut Locks,
     replies: &mut Vec<u8>,
@@ -159,9 +160,21 @@ pub fn expire(
         || shard
             .get(hash, key)
             .is_some_and(|item| allows(conditions, item.expiry(), expiry));
-    let changed = allowed && shard.expire(hash, key, expiry);
+    let expired = allowed.then(|| shard.expire_unless_past(hash, key, expiry, now));
+    let (changed, removed) = expired.unwrap_or_default();
     drop(shard);
+    drop(removed);
     write!(replies, ":{}\r\n", i32::from(changed)).ok()
+}
+
+fn expire(
+    key: &[u8],
+    expiry: i64,
+    options: &[Key],
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    expire_since(key, expiry, now(), options, held, replies)
 }
 
 pub fn expire_at(

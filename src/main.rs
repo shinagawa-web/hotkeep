@@ -1324,11 +1324,30 @@ impl Table {
         expiry: i64,
     ) -> Option<Item> {
         if expiry != NEVER && expiry <= now() {
-            let removed = self.remove(hash, &key);
-            counts::add(EXPIRED, u64::from(removed.is_some()));
-            return removed;
+            return self.remove_as_expired(hash, &key);
         }
         self.insert(hash, key, value, expiry)
+    }
+
+    fn expire_unless_past(
+        &mut self,
+        hash: u64,
+        key: &[u8],
+        expiry: i64,
+        now: i64,
+    ) -> (bool, Option<Item>) {
+        if field_expiry::is_past(expiry, now) {
+            let removed = self.remove_as_expired(hash, key);
+            return (removed.as_ref().is_some_and(Item::is_present), removed);
+        }
+        (self.expire(hash, key, expiry), None)
+    }
+
+    fn remove_as_expired(&mut self, hash: u64, key: &[u8]) -> Option<Item> {
+        let removed = self.remove(hash, key);
+        let was_present = removed.as_ref().is_some_and(Item::is_present);
+        counts::add(EXPIRED, u64::from(was_present));
+        removed
     }
 
     fn remove(&mut self, hash: u64, key: &[u8]) -> Option<Item> {
@@ -2595,8 +2614,9 @@ fn run_command(
             replies.extend(error.as_bytes())
         }
         (b"EXPIRE" | b"PEXPIRE", [_, key, time, options @ ..]) => {
-            match read_new_expiry(name, time) {
-                Ok(expiry) => keys::expire(key, expiry, options, held, replies)?,
+            let now = now();
+            match read_new_expiry(name, time, now) {
+                Ok(expiry) => keys::expire_since(key, expiry, now, options, held, replies)?,
                 Err(error) => replies.extend(error.into_bytes()),
             }
         }
@@ -3132,13 +3152,13 @@ fn read_options(options: &[Key]) -> std::result::Result<SetOptions<'_>, String> 
     })
 }
 
-fn read_new_expiry(name: &[u8], time: &[u8]) -> std::result::Result<i64, String> {
+fn read_new_expiry(name: &[u8], time: &[u8], now: i64) -> std::result::Result<i64, String> {
     let (unit, command) = if name == b"EXPIRE" {
         (1000, "expire")
     } else {
         (1, "pexpire")
     };
-    read_expiry(time, unit, now(), i64::MIN, command)
+    read_expiry(time, unit, now, i64::MIN, command)
 }
 
 fn read_expiry(
