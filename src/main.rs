@@ -249,6 +249,7 @@ struct Table {
     replaced: Vec<Item>,
     dirty: BTreeSet<Key>,
     leaving: BTreeSet<Key>,
+    counted: usize,
 }
 
 struct Locked(MutexGuard<'static, Table>);
@@ -419,6 +420,7 @@ impl DerefMut for Locked {
 
 impl Drop for Locked {
     fn drop(&mut self) {
+        room::count_keys(self.number / SHARDS, self.count_new());
         if !self.dirty.is_empty() {
             let mut changes = Changes::default();
             changes.collect(self);
@@ -470,12 +472,25 @@ impl Locks {
         }
     }
 
+    fn count_new(&mut self) {
+        let (mut database, mut added) = (0, 0);
+        for table in self.tables.values_mut() {
+            if table.number / SHARDS != database {
+                room::count_keys(database, mem::take(&mut added));
+                database = table.number / SHARDS;
+            }
+            added += table.count_new();
+        }
+        room::count_keys(database, added);
+    }
+
     fn finish(&mut self) {
         if self.tables.is_empty() && self.changes.is_empty() {
             return;
         }
         self.collect();
         mem::take(&mut self.changes).send();
+        self.count_new();
         self.tables.clear();
     }
 
@@ -1538,6 +1553,11 @@ impl<T: Row> Rows<T> {
 }
 
 impl Table {
+    fn count_new(&mut self) -> isize {
+        let before = mem::replace(&mut self.counted, self.rows.items.len());
+        self.counted as isize - before as isize
+    }
+
     fn is_large(&self) -> bool {
         self.rows.items.len() * shard_count() >= FETCH_LEAST
     }

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use crate::{DATABASES, Filled, SHARDS, choose_filled};
 
@@ -9,6 +9,7 @@ struct Room {
     opened: Filled,
     used: Filled,
     sizes: [AtomicU32; SIZES],
+    keys: AtomicIsize,
 }
 
 static ROOM: [Room; DATABASES] = [const {
@@ -16,6 +17,7 @@ static ROOM: [Room; DATABASES] = [const {
         opened: [const { AtomicU64::new(0) }; SHARDS / 64],
         used: [const { AtomicU64::new(0) }; SHARDS / 64],
         sizes: [const { AtomicU32::new(0) }; SIZES],
+        keys: AtomicIsize::new(0),
     }
 }; DATABASES];
 
@@ -40,6 +42,16 @@ pub fn change(number: usize, before: usize, after: usize) {
         word.fetch_or(bit, Relaxed);
         room.used[shard / 64].fetch_or(bit, Relaxed);
     }
+}
+
+pub fn count_keys(database: usize, added: isize) {
+    if added != 0 {
+        ROOM[database].keys.fetch_add(added, Relaxed);
+    }
+}
+
+pub fn keys(database: usize) -> isize {
+    ROOM[database].keys.load(Relaxed)
 }
 
 pub fn note_unused(number: usize) {
