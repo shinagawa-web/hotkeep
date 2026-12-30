@@ -155,6 +155,7 @@ pub fn restore(
             }
             drop(shard);
             drop(replaced);
+            held.forget_idle(key);
             replies.extend(b"+OK\r\n");
         }
         Err(error) => replies.extend(error.as_bytes()),
