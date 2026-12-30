@@ -440,7 +440,8 @@ fn populate(count: &[u8], options: &[Key], held: &mut Locks) -> Outcome<()> {
 fn describe(key: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Outcome<()> {
     let hash = hash_key(key);
     let table = lock_shard(hash, held).ok_or("")?;
-    let item = table.get(hash, key).ok_or(NO_KEY)?;
+    let position = table.find(hash, key).ok_or(NO_KEY)?;
+    let item = &table.rows.items[position];
     let (encoding, memory) = (item.encoding(), item.memory());
     let text = format!("+Value refcount:1 encoding:{encoding} serializedlength:{memory}\r\n");
     replies.extend(text.into_bytes());
