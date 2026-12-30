@@ -807,7 +807,9 @@ impl Cluster {
             HOLD if is_mine => {
                 self.held.insert(from, now + BY_HAND_TIME);
             }
-            LET_GO => self.held.retain(|holder, _| *holder != from),
+            LET_GO => {
+                self.held.remove(&from);
+            }
             READY => self.goal = [self.goal, message.offset][usize::from(is_followed)],
             _ => {}
         }
