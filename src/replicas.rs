@@ -13,7 +13,7 @@ use tokio::net::TcpStream;
 use tokio::net::tcp::WriteHalf;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::task::AbortHandle;
+use tokio::task::{AbortHandle, yield_now};
 use tokio::time::{sleep, timeout};
 
 use crate::clients::{Client, PRIMARY as FROM_PRIMARY, REPLICA};
@@ -338,6 +338,7 @@ impl Feed {
         for shard in 0..shard_count() {
             bytes.extend(self.copy(shard).ok_or(ErrorKind::Other)?);
             send(output, &mut bytes).await?;
+            yield_now().await;
         }
         self.is_copied.store(true, Relaxed);
         loop {
@@ -672,6 +673,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
         } else {
             let next = read_request((&mut input).take(REQUEST_LIMIT), true);
             request = timeout(LINK_LIMIT, next).await??;
+            yield_now().await;
         }
         match &*request {
             [name, position, primary_name] if **name == *b"POSITION" => {
