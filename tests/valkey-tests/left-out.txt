@@ -355,9 +355,6 @@ type/incr: INCR can modify objects in-place
 # Passes only sometimes: the time it takes depends on the load of the machine
 type/list: BLPOP unblock but the key is expired and then block again - reprocessing command
 
-# Other reply: CONFIG GET * is not sorted by name
-introspection: CONFIG GET should return sorted output
-
 # Needs another setting of Valkey that hotkeep does not have
 functions: FUNCTION - lazy free of restored-over functions does not touch a recreated Lua state
 functions: FUNCTION RESTORE applies the load timeout
@@ -534,7 +531,6 @@ latency-monitor: LATENCY GRAPH can output the event graph
 latency-monitor: LATENCY HELP should not have unexpected options
 
 # Other reply: PFCOUNT for a damaged HyperLogLog
-hyperloglog: Corrupted sparse HyperLogLogs are detected: Invalid encoding
 hyperloglog: Corrupted dense HyperLogLogs are detected: Wrong length
 
 # Needs PFDEBUG or PFSELFTEST
@@ -545,24 +541,7 @@ hyperloglog: PFMERGE results with simd
 hyperloglog: PFDEBUG GETREG returns the HyperLogLog raw registers
 
 # Needs CONFIG SET maxmemory-policy
-dump: RESTORE can set LRU
 dump: RESTORE can set LFU
-
-# Other reply: CONFIG SET takes the same setting twice
-introspection: CONFIG SET duplicate configs
-
-# Other reply: FUNCTION LOAD of code that uses a function which is only there when it runs
-functions: LIBRARIES - math.random from function load
-functions: LIBRARIES - redis.call from function load
-functions: LIBRARIES - redis.setresp from function load
-functions: LIBRARIES - redis.set_repl from function load
-functions: LIBRARIES - redis.acl_check_cmd from function load
-functions: LIBRARIES - malicious access test
-functions: FUNCTION - test getmetatable on script load
-
-# Other reply: FUNCTION LOAD with an empty engine or a name in quotes
-functions: FUNCTION - function test empty engine
-functions: FUNCTION - function test name with quotes
 
 # Compares used_memory, which hotkeep does not lower as soon as a function is gone
 functions: LIBRARIES - named arguments repeated in another case do not leak
@@ -602,9 +581,6 @@ hashexpire: RESTORE loads expired hash fields
 geo: GEOSEARCH BYPOLYGON standard operations
 geo: GEOSEARCH BYPOLYGON across hemispheres
 geo: GEOSEARCH BYPOLYGON overlapping edges
-
-# Other reply: TOUCH in a script does not change OBJECT IDLETIME after CLIENT NO-TOUCH ON
-introspection-2: TOUCH alters the last access time of a key in no-touch mode
 
 # Fails only because the test before it, which is left out, does not delete its function
 functions: FUNCTION - verify allow-oom allows running any command
@@ -760,9 +736,6 @@ pause: Test that client pause starts at the end of a transaction
 pause: Test the randomkey command will not cause the server to get into an infinite loop during the client pause write
 pause: CLIENT UNBLOCK is not allow to unblock client blocked by CLIENT PAUSE
 
-# Other reply: EVAL_RO does not refuse PUBLISH
-pause: Test may-replicate commands are rejected in RO scripts
-
 # Needs CLIENT LIST with ID or another filter
 protocol: Partial command after blocking command is completed on unblock
 protocol: Stale argc with DONT_PARSE should not crash
@@ -784,40 +757,17 @@ qos: Normal client rejected when total reaches maxclients even if normal quota h
 qos: Dynamic reconfiguration of maxclients-reserved and priority-subnets
 qos: Zero maxclients-reserved or empty priority-subnets disables reservation
 
-# Other reply: HSCAN and ZSCAN with a COUNT of 1000 do not give all of 1000 members in one call
-scan: {standalone} HSCAN with encoding hashtable
-scan: {standalone} ZSCAN with encoding btree
-
 # Needs cjson.encode_max_depth in Lua
 scripting: EVAL - JSON smoke test
 scripting: EVAL - JSON smoke test #2
 scripting: EVAL - JSON smoke test #3
 scripting: EVAL - JSON smoke test #4
 
-# Other reply: an error that pcall catches in Lua is a table, not a string
-scripting: Lua-emitted errors carry the ERR prefix (issue #3663)
-scripting: Lua-emitted errors carry the ERR prefix (issue #3663) #2
-scripting: Lua-emitted errors carry the ERR prefix (issue #3663) #3
-scripting: Lua-emitted errors carry the ERR prefix (issue #3663) #4
-
-# Other reply: unpack of 7999 values is refused in Lua
-scripting: Script check unpack with massive arguments
-scripting: Script check unpack with massive arguments #2
-scripting: Script check unpack with massive arguments #3
-scripting: Script check unpack with massive arguments #4
-
 # Needs string.dump in Lua
 scripting: Binary code loading failed
 scripting: Binary code loading failed #2
 scripting: Binary code loading failed #3
 scripting: Binary code loading failed #4
-
-# Other reply: getmetatable gives false in Lua for a protected table or a string
-scripting: Try trick global protection 2
-scripting: Try trick global protection 2 #2
-scripting: Try trick global protection 2 #3
-scripting: Try trick readonly table on basic types metatable
-scripting: Try trick global protection 2 #4
 
 # Needs DEBUG SET-DISABLE-DENY-SCRIPTS
 scripting: test RESP2/2 big number protocol parsing
@@ -968,16 +918,6 @@ scripting: Script block the time during execution #4
 scripting: TIME command using cached time #4
 scripting: Script block the time in some expiration related commands #4
 scripting: RESTORE expired keys with expiration time #4
-
-# Other reply: a line break in the big_number of a script is sent as it is, not as spaces
-scripting: test RESP2/2 malformed big number protocol parsing
-scripting: test RESP3/2 malformed big number protocol parsing
-scripting: test RESP2/2 malformed big number protocol parsing #2
-scripting: test RESP3/2 malformed big number protocol parsing #2
-scripting: test RESP2/2 malformed big number protocol parsing #3
-scripting: test RESP3/2 malformed big number protocol parsing #3
-scripting: test RESP2/2 malformed big number protocol parsing #4
-scripting: test RESP3/2 malformed big number protocol parsing #4
 
 # Other reply: DEBUG OBJECT does not find an expired key, with DEBUG SET-ACTIVE-EXPIRE 0
 scripting: Script delete the expired key
