@@ -1,6 +1,7 @@
 use std::io::Write;
 
 use crate::commands::Shards;
+use crate::counts;
 use crate::sets::check_length;
 use crate::slots::may_leave_slot;
 use crate::sorted_set::{read_score, skip_spaces};
@@ -111,7 +112,7 @@ impl Options<'_> {
 
     fn select<'a>(&self, key: &[u8], held: &'a Locks) -> Outcome<Vec<&'a [u8]>> {
         let hash = hash_key(key);
-        let Some(item) = held[&find_shard(hash)].get(hash, key) else {
+        let Some(item) = counts::found(held[&find_shard(hash)].get(hash, key)) else {
             return Ok(Vec::new());
         };
         let group = item.value.group()?;
@@ -171,7 +172,10 @@ fn find_value<'a>(pattern: &[u8], element: &'a [u8], held: &'a Locks) -> Option<
     let end = arrow.unwrap_or(after.len());
     let key = [before, element, &after[..end]].concat();
     let hash = hash_key(&key);
-    match (&held[&find_shard(hash)].get(hash, &key)?.value, arrow) {
+    match (
+        &counts::found(held[&find_shard(hash)].get(hash, &key))?.value,
+        arrow,
+    ) {
         (Value::Text(text), None) => Some(text),
         (Value::Group(group), Some(arrow)) if let Group::Hash(fields) = &**group => {
             fields.get(&after[arrow + 2..])

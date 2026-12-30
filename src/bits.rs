@@ -2,6 +2,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::{array, mem};
 
+use crate::counts;
 use crate::{
     Key, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Value, WRONG_TYPE, change_stored,
     find_range, from_start, hash_key, lock_shard, parse_number,
@@ -148,7 +149,7 @@ fn read(
 ) -> Option<()> {
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
-    let text = match shard.get(hash, key).map(|item| &item.value) {
+    let text = match counts::found(shard.get(hash, key)).map(|item| &item.value) {
         Some(Value::Text(text)) => Some(&**text),
         Some(Value::Group(_)) => {
             replies.extend(WRONG_TYPE.as_bytes());

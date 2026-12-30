@@ -1,5 +1,6 @@
 use std::io::Write;
 
+use crate::counts;
 use crate::{
     Key, Locks, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Value, bulk, find_shard, hash_key, lock_all,
     parse_number,
@@ -59,7 +60,7 @@ fn read_request(keys: &[Key], options: &[Key], held: &Locks) -> Outcome<(Key, Ke
 
 fn read_text<'a>(key: &[u8], held: &'a Locks) -> Outcome<&'a [u8]> {
     let hash = hash_key(key);
-    let item = held[&find_shard(hash)].get(hash, key);
+    let item = counts::found(held[&find_shard(hash)].get(hash, key));
     match item.map(|item| &item.value) {
         Some(Value::Text(text)) => Ok(text),
         Some(Value::Group(_)) => Err(NOT_TEXT),

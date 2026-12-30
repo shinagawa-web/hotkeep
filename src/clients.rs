@@ -458,6 +458,10 @@ fn read_seconds(option: &[u8], value: &[u8]) -> Result<Wanted, Vec<u8>> {
         .ok_or(format!("-ERR {option} should be greater than 0\r\n").into())
 }
 
+pub fn count() -> usize {
+    hold(&CLIENTS).len()
+}
+
 pub fn check(subcommand: &[u8], count: usize) -> Result<&'static str, Vec<u8>> {
     let mut known = SUBCOMMANDS.iter();
     match known.find(|(name, _)| subcommand.eq_ignore_ascii_case(name.as_bytes())) {

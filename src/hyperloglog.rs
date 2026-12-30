@@ -2,6 +2,7 @@ use std::f64::consts::LN_2;
 use std::hash::{DefaultHasher, Hasher};
 use std::mem;
 
+use crate::counts;
 use crate::{
     Item, Key, Locks, NEVER, Outcome, Value, WRONG_TYPE, change_stored, find_shard, hash_key,
     lock_all, lock_shard,
@@ -202,7 +203,7 @@ fn merge_all(keys: &[Key], held: &Locks) -> Outcome<Vec<u8>> {
     let mut highest = vec![0; REGISTERS];
     for key in keys {
         let hash = hash_key(key);
-        let item = held[&find_shard(hash)].get(hash, key);
+        let item = counts::found(held[&find_shard(hash)].get(hash, key));
         match item.map(|item| &item.value) {
             Some(Value::Text(text)) => {
                 check(text)?;

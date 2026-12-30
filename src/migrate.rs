@@ -7,6 +7,7 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+use crate::counts;
 use crate::watch::Watching;
 use crate::{
     CLOCK, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REMOVE_PAUSE, SYNTAX_ERROR, Value,
@@ -78,7 +79,8 @@ pub fn is_holding() -> bool {
 
 pub fn dump(key: &[u8], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let hash = hash_key(key);
-    match lock_shard(hash, held)?.get(hash, key) {
+    let shard = lock_shard(hash, held)?;
+    match counts::found(shard.get(hash, key)) {
         Some(item) => bulk(&values::to_bytes(&item.value), replies)?,
         None => missing(protocol, replies),
     }

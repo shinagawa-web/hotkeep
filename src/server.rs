@@ -8,9 +8,10 @@ use crate::slots::find_slot;
 use crate::sorted_set::SortedSet;
 use crate::{
     CLOCK, ERROR_LIMIT, Group, Hash, Item, KEEPS_DATA, Key, List, Locks, MEMORY_LIMIT,
-    NOT_A_NUMBER, Outcome, REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk, bulks, channels,
-    cluster, database_count, descriptions, functions, hash_key, lock_shard, measures, missing,
-    operating, parse_number, replicas, saving, scan, scripts, shorten, wrong_number,
+    NOT_A_NUMBER, Outcome, POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk,
+    bulks, channels, cluster, counts, database_count, descriptions, functions, hash_key,
+    lock_shard, measures, missing, operating, parse_number, replicas, saving, scan, scripts,
+    shorten, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
@@ -108,6 +109,7 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
         (b"ACL", b"WHOAMI")
         | (b"COMMAND", b"COUNT")
         | (b"OBJECT" | b"XGROUP" | b"XINFO", b"HELP")
+        | (b"CONFIG", b"RESETSTAT")
         | (b"PUBSUB", b"NUMPAT") => 2..=2,
         (b"COMMAND", b"INFO")
         | (b"FUNCTION", b"LIST")
@@ -153,7 +155,7 @@ fn describe_key(
     replies: &mut Vec<u8>,
 ) -> Option<()> {
     let table = lock_shard(hash_key(key), held)?;
-    let item = table.look_at(key);
+    let item = counts::found(table.look_at(key));
     let answer = match subcommand {
         b"ENCODING" => {
             match item {
@@ -212,7 +214,7 @@ fn memory(
 
 fn settings(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let limit = MEMORY_LIMIT.load(Relaxed).to_string();
-    let policy = ["allkeys-lru", "noeviction"][usize::from(KEEPS_DATA.load(Relaxed))];
+    let policy = POLICY_NAMES[usize::from(KEEPS_DATA.load(Relaxed))];
     let databases = database_count().to_string();
     let directory = env::current_dir().unwrap_or_default();
     let directory = directory.to_string_lossy();
@@ -331,6 +333,10 @@ pub fn run(
         (b"CONFIG", b"SET", [_, _, pairs @ ..]) => {
             let error = operating::change_settings(pairs, held).err();
             replies.extend(error.unwrap_or("+OK\r\n".into()).into_bytes());
+        }
+        (b"CONFIG", b"RESETSTAT", _) => {
+            counts::reset();
+            replies.extend(b"+OK\r\n");
         }
         (b"CONFIG", _, [_, _, names @ ..]) => settings(names, protocol, replies)?,
         (b"MEMORY", _, [_, _, key, options @ ..]) => memory(key, options, protocol, held, replies)?,

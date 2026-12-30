@@ -6,8 +6,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use crate::hashes::{WRONG_COUNT, read_fields};
 use crate::{
     Group, Hash, Item, Key, Locks, NEVER, Outcome, REMOVED_TOGETHER, SYNTAX_ERROR, Table, Value,
-    WRONG_TYPE, allocated, change_expiry, change_group, change_stored, hash_key, keys, lists, now,
-    read_expiry,
+    WRONG_TYPE, allocated, change_group, change_stored, hash_key, keys, lists, now, read_expiry,
 };
 
 type Show<'a> = dyn FnMut(&[u8], &[u8]) -> Option<()> + 'a;
@@ -300,7 +299,7 @@ impl Table {
             let key = item.key.clone();
             change_stored(memory, item.memory());
             let after = item.value.first_expiry();
-            change_expiry(&mut self.field_expiries, &key, before, after);
+            self.change_field_end(&key, before, after);
             self.mark_expired(&key, last);
             self.note_dirty(&key);
         }
