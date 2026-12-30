@@ -1,9 +1,11 @@
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use support::{Connection, OK, array, bulk, exchange, on_connection, request, run, set};
 
 const PUBLISH: &str = "return redis.call('publish', 'channel', 'x')";
 const SPUBLISH: &str = "return redis.call('spublish', 'channel', 'x')";
+const LONGEST_WAIT: Duration = Duration::from_secs(10);
+const PAUSE: Duration = Duration::from_millis(20);
 const INVALID_METADATA: &[u8] = b"-ERR Invalid library metadata\r\n";
 
 fn check_words(words: &[&str], reply: &[u8]) {
@@ -67,15 +69,27 @@ fn use_resp3(connection: &mut Connection) {
     }
 }
 
+fn idle_time(connection: &mut Connection, key: &str) -> String {
+    connection.send(&request(&[b"OBJECT", b"IDLETIME", key.as_bytes()]));
+    String::from_utf8(connection.receive_exactly(4)).unwrap()
+}
+
+fn wait_until_idle(connection: &mut Connection, key: &str) {
+    let deadline = Instant::now() + LONGEST_WAIT;
+    while [":0\r\n", ":1\r\n"].contains(&idle_time(connection, key).as_str()) {
+        assert!(Instant::now() < deadline, "{key} does not become idle");
+        sleep(PAUSE);
+    }
+}
+
 fn check_touch(key: &str, touch: &[&str]) {
     on_connection(|connection| {
         set(connection, key.as_bytes(), b"v");
         run(connection, "CLIENT NO-TOUCH ON", OK);
-        sleep(Duration::from_millis(2500));
+        wait_until_idle(connection, key);
         let words: Vec<_> = touch.iter().map(|word| word.as_bytes()).collect();
         exchange(connection, &request(&words), b":1\r\n");
-        connection.send(&request(&[b"OBJECT", b"IDLETIME", key.as_bytes()]));
-        let idle = String::from_utf8(connection.receive_exactly(4)).unwrap();
+        let idle = idle_time(connection, key);
         assert!([":0\r\n", ":1\r\n"].contains(&idle.as_str()), "{idle:?}");
         run(connection, "CLIENT NO-TOUCH OFF", OK);
     });
