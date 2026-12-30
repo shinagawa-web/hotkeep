@@ -13,13 +13,13 @@ use crate::{
 
 const DAY: u64 = 24 * 60 * 60;
 const GROUPS: [&[u8]; 3] = [b"all", b"everything", b"default"];
-const NOT_IN_DEFAULT: &[u8] = b"commandstats";
+const NOT_IN_DEFAULT: [&[u8]; 2] = [b"commandstats", b"latencystats"];
 
 static RUN_ID: LazyLock<String> = LazyLock::new(|| cluster::new_id().to_string());
 
 type Describe = fn() -> Option<String>;
 
-const SECTIONS: [(&[u8], Describe); 11] = [
+const SECTIONS: [(&[u8], Describe); 12] = [
     (b"server", describe_server),
     (b"clients", describe_clients),
     (b"memory", describe_memory),
@@ -27,8 +27,9 @@ const SECTIONS: [(&[u8], Describe); 11] = [
     (b"stats", describe_stats),
     (b"replication", replicas::describe),
     (b"cpu", describe_processor),
-    (NOT_IN_DEFAULT, calls::describe_commands),
+    (b"commandstats", calls::describe_commands),
     (b"errorstats", calls::describe_errors),
+    (b"latencystats", calls::describe_times),
     (b"cluster", describe_cluster),
     (b"keyspace", describe_keyspace),
 ];
@@ -154,7 +155,7 @@ fn describe_keyspace() -> Option<String> {
 
 pub fn show(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let is_wanted = |name: &[u8]| {
-        let is_default = name != NOT_IN_DEFAULT;
+        let is_default = !NOT_IN_DEFAULT.contains(&name);
         let groups = &GROUPS[..2 + usize::from(is_default)];
         let is_one = |section: &Key| {
             let mut names = groups.iter().chain([&name]);

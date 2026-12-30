@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::clients::Client;
 use crate::counts::{self, ERRORS, OF_COMMAND, add_to_command};
-use crate::measures::hold;
+use crate::measures::{self, Histogram, hold};
 use crate::{Key, commands};
 
 pub const DONE: usize = 0;
@@ -14,6 +14,7 @@ pub const FAILED: usize = 1;
 pub const REJECTED: usize = 2;
 const NANOS: usize = 3;
 const WORDS: usize = 128;
+const PERCENTILES: [f64; 3] = [50.0, 99.0, 99.9];
 const OTHER_WORDS: &str = "ERRORSTATS_OVERFLOW";
 
 static NAMES: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
@@ -145,6 +146,42 @@ pub fn describe_commands() -> Option<String> {
     let shown = counted.filter(|(name, counts)| !name.is_empty() && counts[..NANOS] != [0; NANOS]);
     let lines = shown.map(|(name, counts)| describe(name, counts));
     Some(format!("# Commandstats\r\n{}", lines.collect::<String>()))
+}
+
+pub fn list_times() -> Vec<(Vec<u8>, Histogram)> {
+    let names = hold(&NAMES).clone();
+    let places = names.into_iter().enumerate();
+    let called =
+        places.filter(|(place, _)| counts::of_command(*place)[..REJECTED] != [0; REJECTED]);
+    let timed = called.map(|(place, name)| (name, measures::histogram(place)));
+    timed
+        .filter(|(_, times)| times.iter().any(|count| *count > 0))
+        .collect()
+}
+
+fn find_percentile(times: &Histogram, percentile: f64) -> u64 {
+    let calls = times.iter().sum::<u64>() as f64;
+    let wanted = (calls * percentile / 100.0).round().max(1.0) as u64;
+    let mut sum = 0;
+    let lower = times.iter().take_while(|count| {
+        sum += **count;
+        sum < wanted
+    });
+    1 << lower.count()
+}
+
+fn describe_percentiles((name, times): (Vec<u8>, Histogram)) -> String {
+    let name = String::from_utf8_lossy(&name);
+    let values = PERCENTILES.map(|percentile| {
+        let micros = find_percentile(&times, percentile);
+        format!("p{percentile}={micros}.000")
+    });
+    format!("latency_percentiles_usec_{name}:{}\r\n", values.join(","))
+}
+
+pub fn describe_times() -> Option<String> {
+    let lines = list_times().into_iter().map(describe_percentiles);
+    Some(format!("# Latencystats\r\n{}", lines.collect::<String>()))
 }
 
 pub fn describe_errors() -> Option<String> {

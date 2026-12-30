@@ -23,7 +23,7 @@ const NOT_WITH_NX: &str =
 const GT_AND_LT: &str = "-ERR GT and LT options at the same time are not compatible\r\n";
 const EXPIRY_OPTIONS: [&[u8]; 4] = [b"NX", b"XX", b"GT", b"LT"];
 
-type Contents = (Rows<Item>, BTreeSet<(i64, Key)>, BTreeSet<(i64, Key)>);
+type Contents = (Rows<Item>, BTreeSet<(i64, u32)>, BTreeSet<(i64, Key)>);
 
 impl Table {
     fn exchange(&mut self, contents: &mut Contents) {

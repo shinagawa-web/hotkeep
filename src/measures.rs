@@ -38,7 +38,7 @@ static LOGS: Mutex<[Log; 3]> = Mutex::new(
         }
     }; 3],
 );
-static TIMES: Mutex<BTreeMap<Name, Arc<Times>>> = Mutex::new(BTreeMap::new());
+static TIMES: Mutex<BTreeMap<usize, Arc<Times>>> = Mutex::new(BTreeMap::new());
 static HOT: Mutex<Hot> = Mutex::new(Hot {
     second: 0,
     counts: BTreeMap::new(),
@@ -78,6 +78,7 @@ pub const MOST_CLIENTS: usize = 10;
 
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];
+pub type Histogram = [u64; BUCKETS];
 type HotKey = (usize, Key);
 
 pub struct Setting {
@@ -431,14 +432,19 @@ pub fn forget_hot_keys() {
     hot.last.clear();
 }
 
-fn find_times(name: Name) -> Arc<Times> {
-    hold(&TIMES).entry(name).or_default().clone()
+fn find_times(command: usize) -> Arc<Times> {
+    hold(&TIMES).entry(command).or_default().clone()
 }
 
-pub fn histogram(name: &[u8]) -> [u64; BUCKETS] {
-    let times = hold(&TIMES).get(&find_name(name)).cloned();
-    let times = times.unwrap_or_default();
+pub fn histogram(command: usize) -> Histogram {
+    let times = find_times(command);
     array::from_fn(|bucket| times[bucket].load(Relaxed))
+}
+
+pub fn forget_times() {
+    for count in hold(&TIMES).values().flat_map(|times| times.iter()) {
+        count.store(0, Relaxed);
+    }
 }
 
 fn shorten_word(word: &[u8]) -> u64 {
@@ -529,13 +535,14 @@ impl Meter {
             if self.quick.len() == QUICK_LIMIT || !is_quick(&name.0[..name.1]) {
                 return false;
             }
+            let command = calls::find_shown(&name.0[..name.1].to_ascii_lowercase());
             self.place = self.quick.len();
             self.quick.push(Counted {
                 word: word.clone(),
                 name,
-                times: find_times(name),
+                times: find_times(command),
                 shown: clients::pack(&name.0[..name.1]),
-                command: calls::find_shown(&name.0[..name.1].to_ascii_lowercase()),
+                command,
                 count: 0,
                 rejected: 0,
             });
@@ -665,7 +672,7 @@ impl Meter {
             && !mem::take(&mut self.is_rejected)
             && commands::find(&name.0[..name.1]).is_some()
         {
-            find_times(*name)[bucket].fetch_add(1, Relaxed);
+            find_times(self.command)[bucket].fetch_add(1, Relaxed);
             calls::add_time(self.command, each, 1);
         }
     }

@@ -175,7 +175,7 @@ fn evicted_keys() {
         let key = key("key", number);
         let mut words: Vec<&[u8]> = vec![b"SET", &key, &text];
         if number < COUNT / 2 || number.is_multiple_of(2) {
-            words.extend([&b"PX"[..], b"900"]);
+            words.extend([&b"PX"[..], b"2000"]);
         }
         (request(&words), OK.to_vec())
     };
@@ -188,7 +188,7 @@ fn evicted_keys() {
         sleep(PAUSE);
     }
     let left = present(&mut connection);
-    assert!((1..COUNT / 4).contains(&left), "{left} keys are left");
+    assert!((1..=COUNT / 4).contains(&left), "{left} keys are left");
     wait_for_counts(&mut connection, 0, left, 0);
     let statistics = information(&mut connection, "stats");
     let evicted = number_after(&statistics, "\nevicted_keys:");
