@@ -190,6 +190,7 @@ const SHARDS: usize = SLOTS;
 const DATABASES: usize = 16;
 const FREE: u32 = u32::MAX;
 const NO_INDEX_LIMIT: usize = 16;
+const TOUCHED_TOGETHER: usize = 16;
 
 #[global_allocator]
 static ALLOCATOR: Jemalloc = Jemalloc;
@@ -670,6 +671,14 @@ impl Hash {
         }
     }
 
+    fn touch(&self, names: &[Key]) {
+        if let Hash::Large(large) = self.plain()
+            && names.len() > 1
+        {
+            large.touch(names);
+        }
+    }
+
     fn value(&self, position: usize) -> &[u8] {
         match self {
             Hash::Small(packed) | Hash::Timed(packed) => packed.entry(position * 2 + 1),
@@ -759,17 +768,16 @@ impl Hash {
         }
     }
 
-    fn remove(&mut self, field: &[u8]) -> Option<Key> {
+    fn remove(&mut self, field: &[u8], now: i64) -> Option<Key> {
         let position = self.find(field)?;
-        let is_present = !self.has_expired(position);
+        let is_present = !field_expiry::is_past(self.expiry(position), now);
         let removed = self.remove_at(position);
         is_present.then_some(removed)
     }
 
     fn remove_at(&mut self, position: usize) -> Key {
-        self.expire(position, NEVER);
         let (count, is_timed) = (self.len(), matches!(self, Hash::Timed(_)));
-        match self {
+        let removed = match self {
             Hash::Small(packed) | Hash::Timed(packed) => {
                 if is_timed {
                     packed.remove(count * 2 + position, 1);
@@ -779,7 +787,9 @@ impl Hash {
             }
             Hash::Large(large) => large.remove_at(position),
             Hash::Expiring(expiring) => expiring.remove_at(position),
-        }
+        };
+        self.leave_times();
+        removed
     }
 }
 
@@ -790,6 +800,19 @@ impl Field {
 }
 
 impl LargeHash {
+    fn touch(&self, names: &[Key]) {
+        let hashes = names.iter().map(|name| hash_member(name));
+        let hashes = hashes.collect::<Vec<_>>();
+        hashes.iter().for_each(|hash| self.fields.touch_slot(*hash));
+        for hash in &hashes {
+            black_box(self.fields.guess(*hash).map(|field| field.hash));
+        }
+        for hash in &hashes {
+            let field = self.fields.guess(*hash);
+            black_box(field.and_then(|field| field.texts.first().copied()));
+        }
+    }
+
     fn insert(&mut self, name: &[u8], value: &[u8]) -> (usize, Option<Key>) {
         let hash = hash_member(name);
         let length = name.len() + value.len();
@@ -2987,10 +3010,15 @@ fn read_hash(
             if name == b"HMGET" {
                 write!(replies, "*{}\r\n", request.len() - 2).ok()?;
             }
-            for field in &request[2..] {
-                match find(field) {
-                    Some(value) => bulk(value, replies)?,
-                    None => missing(protocol, replies),
+            for names in request[2..].chunks(TOUCHED_TOGETHER) {
+                if let Some(fields) = fields {
+                    fields.touch(names);
+                }
+                for field in names {
+                    match find(field) {
+                        Some(value) => bulk(value, replies)?,
+                        None => missing(protocol, replies),
+                    }
                 }
             }
         }
@@ -3040,10 +3068,20 @@ fn change_group<T>(
     held: &mut Locks,
     change: impl FnOnce(&mut Group) -> Outcome<(T, usize)>,
 ) -> Option<Outcome<Option<T>>> {
+    change_group_at(key, new, None, held, |group, _| change(group))
+}
+
+fn change_group_at<T>(
+    key: &[u8],
+    new: Option<fn() -> Group>,
+    time: Option<i64>,
+    held: &mut Locks,
+    change: impl FnOnce(&mut Group, i64) -> Outcome<(T, usize)>,
+) -> Option<Outcome<Option<T>>> {
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
     let mut removed = None;
-    let current = shard.find_current(hash, key);
+    let (current, now) = shard.find_current(hash, key, time).unzip();
     let is_new = current.is_none();
     if is_new {
         let Some(new) = new else {
@@ -3059,7 +3097,7 @@ fn change_group<T>(
         return Some(Err(WRONG_TYPE));
     };
     let before = group.len();
-    let changed = change(group);
+    let changed = change(group, now.unwrap_or(NEVER));
     let after = group.len();
     let counted = changed.as_ref().map_or(0, |(_, count)| *count);
     let changes = counted.max(before.abs_diff(after));
@@ -3082,11 +3120,11 @@ fn change_hash(
     count: usize,
     held: &mut Locks,
     replies: &mut Vec<u8>,
-    change: impl FnOnce(&mut Hash) -> Outcome<Option<i64>>,
+    change: impl FnOnce(&mut Hash, i64) -> Outcome<Option<i64>>,
 ) -> Option<()> {
     let new = (count > 0).then_some((|| Group::Hash(Hash::default())) as fn() -> Group);
-    let changed = change_group(key, new, held, |group| match group {
-        Group::Hash(hash) => Ok((change(hash)?, count)),
+    let changed = change_group_at(key, new, None, held, |group, now| match group {
+        Group::Hash(hash) => Ok((change(hash, now)?, count)),
         _ => Err(WRONG_TYPE),
     })?;
     match changed.map(|number| number.unwrap_or(Some(0))) {

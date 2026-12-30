@@ -3,7 +3,7 @@ use std::mem;
 
 use crate::{
     Group, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, WRONG_TYPE, add_step, bulk,
-    change_group, change_hash, commands, field_expiry, fields_with_options, lists, missing,
+    change_group_at, change_hash, commands, field_expiry, fields_with_options, lists, missing,
     parse_number, path_hashes, read_hash, scan, wrong_number,
 };
 
@@ -20,13 +20,13 @@ fn get_and_remove(
     let mut values = Vec::new();
     let mut removed = Vec::new();
     let result = match read_fields(options) {
-        Ok(fields) => change_group(key, None, held, |group| {
+        Ok(fields) => change_group_at(key, None, None, held, |group, now| {
             let Group::Hash(hash) = group else {
                 return Err(WRONG_TYPE);
             };
             for field in fields {
-                values.push(hash.get(field).map(Key::from));
-                removed.extend(hash.remove(field));
+                values.push(hash.get_at(field, now).map(Key::from));
+                removed.extend(hash.remove(field, now));
             }
             Ok(((), 0))
         })?,
@@ -77,28 +77,28 @@ pub fn run(
             if !fields.is_empty() && fields.len() % 2 == 0 =>
         {
             let mut replaced = Vec::new();
-            change_hash(key, fields.len() / 2, held, replies, |hash| {
+            change_hash(key, fields.len() / 2, held, replies, |hash, now| {
                 let mut added = 0;
                 hash.reserve(fields);
                 for pair in fields.as_chunks_mut().0 {
-                    let (is_new, before) = hash.set(pair, Some(NEVER));
+                    let (is_new, before) = hash.set(pair, Some(NEVER), now);
                     added += i64::from(is_new);
                     replaced.extend(before.filter(|before| !before.is_empty()));
                 }
                 Ok((name == b"HSET").then_some(added))
             })?;
         }
-        (b"HSETNX", [_, key, field, value]) => change_hash(key, 1, held, replies, |hash| {
-            if hash.get(field).is_some() {
+        (b"HSETNX", [_, key, field, value]) => change_hash(key, 1, held, replies, |hash, now| {
+            if hash.get_at(field, now).is_some() {
                 return Err(":0\r\n");
             }
-            hash.set(&mut [mem::take(field), mem::take(value)], None);
+            hash.set(&mut [mem::take(field), mem::take(value)], None, now);
             Ok(Some(1))
         })?,
         (b"HDEL", [_, key, fields @ ..]) if !fields.is_empty() => {
             let mut removed = Vec::new();
-            change_hash(key, 0, held, replies, |hash| {
-                removed.extend(fields.iter().filter_map(|field| hash.remove(field)));
+            change_hash(key, 0, held, replies, |hash, now| {
+                removed.extend(fields.iter().filter_map(|field| hash.remove(field, now)));
                 Ok(Some(removed.len() as i64))
             })?;
         }
@@ -125,12 +125,13 @@ pub fn run(
             field_expiry::persist(key, words, held, replies)?
         }
         (b"HINCRBY", [_, key, field, step]) => match parse_number(step, i64::MIN..=i64::MAX) {
-            Some(step) => change_hash(key, 1, held, replies, |hash| {
-                let before = hash.get(field);
+            Some(step) => change_hash(key, 1, held, replies, |hash, now| {
+                let before = hash.get_at(field, now);
                 let sum = add_step(before, step, "-ERR hash value is not an integer\r\n")?;
                 hash.set(
                     &mut [mem::take(field), sum.to_string().into_bytes().into()],
                     None,
+                    now,
                 );
                 Ok(Some(sum))
             })?,

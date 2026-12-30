@@ -59,7 +59,8 @@ impl PathHash {
     fn remove_fields(&mut self, path: &[u8], names: &[Key]) -> Option<Vec<Key>> {
         let fields = self.paths.get_mut(path)?;
         self.memory -= fields.memory();
-        let removed = names.iter().filter_map(|name| fields.remove(name));
+        let now = fields.reading_time();
+        let removed = names.iter().filter_map(|name| fields.remove(name, now));
         let removed = removed.collect();
         self.memory += fields.memory();
         if fields.len() == 0 {
