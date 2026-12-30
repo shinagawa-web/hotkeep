@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::env;
 use std::io::Write;
+use std::sync::LazyLock;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::SystemTime;
 
@@ -17,6 +19,17 @@ use crate::{
 const MANY: usize = usize::MAX;
 const SHORT: usize = 44;
 const PASSWORD_SETTINGS: [&[u8]; 2] = [b"primaryauth", b"masterauth"];
+const PATTERN_BYTES: &[u8] = b"*?[\\";
+const OTHER_SETTINGS: [&str; 8] = [
+    "appendonly",
+    "cluster-databases",
+    "databases",
+    "dir",
+    "lua-time-limit",
+    "maxmemory",
+    "maxmemory-policy",
+    "save",
+];
 const NO_FREQUENCY: &str = "-ERR An LFU maxmemory policy is not selected, access frequency not tracked. \
     Please note that when switching between policies at runtime LRU and LFU data \
     will take some time to adjust.\r\n";
@@ -36,6 +49,13 @@ const OBJECT_HELP: &str = "*15\r\n\
     +    <key>.\r\n\
     +HELP\r\n\
     +    Print this help.\r\n";
+
+static SETTING_NAMES: LazyLock<Vec<&str>> = LazyLock::new(|| {
+    let measured = measures::SETTINGS.iter().map(|setting| setting.name);
+    let mut names: Vec<_> = measured.chain(OTHER_SETTINGS).collect();
+    names.sort_unstable();
+    names
+});
 
 impl Table {
     pub fn look_at(&self, key: &[u8]) -> Option<&Item> {
@@ -212,39 +232,46 @@ fn memory(
     Some(())
 }
 
+fn read_setting(name: &str) -> String {
+    match name {
+        "appendonly" => "no".into(),
+        "cluster-databases" => "1".into(),
+        "databases" => database_count().to_string(),
+        "dir" => {
+            let directory = env::current_dir().unwrap_or_default();
+            directory.to_string_lossy().into()
+        }
+        "maxmemory" => MEMORY_LIMIT.load(Relaxed).to_string(),
+        "maxmemory-policy" => POLICY_NAMES[usize::from(KEEPS_DATA.load(Relaxed))].into(),
+        "lua-time-limit" => measures::SETTINGS[measures::BUSY].get().to_string(),
+        _ => {
+            let mut measured = measures::SETTINGS.iter();
+            let found = measured.find(|setting| setting.name == name);
+            found.map_or_else(String::new, |setting| setting.get().to_string())
+        }
+    }
+}
+
 fn settings(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
-    let limit = MEMORY_LIMIT.load(Relaxed).to_string();
-    let policy = POLICY_NAMES[usize::from(KEEPS_DATA.load(Relaxed))];
-    let databases = database_count().to_string();
-    let directory = env::current_dir().unwrap_or_default();
-    let directory = directory.to_string_lossy();
-    let mut settings = vec![
-        ["appendonly", "no"],
-        ["cluster-databases", "1"],
-        ["databases", &databases],
-        ["dir", &directory],
-        ["maxmemory", &limit],
-        ["maxmemory-policy", policy],
-        ["save", ""],
-    ];
-    let measured = measures::SETTINGS.iter();
-    let measured: Vec<_> = measured
-        .map(|setting| (setting.name, setting.get().to_string()))
-        .collect();
-    settings.extend(measured.iter().map(|(name, value)| [*name, &**value]));
-    let threshold = measures::SETTINGS[measures::BUSY].get().to_string();
-    settings.push(["lua-time-limit", &threshold]);
-    let names: Vec<_> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
-    settings.sort_unstable();
-    settings.retain(|[setting, _]| {
-        let mut names = names.iter();
-        names.any(|name| scan::matches(name, setting.as_bytes()))
-    });
-    let (kind, count) = match protocol {
-        3 => ('%', settings.len()),
-        _ => ('*', settings.len() * 2),
+    let mut bytes = names.iter().flat_map(|name| name.iter());
+    let has_pattern = bytes.any(|byte| PATTERN_BYTES.contains(byte));
+    let is_wanted = |setting: &str| {
+        let setting = setting.as_bytes();
+        names.iter().any(|name| {
+            name.eq_ignore_ascii_case(setting)
+                || has_pattern && scan::matches(&name.to_ascii_lowercase(), setting)
+        })
     };
-    bulks(kind, count, settings.iter().flatten(), replies)
+    let found = SETTING_NAMES.iter().filter(|name| is_wanted(name));
+    let found: Vec<_> = found
+        .map(|name| [Cow::from(*name), read_setting(name).into()])
+        .collect();
+    let (kind, count) = match protocol {
+        3 => ('%', found.len()),
+        _ => ('*', found.len() * 2),
+    };
+    let found = found.iter().flatten().map(|text| text.as_bytes());
+    bulks(kind, count, found, replies)
 }
 
 fn time(replies: &mut Vec<u8>) -> Option<()> {
