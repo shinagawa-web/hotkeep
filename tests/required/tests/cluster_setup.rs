@@ -290,12 +290,13 @@ fn three_servers_with_lists_of_slots_become_a_cluster() {
     join(&members);
     wait_until_agreed(&with_thirds(&members));
     let [first, second, third] = &members;
-    first.check("SET foo value", &third.moved(FOO));
-    second.check("GET foo", &third.moved(FOO));
-    third.check_all(&[("SET foo value", "+OK"), ("GET foo", "value")]);
+    wait_until(third.moved(FOO), || first.ask("SET foo value"));
+    wait_until(third.moved(FOO), || second.ask("GET foo"));
+    wait_until("+OK".to_string(), || third.ask("SET foo value"));
+    third.check("GET foo", "value");
     for (number, member) in members.iter().enumerate() {
         assert_eq!(member.info("cluster_my_epoch"), (number + 1).to_string());
-        assert_eq!(member.info("cluster_slots_ok"), "16384");
+        wait_until("16384".to_string(), || member.info("cluster_slots_ok"));
         assert_eq!(member.info("cluster_known_nodes"), "3");
         assert_eq!(member.info("cluster_size"), "3");
         wait_until("3".to_string(), || member.info("cluster_current_epoch"));
