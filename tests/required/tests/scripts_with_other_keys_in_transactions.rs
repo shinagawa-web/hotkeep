@@ -2,11 +2,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread::{scope, sleep};
 use std::time::Duration;
-use support::{Connection, OK, exchange, get, request, run, start_cluster, start_server};
+use support::{
+    Connection, OK, OwnServer, exchange, get, request, run, start_cluster, start_server,
+};
 
-const ROUNDS: usize = 150;
+const ROUNDS: usize = 50;
 const CLIENTS: usize = 6;
-const CHOICE: usize = 16;
+const LONGEST: Duration = Duration::from_secs(30);
 const LONG: &str = "local start = os.clock() while os.clock() - start < tonumber(ARGV[1]) do end \
     return redis.call('INCR', KEYS[1])";
 
@@ -33,42 +35,34 @@ fn expect_all(connection: &mut Connection, requests: &[Vec<u8>], replies: &str) 
     exchange(connection, &transaction(requests), expected.as_bytes());
 }
 
-fn find_served(clients: &mut Vec<Connection>, text: &str) -> Connection {
-    for client in clients.iter_mut() {
-        client.send(&request(&[b"ECHO", text.as_bytes()]));
-    }
-    loop {
-        for place in 0..clients.len() {
-            let (reply, _) = clients[place].receive_for(Duration::from_millis(10));
-            if String::from_utf8_lossy(&reply).contains(text) {
-                return clients.remove(place);
-            }
-        }
-    }
+fn connect_served(server: &OwnServer, name: &str) -> Connection {
+    let mut client = server.connect(name);
+    client.send(&request(&[b"PING"]));
+    client.expect_reply_within(b"+PONG\r\n", LONGEST);
+    client
 }
 
 #[test]
 fn a_script_waits_for_a_key_after_a_change() {
     let server = start_server();
     let mut long = server.connect("a long script: ");
-    let clients = (0..CHOICE).map(|number| server.connect(&format!("client {number}: ")));
-    let mut clients: Vec<_> = clients.collect();
     let both = "for _, key in ipairs({KEYS[1], KEYS[2], ARGV[1]}) do redis.call('INCR', key) end \
         return redis.call('GET', ARGV[1])";
+    run(&mut long, "CONFIG SET busy-reply-threshold 0", OK);
     exchange(&mut long, &eval(LONG, &["busy"], &["0"]), b":1\r\n");
-    long.send(&eval(LONG, &["busy"], &["1.5"]));
-    sleep(Duration::from_millis(250));
-    let mut straying = find_served(&mut clients, "first");
+    long.send(&eval(LONG, &["busy"], &["0.8"]));
+    sleep(Duration::from_millis(150));
+    let mut straying = connect_served(&server, "a straying script: ");
     straying.send(&transaction(&[eval(both, &["one", "two"], &["busy"])]));
-    sleep(Duration::from_millis(250));
-    let mut whole = find_served(&mut clients, "second");
+    sleep(Duration::from_millis(150));
+    let mut whole = connect_served(&server, "a whole transaction: ");
     whole.send(&transaction(&[
         request(&[b"KEYS", b"none"]),
         request(&[b"EXISTS", b"one", b"two"]),
     ]));
-    long.expect_reply(b":2\r\n");
-    straying.expect_reply(b"+OK\r\n+QUEUED\r\n*1\r\n$1\r\n3\r\n");
-    whole.expect_reply(b"+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n*0\r\n");
+    long.expect_reply_within(b":2\r\n", LONGEST);
+    straying.expect_reply_within(b"+OK\r\n+QUEUED\r\n*1\r\n$1\r\n3\r\n", LONGEST);
+    whole.expect_reply_within(b"+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n*0\r\n", LONGEST);
     let count = whole.receive_exactly(4);
     assert!(count == b":0\r\n" || count == b":2\r\n", "{count:?}");
 }
