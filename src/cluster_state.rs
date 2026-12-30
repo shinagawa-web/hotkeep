@@ -852,11 +852,15 @@ impl Cluster {
     }
 
     pub fn show_information(&self, is_ok: bool) -> String {
-        let owners = self.owners.iter().flatten();
-        let owners = owners.filter_map(|id| self.nodes.get(id));
-        let assigned = owners.clone().count();
-        let failed = owners.clone().filter(|node| node.failed).count();
-        let suspected = owners.filter(|node| node.suspected).count() - failed;
+        let owners = self.slots.iter();
+        let owners = owners.filter_map(|(id, slots)| Some((self.nodes.get(id)?, slots.count)));
+        let count = |is_counted: fn(&Node) -> bool| -> usize {
+            let counted = owners.clone().filter(|(node, _)| is_counted(node));
+            counted.map(|(_, count)| count).sum()
+        };
+        let assigned = count(|_| true);
+        let failed = count(|node| node.failed);
+        let suspected = count(|node| node.suspected) - failed;
         let state = ["fail", "ok"][usize::from(is_ok)];
         let my_epoch = self.nodes.get(&self.me).map_or(0, |node| node.epoch);
         format!(

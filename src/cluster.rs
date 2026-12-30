@@ -13,6 +13,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::mpsc::{Receiver, Sender, channel};
+use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 
 use crate::cluster_state::{Cluster, HOLD, Id, Letter, Message, Open, Place};
@@ -62,6 +63,7 @@ static CONTACT_UNTIL: AtomicU64 = AtomicU64::new(0);
 static TIMEOUT: AtomicU64 = AtomicU64::new(0);
 static OWNERS: [AtomicU8; SLOTS] = [const { AtomicU8::new(NOBODY) }; SLOTS];
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+static WRITING: Mutex<()> = Mutex::new(());
 
 const NOBODY: u8 = 0;
 const STOPPED: u8 = 1;
@@ -77,6 +79,7 @@ const LONGEST_BEAT: u64 = 100;
 const LINK_LIMIT: Duration = Duration::from_secs(1);
 const LINK_REST: Duration = Duration::from_secs(60);
 const LINK_QUEUE: usize = 10_000;
+const SLOTS_AT_ONCE: usize = 64;
 
 pub struct Settings {
     pub bus_port: Option<u16>,
@@ -85,35 +88,50 @@ pub struct Settings {
     pub needs_all_slots: bool,
 }
 
-struct State {
-    cluster: Cluster,
-    file: String,
-    saved: Vec<u8>,
+#[derive(Clone, Default)]
+struct Picture {
+    bytes: Vec<u8>,
     states: Vec<u8>,
     health: Option<(bool, bool)>,
     version: u64,
+}
+
+struct State {
+    cluster: Cluster,
+    file: String,
+    next: Picture,
+    saved: Picture,
+    is_serving: bool,
     applied: u64,
+    applying: usize,
     waiting: VecDeque<(u64, Letter)>,
     links: BTreeMap<(IpAddr, u16), Sender<Arc<Vec<u8>>>>,
     runtime: Handle,
 }
 
 impl State {
-    fn save(&mut self) -> Option<()> {
+    fn note(&mut self, work: impl FnOnce(&mut Cluster) -> Option<Vec<Letter>>) -> Option<()> {
+        let letters = work(&mut self.cluster)?;
+        self.renew();
+        let version = self.next.version;
+        let letters = letters.into_iter().map(|letter| (version, letter));
+        self.waiting.extend(letters);
+        CONTACT_UNTIL.store(self.cluster.contact_until(), Relaxed);
+        Some(())
+    }
+
+    fn renew(&mut self) {
         let bytes = self.cluster.save();
         let (is_ok, is_holding) = (self.cluster.is_ok(), self.cluster.is_holding());
         let health = Some((is_ok, is_holding));
-        let is_changed = bytes != self.saved;
-        if is_changed {
-            write_file(&self.file, &bytes).ok()?;
-            self.saved = bytes;
+        if bytes != self.next.bytes || health != self.next.health {
+            self.next = Picture {
+                bytes,
+                states: self.find_states(!is_ok, is_holding),
+                health,
+                version: self.next.version + 1,
+            };
         }
-        if is_changed || health != self.health {
-            self.health = health;
-            self.states = self.find_states(!is_ok, is_holding);
-            self.version += 1;
-        }
-        Some(())
     }
 
     fn find_states(&self, is_stopped: bool, is_holding: bool) -> Vec<u8> {
@@ -130,11 +148,11 @@ impl State {
         states.collect()
     }
 
-    fn answers(&self) -> bool {
-        let mut states = OWNERS.iter().zip(&self.states);
-        let is_changing =
-            states.any(|(now, next)| now.load(Relaxed).min(HERE) != (*next).min(HERE));
-        !is_late(0) && self.cluster.is_ok() != is_changing
+    fn settle(&mut self, version: u64) {
+        self.applied = self.applied.max(version);
+        let is_ok = self.saved.health.is_some_and(|(is_ok, _)| is_ok);
+        let is_newest = self.saved.version == version;
+        self.is_serving = [self.is_serving, is_ok][usize::from(is_newest)];
     }
 
     fn deliver(&mut self) -> Option<()> {
@@ -228,23 +246,29 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
     let mut state = State {
         cluster,
         file,
-        saved,
-        states: Vec::new(),
-        health: None,
-        version: 0,
+        next: Picture::default(),
+        saved: Picture {
+            bytes: saved,
+            ..Picture::default()
+        },
+        is_serving: false,
         applied: 0,
+        applying: 0,
         waiting: VecDeque::new(),
         links: BTreeMap::new(),
         runtime: runtime.handle().clone(),
     };
-    let written = state.save();
-    written.ok_or("cannot write the file of the cluster")?;
-    for (slot, state) in OWNERS.iter().zip(&state.states) {
+    state.renew();
+    STATE.get_or_init(|| Mutex::new(state));
+    write_changes().ok_or("cannot write the file of the cluster")?;
+    let mut state = STATE.get().map(hold).ok_or("the cluster has no state")?;
+    for (slot, state) in OWNERS.iter().zip(&state.saved.states) {
         slot.store(*state, Relaxed);
     }
+    state.settle(1);
     CONTACT_UNTIL.store(state.cluster.contact_until(), Relaxed);
     TIMEOUT.store(settings.timeout, Relaxed);
-    STATE.get_or_init(|| Mutex::new(state));
+    drop(state);
     IS_ON.store(true, Relaxed);
     let entered = runtime.enter();
     follow(true);
@@ -256,40 +280,74 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
 
 async fn beat(pause: Duration) {
     loop {
-        change(&mut Locks::new(0), |cluster| {
-            cluster.offset = replicas::find_offset();
+        let offset = replicas::find_offset();
+        step(|cluster| {
+            cluster.offset = offset;
             Some(cluster.tick(now() as u64))
         });
         sleep(pause).await;
     }
 }
 
+fn step(work: impl FnOnce(&mut Cluster) -> Option<Vec<Letter>>) -> Option<()> {
+    let mut state = STATE.get()?.lock().ok()?;
+    let before = state.next.version;
+    state.note(work)?;
+    let version = state.next.version;
+    let is_free = (version > before) | (state.applying == 0);
+    if (state.applied < version) & is_free {
+        state.applying += 1;
+        spawn_blocking(move || {
+            apply(version, &mut Locks::new(0));
+            STATE.get().map(|state| hold(state).applying -= 1)
+        });
+    }
+    state.deliver()
+}
+
 fn change(held: &mut Locks, work: impl FnOnce(&mut Cluster) -> Option<Vec<Letter>>) -> Option<()> {
     let mut state = STATE.get()?.lock().ok()?;
-    let letters = work(&mut state.cluster)?;
-    state.save()?;
-    let version = state.version;
-    let letters = letters.into_iter().map(|letter| (version, letter));
-    state.waiting.extend(letters);
+    state.note(work)?;
+    let version = state.next.version;
+    drop(state);
+    apply(version, held)
+}
+
+fn write_changes() -> Option<()> {
+    let _writing = hold(&WRITING);
+    let state = STATE.get()?.lock().ok()?;
+    let next = state.next.clone();
+    let file = (next.bytes != state.saved.bytes).then(|| state.file.clone());
+    drop(state);
+    let written = file.map_or(Ok(()), |file| write_file(&file, &next.bytes));
+    let mut state = STATE.get()?.lock().ok()?;
+    let kept = state.waiting.len() * usize::from(written.is_ok());
+    state.waiting.truncate(kept);
+    written.ok()?;
+    state.saved = next;
+    Some(())
+}
+
+fn apply(version: u64, held: &mut Locks) -> Option<()> {
+    write_changes()?;
+    let state = STATE.get()?.lock().ok()?;
     let count = SLOTS * usize::from(state.applied < version);
-    let states = OWNERS.iter().zip(&state.states).take(count).enumerate();
+    let states = state.saved.states.clone();
+    IS_HOLDING.fetch_or(state.cluster.is_holding(), Relaxed);
+    drop(state);
+    let states = OWNERS.iter().zip(&states).take(count).enumerate();
     let changed = states.filter(|(_, (before, after))| before.load(Relaxed) != **after);
     let changed = changed.map(|(slot, _)| slot);
     let (first, rest): (Vec<_>, Vec<_>) = changed.partition(|slot| held.tables.has(*slot));
-    IS_HOLDING.fetch_or(state.cluster.is_holding(), Relaxed);
-    CONTACT_UNTIL.store(state.cluster.contact_until(), Relaxed);
-    drop(state);
     follow(false)?;
-    for slot in first {
-        change_slot(slot, held)?;
-    }
+    change_slots(&first, held)?;
     held.let_go();
-    for slot in rest {
-        change_slot(slot, &mut Locks::new(0))?;
+    for slots in rest.chunks(SLOTS_AT_ONCE) {
+        change_slots(slots, &mut Locks::new(0))?;
     }
     follow(true)?;
     let mut state = STATE.get()?.lock().ok()?;
-    state.applied = state.applied.max(version);
+    state.settle(version);
     IS_HOLDING.store(state.cluster.is_holding(), Relaxed);
     state.deliver()
 }
@@ -317,12 +375,18 @@ pub async fn wait_to_write(changes_data: bool) {
     }
 }
 
-fn change_slot(slot: usize, held: &mut Locks) -> Option<()> {
-    keys::lock([slot].into_iter(), held)?;
-    let state = *STATE.get()?.lock().ok()?.states.get(slot)?;
-    OWNERS[slot].store(state, Relaxed);
-    if [ELSEWHERE, NOBODY, FOLLOWED].contains(&state) {
-        blocking::send_away(slot, &refuse(slot, state), held)?;
+fn change_slots(slots: &[usize], held: &mut Locks) -> Option<()> {
+    keys::lock(slots.iter().copied(), held)?;
+    let state = STATE.get()?.lock().ok()?;
+    for slot in slots {
+        OWNERS[*slot].store(state.saved.states[*slot], Relaxed);
+    }
+    drop(state);
+    for slot in slots {
+        let state = OWNERS[*slot].load(Relaxed);
+        if [ELSEWHERE, NOBODY, FOLLOWED].contains(&state) {
+            blocking::send_away(*slot, || refuse(*slot, state), held)?;
+        }
     }
     Some(())
 }
@@ -334,10 +398,12 @@ pub fn receive(words: &[Key], stream: &TcpStream) -> Option<()> {
             let (from, is_hold) = (message.from, message.kind == HOLD);
             let here = stream.local_addr().ok()?.ip().to_canonical();
             let there = stream.peer_addr().ok()?.ip().to_canonical();
-            change(&mut Locks::new(0), |cluster| {
-                cluster.receive(message, [here, there], now() as u64)
-            });
-            if is_hold {
+            let work =
+                |cluster: &mut Cluster| cluster.receive(message, [here, there], now() as u64);
+            if !is_hold {
+                step(work);
+            } else {
+                change(&mut Locks::new(0), work);
                 change(&mut Locks::new(0), |cluster| {
                     cluster.offset = replicas::find_offset();
                     cluster.tell_ready(from)
@@ -710,7 +776,7 @@ fn show(subcommand: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let cluster = &state.cluster;
     match subcommand {
         b"INFO" => show_text(
-            &cluster.show_information(state.answers()),
+            &cluster.show_information(state.is_serving && !is_late(0)),
             protocol,
             replies,
         ),
