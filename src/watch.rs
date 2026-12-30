@@ -106,6 +106,18 @@ impl Table {
         }
     }
 
+    pub fn note_ended(&mut self, key: &[u8], fields: Vec<Key>) {
+        if replicas::are_there() && !copies::is_beside(self.number / SHARDS) {
+            self.ended.push((key.into(), fields));
+        }
+    }
+
+    pub fn note_replaced(&mut self, found: Option<usize>, key: &[u8]) {
+        if found.is_some_and(|position| self.rows.items[position].value.has_ended()) {
+            self.note_ended(key, Vec::new());
+        }
+    }
+
     pub fn count_changes(&self, count: i64) {
         count_changes(self.number % SHARDS, count);
     }

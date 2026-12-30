@@ -3,10 +3,11 @@ use std::mem;
 use std::sync::atomic::Ordering::Relaxed;
 
 use crate::hashes::{WRONG_COUNT, read_fields};
+use crate::replicas::field_time;
 use crate::{
     Group, Hash, Item, Key, Locks, NEVER, Outcome, REMOVED_TOGETHER, SYNTAX_ERROR, Table, Value,
     WRONG_TYPE, allocated, change_group_at, change_stored, fitting, keys, lists, now, read_expiry,
-    write_integer,
+    replicas, write_integer,
 };
 
 type Show<'a> = dyn FnMut(&[u8], &[u8]) -> Option<()> + 'a;
@@ -139,7 +140,7 @@ impl Hash {
 
     pub fn reading_time(&self) -> i64 {
         match self {
-            Hash::Timed(_) | Hash::Expiring(_) => now(),
+            Hash::Timed(_) | Hash::Expiring(_) => field_time(),
             _ => NEVER,
         }
     }
@@ -256,6 +257,25 @@ impl Hash {
         last
     }
 
+    fn name_expired(&self, now: i64, most: usize) -> Vec<Key> {
+        let expired: Vec<_> = match self {
+            Hash::Expiring(expiring) => {
+                let expired = expiring.order.range(..Due::new(now + 1, 0)).take(most);
+                expired.map(|due| due.position as usize).collect()
+            }
+            _ => {
+                let places = 0..self.len();
+                places
+                    .filter(|place| is_past(self.expiry(*place), now))
+                    .collect()
+            }
+        };
+        let expired = expired.into_iter();
+        expired
+            .filter_map(|place| Some(self.pair(place)?.0.into()))
+            .collect()
+    }
+
     fn remove_past(&mut self, now: i64) -> usize {
         let Hash::Timed(packed) = self else {
             return 0;
@@ -296,7 +316,18 @@ impl Value {
     }
 
     pub fn has_ended(&self) -> bool {
-        self.hash().is_some_and(|hash| hash.has_ended(now))
+        self.hash().is_some_and(|hash| hash.has_ended(field_time))
+    }
+
+    fn remove_named(&mut self, names: &[Key]) -> Vec<Value> {
+        let mut removed = Vec::new();
+        if let Value::Group(group) = self
+            && let Group::Hash(hash) = &mut **group
+        {
+            let texts = names.iter().filter_map(|name| hash.remove(name, NEVER));
+            removed.extend(texts.map(Value::Text));
+        }
+        removed
     }
 
     fn remove_expired(&mut self, now: i64, most: usize) -> Vec<Value> {
@@ -319,6 +350,9 @@ impl Value {
 
 impl Table {
     pub fn end_fields(&mut self, hash: u64, key: &[u8]) {
+        if replicas::is_following() {
+            return;
+        }
         let used = self.look_at(key).map(|item| item.used.load(Relaxed));
         if let Some((item, used)) = self.get_current(hash, key).zip(used) {
             item.used.store(used, Relaxed);
@@ -341,14 +375,15 @@ impl Table {
         let first = item.value.first_expiry();
         let mut time_read = NEVER;
         if first != NEVER {
-            let now = time.unwrap_or_else(now);
+            let now = time.unwrap_or_else(field_time);
             time_read = now;
             if first > now && item.expiry() == NEVER {
                 item.mark_used();
                 return Some((position, now));
             }
             if first <= now && item.is_present() {
-                self.remove_fields(position, now, REMOVED_TOGETHER);
+                let most = [REMOVED_TOGETHER, usize::MAX][usize::from(replicas::are_there())];
+                self.remove_fields(position, now, most);
             }
         }
         self.item_at(position).map(|_| (position, time_read))
@@ -359,14 +394,23 @@ impl Table {
         let (memory, before) = (item.memory(), item.value.first_expiry());
         let hash = item.value.hash();
         let last = hash.and_then(|hash| hash.last_expired(now));
-        let removed = item.value.remove_expired(now, most);
+        let is_told = replicas::are_there() && !self.dirty.contains(&item.key);
+        let names = hash.filter(|_| is_told);
+        let names = names.map_or(Vec::new(), |hash| hash.name_expired(now, most));
+        let removed = if is_told {
+            item.value.remove_named(&names)
+        } else {
+            item.value.remove_expired(now, most)
+        };
         if let Some(last) = last {
             let key = item.key.clone();
             change_stored(memory, item.memory());
             let after = item.value.first_expiry();
             self.change_field_end(position, before, after);
             self.mark_expired(&key, last);
-            self.note_dirty(&key);
+            if is_told {
+                self.note_ended(&key, names);
+            }
         }
         removed
     }
@@ -457,7 +501,7 @@ pub fn expire(
         Ok(fields) => fields,
         Err(error) => return reply(Err(error), replies),
     };
-    let now = now();
+    let now = field_time();
     let (unit, start, command) = match name {
         b"HEXPIRE" => (1000, now, "hexpire"),
         b"HPEXPIRE" => (1, now, "hpexpire"),
@@ -488,7 +532,7 @@ pub fn expire(
 
 pub fn persist(key: &[u8], words: &[Key], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let results = match read_fields(words) {
-        Ok(fields) => change(key, fields, now(), held, |hash, position| {
+        Ok(fields) => change(key, fields, field_time(), held, |hash, position| {
             if hash.expiry(position) == NEVER {
                 return WITHOUT_EXPIRY;
             }

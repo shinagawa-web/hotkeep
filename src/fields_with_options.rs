@@ -4,7 +4,7 @@ use crate::strings::read_end;
 use crate::strings_with_options::{CONDITIONS, choose};
 use crate::{
     Group, Hash, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, WRONG_TYPE, bulk, change_group_at,
-    missing, now, parse_number, write_integer,
+    missing, parse_number, replicas::field_time, write_integer,
 };
 
 type Expiry = Result<Option<i64>, String>;
@@ -107,7 +107,7 @@ pub fn get(
         }
     };
     let after = new_expiry(&expiry);
-    let now = now();
+    let now = field_time();
     let removes = after.is_some_and(|after| is_past(after, now));
     let start = replies.len();
     write_integer(b'*', fields.len() as i64, replies);
@@ -152,7 +152,7 @@ pub fn set(key: &[u8], words: &mut [Key], held: &mut Locks, replies: &mut Vec<u8
             return Some(());
         }
     };
-    let removes = new_expiry(&new.expiry).is_some_and(|expiry| is_past(expiry, now()));
+    let removes = new_expiry(&new.expiry).is_some_and(|expiry| is_past(expiry, field_time()));
     let needs_key = [new.key_exists, new.fields_exist].contains(&Some(true));
     let creates = new.expiry.is_ok() && !removes && !needs_key;
     let create = creates.then_some((|| Group::Hash(Hash::default())) as fn() -> Group);

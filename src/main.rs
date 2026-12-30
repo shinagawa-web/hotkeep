@@ -253,6 +253,7 @@ struct Table {
     waiting: BTreeMap<Key, Vec<Arc<Waiter>>>,
     replaced: Vec<Item>,
     dirty: BTreeSet<Key>,
+    ended: Vec<(Key, Vec<Key>)>,
     leaving: BTreeSet<Key>,
     counted: usize,
 }
@@ -429,7 +430,7 @@ impl DerefMut for Locked {
 impl Drop for Locked {
     fn drop(&mut self) {
         room::count_keys(self.number / SHARDS, self.count_new());
-        if !self.dirty.is_empty() {
+        if !self.dirty.is_empty() || !self.ended.is_empty() {
             let mut changes = Changes::default();
             changes.collect(self);
             changes.send();
@@ -1635,6 +1636,7 @@ impl Table {
         let before = before.map(|item| item.value.kind());
         if before.is_none() {
             self.note_move();
+            self.note_replaced(found, &key);
         }
         if before.is_none_or(|kind| kind == "stream") {
             self.note_ready(&key, before.unwrap_or(value.kind()));
@@ -3397,7 +3399,9 @@ fn read_hash(
         }
         None => None,
     };
-    let now = fields.map_or(NEVER, Hash::reading_time);
+    let counts_ended = name == b"HLEN" && replicas::is_following();
+    let now = fields.filter(|_| !counts_ended);
+    let now = now.map_or(NEVER, Hash::reading_time);
     let fields = fields.filter(|fields| request.len() > 2 || !fields.has_ended(|| now));
     let count = || fields.map_or(0, |fields| fields.count_unexpired(now));
     let find = |field: &Key| fields.and_then(|fields| fields.get_at(field, now));
