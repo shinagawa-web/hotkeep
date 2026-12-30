@@ -2701,7 +2701,7 @@ fn change_group<T>(
     let Value::Group(group) = &mut item.value else {
         return Some(Err(WRONG_TYPE));
     };
-    let (before, kind) = (group.len(), group.kind());
+    let before = group.len();
     let changed = change(group);
     let after = group.len();
     change_stored(memory, item.memory());
@@ -2711,9 +2711,6 @@ fn change_group<T>(
         removed = Some(shard.remove_at(position));
     } else if before != after || matches!(changed, Ok((_, true))) {
         shard.mark_changed(key);
-        if kind == "stream" {
-            shard.note_ready(key, kind);
-        }
     }
     drop(shard);
     drop(removed);
