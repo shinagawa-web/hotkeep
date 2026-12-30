@@ -725,8 +725,8 @@ impl Meter {
     fn note_times(&mut self, watched: Option<&Watched>, spent: Duration) {
         let quick = self.known.iter().map(|counted| counted.count).sum::<u32>();
         let count = quick + u32::from(watched.is_some());
-        let each = spent / count.max(1);
-        let micros = each.as_micros() as u64;
+        let each = split_time(spent.as_nanos() as u64, count);
+        let micros = each / 1000;
         let bucket = (64 - micros.leading_zeros() as usize).min(BUCKETS - 1);
         for counted in self.known.iter_mut().filter(|counted| counted.count > 0) {
             let count = mem::take(&mut counted.count) - mem::take(&mut counted.rejected);
@@ -745,6 +745,14 @@ impl Meter {
             }
             calls::add_time(self.command, each, 1);
         }
+    }
+}
+
+fn split_time(nanos: u64, count: u32) -> u64 {
+    if count > 1 {
+        nanos / u64::from(count)
+    } else {
+        nanos
     }
 }
 
