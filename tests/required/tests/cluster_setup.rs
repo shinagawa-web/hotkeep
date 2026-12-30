@@ -159,6 +159,13 @@ impl Member {
         known
     }
 
+    fn flags(&self, other: &Member) -> String {
+        let text = self.ask("CLUSTER NODES");
+        let line = text.lines().find(|line| line.starts_with(&other.id));
+        let flags = line.unwrap().split(' ').nth(2).unwrap();
+        flags.trim_start_matches("myself,").to_string()
+    }
+
     fn slots(&self, other: &Member) -> String {
         let text = self.ask("CLUSTER NODES");
         let line = text.lines().find(|line| line.starts_with(&other.id));
@@ -668,21 +675,30 @@ fn a_server_started_again_knows_the_cluster() {
 #[test]
 fn a_dead_server_takes_the_cluster_down_until_it_is_back() {
     let [first, second, third] = &create();
-    first.check("SET b value", "+OK");
+    wait_until("+OK".to_string(), || first.ask("SET b value"));
     third.server.kill();
+    let states = [
+        (first, "master"),
+        (second, "master"),
+        (third, "master,fail"),
+    ];
     for member in [first, second] {
-        wait_until("fail".to_string(), || member.info("cluster_state"));
-        member.check("GET b", DOWN);
-        member.check("GET foo", DOWN);
-        wait_until(true, || {
-            member.ask("CLUSTER NODES").contains(" master,fail ")
+        wait_until(states.map(|(_, flags)| flags.to_string()), || {
+            states.map(|(other, _)| member.flags(other))
         });
-        assert_eq!(member.info("cluster_slots_fail"), "5461");
+        wait_until(["fail", "5461", DOWN, DOWN].map(str::to_string), || {
+            [
+                member.info("cluster_state"),
+                member.info("cluster_slots_fail"),
+                member.ask("GET b"),
+                member.ask("GET foo"),
+            ]
+        });
     }
     third.start_again();
     wait_until_agreed(&[(first, THIRDS[0]), (second, THIRDS[1]), (third, THIRDS[2])]);
-    first.check("GET b", "value");
-    third.check("GET foo", "$-1");
+    wait_until("value".to_string(), || first.ask("GET b"));
+    wait_until("$-1".to_string(), || third.ask("GET foo"));
 }
 
 #[test]
