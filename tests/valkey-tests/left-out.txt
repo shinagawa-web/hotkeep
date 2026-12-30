@@ -323,9 +323,6 @@ introspection: CONFIG GET hidden configs
 introspection: CONFIG GET multiple args
 latency-monitor: LATENCY of expire events are correctly collected
 
-# Not run: a failure disturbs the tests after it. Other reply: COMMAND INFO in RESP3 gives the tips and the key specs as arrays, Valkey as sets
-introspection-2: COMMAND INFO subcommands field uses array not set type in RESP3 for commands with no subcommands
-
 # Other reply: FUNCTION LOAD and FUNCTION RESTORE work above maxmemory, Valkey refuses them
 functions: FUNCTION - verify OOM on function load and function restore
 
@@ -802,12 +799,6 @@ scripting: Script block the time during execution #4
 scripting: TIME command using cached time #4
 scripting: Script block the time in some expiration related commands #4
 scripting: RESTORE expired keys with expiration time #4
-
-# Other reply: DEBUG OBJECT does not find an expired key, with DEBUG SET-ACTIVE-EXPIRE 0
-scripting: Script delete the expired key
-scripting: Script delete the expired key #2
-scripting: Script delete the expired key #3
-scripting: Script delete the expired key #4
 
 # Not run: reads what is sent to a replica of a server that it starts inside of the test
 scripting: INCRBYFLOAT: We can call scripts expanding client->argv from Lua
