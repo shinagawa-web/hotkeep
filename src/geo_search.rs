@@ -199,6 +199,11 @@ impl<'a> Search<'a> {
             z += latitude.sin();
         }
         self.center = (y.atan2(x).to_degrees(), z.atan2(x.hypot(y)).to_degrees());
+        let ((west, south), (east, north)) = self.bounds();
+        let edges = [(west, south), (west, north), (east, south), (east, north)];
+        let farthest = edges.map(|edge| distance(self.center, edge));
+        let farthest = farthest.into_iter().fold(0.0, f64::max);
+        self.reach = (farthest, farthest);
         self.unit = 1.0;
         Ok(rest)
     }
@@ -246,32 +251,36 @@ impl<'a> Search<'a> {
 
     fn ranges(&self) -> Vec<Range<f64>> {
         let ((west, south), (east, north)) = self.bounds();
+        let (x, y) = self.center;
+        let y = y.clamp(MARGIN - LATITUDE_LIMIT, LATITUDE_LIMIT - MARGIN);
         let (west, east) = (west - MARGIN, east + MARGIN);
-        let south = (south - MARGIN).max(-LATITUDE_LIMIT);
-        let north = (north + MARGIN).min(LATITUDE_LIMIT);
+        let south = (south - MARGIN).max(MARGIN - LATITUDE_LIMIT);
+        let north = (north + MARGIN).min(LATITUDE_LIMIT - MARGIN);
         let reach = match self.by {
             b"BYBOX" => self.reach.0.hypot(self.reach.1),
             _ => self.reach.0,
         };
         let widened = COLD_LATITUDES.map(|latitude| self.center.1.abs() > latitude);
-        let widened = widened.map(u32::from).iter().sum::<u32>();
-        let halves = (HALF_TURN / reach).log2().floor().clamp(3.0, 25.0) as u32 - widened;
-        let middle = ((west + east) / 2.0, (south + north) / 2.0);
-        let is_near = |low: f64, middle: f64, high: f64, turn: f64, halves: u32| {
-            let numbers = [low, middle, high];
-            let numbers = numbers.map(|at| ((at / turn + 0.5) * f64::from(1 << halves)).floor());
-            numbers[2] <= numbers[1] + 1.0 && numbers[0] >= numbers[1] - 1.0
+        let widened = widened.map(i32::from).iter().sum::<i32>();
+        let halves = (HALF_TURN / reach).log2().clamp(1.0, 25.0) as i32 - widened;
+        let halves = halves.max(1);
+        let count = f64::from(1 << halves);
+        let is_near = |low: f64, middle: f64, high: f64, turn: f64| {
+            let numbers = [low, middle, high].map(|at| ((at / turn + 0.5) * count).floor());
+            numbers[1] >= 1.0
+                && numbers[1] < count - 1.0
+                && numbers[2] <= numbers[1] + 1.0
+                && numbers[0] >= numbers[1] - 1.0
         };
-        let holds_all = |halves: &u32| {
-            is_near(west, middle.0, east, 360.0, *halves)
-                && is_near(south, middle.1, north, 2.0 * LATITUDE_LIMIT, *halves)
-        };
-        let halves = (1..=halves).rev().find(holds_all).unwrap_or(1);
+        let height = 2.0 * LATITUDE_LIMIT;
+        let holds_all = is_near(west, x, east, 360.0) && is_near(south, y, north, height);
+        let halves = (halves - i32::from(!holds_all)).max(1);
         let shift = 2 * (26 - halves);
+        let side = 0.5_f64.powi(halves);
         let turn = |longitude: f64| (longitude + 540.0).rem_euclid(360.0) - 180.0;
-        let (x, y) = (turn(middle.0), middle.1);
-        let edge = (west <= -180.0 || east >= 180.0).then_some(180.0);
-        let (west, east, edge) = (turn(west), turn(east), edge.unwrap_or(x));
+        let (west, east) = (west.max(x - 360.0 * side), east.min(x + 360.0 * side));
+        let (west, east) = (turn(west), turn(east));
+        let (south, north) = (south.max(y - height * side), north.min(y + height * side));
         let places = [
             (x, y),
             (x, north),
@@ -282,9 +291,6 @@ impl<'a> Search<'a> {
             (west, north),
             (east, south),
             (west, south),
-            (edge, y),
-            (edge, north),
-            (edge, south),
         ];
         let mut cells = Vec::new();
         for (longitude, latitude) in places {
