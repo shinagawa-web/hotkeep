@@ -6,11 +6,13 @@ if nothing_to_run | report; then
   exit
 fi
 
-build_image <<'EOF'
-RUN rustup component add llvm-tools
-RUN apt-get install --yes --no-install-recommends jq
-EOF
-build_server --env LLVM_PROFILE_FILE=/dev/null \
+build_coverage_image() {
+  printf '%s\n' "$@" | timeout -k 5 300 docker build --quiet --tag hotkeep-coverage -
+}
+
+build_coverage_image "FROM $rust" 'RUN rustup component add llvm-tools' &
+coverage_image=$!
+build_all --env LLVM_PROFILE_FILE=/dev/null \
   --env RUSTFLAGS='-C instrument-coverage -C llvm-args=-runtime-counter-relocation'\
 ' -C llvm-args=-instrprof-atomic-counter-update-all'
 
@@ -18,7 +20,8 @@ mkdir "$work/profile"
 chmod 777 "$work/profile"
 run_required_tests --volume "$work/profile:/profile" --env LLVM_PROFILE_FILE=/profile/%p%c.profraw
 
-run_tests --volume "$work/server:/server:ro" --volume "$work/profile:/profile" hotkeep-tests sh -c '
+wait "$coverage_image"
+run_tests --volume "$work/server:/server:ro" --volume "$work/profile:/profile" hotkeep-coverage sh -c '
   tools=$(echo "$(rustc --print sysroot)"/lib/rustlib/*/bin)
   "$tools/llvm-profdata" merge --sparse /profile/*.profraw --output /tmp/merged
   "$tools/llvm-cov" export --instr-profile /tmp/merged /server/debug/hotkeep
@@ -56,8 +59,10 @@ list_never_run() {
 # the two leaves a difference of -1, which can hide a run in another server.
 # So the places that seem never to run are looked up again in each server alone.
 look_at_each_server() {
+  build_coverage_image 'FROM hotkeep-coverage' \
+    'RUN apt-get update && apt-get install --yes --no-install-recommends jq' >&2
   run_tests --volume "$work/server:/server:ro" --volume "$work/profile:/profile:ro" \
-    --volume "$work/find-run.jq:/find-run.jq:ro" hotkeep-tests sh -c '
+    --volume "$work/find-run.jq:/find-run.jq:ro" hotkeep-coverage sh -c '
     set -e
     export tools=$(echo "$(rustc --print sysroot)"/lib/rustlib/*/bin)
     printf "%s\0" /profile/*.profraw | xargs -0 -P "$(nproc)" -n 1 sh -ec '\''
