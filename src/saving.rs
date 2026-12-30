@@ -90,7 +90,7 @@ impl Saving {
         let mut piece = vec![FUNCTIONS];
         write_bytes(&functions::dump()?, &mut piece);
         self.pieces.push(piece);
-        for (database, shards) in DATA.iter().enumerate() {
+        for (database, shards) in DATA[..database_count()].iter().enumerate() {
             for shard in shards.get().into_iter().flatten() {
                 let mut piece = Vec::new();
                 for item in &shard.lock()?.rows.items {

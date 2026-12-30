@@ -8,13 +8,12 @@ use std::sync::atomic::Ordering::Relaxed;
 use crate::clients::Client;
 use crate::watch::count_changes;
 use crate::{
-    DATA, DUE, Item, Key, LOCK_STARTS, Locked, Locks, MEMORY_LIMIT, NEVER, NO_DATABASE,
+    DATA, DATABASES, DUE, Item, Key, LOCK_STARTS, Locked, Locks, MEMORY_LIMIT, NEVER, NO_DATABASE,
     NOT_A_NUMBER, Outcome, Row, Rows, SHARDS, SPINS, STORED, SYNTAX_ERROR, Shard, Table, bulk,
-    change_stored, cluster, database_count, find_shard, find_table, hash_key, lock_shard,
-    lock_table, missing, now, parse_number, random, room, run_noted, scan, select, shard_count,
-    shorten, wait_for,
+    change_stored, cluster, find_shard, find_table, hash_key, lock_shard, lock_table, missing, now,
+    parse_number, random, room, run_noted, scan, select, shard_count, shorten, wait_for,
 };
-use crate::{commands, counts, operating, scripts};
+use crate::{commands, copies, counts, operating, scripts};
 
 pub const NO_KEY: &str = "-ERR no such key\r\n";
 const NO_SWAP: &str = "-ERR SWAPDB is not allowed in cluster mode\r\n";
@@ -193,14 +192,21 @@ pub fn lock_sorted(numbers: impl Iterator<Item = usize>, held: &mut Locks) -> Op
 
 pub fn find_databases(name: &[u8], request: &[Key], database: usize) -> Vec<usize> {
     let other = match name {
-        b"FLUSHALL" => return (0..database_count()).collect(),
-        b"SWAPDB" => return read_swap(&request[1], &request[2]).map_or(Vec::new(), Vec::from),
+        b"FLUSHALL" => return copies::databases_beside(database).collect(),
+        b"SWAPDB" => return find_swapped(request, database),
         b"SELECT" => select(&request[1]).ok(),
         b"MOVE" => select(&request[2]).ok(),
         b"COPY" => read_copy(&request[3..], database).ok().map(|read| read.1),
         _ => None,
     };
     [database].into_iter().chain(other).collect()
+}
+
+fn find_swapped(request: &[Key], database: usize) -> Vec<usize> {
+    let swapped = read_swap(&request[1], &request[2]);
+    swapped.map_or(Vec::new(), |databases| {
+        copies::put_beside(database, databases).into()
+    })
 }
 
 pub fn find_unknown(options: &[Key]) -> Option<&Key> {
@@ -381,15 +387,13 @@ fn read_swap(first: &[u8], second: &[u8]) -> Outcome<[usize; 2]> {
 
 pub fn swap(first: &[u8], second: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let [first, second] = match read_swap(first, second) {
-        Ok(databases) => databases,
+        Ok(databases) => copies::put_beside(held.database, databases),
         Err(error) => {
             replies.extend(error.as_bytes());
             return Some(());
         }
     };
     let shards = 0..if first == second { 0 } else { shard_count() };
-    let numbers = shards.clone();
-    let numbers = numbers.map(|shard| [first * SHARDS + shard, second * SHARDS + shard]);
     let sorted = [first.min(second), first.max(second)].into_iter();
     let sorted = sorted.flat_map(|database| {
         let start = database * SHARDS;
@@ -398,16 +402,22 @@ pub fn swap(first: &[u8], second: &[u8], held: &mut Locks, replies: &mut Vec<u8>
     lock_sorted(sorted, held)?;
     let words = [first, second].map(|database| database.to_string());
     held.note(&[b"SWAPDB", words[0].as_bytes(), words[1].as_bytes()]);
+    exchange(first, second, held)?;
+    held.let_go();
+    replies.extend(b"+OK\r\n");
+    Some(())
+}
+
+pub fn exchange(first: usize, second: usize, held: &mut Locks) -> Option<()> {
     counts::swap_databases(first, second);
     count_changes(0, 1);
-    for [first, second] in numbers {
-        let [first, second] = held.tables.pair(first, second)?;
+    for shard in 0..if first == second { 0 } else { shard_count() } {
+        let numbers = [first, second].map(|database| database * SHARDS + shard);
+        let [first, second] = held.tables.pair(numbers[0], numbers[1])?;
         if !first.is_unknown() || !second.is_unknown() {
             first.exchange(second);
         }
     }
-    held.let_go();
-    replies.extend(b"+OK\r\n");
     Some(())
 }
 
@@ -628,7 +638,7 @@ pub fn remove_all(
         return Some(());
     }
     let databases = if name == b"FLUSHALL" {
-        0..database_count()
+        copies::databases_beside(held.database)
     } else {
         held.database..held.database + 1
     };
@@ -658,8 +668,8 @@ pub fn remove_all(
     Some(())
 }
 
-pub fn lock_everything(held: &mut Locks) -> Option<()> {
-    let databases = (0..DATA.len()).filter(|database| DATA[*database].get().is_some());
+pub fn lock_everything(count: usize, held: &mut Locks) -> Option<()> {
+    let databases = (0..count).filter(|database| DATA[*database].get().is_some());
     let numbers = databases.flat_map(|database| {
         let first = database * SHARDS;
         first..first + shard_count()
@@ -668,7 +678,7 @@ pub fn lock_everything(held: &mut Locks) -> Option<()> {
 }
 
 pub fn change_memory_limit(limit: usize, held: &mut Locks) -> Option<()> {
-    lock_everything(held)?;
+    lock_everything(DATABASES, held)?;
     let items = held.tables.values().flat_map(|table| &table.rows.items);
     STORED.0.store(items.map(Item::memory).sum(), Relaxed);
     MEMORY_LIMIT.store(limit, Relaxed);

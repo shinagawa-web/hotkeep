@@ -58,6 +58,7 @@ mod cluster;
 mod cluster_state;
 mod commands;
 mod conditions;
+mod copies;
 mod counts;
 mod descriptions;
 mod ends;
@@ -198,7 +199,8 @@ const UNKNOWN_POLICY: &str = "argument(s) must be one of the following: volatile
 const MISSING_POLICY: &str = "hotkeep does not have this rule yet, only allkeys-lru and noeviction";
 
 const SHARDS: usize = SLOTS;
-const DATABASES: usize = 16;
+const BESIDE: usize = 16;
+const DATABASES: usize = 2 * BESIDE;
 const FREE: u32 = u32::MAX;
 const NO_INDEX_LIMIT: usize = 16;
 const SHORT_TEXTS: usize = 25;
@@ -496,7 +498,7 @@ impl Locks {
     }
 
     fn note(&mut self, words: &[&[u8]]) {
-        if replicas::are_there() {
+        if replicas::are_there() && !copies::is_beside(self.database) {
             self.collect();
             self.changes.select(self.database);
             self.changes.add(words);
@@ -1642,7 +1644,9 @@ impl Table {
     }
 
     fn note_move(&self) {
-        MOVES[self.number % SHARDS].fetch_add(1, Relaxed);
+        if !copies::is_beside(self.number / SHARDS) {
+            MOVES[self.number % SHARDS].fetch_add(1, Relaxed);
+        }
     }
 
     fn note_room(&self, before: usize) {
@@ -1995,7 +1999,7 @@ fn is_full(request: &[Key]) -> bool {
     let added = || request.iter().map(|part| part.len()).sum();
     KEEPS_DATA.load(Relaxed)
         && limit > 0
-        && !replicas::is_following()
+        && !copies::holds_data()
         && STORED.0.load(Relaxed).saturating_add(added()) > limit
 }
 
@@ -2008,6 +2012,7 @@ fn remove_expired() -> ! {
     loop {
         let time = start.elapsed().as_millis() / REMOVE_PAUSE.as_millis();
         CLOCK.store(CLOCK_START.wrapping_add(time as u32), Relaxed);
+        copies::free_left();
         if !remove_due(operating::removal_time()) {
             counts::sample_rate();
             counts::measure_memory();
@@ -2038,7 +2043,7 @@ fn remove_due(now: i64) -> bool {
 
 fn is_over_limit() -> bool {
     let limit = MEMORY_LIMIT.load(Relaxed);
-    limit > 0 && !replicas::is_following() && STORED.0.load(Relaxed) > limit
+    limit > 0 && !copies::holds_data() && STORED.0.load(Relaxed) > limit
 }
 
 async fn make_room() {
@@ -2224,7 +2229,7 @@ fn shard_count() -> usize {
 }
 
 fn database_count() -> usize {
-    if cluster::is_on() { 1 } else { DATABASES }
+    if cluster::is_on() { 1 } else { BESIDE }
 }
 
 fn find_shard(hash: u64) -> usize {

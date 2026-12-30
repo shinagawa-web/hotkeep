@@ -28,8 +28,8 @@ use crate::script_libraries::read_raw_text;
 use crate::slots::find_slot;
 use crate::{
     ENTRY_MEMORY, KEEPS_DATA, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, OUT_OF_MEMORY, Outcome,
-    REDIS_VERSION, SHARDS, STORED, bulk, cluster, find_shard, functions, hash_key, is_full, keys,
-    missing, parse_number, replicas, script_libraries, select, shorten, split_words,
+    REDIS_VERSION, SHARDS, STORED, bulk, cluster, database_count, find_shard, functions, hash_key,
+    is_full, keys, missing, parse_number, replicas, script_libraries, select, shorten, split_words,
 };
 
 const BUSY: &str =
@@ -778,7 +778,7 @@ pub fn run(
         if !in_multi && habit == KEEPS && !measures::is_monitored() {
             keys::lock_sorted(declared.iter().copied(), held)?;
         } else if !in_multi {
-            keys::lock_everything(held)?;
+            keys::lock_everything(database_count(), held)?;
         }
         (held.in_multi, held.in_script, held.missed) = (true, true, false);
         let stage = Arc::new(AtomicU8::new(RUNS));
