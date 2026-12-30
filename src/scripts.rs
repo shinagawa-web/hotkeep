@@ -176,6 +176,8 @@ const SHRINKING_COMMANDS: &[&[u8]] = &[
     b"ZREMRANGEBYSCORE",
 ];
 
+const WAYS_AROUND: [&str; 4] = ["_G", "load", "loadstring", "server"];
+
 const UNKNOWN: u8 = 0;
 const KEEPS: u8 = 1;
 const STRAYS: u8 = 2;
@@ -208,6 +210,7 @@ pub struct Script {
     not_in_cluster: bool,
     ignores_limit: bool,
     adds_data: bool,
+    names_all_keys: bool,
     habit: AtomicU8,
 }
 
@@ -291,6 +294,7 @@ impl Script {
             not_in_cluster: has("no-cluster"),
             ignores_limit: has("allow-oom"),
             adds_data: has_flags && !has("allow-oom") && !has("no-writes"),
+            names_all_keys: str::from_utf8(text).is_ok_and(names_all_keys),
             habit: AtomicU8::new(UNKNOWN),
         }
     }
@@ -648,6 +652,39 @@ pub fn may_change(name: &[u8], request: &[Key]) -> bool {
         return false;
     }
     !find_known(name, &request[1]).is_some_and(|(_, script)| script.reads_only)
+}
+
+pub fn keeps_to_keys(name: &[u8], request: &[Key]) -> bool {
+    let is_script = name.starts_with(b"EVAL") && request.len() > 2;
+    let known = is_script.then(|| find_known(name, &request[1])).flatten();
+    known.is_some_and(|(_, script)| script.names_all_keys)
+}
+
+fn names_all_keys(text: &str) -> bool {
+    let mut words = text.split(|letter: char| !letter.is_ascii_alphanumeric() && letter != '_');
+    let mut parts = text.split("redis");
+    let start = parts.next().unwrap_or_default();
+    !words.any(|word| WAYS_AROUND.contains(&word))
+        && !start.contains("KEYS")
+        && parts.all(|part| skip_named_key(part).is_some_and(|rest| !rest.contains("KEYS")))
+}
+
+fn skip_named_key(part: &str) -> Option<&str> {
+    let part = part.strip_prefix('.')?;
+    let Some(call) = part.strip_prefix("call").or(part.strip_prefix("pcall")) else {
+        return part.starts_with(char::is_alphabetic).then_some(part);
+    };
+    let words = call.strip_prefix('(')?.trim_start_matches(' ');
+    let quote = ["'", "\""]
+        .into_iter()
+        .find(|quote| words.starts_with(quote))?;
+    let (name, rest) = words[1..].split_once(quote)?;
+    let has_one_key = commands::has_one_key(name.to_ascii_uppercase().as_bytes());
+    let rest = rest.trim_start_matches(' ').strip_prefix(',')?;
+    let place = rest.trim_start_matches(' ').strip_prefix("KEYS[")?;
+    let rest = place.trim_start_matches(|digit: char| digit.is_ascii_digit());
+    let rest = rest.strip_prefix(']')?.trim_start_matches(' ');
+    (has_one_key && rest.starts_with([',', ')'])).then_some(rest)
 }
 
 fn read_script(text: &[u8]) -> Result<Script, String> {
