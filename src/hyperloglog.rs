@@ -23,11 +23,17 @@ const SUM_FACTOR: u64 = 0x9e37_79b9_7f4a_7c15;
 const EXACT_RANK: u32 = 14;
 const TOGETHER: usize = 64;
 const PACKED_TOGETHER: usize = TOGETHER / 4 * 3;
+const OUTER: &[u8] = [[0xfc, 0, 0x3f]; PACKED_TOGETHER / 3].as_flattened();
+const INNER_FROM_BEFORE: &[u8] = [[0, 0x30, 0xf0]; PACKED_TOGETHER / 3].as_flattened();
+const INNER_FROM_SAME: &[u8] = [[0, 0x0f, 0x0c]; PACKED_TOGETHER / 3].as_flattened();
+const PACKED_FROM_SAME: &[u8] = [[0, 0xf0, 0xc0]; PACKED_TOGETHER / 3].as_flattened();
+const PACKED_FROM_NEXT: &[u8] = [[0x03, 0x0f, 0]; PACKED_TOGETHER / 3].as_flattened();
 const NOT_VALID: &str = "-WRONGTYPE Key is not a valid HyperLogLog string value.\r\n";
 
 const DAMAGED: &str = "-INVALIDOBJ Corrupted HLL object detected\r\n";
 
 type Entry = [u8; 3];
+type Block = [u8; PACKED_TOGETHER];
 
 enum Merged {
     Few(Vec<u32>),
@@ -104,15 +110,19 @@ fn check(text: &[u8]) -> Outcome<&[u8]> {
     let starts_well = is_large || content.first().is_none_or(|byte| *byte < FIRST_BYTES);
     starts_well.then_some(()).ok_or(NOT_VALID)?;
     let (entries, rest) = content.as_chunks();
-    let mut registers = entries.iter().map(|entry| split(*entry).0);
-    let is_valid = is_large
-        || rest.is_empty()
-            && entries.len() <= SMALL_LIMIT
-            && registers
-                .clone()
-                .is_sorted_by(|first, second| first < second)
-            && registers.all(|register| register < REGISTERS);
+    let is_valid =
+        is_large || rest.is_empty() && entries.len() <= SMALL_LIMIT && are_in_order(entries);
     is_valid.then_some(text).ok_or(DAMAGED)
+}
+
+fn are_in_order(entries: &[Entry]) -> bool {
+    let (mut next, mut is_right) = (0, true);
+    for entry in entries {
+        let register = split(*entry).0;
+        is_right &= register >= next;
+        next = register + 1;
+    }
+    is_right && next <= REGISTERS
 }
 
 fn find_place(element: &[u8]) -> (usize, u8) {
@@ -128,15 +138,7 @@ fn raise(text: &mut Vec<u8>, register: usize, rank: u8) -> bool {
     let is_large = text.len() == LARGE_LENGTH;
     let entries = text[MARK.len()..].as_chunks_mut().0;
     if is_large {
-        let entry = &mut entries[register / 4];
-        let shift = register % 4 * RANK_BITS as usize;
-        let ranks = to_number(*entry);
-        let before = ranks >> shift & (RANKS as u32 - 1);
-        let is_higher = before < u32::from(rank);
-        if is_higher {
-            *entry = to_entry(ranks ^ (before ^ u32::from(rank)) << shift);
-        }
-        return is_higher;
+        return raise_large(entries, register, rank);
     }
     match entries.binary_search_by_key(&register, |entry| split(*entry).0) {
         Ok(place) => {
@@ -152,12 +154,35 @@ fn raise(text: &mut Vec<u8>, register: usize, rank: u8) -> bool {
             true
         }
         Err(_) => {
-            let mut highest = vec![0; REGISTERS];
-            merge(text, &mut highest);
-            highest[register] = rank;
-            *text = pack_all(&highest);
+            let mut large = merge_large(&[]);
+            raise_all(&mut large, &[text]);
+            raise(&mut large, register, rank);
+            *text = without_empty(large);
             true
         }
+    }
+}
+
+fn raise_large(entries: &mut [Entry], register: usize, rank: u8) -> bool {
+    let entry = &mut entries[register / 4];
+    let shift = register % 4 * RANK_BITS as usize;
+    let ranks = to_number(*entry);
+    let before = ranks >> shift & (RANKS as u32 - 1);
+    let is_higher = before < u32::from(rank);
+    if is_higher {
+        *entry = to_entry(ranks ^ (before ^ u32::from(rank)) << shift);
+    }
+    is_higher
+}
+
+fn raise_all(large: &mut [u8], texts: &[&[u8]]) {
+    let raised = large[MARK.len()..].as_chunks_mut().0;
+    for (register, rank) in texts
+        .iter()
+        .flat_map(|text| entries(text))
+        .map(|entry| split(*entry))
+    {
+        raise_large(raised, register, rank);
     }
 }
 
@@ -165,12 +190,6 @@ fn spread(packed: u64) -> u64 {
     let halves = packed >> 24 & 0xff_ffff | (packed & 0xff_ffff) << 32;
     let pairs = halves & 0x0000_0fff_0000_0fff | (halves & 0x00ff_f000_00ff_f000) << 4;
     pairs & 0x003f_003f_003f_003f | (pairs & 0x0fc0_0fc0_0fc0_0fc0) << 2
-}
-
-fn press(ranks: u64) -> u64 {
-    let pairs = ranks & 0x003f_003f_003f_003f | ranks >> 2 & 0x0fc0_0fc0_0fc0_0fc0;
-    let halves = pairs & 0x0000_0fff_0000_0fff | pairs >> 4 & 0x00ff_f000_00ff_f000;
-    halves << 24 & 0xffff_ff00_0000 | halves >> 32
 }
 
 fn merge(text: &[u8], highest: &mut [u8]) {
@@ -182,7 +201,10 @@ fn merge(text: &[u8], highest: &mut [u8]) {
             for (word, bytes) in words.iter_mut().zip(block.array_windows().step_by(6)) {
                 *word = u64::from_be_bytes(*bytes);
             }
-            let ranks = words.map(|word| spread(word).to_le_bytes());
+            let mut ranks = [[0; 8]; TOGETHER / 8];
+            for (bytes, word) in ranks.iter_mut().zip(words) {
+                *bytes = spread(word).to_le_bytes();
+            }
             for (rank, other) in group.iter_mut().zip(ranks.as_flattened()) {
                 *rank = (*rank).max(*other);
             }
@@ -219,13 +241,17 @@ fn join(first: &[u32], second: &[Entry]) -> Vec<u32> {
     joined
 }
 
+fn join_all(texts: &[&[u8]]) -> Vec<u32> {
+    let mut texts = texts.iter().map(|text| entries(text));
+    let first = texts.next().unwrap_or_default();
+    let first = first.iter().map(|entry| to_number(*entry)).collect();
+    texts.fold(first, |joined: Vec<_>, entries| join(&joined, entries))
+}
+
 fn merge_texts(texts: &[&[u8]]) -> Merged {
     let total = texts.iter().map(|text| entries(text).len()).sum::<usize>();
     if total <= SMALL_LIMIT {
-        let joined = texts
-            .iter()
-            .fold(Vec::new(), |joined, text| join(&joined, entries(text)));
-        return Merged::Few(joined);
+        return Merged::Few(join_all(texts));
     }
     let mut highest = vec![0; REGISTERS];
     for text in texts {
@@ -234,11 +260,16 @@ fn merge_texts(texts: &[&[u8]]) -> Merged {
     Merged::All(highest)
 }
 
-fn pack(merged: &Merged) -> Vec<u8> {
-    match merged {
-        Merged::Few(numbers) => pack_few(numbers.iter().copied()),
-        Merged::All(highest) => pack_all(highest),
+fn pack_merged(texts: &[&[u8]]) -> Vec<u8> {
+    let total = texts.iter().map(|text| entries(text).len()).sum::<usize>();
+    if total <= SMALL_LIMIT {
+        return pack_few(join_all(texts).into_iter());
     }
+    let is_large = |text: &&[u8]| text.len() == LARGE_LENGTH;
+    let (large, small): (Vec<_>, Vec<_>) = texts.iter().copied().partition(is_large);
+    let mut merged = merge_large(&large);
+    raise_all(&mut merged, &small);
+    without_empty(merged)
 }
 
 fn pack_few(numbers: impl Iterator<Item = u32>) -> Vec<u8> {
@@ -248,24 +279,71 @@ fn pack_few(numbers: impl Iterator<Item = u32>) -> Vec<u8> {
     text
 }
 
-fn pack_all(highest: &[u8]) -> Vec<u8> {
-    let mut text = vec![0; LARGE_LENGTH];
-    text[..MARK.len()].copy_from_slice(MARK);
+fn blocks(text: &[u8]) -> impl Iterator<Item = (&Block, &Block)> {
+    let before = text[MARK.len() - 1..].as_chunks().0;
+    before.iter().zip(text[MARK.len()..].as_chunks().0)
+}
+
+fn raise_block(outer: &mut Block, inner: &mut Block, before: &Block, same: &Block) {
+    for place in 0..PACKED_TOGETHER {
+        outer[place] = outer[place].max(same[place] & OUTER[place]);
+        let rank = before[place] << 4 & INNER_FROM_BEFORE[place];
+        let rank = rank | same[place] >> 4 & INNER_FROM_SAME[place];
+        inner[place] = inner[place].max(rank);
+    }
+}
+
+fn pack_block(outer: &Block, inner: &Block) -> Block {
+    let mut next = [0; PACKED_TOGETHER];
+    next[..PACKED_TOGETHER - 1].copy_from_slice(&inner[1..]);
+    let mut block = [0; PACKED_TOGETHER];
+    for place in 0..PACKED_TOGETHER {
+        let moved = inner[place] << 4 & PACKED_FROM_SAME[place];
+        block[place] = outer[place] | moved | next[place] >> 4 & PACKED_FROM_NEXT[place];
+    }
+    block
+}
+
+fn merge_large(texts: &[&[u8]]) -> Vec<u8> {
+    let mut merged = texts
+        .first()
+        .map_or_else(|| vec![0; LARGE_LENGTH], |text| text.to_vec());
+    merged[..MARK.len()].copy_from_slice(MARK);
+    if texts.len() > 1 {
+        let mut sources: Vec<_> = texts.iter().map(|text| blocks(text)).collect();
+        for block in merged[MARK.len()..].as_chunks_mut().0 {
+            let (mut outer, mut inner) = ([0; PACKED_TOGETHER], [0; PACKED_TOGETHER]);
+            for (before, same) in sources.iter_mut().filter_map(Iterator::next) {
+                raise_block(&mut outer, &mut inner, before, same);
+            }
+            *block = pack_block(&outer, &inner);
+        }
+    }
+    merged
+}
+
+fn count_filled(before: &Block, same: &Block) -> usize {
+    let (mut outer, mut inner) = ([0; PACKED_TOGETHER], [0; PACKED_TOGETHER]);
+    raise_block(&mut outer, &mut inner, before, same);
+    let ranks = outer.iter().zip(&inner);
+    let filled = ranks.map(|(outer, inner)| u8::from(*outer > 0) + u8::from(*inner > 0));
+    usize::from(filled.sum::<u8>())
+}
+
+fn has_many_filled(large: &[u8]) -> bool {
     let mut filled = 0;
-    let blocks = text[MARK.len()..].as_chunks_mut::<PACKED_TOGETHER>().0;
-    for (block, group) in blocks.iter_mut().zip(highest.as_chunks::<TOGETHER>().0) {
-        filled += usize::from(group.iter().map(|rank| u8::from(*rank > 0)).sum::<u8>());
-        let mut words = [0; TOGETHER / 8];
-        for (word, ranks) in words.iter_mut().zip(group.as_chunks().0) {
-            *word = press(u64::from_le_bytes(*ranks));
-        }
-        for (bytes, word) in block.as_chunks_mut::<6>().0.iter_mut().zip(words) {
-            bytes.copy_from_slice(&word.to_be_bytes()[2..]);
-        }
+    blocks(large).any(|(before, same)| {
+        filled += count_filled(before, same);
+        filled > SMALL_LIMIT
+    })
+}
+
+fn without_empty(large: Vec<u8>) -> Vec<u8> {
+    if has_many_filled(&large) {
+        return large;
     }
-    if filled > SMALL_LIMIT {
-        return text;
-    }
+    let mut highest = vec![0; REGISTERS];
+    merge(&large, &mut highest);
     let ranks = highest.iter().enumerate();
     pack_few(ranks.map(|(register, rank)| (register as u32) << RANK_BITS | u32::from(*rank)))
 }
@@ -365,7 +443,7 @@ fn add(key: &mut Key, elements: &[Key], held: &mut Locks) -> Option<Outcome<bool
     Some(Ok(is_new || raised > 0))
 }
 
-fn merge_all(keys: &[Key], held: &Locks) -> Outcome<Merged> {
+fn check_all<'a>(keys: &[Key], held: &'a Locks) -> Outcome<Vec<&'a [u8]>> {
     let mut texts = Vec::with_capacity(keys.len());
     for key in keys {
         let hash = hash_key(key);
@@ -376,15 +454,23 @@ fn merge_all(keys: &[Key], held: &Locks) -> Outcome<Merged> {
             None => {}
         }
     }
-    Ok(merge_texts(&texts))
+    Ok(texts)
 }
 
-fn store(key: &mut Key, merged: &Merged, held: &mut Locks) -> Option<Option<Item>> {
+fn store(key: &mut Key, merged: &[u8], held: &mut Locks) -> Option<Option<Item>> {
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
-    let expiry = shard.get(hash, key).map_or(NEVER, |item| item.expiry());
-    let text = Value::Text(pack(merged).into());
-    Some(shard.insert(hash, mem::take(key), text, expiry))
+    let expiry = shard.get(hash, key).map(|item| item.expiry());
+    if let Some(found) = expiry.and_then(|_| shard.find(hash, key))
+        && let Value::Text(text) = &mut shard.rows.items[found].value
+        && text.len() == merged.len()
+    {
+        text.copy_from_slice(merged);
+        shard.mark_changed(key);
+        return Some(None);
+    }
+    let text = Value::Text(merged.into());
+    Some(shard.insert(hash, mem::take(key), text, expiry.unwrap_or(NEVER)))
 }
 
 fn count(key: &[u8], held: &mut Locks) -> Option<Outcome<i64>> {
@@ -417,19 +503,21 @@ pub fn run(name: &[u8], keys: &mut [Key], held: &mut Locks, replies: &mut Vec<u8
         add(key, elements, held)?.map(|is_changed| format!(":{}\r\n", i32::from(is_changed)))
     } else if let (b"PFCOUNT", [key]) = (name, &*keys) {
         count(key, held)?.map(|count| format!(":{count}\r\n"))
-    } else {
+    } else if name == b"PFMERGE" {
         lock_all(keys.iter(), held)?;
-        let result = merge_all(keys, held);
+        let merged = check_all(keys, held).map(|texts| pack_merged(&texts));
         let mut replaced = None;
-        if let (b"PFMERGE", Ok(merged)) = (name, &result) {
+        if let Ok(merged) = &merged {
             replaced = store(&mut keys[0], merged, held)?;
         }
         held.let_go();
         drop(replaced);
-        result.map(|merged| match name {
-            b"PFMERGE" => "+OK\r\n".to_string(),
-            _ => format!(":{}\r\n", estimate_merged(&merged)),
-        })
+        merged.map(|_| "+OK\r\n".to_string())
+    } else {
+        lock_all(keys.iter(), held)?;
+        let merged = check_all(keys, held).map(|texts| merge_texts(&texts));
+        held.let_go();
+        merged.map(|merged| format!(":{}\r\n", estimate_merged(&merged)))
     };
     match result {
         Ok(reply) => replies.extend(reply.as_bytes()),
