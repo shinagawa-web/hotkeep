@@ -495,7 +495,9 @@ pub fn use_state<T>(action: impl FnOnce(&mut State) -> T) -> Option<T> {
         if state.is_none() {
             *state = State::new().ok();
         }
-        Some(action(state.as_mut()?))
+        let result = action(state.as_mut()?);
+        state.take_if(|state| state.lua.used_memory() > MEMORY / 2);
+        Some(result)
     })
 }
 
