@@ -8,6 +8,7 @@ use crate::cluster::map;
 use crate::replicas::{self, Changes};
 use crate::scan::matches;
 use crate::scripts::{self, Found, Loaded, Script};
+use crate::watch::count_changes;
 use crate::{ERROR_LIMIT, Key, bulk, bulks, missing, set_kind, shorten, values};
 
 const NOT_FOUND: &str = "-ERR Function not found\r\n";
@@ -158,6 +159,7 @@ impl Libraries {
 fn change(update: impl FnOnce(&mut Libraries) -> Loaded<()>) -> Loaded<()> {
     let mut libraries = LIBRARIES.lock().ok().ok_or(NO_LIBRARIES)?;
     update(&mut libraries)?;
+    count_changes(0, 1);
     if replicas::are_there() {
         let mut changes = Changes::default();
         changes.add(&[b"FUNCTION", b"RESTORE", &to_bytes(&libraries), b"FLUSH"]);
