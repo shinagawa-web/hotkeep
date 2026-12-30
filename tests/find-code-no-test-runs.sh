@@ -12,8 +12,10 @@ build_coverage_image() {
 
 build_coverage_image "FROM $rust" 'RUN rustup component add llvm-tools' &
 coverage_image=$!
+# Only the crate of the server gets counters, not the crates it uses: the list
+# below shows no code of those, and their counters take processor time.
 build_all --env LLVM_PROFILE_FILE=/dev/null \
-  --env RUSTFLAGS='-C instrument-coverage -C llvm-args=-runtime-counter-relocation'\
+  --env SERVER_FLAGS='-C instrument-coverage -C llvm-args=-runtime-counter-relocation'\
 ' -C llvm-args=-instrprof-atomic-counter-update-all'
 
 mkdir "$work/profile"
