@@ -1672,9 +1672,9 @@ impl Table {
     fn remove_sample(&mut self, used: u32, position: usize) -> Option<Item> {
         let item = self.rows.items.get(position);
         item.filter(|item| item.used.load(Relaxed) == used)?;
-        let removed = self.remove_at(position);
-        counts::add(EVICTED, u64::from(removed.is_unexpired()));
-        Some(removed)
+        let is_unexpired = self.rows.items[position].is_unexpired();
+        counts::add(EVICTED, u64::from(is_unexpired));
+        Some(self.remove_known(position, is_unexpired))
     }
 
     fn change_end(&mut self, position: usize, before: End, after: i64) -> End {
