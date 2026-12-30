@@ -678,7 +678,9 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
                 copy.add(request, round, &mut client).ok_or("not applied")?;
             }
             _ => {
-                arrived.take(request, round, &mut client).ok_or("not applied")?;
+                arrived
+                    .take(request, round, &mut client)
+                    .ok_or("not applied")?;
             }
         }
     }
