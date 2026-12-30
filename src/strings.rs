@@ -2,13 +2,14 @@ use std::io::Write;
 use std::mem;
 
 use crate::counts;
-use crate::sorted_set::{NOT_A_FLOAT, read_score};
+use crate::long_float::LongFloat;
+use crate::sorted_set::NOT_A_FLOAT;
 use crate::{
     Item, Key, LENGTH_LIMIT, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, SetOptions,
     SetReply, Table, Value, WRONG_TYPE, add, bit_fields, bit_operations, bits, bulk, change_stored,
-    decimal, find_range, from_start, get, get_and_remove, hash_key, hyperloglog, lock_shard,
-    missing, now, parse_number, read_expiry, read_options, read_positions, set, set_all,
-    strings_with_options, wrong_number,
+    find_range, from_start, get, get_and_remove, hash_key, hyperloglog, lock_shard, missing, now,
+    parse_number, read_expiry, read_options, read_positions, set, set_all, strings_with_options,
+    wrong_number,
 };
 
 pub const NOT_FINITE: &str = "-ERR increment would produce NaN or Infinity\r\n";
@@ -170,8 +171,8 @@ pub fn add_float(
 }
 
 fn sum(before: &[u8], step: &[u8]) -> Outcome<String> {
-    let near = read_score(before).ok_or(NOT_A_FLOAT)? + read_score(step).ok_or(NOT_A_FLOAT)?;
-    decimal::add(before, step, near)
+    let read = |text| LongFloat::read(text).ok_or(NOT_A_FLOAT);
+    read(before)?.show_sum(read(step)?)
 }
 
 pub fn get_and_expire(

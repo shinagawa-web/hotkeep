@@ -2,10 +2,11 @@ use std::io::Write;
 use std::mem;
 
 use crate::commands::count_pair_words;
-use crate::sorted_set::{NOT_A_FLOAT, read_score, write_score};
+use crate::long_float::LongFloat;
+use crate::sorted_set::{NOT_A_FLOAT, write_score};
 use crate::strings::read_end;
 use crate::{
-    Key, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, SetOptions, Value, WRONG_TYPE, decimal,
+    Key, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, SetOptions, Value, WRONG_TYPE,
     hash_key, lock_all, lock_shard, parse_number,
 };
 
@@ -13,6 +14,7 @@ const INFINITE_STEP: &str = "-ERR BYFLOAT increment cannot be Infinity\r\n";
 const INFINITE_VALUE: &str = "-ERR value cannot be Infinity\r\n";
 const BAD_BOUNDS: &str = "-ERR LBOUND can't be greater than UBOUND\r\n";
 const STEP_TOO_LARGE: &str = "-ERR applied increment would overflow\r\n";
+const INFINITE_CHANGE: &str = "-ERR applied increment would be Infinity\r\n";
 const NO_TIME: &str = "-ERR ENX flag requires an expiration\r\n";
 
 pub const CONDITIONS: &[&[u8]] = &[b"NX", b"XX"];
@@ -22,17 +24,17 @@ const WITH_WORD: [&[u8]; 8] = [
 
 pub type Choice<'a> = Option<(Vec<u8>, &'a [u8])>;
 
-struct AddOptions<'a> {
-    numbers: Numbers<'a>,
+struct AddOptions {
+    numbers: Numbers,
     saturates: bool,
     condition: Option<bool>,
     expiry: Option<i64>,
     keeps_expiry: bool,
 }
 
-enum Numbers<'a> {
+enum Numbers {
     Whole([i64; 3]),
-    Float([Option<&'a [u8]>; 3], [f64; 3]),
+    Float([LongFloat; 3]),
 }
 
 struct Sum {
@@ -66,7 +68,7 @@ pub fn choose<'a, const N: usize>(
     Ok(chosen)
 }
 
-fn read_add_options(options: &[Key]) -> Result<AddOptions<'_>, String> {
+fn read_add_options(options: &[Key]) -> Result<AddOptions, String> {
     let groups: [&[&[u8]]; 7] = [
         CONDITIONS,
         &[b"BYINT", b"BYFLOAT"],
@@ -84,15 +86,15 @@ fn read_add_options(options: &[Key]) -> Result<AddOptions<'_>, String> {
     let is_float = step.as_ref().is_some_and(|(name, _)| name == b"BYFLOAT");
     let words = [step, lower, upper].map(|choice| choice.map(|(_, word)| word));
     let numbers = if is_float {
-        let defaults = [1.0, f64::MIN, f64::MAX];
+        let defaults = [LongFloat::ONE, -LongFloat::MAX, LongFloat::MAX];
         let kind = "a valid float";
         let [step, lower, upper] = words;
-        let numbers = read_numbers([step, None, None], defaults, kind, read_score)?;
-        if numbers[0].is_infinite() {
+        let numbers = read_numbers([step, None, None], defaults, kind, LongFloat::read)?;
+        if !numbers[0].is_finite() {
             return Err(INFINITE_STEP.into());
         }
-        let numbers = read_numbers([None, lower, upper], numbers, kind, read_score)?;
-        Numbers::Float(words, numbers)
+        let numbers = read_numbers([None, lower, upper], numbers, kind, LongFloat::read)?;
+        Numbers::Float(numbers)
     } else {
         let kind = "an integer or out of range";
         let read = |word: &[u8]| parse_number(word, i64::MIN..=i64::MAX);
@@ -153,34 +155,26 @@ fn add_whole(
 
 fn add_float(
     before: &[u8],
-    words: [Option<&[u8]>; 3],
-    [step, lower, upper]: [f64; 3],
+    [step, lower, upper]: [LongFloat; 3],
     allowed: bool,
     saturates: bool,
 ) -> Outcome<Sum> {
-    let number = read_score(before).ok_or(NOT_A_FLOAT)?;
-    let unchanged = decimal::add(before, b"0", number).or(Err(INFINITE_VALUE))?;
-    let [word, low, high] = words.map(Option::unwrap_or_default);
-    let mut value = decimal::add(before, word, number + step)?;
-    let sum = read_score(value.as_bytes()).ok_or(NOT_A_FLOAT)?;
+    let before = LongFloat::read(before).ok_or(NOT_A_FLOAT)?;
+    if !before.is_finite() {
+        return Err(INFINITE_VALUE);
+    }
+    let sum = before + step;
     let nearest = sum.clamp(lower, upper);
-    let is_set = allowed && (saturates || sum == nearest);
-    if !is_set {
-        return Ok(Sum {
-            value: unchanged,
-            change: "0".into(),
-            is_set,
-        });
+    let is_exact = sum.is_finite() && sum == nearest;
+    let is_set = allowed && (saturates || is_exact);
+    let after = if is_set { nearest } else { before };
+    let change = after - before;
+    if !is_exact && !change.is_finite() {
+        return Err(INFINITE_CHANGE);
     }
-    if sum != nearest {
-        let bound = if sum < lower { low } else { high };
-        value = decimal::add(bound, b"0", nearest)?;
-    }
-    let opposite = format!("-{unchanged}").replace("--", "");
-    let change = decimal::add(value.as_bytes(), opposite.as_bytes(), nearest - number)?;
     Ok(Sum {
-        value,
-        change,
+        value: after.show(),
+        change: change.show(),
         is_set,
     })
 }
@@ -214,9 +208,7 @@ pub fn add(
     };
     let sum = match options.numbers {
         Numbers::Whole(numbers) => add_whole(before, numbers, allowed, options.saturates),
-        Numbers::Float(words, numbers) => {
-            add_float(before, words, numbers, allowed, options.saturates)
-        }
+        Numbers::Float(numbers) => add_float(before, numbers, allowed, options.saturates),
     };
     let sum = match sum {
         Ok(sum) => sum,
