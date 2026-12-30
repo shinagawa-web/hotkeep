@@ -9,7 +9,6 @@ use std::io::{self, ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::num::NonZeroU16;
 use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::task::Poll;
@@ -18,8 +17,7 @@ use std::{env, mem, slice, thread};
 
 use tikv_jemallocator::Jemalloc;
 use tokio::io::{
-    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Take, copy,
-    sink,
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, Take, copy, sink,
 };
 use tokio::net::TcpStream;
 use tokio::runtime::Builder;
@@ -33,12 +31,13 @@ use commands::Kind::{
 };
 use commands::Shards;
 use conditions::Condition;
-use counts::{COMMANDS, CONNECTIONS, EVICTED, EXPIRED, Input, SENT};
+use counts::{COMMANDS, CONNECTIONS, EVICTED, EXPIRED, SENT};
 use ends::End;
 use field_expiry::ExpiringHash;
 use measures::{Meter, has_password, hold};
 use packed::Packed;
 use path_hashes::PathHash;
+use reader::Reader;
 use replicas::Changes;
 use slots::{SLOTS, find_slot};
 use sorted_set::SortedSet;
@@ -82,6 +81,7 @@ mod operating;
 mod packed;
 mod path_hashes;
 mod places;
+mod reader;
 mod replicas;
 mod saving;
 mod scan;
@@ -1919,7 +1919,7 @@ fn start(mut stream: TcpStream, mut client: Client) {
 async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
     stream.set_nodelay(true)?;
     let (input, mut output) = stream.split();
-    let mut input = BufReader::new(Input(input));
+    let mut input = Reader::new(input);
     let mut logged_in = !has_password();
     let mut transaction = None::<Transaction>;
     let mut watching = Watching::default();
@@ -1933,24 +1933,12 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 send(&mut output, &mut replies).await?;
             }
             if client.subscriptions.is_none() {
-                loop {
-                    let socket = input.into_inner();
-                    socket.readable().await?;
-                    input = BufReader::new(socket);
-                    let filled = poll_fn(|context| {
-                        let filled = Pin::new(&mut input).poll_fill_buf(context);
-                        Poll::Ready(filled.map_ok(|_| ()))
-                    });
-                    if let Poll::Ready(filled) = filled.await {
-                        filled?;
-                        meter.begin(Instant::now(), client);
-                        break;
-                    }
-                }
+                input.fill_buf().await?;
+                meter.begin(Instant::now(), client);
             }
         }
         let read = if logged_in && let Some(length) = read_buffered(input.buffer(), &mut request) {
-            input.consume(length);
+            input.skip(length);
             Ok(())
         } else {
             request.clear();
@@ -1981,7 +1969,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
         let mut answered = match read {
             Ok(()) if request.is_empty() => continue,
             Ok(()) if logged_in && cluster::is_on() && *request[0] == *cluster::MESSAGE => {
-                cluster::receive(&request[1..], input.get_ref().as_ref())
+                cluster::receive(&request[1..], input.socket().as_ref())
             }
             Ok(()) => {
                 let is_usual =
@@ -2108,7 +2096,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             send(&mut output, &mut replies).await?;
         }
         if let Some(waiting) = waiting {
-            Box::pin(waiting.wait(input.get_ref(), &mut replies)).await?;
+            Box::pin(waiting.wait(input.socket(), &mut replies)).await?;
             client.listed.set(BLOCKED, false);
             calls::note_late(meter.command(), &replies);
             meter.note(&request, client, replies.len(), false);

@@ -17,6 +17,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::clients::{Client, PRIMARY as FROM_PRIMARY, REPLICA};
 use crate::counts::Input;
+use crate::reader::Reader;
 use crate::{
     Item, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, blocking, bulk, bulks, cluster, commands, database_count, failover, find_shard,
@@ -359,10 +360,10 @@ pub fn accept(port: &Key, client: &mut Client, replies: &mut Vec<u8>) -> Option<
 pub async fn feed(
     port: &[u8],
     client: &Client,
-    input: &mut BufReader<Input<'_>>,
+    input: &mut Reader<'_>,
     output: &mut WriteHalf<'_>,
 ) -> Result<()> {
-    let host = input.get_ref().peer_addr()?.ip().to_string();
+    let host = input.socket().peer_addr()?.ip().to_string();
     client.listed.set(REPLICA, true);
     let feed = Feed::new(client.id, host, port, client.task.clone());
     let confirmed = feed.confirmed.clone();
@@ -421,7 +422,7 @@ impl Wait {
 
     pub async fn run(
         self,
-        input: &mut BufReader<Input<'_>>,
+        input: &mut Reader<'_>,
         output: &mut WriteHalf<'_>,
         replies: &mut Vec<u8>,
     ) -> io::Result<()> {
@@ -435,7 +436,7 @@ impl Wait {
                 confirmed.await;
             }
         };
-        let closing = async { Err(blocking::notice_close(input.get_ref()).await) };
+        let closing = async { Err(blocking::notice_close(input.socket()).await) };
         let done = timeout(self.limit, first_of(waiting, closing)).await;
         done.unwrap_or(Ok(()))?;
         let count = count_confirmed(self.position).unwrap_or_default();

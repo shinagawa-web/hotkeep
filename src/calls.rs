@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::mem;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use crate::clients::Client;
 use crate::counts::{self, ERRORS, OF_COMMAND, add_to_command};
@@ -51,9 +50,8 @@ pub fn find_shown(shown: &[u8]) -> usize {
     })
 }
 
-pub fn add_time(place: usize, spent: Duration, count: u32) {
-    let nanos = spent.as_nanos() as u64 * u64::from(count);
-    add_to_command(place, NANOS, nanos);
+pub fn add_time(place: usize, nanos: u64, count: u32) {
+    add_to_command(place, NANOS, nanos * u64::from(count));
 }
 
 fn find_error(reply: &[u8]) -> Option<&[u8]> {
