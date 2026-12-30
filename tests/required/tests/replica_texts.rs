@@ -100,3 +100,32 @@ fn expiries_of_every_command_and_type_arrive() {
     wait_until_same(&mut primary, &mut replica, "HGET hash a");
     wait_until_same(&mut primary, &mut replica, "GET text");
 }
+
+#[test]
+fn short_commands_are_refused_with_a_replica() {
+    let (first, second) = (start_server(), start_server());
+    let mut primary = first.connect("primary: ");
+    let mut replica = second.connect("replica: ");
+    follow(&mut replica, &mut primary, &first);
+    run(&mut primary, "RPUSH key a", b":1\r\n");
+    for name in [
+        "expire",
+        "pexpire",
+        "expireat",
+        "pexpireat",
+        "hdel",
+        "hset",
+        "lpush",
+        "rpush",
+        "sadd",
+        "srem",
+        "xadd",
+        "zadd",
+        "zrem",
+    ] {
+        let error = format!("-ERR wrong number of arguments for '{name}' command\r\n");
+        run(&mut primary, &format!("{name} key"), error.as_bytes());
+    }
+    run(&mut primary, "RPUSH key b", b":2\r\n");
+    wait_until_same(&mut primary, &mut replica, "LRANGE key 0 -1");
+}
