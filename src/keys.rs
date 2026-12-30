@@ -66,10 +66,23 @@ impl<T: Row + Clone> Clone for Rows<T> {
 pub fn lock(shards: impl Iterator<Item = usize>, held: &mut Locks) -> Option<()> {
     let first = held.database * SHARDS;
     let mut numbers: Vec<_> = shards.map(|shard| first + shard).collect();
-    numbers.sort_unstable();
-    numbers.dedup();
+    if numbers.len() < shard_count() / 16 {
+        numbers.sort_unstable();
+        numbers.dedup();
+    } else {
+        numbers = sort_many(&numbers, first);
+    }
     held.tables.reserve(numbers.len());
     lock_sorted(numbers.into_iter(), held)
+}
+
+fn sort_many(numbers: &[usize], first: usize) -> Vec<usize> {
+    let mut wanted = vec![false; shard_count()];
+    for number in numbers {
+        wanted[number - first] = true;
+    }
+    let shards = (0..wanted.len()).filter(|shard| wanted[*shard]);
+    shards.map(|shard| first + shard).collect()
 }
 
 pub fn lock_tables(numbers: BTreeSet<usize>, held: &mut Locks) -> Option<()> {
