@@ -1394,73 +1394,7 @@ const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 16] = [
     (1, b"RESET", &[]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 79] = [
-    KnownDifference {
-        command: "XPENDING",
-        reason: "#344: the number of words is checked first",
-        is_expected: |_, valkey, _| valkey == b"-ERR syntax error\r\n",
-    },
-    KnownDifference {
-        command: "PUBSUB",
-        reason: "#344: Valkey leaves out the empty channel",
-        is_expected: |words, valkey, hotkeep| {
-            let [valkey, hotkeep] = [valkey, hotkeep].map(|reply| sort_fields(reply, 1));
-            (has_word(words, b"CHANNELS") || has_word(words, b"SHARDCHANNELS"))
-                && valkey
-                    .zip(hotkeep)
-                    .is_some_and(|((_, valkey), (_, mut hotkeep))| {
-                        hotkeep.retain(|channel| channel != b"$0\r\n\r\n");
-                        valkey == hotkeep
-                    })
-        },
-    },
-    KnownDifference {
-        command: "XINFO",
-        reason: "#344: a consumer that waited in vain is not active",
-        is_expected: |_, valkey, hotkeep| {
-            let lines = split_lines(valkey);
-            let hotkeep = split_lines(hotkeep);
-            let is_unused = |place: usize| {
-                lines[place] == b":-1\r"
-                    && [&b"inactive\r"[..], b"active-time\r"].contains(&lines[place - 1])
-            };
-            let mut same = hotkeep.clone();
-            for place in 1..lines.len().min(same.len()) {
-                if is_unused(place) {
-                    same[place] = lines[place];
-                }
-            }
-            has_same_stream(valkey, &same.join(&b'\n'))
-        },
-    },
-    KnownDifference {
-        command: "XINFO",
-        reason: "#344: the error shows the subcommand as it was sent",
-        is_expected: |_, valkey, hotkeep| {
-            valkey.starts_with(b"-ERR unknown subcommand") && valkey.eq_ignore_ascii_case(hotkeep)
-        },
-    },
-    KnownDifference {
-        command: "XACKDEL",
-        reason: "#344: the kind of the key is checked before the options",
-        is_expected: |_, valkey, hotkeep| {
-            valkey.starts_with(b"-WRONGTYPE ") && hotkeep.starts_with(b"-ERR ")
-        },
-    },
-    KnownDifference {
-        command: "XDELEX",
-        reason: "#344: the kind of the key is checked before the options",
-        is_expected: |_, valkey, hotkeep| {
-            valkey.starts_with(b"-WRONGTYPE ") && hotkeep.starts_with(b"-ERR ")
-        },
-    },
-    KnownDifference {
-        command: "OBJECT",
-        reason: "#344: the error of FREQ says more",
-        is_expected: |_, valkey, hotkeep| {
-            hotkeep.starts_with(b"-ERR An LFU") && valkey.starts_with(hotkeep.trim_ascii_end())
-        },
-    },
+const KNOWN_DIFFERENCES: [KnownDifference; 72] = [
     KnownDifference {
         command: "DUMP",
         reason: "each server has its own form, it must restore the same value",
@@ -1791,8 +1725,7 @@ const RESTORE_TIMES: [&[u8]; 9] = [
     b"0", b"0", b"0", b"0", b"100000", b"300499", b"-1", b"text", b"",
 ];
 const BLOCK_TIMES: [&[u8]; 6] = [b"1", b"10", b"10", b"-1", b"0.01", b"text"];
-// An earlier ID wakes those who wait in hotkeep, but not in Valkey (#344).
-const LAST_ID: Argument = One(&[b"$"]);
+const LAST_ID: Argument = One(&START_IDS);
 const GROUP: Argument = One(&[b"1", b"1", b"1", b"2", b"2", b"3"]);
 const NEW_IDS: [&[u8]; 14] = [
     b"1-*", b"1-*", b"1-*", b"2-*", b"2-*", b"2-*", b"3-*", b"3-*", b"1", b"2-7", b"3-7", b"9-*",
@@ -3943,13 +3876,7 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
             && !is_one_of(&a.words, &["DUMP"])
     });
     for group in groups {
-        // Valkey creates the waiting consumer in a stream that is restored (#344).
-        let replaces_stream = waiting.is_some_and(|step| is_stream_read(&step.words))
-            && group
-                .iter()
-                .chain(queued[group[0].connection].iter().copied())
-                .any(|step| is_one_of(&step.words, &["RESTORE"]));
-        if (replaces_stream || [READER, WAITER].contains(&group[0].connection))
+        if [READER, WAITER].contains(&group[0].connection)
             && let Some(step) = waiting.take()
         {
             let [valkey, hotkeep] = wake(&mut connections, &step.words)?;
