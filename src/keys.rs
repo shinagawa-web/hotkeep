@@ -27,21 +27,67 @@ const EXPIRY_OPTIONS: [&[u8]; 4] = [b"NX", b"XX", b"GT", b"LT"];
 type Contents = (Rows<Item>, BTreeSet<(i64, u32)>, BTreeSet<(i64, u32)>);
 
 impl Table {
-    fn exchange(&mut self, contents: &mut Contents) {
+    fn empty(&mut self) -> Contents {
         self.mark_all_changed();
         let room = self.rows.items.capacity();
-        mem::swap(&mut self.rows, &mut contents.0);
+        let contents = (
+            mem::take(&mut self.rows),
+            mem::take(&mut self.expiries),
+            mem::take(&mut self.field_expiries),
+        );
+        self.note_exchanged(room);
+        contents
+    }
+
+    fn exchange(&mut self, other: &mut Table) {
+        self.mark_all_changed();
+        other.mark_all_changed();
+        let rooms = [&*self, other].map(|table| table.rows.items.capacity());
+        mem::swap(&mut self.rows, &mut other.rows);
+        mem::swap(&mut self.expiries, &mut other.expiries);
+        mem::swap(&mut self.field_expiries, &mut other.field_expiries);
+        self.note_exchanged(rooms[0]);
+        other.note_exchanged(rooms[1]);
+    }
+
+    fn note_exchanged(&mut self, room: usize) {
         self.note_room(room);
-        mem::swap(&mut self.expiries, &mut contents.1);
-        mem::swap(&mut self.field_expiries, &mut contents.2);
         self.note_filled();
         self.mark_all_changed();
-        let now = now();
         let marks = self.watched.values_mut().flatten();
-        marks.for_each(|(_, start)| *start = now);
+        marks.for_each(|(_, start)| *start = now());
+    }
+
+    pub fn is_unused(&self) -> bool {
+        self.rows.items.capacity() == 0
+    }
+
+    fn is_unknown(&self) -> bool {
+        self.is_unused() && self.watched.is_empty() && self.waiting.is_empty()
+    }
+
+    fn has_due(&self, now: i64) -> bool {
+        let first = self.field_expiries.first();
+        self.first_held(now).is_some() || first.is_some_and(|(expiry, _)| *expiry <= now)
+    }
+
+    fn list_matching(&self, pattern: &[u8], now: i64, bulks: &mut Vec<u8>) -> Option<usize> {
+        let mut count = 0;
+        let takes_all = pattern == b"*";
+        for item in &self.rows.items {
+            let is_wanted = takes_all || scan::matches(pattern, &item.key);
+            if is_wanted && item.is_unexpired_at(now) && !item.value.has_ended() {
+                count += 1;
+                bulk(&item.key, bulks)?;
+            }
+        }
+        Some(count)
     }
 
     fn mark_all_changed(&mut self) {
+        if self.watched.is_empty() && self.waiting.is_empty() {
+            return;
+        }
         let keys = self.watched.keys().chain(self.waiting.keys());
         let changed = keys.filter(|key| {
             let position = self.find(hash_key(key), key);
@@ -338,16 +384,22 @@ pub fn swap(first: &[u8], second: &[u8], held: &mut Locks, replies: &mut Vec<u8>
         }
     };
     let shards = 0..if first == second { 0 } else { shard_count() };
-    let numbers = shards.map(|shard| [first * SHARDS + shard, second * SHARDS + shard]);
-    lock_tables(numbers.clone().flatten().collect(), held)?;
+    let numbers = shards.clone();
+    let numbers = numbers.map(|shard| [first * SHARDS + shard, second * SHARDS + shard]);
+    let sorted = [first.min(second), first.max(second)].into_iter();
+    let sorted = sorted.flat_map(|database| {
+        let start = database * SHARDS;
+        shards.clone().map(move |shard| start + shard)
+    });
+    lock_sorted(sorted, held)?;
     let words = [first, second].map(|database| database.to_string());
     held.note(&[b"SWAPDB", words[0].as_bytes(), words[1].as_bytes()]);
     counts::swap_databases(first, second);
     count_changes(0, 1);
     for [first, second] in numbers {
-        let mut contents = Contents::default();
-        for number in [first, second, first] {
-            lock_table(number, held)?.exchange(&mut contents);
+        let [first, second] = held.tables.pair(first, second)?;
+        if !first.is_unknown() || !second.is_unknown() {
+            first.exchange(second);
         }
     }
     held.let_go();
@@ -410,17 +462,24 @@ fn put(
     Some(Ok(true))
 }
 
+pub fn next_shard(from: usize, held: &Locks) -> usize {
+    if held.in_script {
+        from
+    } else {
+        room::next_used(held.database, from)
+    }
+}
+
 pub fn find(pattern: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let mut count = 0;
     let mut bulks = Vec::new();
-    for shard in 0..shard_count() {
+    let now = now();
+    let mut shard = next_shard(0, held);
+    while shard < shard_count() {
         let table = lock_shard((shard as u64) << 32, held)?;
-        for item in &table.rows.items {
-            if scan::matches(pattern, &item.key) && item.is_present() {
-                count += 1;
-                bulk(&item.key, &mut bulks)?;
-            }
-        }
+        count += table.list_matching(pattern, now, &mut bulks)?;
+        drop(table);
+        shard = next_shard(shard + 1, held);
     }
     write!(replies, "*{count}\r\n").ok()?;
     replies.extend(bulks);
@@ -429,8 +488,11 @@ pub fn find(pattern: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<(
 
 pub fn count(held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let mut count = 0;
-    for shard in 0..shard_count() {
-        count += read_present(shard, held, |table| table.rows.items.len())?;
+    let now = operating::removal_time();
+    let mut shard = next_shard(0, held);
+    while shard < shard_count() {
+        count += read_present_at(shard, now, held, |table| table.rows.items.len())?;
+        shard = next_shard(shard + 1, held);
     }
     write!(replies, ":{count}\r\n").ok()
 }
@@ -496,6 +558,9 @@ fn read_present_at<T>(
 ) -> Option<T> {
     let mut removed = Vec::new();
     let mut table = lock_shard((shard as u64) << 32, held)?;
+    if !table.has_due(now) {
+        return Some(read(&table));
+    }
     removed.extend(table.remove_ended_hashes(now));
     loop {
         let expired = table.remove_expired(now);
@@ -524,22 +589,23 @@ pub fn remove_all(
     } else {
         held.database..held.database + 1
     };
-    let emptied = databases.clone();
     let numbers = databases.start * SHARDS..databases.end * SHARDS;
-    let shards = databases
-        .flat_map(|database| (0..shard_count()).map(move |shard| database * SHARDS + shard));
-    lock_tables(shards.collect(), held)?;
+    let opened = databases.filter(|database| DATA[*database].get().is_some());
+    let emptied = opened.clone();
+    let shards =
+        opened.flat_map(|database| (0..shard_count()).map(move |shard| database * SHARDS + shard));
+    lock_sorted(shards, held)?;
     held.note(&[name]);
     emptied.for_each(counts::forget_database);
     let mut removed = Vec::new();
     let tables = held.tables.values_mut();
-    for table in tables.filter(|table| numbers.contains(&table.number)) {
+    let tables = tables.filter(|table| numbers.contains(&table.number));
+    for table in tables.filter(|table| !table.is_unknown()) {
         if MEMORY_LIMIT.load(Relaxed) > 0 {
             let items = table.rows.items.iter();
             change_stored(items.map(|item| item.memory()).sum(), 0);
         }
-        let mut contents = Contents::default();
-        table.exchange(&mut contents);
+        let contents = table.empty();
         table.count_changes(contents.0.items.len() as i64);
         removed.push(contents);
     }
