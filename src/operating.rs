@@ -9,8 +9,9 @@ use crate::measures::{self, SETTINGS, SPIKED, hold};
 use crate::saving::{self, After, Saving};
 use crate::{
     ERROR_LIMIT, KEEPS_DATA, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR,
-    Value, bulk, bulks, channels, commands, hash_key, keys, lock_shard, missing, now, parse_number,
-    read_memory_limit, read_memory_policy, set_kind, shorten, show_text, wrong_number,
+    Value, bulk, bulks, channels, commands, hash_key, keys, limits, lock_shard, missing, now,
+    parse_number, read_memory_limit, read_memory_policy, set_kind, shorten, show_text,
+    wrong_number,
 };
 
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
@@ -172,6 +173,12 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
         let read = setting.read(value);
         let read = read.map_err(|error| format!("{start}{error}\r\n"))?;
         changes.push((setting, read));
+    }
+    if let Some((setting, count)) = changes
+        .iter()
+        .find(|(setting, _)| setting.name == "maxclients")
+    {
+        limits::check(setting, *count)?;
     }
     if let Some(limit) = memory_limit {
         keys::change_memory_limit(limit, held).ok_or("")?;

@@ -68,6 +68,7 @@ mod hyperloglog;
 mod info;
 mod keys;
 mod lcs;
+mod limits;
 mod lists;
 mod lua_patterns;
 mod measures;
@@ -1394,6 +1395,7 @@ fn main() -> Result<()> {
     let arguments = env::args().skip(1).collect::<Vec<_>>();
     let (port, addresses, settings, primary) = read_arguments(&arguments).ok_or(USAGE)?;
     LazyLock::force(&counts::STARTED);
+    limits::fit_to_open_files();
     if let Some(limit) = env::var_os("MAX_MEMORY") {
         let limit = limit.to_str().and_then(read_memory_limit);
         let limit = limit.filter(|limit| *limit > 0);
@@ -1750,14 +1752,20 @@ fn find_shard(hash: u64) -> usize {
 async fn accept(listener: tokio::net::TcpListener) {
     loop {
         if let Ok((stream, address)) = listener.accept().await {
-            counts::add(CONNECTIONS, 1);
-            let client = Client::new(&stream, address);
-            let task = client.task.clone();
-            task.get_or_init(|| tokio::spawn(serve(stream, client)).abort_handle());
+            match Client::new(&stream, address, limits::most_clients()) {
+                Some(client) => start(stream, client),
+                None => drop(tokio::spawn(limits::refuse(stream, address))),
+            }
         } else {
             sleep(ACCEPT_PAUSE).await;
         }
     }
+}
+
+fn start(stream: TcpStream, client: Client) {
+    counts::add(CONNECTIONS, 1);
+    let task = client.task.clone();
+    task.get_or_init(|| tokio::spawn(serve(stream, client)).abort_handle());
 }
 
 async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {

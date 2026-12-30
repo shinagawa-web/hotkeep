@@ -107,11 +107,13 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(stream: &TcpStream, address: SocketAddr) -> Client {
+    pub fn new(stream: &TcpStream, address: SocketAddr, limit: usize) -> Option<Client> {
         let id = NEXT_ID.fetch_add(1, Relaxed);
         let listed = Arc::new(Listed::new(id, stream, address));
-        hold(&CLIENTS).insert(id, listed.clone());
-        Client {
+        let mut clients = hold(&CLIENTS);
+        (clients.len() < limit).then(|| clients.insert(id, listed.clone()))?;
+        drop(clients);
+        Some(Client {
             id,
             protocol: 2,
             database: 0,
@@ -132,7 +134,7 @@ impl Client {
             listed,
             killed: None,
             last_reply: None,
-        }
+        })
     }
 
     pub fn change(&mut self, protocol: i64, name: Option<&Key>) {

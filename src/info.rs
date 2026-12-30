@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use crate::counts::{self, shorten_size};
 use crate::{
     KEEPS_DATA, Key, MEMORY_LIMIT, POLICY_NAMES, REDIS_VERSION, blocking, clients, cluster,
-    database_count, mode, replicas, saving, show_text,
+    database_count, limits, mode, replicas, saving, show_text,
 };
 
 const DAY: u64 = 24 * 60 * 60;
@@ -46,6 +46,7 @@ fn describe_server() -> Option<String> {
 fn describe_clients() -> Option<String> {
     let fields = [
         ("connected_clients", clients::count().to_string()),
+        ("maxclients", limits::most_clients().to_string()),
         ("blocked_clients", blocking::count().to_string()),
     ];
     write_section("Clients", &fields)
@@ -72,12 +73,20 @@ fn describe_memory() -> Option<String> {
 }
 
 fn describe_stats() -> Option<String> {
-    let [hits, misses, evicted, expired, commands, connections] =
-        counts::totals().map(|total| total.to_string());
+    let [
+        hits,
+        misses,
+        evicted,
+        expired,
+        commands,
+        connections,
+        rejected,
+    ] = counts::totals().map(|total| total.to_string());
     let fields = [
         ("total_connections_received", connections),
         ("total_commands_processed", commands),
         ("instantaneous_ops_per_sec", counts::rate().to_string()),
+        ("rejected_connections", rejected),
         ("expired_keys", expired),
         ("evicted_keys", evicted),
         ("keyspace_hits", hits),

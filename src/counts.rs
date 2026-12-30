@@ -14,7 +14,8 @@ pub const EVICTED: usize = 2;
 pub const EXPIRED: usize = 3;
 pub const COMMANDS: usize = 4;
 pub const CONNECTIONS: usize = 5;
-const TOTALS: usize = 6;
+pub const REJECTED: usize = 6;
+const TOTALS: usize = 7;
 
 pub const KEYS: usize = 0;
 const ENDING: usize = 1;
