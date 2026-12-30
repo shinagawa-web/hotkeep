@@ -9,11 +9,10 @@ use crate::commands::{self, Command, KeyPlaces::*, NAMES};
 use crate::slots::find_slot;
 use crate::sorted_set::SortedSet;
 use crate::{
-    CLOCK, ERROR_LIMIT, Group, Hash, Item, KEEPS_DATA, Key, List, Locks, MEMORY_LIMIT,
-    NOT_A_NUMBER, Outcome, POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk,
-    bulks, channels, cluster, counts, database_count, descriptions, functions, hash_key,
-    lock_shard, measures, missing, operating, parse_number, replicas, saving, scan, scripts,
-    shorten, wrong_number,
+    CLOCK, ERROR_LIMIT, Group, Item, KEEPS_DATA, Key, List, Locks, MEMORY_LIMIT, NOT_A_NUMBER,
+    Outcome, POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Set, Table, Value, bulk, bulks, channels,
+    cluster, counts, database_count, descriptions, functions, hash_key, lock_shard, measures,
+    missing, operating, parse_number, replicas, saving, scan, scripts, shorten, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
@@ -73,11 +72,14 @@ impl Value {
             Value::Group(group) => &**group,
         };
         let (is_small, large) = match group {
-            Group::Hash(hash) => (matches!(hash, Hash::Small(_) | Hash::Timed(_)), "hashtable"),
+            Group::Hash(hash) => (hash.is_short(), "hashtable"),
             Group::List(list) => (matches!(list, List::Small(_)), "quicklist"),
             Group::Set(Set::Whole(whole)) => (!whole.was_large(), "hashtable"),
             Group::Set(set) => (matches!(set, Set::Small(_)), "hashtable"),
-            Group::SortedSet(set) => (matches!(set, SortedSet::Small(_)), "skiplist"),
+            Group::SortedSet(set) => (
+                matches!(set, SortedSet::Small(packed) if packed.is_short()),
+                "skiplist",
+            ),
             Group::Paths(_) => (false, "pathhash"),
             Group::Stream(_) => (false, "stream"),
         };
