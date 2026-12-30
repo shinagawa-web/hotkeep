@@ -3,7 +3,7 @@ use support::{Connection, MISSING, OK, bulk, check, on_connection, request, run}
 const SUBCOMMANDS: [&str; 4] = ["ENCODING", "REFCOUNT", "IDLETIME", "FREQ"];
 const ABORTED: &[u8] = b"-EXECABORT Transaction discarded because of previous errors.\r\n";
 const MOST_SECONDS: u64 = 60;
-const MAKE: [(&str, &[u8]); 9] = [
+const MAKE: [(&str, &[u8]); 10] = [
     ("SET KEY word", OK),
     ("SET KEY 1.5", OK),
     ("SET KEY 007", OK),
@@ -11,6 +11,7 @@ const MAKE: [(&str, &[u8]); 9] = [
     ("APPEND KEY text", b":4\r\n"),
     ("RPUSH KEY 1 2", b":2\r\n"),
     ("SADD KEY 1 2", b":2\r\n"),
+    ("SADD KEY a b", b":2\r\n"),
     ("HSET KEY f 1", b":1\r\n"),
     ("ZADD KEY 1 a", b":1\r\n"),
 ];
