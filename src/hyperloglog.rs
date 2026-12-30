@@ -20,7 +20,9 @@ const FIRST_BYTES: u8 = ((REGISTERS * RANKS) >> 16) as u8;
 const SMALL_LIMIT: usize = 1000;
 const LARGE_LENGTH: usize = MARK.len() + REGISTERS / 4 * 3;
 const SUM_FACTOR: u64 = 0x9e37_79b9_7f4a_7c15;
+const CHECK_FACTOR: u32 = 0x9e37_79b1;
 const EXACT_RANK: u32 = 14;
+const NOT_COUNTED: u32 = 1 << 31;
 const TOGETHER: usize = 64;
 const PACKED_TOGETHER: usize = TOGETHER / 4 * 3;
 const OUTER: &[u8] = [[0xfc, 0, 0x3f]; PACKED_TOGETHER / 3].as_flattened();
@@ -34,10 +36,103 @@ const DAMAGED: &str = "-INVALIDOBJ Corrupted HLL object detected\r\n";
 
 type Entry = [u8; 3];
 type Block = [u8; PACKED_TOGETHER];
+type Words = [u32; PACKED_TOGETHER / 4];
+type Check = [u32; 2];
 
 enum Merged {
     Few(Vec<u32>),
     All(Vec<u8>),
+}
+
+struct Sums {
+    filled: f64,
+    empty: u32,
+    is_exact: bool,
+    is_counted: bool,
+}
+
+struct Kept {
+    sums: Sums,
+    check: Check,
+}
+
+impl Sums {
+    fn raise(&mut self, before: u8, rank: u8) {
+        self.filled += weigh_rank(rank) - weigh_rank(before);
+        self.empty = self.empty.wrapping_sub(u32::from(before == 0));
+        self.is_exact &= u32::from(rank) <= EXACT_RANK;
+        self.is_counted = false;
+    }
+
+    fn estimate(&self) -> i64 {
+        let registers = REGISTERS as f64;
+        let share = f64::from(self.empty) / registers;
+        let sum = self.filled + registers * weigh_empty(share);
+        (registers * registers / (2.0 * LN_2 * sum)).round() as i64
+    }
+
+    fn to_number(&self) -> u64 {
+        let filled = (self.filled * f64::from(1 << EXACT_RANK)) as u32;
+        let mark = NOT_COUNTED * u32::from(!self.is_counted);
+        u64::from(filled) << 32 | u64::from(self.empty | mark)
+    }
+
+    fn from_number(number: u64) -> Option<Sums> {
+        let (filled, last) = ((number >> 32) as u32, number as u32);
+        let empty = last & !NOT_COUNTED;
+        let is_possible = filled >> (REGISTER_BITS + EXACT_RANK) == 0 && empty <= REGISTERS as u32;
+        is_possible.then_some(Sums {
+            filled: f64::from(filled) / f64::from(1 << EXACT_RANK),
+            empty,
+            is_exact: true,
+            is_counted: last < NOT_COUNTED,
+        })
+    }
+
+    fn check(&self) -> Check {
+        let mixed = self.to_number().wrapping_mul(SUM_FACTOR);
+        [(mixed >> 32) as u32, mixed as u32]
+    }
+}
+
+impl Kept {
+    fn new(text: &[u8], sums: Sums) -> Kept {
+        let check = sums.check();
+        let mut kept = Kept { sums, check };
+        kept.change_check([0; 2], check_content(text));
+        kept
+    }
+
+    fn read(text: &[u8]) -> Option<Kept> {
+        let tail = text.strip_prefix(COUNTED)?.last_chunk()?;
+        let number = u128::from_be_bytes(*tail);
+        let sums = Sums::from_number((number >> 64) as u64)?;
+        let check = [(number >> 32) as u32, number as u32];
+        Some(Kept { sums, check })
+    }
+
+    fn change_check(&mut self, before: Check, after: Check) {
+        for (check, (before, after)) in self.check.iter_mut().zip(before.into_iter().zip(after)) {
+            *check = check.wrapping_sub(before).wrapping_add(after);
+        }
+    }
+
+    fn change_sums(&mut self, change: impl FnOnce(&mut Sums)) {
+        let check = self.sums.check();
+        change(&mut self.sums);
+        self.change_check(check, self.sums.check());
+    }
+
+    fn to_bytes(&self) -> [u8; COUNT_LENGTH] {
+        let [first, second] = self.check.map(u128::from);
+        (u128::from(self.sums.to_number()) << 64 | first << 32 | second).to_be_bytes()
+    }
+
+    fn write(&self, text: &mut Vec<u8>) {
+        text.reserve_exact(COUNT_LENGTH);
+        text[..MARK.len()].copy_from_slice(COUNTED);
+        text.extend(self.to_bytes());
+    }
 }
 
 fn to_number([first, second, third]: Entry) -> u32 {
@@ -83,21 +178,76 @@ fn sum_up(text: &[u8]) -> u64 {
     })
 }
 
+fn to_words(block: &Block) -> Words {
+    let mut words = [0; PACKED_TOGETHER / 4];
+    for (word, bytes) in words.iter_mut().zip(block.as_chunks().0) {
+        *word = u32::from_le_bytes(*bytes);
+    }
+    words
+}
+
+fn mix(words: Words) -> u32 {
+    words.iter().fold(0, |all: u32, word| {
+        all.wrapping_mul(CHECK_FACTOR).wrapping_add(*word)
+    })
+}
+
+fn check_content(text: &[u8]) -> Check {
+    let (blocks, rest) = text[MARK.len()..].as_chunks();
+    let mut last = [0; PACKED_TOGETHER];
+    last[..rest.len()].copy_from_slice(rest);
+    let mut sums = [text.len() as u32; PACKED_TOGETHER / 4];
+    let mut totals = [0_u32; PACKED_TOGETHER / 4];
+    blocks.iter().chain([&last]).for_each(|block| {
+        for ((sum, total), word) in sums.iter_mut().zip(&mut totals).zip(to_words(block)) {
+            *sum = sum.wrapping_add(word);
+            *total = total.wrapping_add(*sum);
+        }
+    });
+    [mix(sums), mix(totals)]
+}
+
+fn check_block(large: &[u8], register: usize) -> Check {
+    let blocks = large[MARK.len()..].as_chunks().0;
+    let place = register / TOGETHER;
+    let sum = mix(to_words(&blocks[place]));
+    [sum, sum.wrapping_mul((blocks.len() + 1 - place) as u32)]
+}
+
 fn kept_count(text: &[u8]) -> Option<i64> {
+    if let Some(kept) = Kept::read(text) {
+        let right = Kept::new(without_count(text), kept.sums);
+        return (right.check == kept.check).then(|| right.sums.estimate());
+    }
     let (counted, sum) = text.split_last_chunk()?;
     let (_, count) = counted.split_last_chunk()?;
     let is_right = text.starts_with(COUNTED) && sum_up(counted) == u64::from_le_bytes(*sum);
     is_right.then_some(!i64::from_be_bytes(*count))
 }
 
-fn keep_count(text: &mut Box<[u8]>, count: i64) {
+fn mark_counted(text: &mut [u8]) -> bool {
+    let kept = Kept::read(text).filter(|kept| !kept.sums.is_counted);
+    let is_first = kept.is_some();
+    if let Some(mut kept) = kept {
+        kept.change_sums(|sums| sums.is_counted = true);
+        let start = text.len() - COUNT_LENGTH;
+        text[start..].copy_from_slice(&kept.to_bytes());
+    }
+    is_first
+}
+
+fn keep_count(text: &mut Box<[u8]>, sums: Sums) {
     let length = without_count(text).len();
     let mut bytes = mem::take(text).into_vec();
     bytes.truncate(length);
-    bytes.reserve_exact(COUNT_LENGTH);
-    bytes[..MARK.len()].copy_from_slice(COUNTED);
-    bytes.extend((!count).to_be_bytes());
-    bytes.extend(sum_up(&bytes).to_le_bytes());
+    if sums.is_exact {
+        Kept::new(&bytes, sums).write(&mut bytes);
+    } else {
+        bytes.reserve_exact(COUNT_LENGTH);
+        bytes[..MARK.len()].copy_from_slice(COUNTED);
+        bytes.extend((!sums.estimate()).to_be_bytes());
+        bytes.extend(sum_up(&bytes).to_le_bytes());
+    }
     *text = bytes.into();
 }
 
@@ -118,11 +268,11 @@ fn check(text: &[u8]) -> Outcome<&[u8]> {
 fn are_in_order(entries: &[Entry]) -> bool {
     let (mut next, mut is_right) = (0, true);
     for entry in entries {
-        let register = split(*entry).0;
-        is_right &= register >= next;
-        next = register + 1;
+        let number = to_number(*entry);
+        is_right &= number >= next;
+        next = (number | (RANKS as u32 - 1)) + 1;
     }
-    is_right && next <= REGISTERS
+    is_right && next as usize <= REGISTERS * RANKS
 }
 
 fn find_place(element: &[u8]) -> (usize, u8) {
@@ -134,7 +284,11 @@ fn find_place(element: &[u8]) -> (usize, u8) {
     (register as usize, rest.leading_zeros() as u8 + 1)
 }
 
-fn raise(text: &mut Vec<u8>, register: usize, rank: u8) -> bool {
+fn weigh_rank(rank: u8) -> f64 {
+    f64::from(u8::from(rank > 0)) * f64::from_bits((1023 - u64::from(rank)) << 52)
+}
+
+fn raise(text: &mut Vec<u8>, register: usize, rank: u8) -> Option<u8> {
     let is_large = text.len() == LARGE_LENGTH;
     let entries = text[MARK.len()..].as_chunks_mut().0;
     if is_large {
@@ -142,28 +296,28 @@ fn raise(text: &mut Vec<u8>, register: usize, rank: u8) -> bool {
     }
     match entries.binary_search_by_key(&register, |entry| split(*entry).0) {
         Ok(place) => {
-            let is_higher = split(entries[place]).1 < rank;
-            if is_higher {
+            let before = split(entries[place]).1;
+            if before < rank {
                 entries[place] = new_entry(register, rank);
             }
-            is_higher
+            (before < rank).then_some(before)
         }
         Err(place) if entries.len() < SMALL_LIMIT => {
             let start = MARK.len() + place * size_of::<Entry>();
             text.splice(start..start, new_entry(register, rank));
-            true
+            Some(0)
         }
         Err(_) => {
             let mut large = merge_large(&[]);
             raise_all(&mut large, &[text]);
             raise(&mut large, register, rank);
             *text = without_empty(large);
-            true
+            Some(0)
         }
     }
 }
 
-fn raise_large(entries: &mut [Entry], register: usize, rank: u8) -> bool {
+fn raise_large(entries: &mut [Entry], register: usize, rank: u8) -> Option<u8> {
     let entry = &mut entries[register / 4];
     let shift = register % 4 * RANK_BITS as usize;
     let ranks = to_number(*entry);
@@ -172,7 +326,32 @@ fn raise_large(entries: &mut [Entry], register: usize, rank: u8) -> bool {
     if is_higher {
         *entry = to_entry(ranks ^ (before ^ u32::from(rank)) << shift);
     }
-    is_higher
+    is_higher.then_some(before as u8)
+}
+
+fn raise_each(text: &mut Vec<u8>, elements: &[Key], kept: &mut Option<Kept>) -> usize {
+    let is_large = text.len() == LARGE_LENGTH;
+    let mut kept = kept.as_mut();
+    let check = kept.as_ref().filter(|_| !is_large);
+    let check = check.map(|_| check_content(text));
+    let mut raised = 0;
+    for (register, rank) in elements.iter().map(|element| find_place(element)) {
+        let kept = kept.as_deref_mut();
+        let block = kept.as_ref().filter(|_| is_large);
+        let block = block.map(|_| check_block(text, register));
+        let before = raise(text, register, rank);
+        raised += usize::from(before.is_some());
+        if let Some((kept, before)) = kept.zip(before) {
+            kept.change_sums(|sums| sums.raise(before, rank));
+            if let Some(block) = block {
+                kept.change_check(block, check_block(text, register));
+            }
+        }
+    }
+    if let Some((kept, check)) = kept.zip(check) {
+        kept.change_check(check, check_content(text));
+    }
+    raised
 }
 
 fn raise_all(large: &mut [u8], texts: &[&[u8]]) {
@@ -348,29 +527,33 @@ fn without_empty(large: Vec<u8>) -> Vec<u8> {
     pack_few(ranks.map(|(register, rank)| (register as u32) << RANK_BITS | u32::from(*rank)))
 }
 
-fn estimate_merged(merged: &Merged) -> i64 {
+fn add_up_merged(merged: &Merged) -> Sums {
     match merged {
-        Merged::Few(numbers) => estimate_few(numbers),
-        Merged::All(highest) => estimate(highest),
+        Merged::Few(numbers) => add_up_few(numbers),
+        Merged::All(highest) => add_up(highest),
     }
 }
 
-fn estimate_few(numbers: &[u32]) -> i64 {
+fn add_up_few(numbers: &[u32]) -> Sums {
     let ranks = numbers.iter().map(|number| number % RANKS as u32);
     if ranks.clone().any(|rank| rank > EXACT_RANK) {
         let mut highest = vec![0; REGISTERS];
         for (number, rank) in numbers.iter().zip(ranks) {
             highest[(number >> RANK_BITS) as usize] = rank as u8;
         }
-        return estimate(&highest);
+        return add_up(&highest);
     }
     let filled = ranks.clone().map(|rank| u32::from(rank > 0)).sum::<u32>();
     let sum = ranks.map(|rank| u32::from(rank > 0) << (EXACT_RANK - rank));
-    let sum = f64::from(sum.sum::<u32>()) / f64::from(1 << EXACT_RANK);
-    finish_estimate(sum, REGISTERS as u32 - filled)
+    Sums {
+        filled: f64::from(sum.sum::<u32>()) / f64::from(1 << EXACT_RANK),
+        empty: REGISTERS as u32 - filled,
+        is_exact: true,
+        is_counted: true,
+    }
 }
 
-fn estimate(highest: &[u8]) -> i64 {
+fn add_up(highest: &[u8]) -> Sums {
     let mut sums = [0.0_f32; 16];
     for group in highest.as_chunks::<16>().0 {
         for (sum, rank) in sums.iter_mut().zip(group) {
@@ -381,15 +564,13 @@ fn estimate(highest: &[u8]) -> i64 {
         .iter()
         .map(|rank| u32::from(*rank == 0))
         .sum::<u32>();
-    let sum = sums.iter().map(|sum| f64::from(*sum)).sum::<f64>() - f64::from(empty);
-    finish_estimate(sum, empty)
-}
-
-fn finish_estimate(sum: f64, empty: u32) -> i64 {
-    let empty = f64::from(empty);
-    let registers = REGISTERS as f64;
-    let sum = sum + registers * weigh_empty(empty / registers);
-    (registers * registers / (2.0 * LN_2 * sum)).round() as i64
+    let most = highest.iter().fold(0, |most, rank| (*rank).max(most));
+    Sums {
+        filled: sums.iter().map(|sum| f64::from(*sum)).sum::<f64>() - f64::from(empty),
+        empty,
+        is_exact: u32::from(most) <= EXACT_RANK,
+        is_counted: true,
+    }
 }
 
 fn weigh_empty(share: f64) -> f64 {
@@ -421,17 +602,16 @@ fn add(key: &mut Key, elements: &[Key], held: &mut Locks) -> Option<Outcome<bool
         Ok(checked) => checked.len(),
         Err(error) => return Some(Err(error)),
     };
+    let mut kept = Kept::read(text);
     let mut bytes = mem::take(text).into_vec();
-    let kept = bytes.split_off(length);
-    let mut raised = 0;
-    for element in elements {
-        let (register, rank) = find_place(element);
-        raised += usize::from(raise(&mut bytes, register, rank));
-    }
-    if raised > 0 {
-        bytes[..MARK.len()].copy_from_slice(MARK);
+    let tail = bytes.split_off(length);
+    let raised = raise_each(&mut bytes, elements, &mut kept);
+    if raised == 0 {
+        bytes.extend(tail);
+    } else if let Some(kept) = kept.filter(|kept| kept.sums.is_exact) {
+        kept.write(&mut bytes);
     } else {
-        bytes.extend(kept);
+        bytes[..MARK.len()].copy_from_slice(MARK);
     }
     *text = bytes.into();
     change_stored(memory, item.memory());
@@ -486,13 +666,17 @@ fn count(key: &[u8], held: &mut Locks) -> Option<Outcome<i64>> {
         return Some(Err(WRONG_TYPE));
     };
     if let Some(count) = kept_count(text) {
+        if mark_counted(text) {
+            shard.mark_changed(key);
+        }
         return Some(Ok(count));
     }
-    let count = match check(text) {
-        Ok(checked) => estimate_merged(&merge_texts(&[checked])),
+    let sums = match check(text) {
+        Ok(checked) => add_up_merged(&merge_texts(&[checked])),
         Err(error) => return Some(Err(error)),
     };
-    keep_count(text, count);
+    let count = sums.estimate();
+    keep_count(text, sums);
     change_stored(memory, item.memory());
     shard.mark_changed(key);
     Some(Ok(count))
@@ -517,7 +701,7 @@ pub fn run(name: &[u8], keys: &mut [Key], held: &mut Locks, replies: &mut Vec<u8
         lock_all(keys.iter(), held)?;
         let merged = check_all(keys, held).map(|texts| merge_texts(&texts));
         held.let_go();
-        merged.map(|merged| format!(":{}\r\n", estimate_merged(&merged)))
+        merged.map(|merged| format!(":{}\r\n", add_up_merged(&merged).estimate()))
     };
     match result {
         Ok(reply) => replies.extend(reply.as_bytes()),
