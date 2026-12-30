@@ -1,16 +1,19 @@
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
+use crate::measures::hold;
 use crate::{bulk, bulks, set_kind, write_integer};
 
 type Group = [&'static str; 3];
 type Subcommand = (String, i64, Group);
+type Written = HashMap<(i64, String), Vec<u8>>;
 
 static KNOWN_GROUPS: LazyLock<HashMap<&str, Group>> = LazyLock::new(|| {
     let groups = GROUPS.lines().filter_map(read_group);
     let named = groups.flat_map(|(group, names)| names.split(' ').map(move |name| (name, group)));
     named.collect()
 });
+static WRITTEN: LazyLock<Mutex<Written>> = LazyLock::new(Mutex::default);
 static KNOWN_TIPS: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
     let groups = TIPS.lines().filter_map(|group| group.split_once('|'));
     let named = groups.flat_map(|(tips, names)| names.split(' ').map(move |name| (name, tips)));
@@ -425,12 +428,30 @@ pub fn write_subcommand(
     Some(())
 }
 
-pub fn write(name: &str, numbers: [i64; 4], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
-    write_entry(name, numbers, *KNOWN_GROUPS.get(name)?, protocol, replies)?;
+fn describe(name: &str, numbers: [i64; 4], protocol: i64) -> Option<Vec<u8>> {
+    let mut entry = Vec::new();
+    write_entry(
+        name,
+        numbers,
+        *KNOWN_GROUPS.get(name)?,
+        protocol,
+        &mut entry,
+    )?;
     let subcommands = KNOWN_SUBCOMMANDS.get(name).map_or(&[][..], |known| known);
-    write_integer(b'*', subcommands.len() as i64, replies);
+    write_integer(b'*', subcommands.len() as i64, &mut entry);
     for subcommand in subcommands {
-        write_subcommand(subcommand, protocol, replies)?;
+        write_subcommand(subcommand, protocol, &mut entry)?;
     }
+    entry.shrink_to_fit();
+    Some(entry)
+}
+
+pub fn write(name: &str, numbers: [i64; 4], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+    let key = (protocol, name.to_string());
+    let mut written = hold(&WRITTEN);
+    if !written.contains_key(&key) {
+        written.insert(key.clone(), describe(name, numbers, protocol)?);
+    }
+    replies.extend_from_slice(written.get(&key)?);
     Some(())
 }
