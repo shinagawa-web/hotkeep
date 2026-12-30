@@ -137,6 +137,7 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 const NEVER: i64 = i64::MIN;
 const READ_TOGETHER: usize = 1024;
 const FETCH_TOGETHER: usize = 16;
+const FETCH_AHEAD: usize = 8;
 const FETCH_LEAST: usize = 32 * 1024;
 const REMOVED_TOGETHER: usize = 16;
 const CLOCK_START: u32 = 1 << 31;
@@ -444,6 +445,15 @@ impl Locks {
 }
 
 impl Locks {
+    fn try_shard(&mut self, hash: u64) -> Option<&Table> {
+        let number = self.database * SHARDS + find_shard(hash);
+        if let Err(place) = self.tables.find(number) {
+            let table = find_table(number)?.try_lock()?;
+            self.tables.insert(place, number, table);
+        }
+        self.tables.get(number)
+    }
+
     fn fetch(&self, hashes: &[u64]) -> [Option<&Item>; FETCH_TOGETHER] {
         let mut tables = [None; FETCH_TOGETHER];
         let mut items = [None; FETCH_TOGETHER];
@@ -2176,14 +2186,17 @@ fn buffered_key<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
 }
 
 fn fetch_ahead(mut buffer: &[u8], database: usize) -> Option<usize> {
-    let mut held = Locks::new(database);
-    let first = buffered_key(&mut buffer)?;
-    if !is_among_many(first, &mut held)? {
+    let first = hash_key(buffered_key(&mut buffer)?);
+    if !Locks::new(database).try_shard(first)?.is_large() {
         return Some(READ_TOGETHER);
     }
-    let others = iter::from_fn(|| buffered_key(&mut buffer));
-    let keys = iter::once(first).chain(others).take(FETCH_TOGETHER);
-    let hashes = lock_all(keys, &mut held)?;
+    let others = iter::from_fn(|| buffered_key(&mut buffer)).map(hash_key);
+    let hashes = iter::once(first).chain(others).take(FETCH_AHEAD);
+    let hashes: Vec<_> = hashes.collect();
+    let mut held = Locks::new(database);
+    for hash in &hashes {
+        held.try_shard(*hash);
+    }
     let items = held.fetch(&hashes);
     items.iter().flatten().for_each(|item| item.touch_value());
     Some(hashes.len())
