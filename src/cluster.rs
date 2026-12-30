@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::mem;
@@ -93,6 +93,7 @@ struct State {
     health: Option<(bool, bool)>,
     version: u64,
     applied: u64,
+    waiting: VecDeque<(u64, Letter)>,
     links: BTreeMap<(IpAddr, u16), Sender<Arc<Vec<u8>>>>,
     runtime: Handle,
 }
@@ -136,8 +137,12 @@ impl State {
         !is_late(0) && self.cluster.is_ok() != is_changing
     }
 
-    fn deliver(&mut self, letters: Vec<Letter>) -> Option<()> {
-        for letter in letters {
+    fn deliver(&mut self) -> Option<()> {
+        let applied = self.applied;
+        while let Some((_, letter)) = self
+            .waiting
+            .pop_front_if(|(version, _)| *version <= applied)
+        {
             self.send(letter.place, Arc::new(build(&[MESSAGE, &letter.bytes])?));
         }
         Some(())
@@ -228,6 +233,7 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
         health: None,
         version: 0,
         applied: 0,
+        waiting: VecDeque::new(),
         links: BTreeMap::new(),
         runtime: runtime.handle().clone(),
     };
@@ -263,6 +269,8 @@ fn change(held: &mut Locks, work: impl FnOnce(&mut Cluster) -> Option<Vec<Letter
     let letters = work(&mut state.cluster)?;
     state.save()?;
     let version = state.version;
+    let letters = letters.into_iter().map(|letter| (version, letter));
+    state.waiting.extend(letters);
     let count = SLOTS * usize::from(state.applied < version);
     let states = OWNERS.iter().zip(&state.states).take(count).enumerate();
     let changed = states.filter(|(_, (before, after))| before.load(Relaxed) != **after);
@@ -283,7 +291,7 @@ fn change(held: &mut Locks, work: impl FnOnce(&mut Cluster) -> Option<Vec<Letter
     let mut state = STATE.get()?.lock().ok()?;
     state.applied = state.applied.max(version);
     IS_HOLDING.store(state.cluster.is_holding(), Relaxed);
-    state.deliver(letters)
+    state.deliver()
 }
 
 fn follow(is_replica: bool) -> Option<()> {
