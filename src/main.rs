@@ -526,7 +526,11 @@ impl Transaction {
         let shards = shards.list();
         for database in &databases {
             let numbers = shards.iter().map(|shard| database * SHARDS + shard);
-            self.shards.extend(numbers);
+            if self.shards.is_empty() {
+                self.shards = numbers.collect();
+            } else {
+                self.shards.extend(numbers);
+            }
         }
         if name == b"SELECT" {
             self.database = *databases.last()?;
@@ -599,7 +603,7 @@ impl Transaction {
             cluster::wait_to_write(self.changes_data()).await;
             let mut held = Locks::new(client.database);
             held.in_multi = true;
-            keys::lock_tables(self.shards.clone(), &mut held)?;
+            keys::lock_sorted(self.shards.iter().copied(), &mut held)?;
             let errors = self.check(conditions, client, &mut held)?;
             let mut found = errors.iter().flatten();
             if found.all(|error| error != cluster::HELD_BACK) {
@@ -1250,6 +1254,11 @@ impl Item {
         expiry == NEVER || expiry > now()
     }
 
+    fn is_unexpired_at(&self, now: i64) -> bool {
+        let expiry = self.expiry();
+        expiry == NEVER || expiry > now
+    }
+
     fn touch(&self) {
         black_box((self.key.len(), self.hash));
     }
@@ -1867,6 +1876,9 @@ fn remove_expired() -> ! {
                 let replaced = mem::take(&mut table.replaced);
                 let items = table.remove_expired(now);
                 let fields = table.remove_expired_fields(now);
+                if table.is_unused() {
+                    room::note_unused(table.number);
+                }
                 more |= table.first_held(now).is_some() || fields.len() == REMOVED_TOGETHER;
                 (items, fields, replaced)
             });

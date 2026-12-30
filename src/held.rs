@@ -5,6 +5,14 @@ pub struct Tables(Vec<(usize, Locked)>);
 
 impl Tables {
     pub fn find(&self, number: usize) -> Result<usize, usize> {
+        let is_after = |(last, _): &(usize, _)| *last < number;
+        if self.0.last().is_none_or(is_after) {
+            return Err(self.0.len());
+        }
+        let guess = number.wrapping_sub(self.0[0].0);
+        if self.0.get(guess).is_some_and(|(held, _)| *held == number) {
+            return Ok(guess);
+        }
         self.0.binary_search_by_key(&number, |(number, _)| *number)
     }
 
@@ -19,6 +27,12 @@ impl Tables {
 
     pub fn at(&mut self, place: usize) -> &mut Table {
         &mut self.0[place].1
+    }
+
+    pub fn pair(&mut self, first: usize, second: usize) -> Option<[&mut Table; 2]> {
+        let places = [self.find(first).ok()?, self.find(second).ok()?];
+        let pair = self.0.get_disjoint_mut(places).ok()?;
+        Some(pair.map(|(_, table)| &mut **table))
     }
 
     pub fn reserve(&mut self, count: usize) {
