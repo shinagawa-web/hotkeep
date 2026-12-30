@@ -144,6 +144,7 @@ struct Counted {
     times: Arc<Times>,
     count: u32,
     left_out: u32,
+    turn: u32,
     shown: [u64; 4],
     command: usize,
     lengths: RangeInclusive<usize>,
@@ -157,6 +158,7 @@ pub struct Meter {
     limit: usize,
     last: u64,
     count: u32,
+    turn: u32,
     place: usize,
     command: usize,
     is_long: bool,
@@ -486,6 +488,13 @@ fn find_times(command: usize) -> Arc<Times> {
     hold(&TIMES).entry(command).or_default().clone()
 }
 
+fn find_own_times(command: usize) -> Arc<Times> {
+    KNOWN_TIMES.with_borrow_mut(|known| {
+        let times = known.entry(command).or_insert_with(|| find_times(command));
+        times.clone()
+    })
+}
+
 pub fn histogram(command: usize) -> Histogram {
     let times = find_times(command);
     array::from_fn(|bucket| times[bucket].load(Relaxed))
@@ -597,9 +606,36 @@ impl Meter {
         let mut known = self.known.iter();
         if let Some(place) = known.position(|counted| counted.is_same(request)) {
             self.place = place;
+            self.note_turn();
             return true;
         }
-        self.known.len() < KNOWN_LIMIT && self.add_known(request).is_some()
+        self.add_known(request).is_some()
+    }
+
+    fn note_turn(&mut self) {
+        self.turn = self.turn.wrapping_add(1);
+        self.known[self.place].turn = self.turn;
+    }
+
+    fn find_room(&self) -> Option<usize> {
+        if self.known.len() < KNOWN_LIMIT {
+            return Some(self.known.len());
+        }
+        let known = self.known.iter().enumerate();
+        let noted = known.filter(|(_, counted)| counted.count == 0);
+        let oldest = noted.max_by_key(|(_, counted)| self.turn.wrapping_sub(counted.turn));
+        oldest.map(|(place, _)| place)
+    }
+
+    fn keep_known(&mut self, place: usize, counted: Counted) {
+        if let Some(known) = self.known.get_mut(place) {
+            *known = counted;
+        } else {
+            self.known.reserve_exact(1);
+            self.known.push(counted);
+        }
+        self.place = place;
+        self.note_turn();
     }
 
     fn add_known(&mut self, request: &[Key]) -> Option<()> {
@@ -611,16 +647,15 @@ impl Meter {
         if shown.is_empty() {
             return None;
         }
+        let place = self.find_room()?;
         let has_subcommands = commands::has_subcommands(upper);
-        let command = calls::find_shown(&shown);
-        self.place = self.known.len();
-        self.known.reserve_exact(1);
-        self.known.push(Counted {
+        let command = calls::find_place(upper, request);
+        let counted = Counted {
             word: word.clone(),
             subcommand: request.get(1).filter(|_| has_subcommands).cloned(),
             has_subcommands,
             name,
-            times: find_times(command),
+            times: find_own_times(command),
             shown: clients::pack(&shown),
             command,
             lengths,
@@ -628,7 +663,9 @@ impl Meter {
             is_unchanged: is_quick_inside(upper) && !commands::is_write(upper),
             count: 0,
             left_out: 0,
-        });
+            turn: 0,
+        };
+        self.keep_known(place, counted);
         Some(())
     }
 
