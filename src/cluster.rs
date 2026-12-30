@@ -89,6 +89,7 @@ pub struct Settings {
     pub file: String,
     pub timeout: u64,
     pub needs_all_slots: bool,
+    pub joins_takers: bool,
 }
 
 #[derive(Clone, Default)]
@@ -279,7 +280,13 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
     }
     let saved = fs::read(&file)?;
     let time = now() as u64;
-    let cluster = Cluster::load(&saved, settings.timeout, settings.needs_all_slots, time);
+    let cluster = Cluster::load(
+        &saved,
+        settings.timeout,
+        settings.needs_all_slots,
+        settings.joins_takers,
+        time,
+    );
     let mut cluster = cluster.ok_or("the file of the cluster cannot be read")?;
     let me = cluster.nodes.get_mut(&cluster.me);
     me.ok_or("the file of the cluster has no server")?.place = place;
@@ -397,7 +404,18 @@ fn apply(version: u64, held: &mut Locks) -> Option<()> {
     let is_first = !state.lost.is_empty() & !state.is_removing;
     state.is_removing |= is_first;
     is_first.then(|| state.runtime.spawn_blocking(remove_lost));
+    let has_taker = state.cluster.has_taker();
+    has_taker.then(|| state.runtime.spawn_blocking(join_taker));
     state.deliver()
+}
+
+fn join_taker() -> Option<()> {
+    let mut held = Locks::new(0);
+    let counts = lock_and_count(0..SLOTS, &mut held)?;
+    change(&mut held, |cluster| {
+        cluster.join_taker(&counts)?;
+        Some(cluster.tell_all())
+    })
 }
 
 pub fn remove_unowned() -> Option<()> {
@@ -760,15 +778,14 @@ pub fn new_id() -> Id {
     Id([(); 20].map(|()| random() as u8))
 }
 
-fn lock_and_count(slots: Range<usize>, held: &mut Locks) -> Option<usize> {
+fn lock_and_count(slots: Range<usize>, held: &mut Locks) -> Option<Vec<usize>> {
     keys::lock(slots.clone(), held)?;
-    let mut count = 0;
-    for slot in slots {
-        count += keys::read_present(slot, held, |table| {
+    let counts = slots.map(|slot| {
+        keys::read_present(slot, held, |table| {
             table.rows.items.len() + table.leaving.len()
-        })?;
-    }
-    Some(count)
+        })
+    });
+    counts.collect()
 }
 
 fn meet(cluster: &mut Cluster, words: &[Key]) -> Result<(), String> {
@@ -912,7 +929,7 @@ pub fn run(
                 b"SETSLOT" => read_slot(&words[0], "").map_or(0..0, |slot| slot..slot + 1),
                 _ => 0..0,
             };
-            let count = lock_and_count(slots, held)?;
+            let count = lock_and_count(slots, held)?.iter().sum();
             let mut reply = "+OK\r\n".to_string();
             change(held, |cluster| {
                 let done = match subcommand {
