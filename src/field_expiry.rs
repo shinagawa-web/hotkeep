@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use crate::hashes::{WRONG_COUNT, read_fields};
 use crate::{
     Group, Hash, Item, Key, Locks, NEVER, Outcome, REMOVED_TOGETHER, SYNTAX_ERROR, Table, Value,
-    WRONG_TYPE, allocated, change_group, change_stored, keys, lists, now, read_expiry,
-    write_integer,
+    WRONG_TYPE, allocated, change_expiry, change_group_at, change_stored, keys, lists, now,
+    read_expiry, write_integer,
 };
 
 type Show<'a> = dyn FnMut(&[u8], &[u8]) -> Option<()> + 'a;
@@ -54,10 +54,7 @@ impl ExpiringHash {
 
     fn change(&mut self, position: usize, expiry: i64) {
         let before = mem::replace(&mut self.times[position], expiry);
-        self.order.remove(&(before, position as u32));
-        if expiry != NEVER {
-            self.order.insert((expiry, position as u32));
-        }
+        change_expiry(&mut self.order, position, before, expiry);
     }
 
     pub fn insert(&mut self, pair: &mut [Key; 2]) -> (usize, Option<Key>) {
@@ -73,12 +70,10 @@ impl ExpiringHash {
 
     pub fn remove_at(&mut self, position: usize) -> Key {
         let last = self.times.len() - 1;
-        let expiry = self.times[last];
-        self.change(last, NEVER);
-        self.times.swap_remove(position);
-        if position < last {
-            self.change(position, expiry);
-        }
+        let moved = self.times[last];
+        let expiry = self.times.swap_remove(position);
+        change_expiry(&mut self.order, position, expiry, moved);
+        change_expiry(&mut self.order, last, moved, NEVER);
         if self.times.len() < self.times.capacity() / 4 {
             self.times.shrink_to(self.times.len() * 2);
         }
@@ -100,11 +95,6 @@ impl Hash {
             Hash::Expiring(expiring) => expiring.times[position],
             _ => NEVER,
         }
-    }
-
-    pub fn has_expired(&self, position: usize) -> bool {
-        let expiry = self.expiry(position);
-        expiry != NEVER && expiry <= now()
     }
 
     pub fn find_unexpired(&self, field: &[u8], now: i64) -> Option<usize> {
@@ -138,9 +128,14 @@ impl Hash {
         self.len() - expired
     }
 
-    pub fn set(&mut self, pair: &mut [Key; 2], expiry: Option<i64>) -> (bool, Option<Key>) {
+    pub fn set(
+        &mut self,
+        pair: &mut [Key; 2],
+        expiry: Option<i64>,
+        now: i64,
+    ) -> (bool, Option<Key>) {
         let (position, replaced) = self.insert(pair);
-        let is_new = replaced.is_none() || self.has_expired(position);
+        let is_new = replaced.is_none() || is_past(self.expiry(position), now);
         if let Some(expiry) = expiry.or(is_new.then_some(NEVER)) {
             self.expire(position, expiry);
         }
@@ -173,16 +168,23 @@ impl Hash {
         }
         if let Hash::Timed(packed) = self {
             packed.set_time(position, expiry);
-            if packed.times().all(|time| time == NEVER) {
+        } else if let Hash::Expiring(expiring) = self {
+            expiring.change(position, expiry);
+        }
+        self.leave_times();
+    }
+
+    pub fn leave_times(&mut self) {
+        match self {
+            Hash::Timed(packed) if packed.times().all(|time| time == NEVER) => {
                 let count = packed.len() / 3;
                 packed.remove(count * 2, count);
                 *self = Hash::Small(mem::take(packed));
             }
-        } else if let Hash::Expiring(expiring) = self {
-            expiring.change(position, expiry);
-            if expiring.order.is_empty() {
+            Hash::Expiring(expiring) if expiring.order.is_empty() => {
                 *self = mem::take(&mut expiring.fields);
             }
+            _ => {}
         }
     }
 
@@ -274,25 +276,32 @@ impl Table {
     }
 
     pub fn get_current(&mut self, hash: u64, key: &[u8]) -> Option<&Item> {
-        let position = self.find_current(hash, key)?;
+        let (position, _) = self.find_current(hash, key, None)?;
         self.rows.items.get(position)
     }
 
-    pub fn find_current(&mut self, hash: u64, key: &[u8]) -> Option<usize> {
+    pub fn find_current(
+        &mut self,
+        hash: u64,
+        key: &[u8],
+        time: Option<i64>,
+    ) -> Option<(usize, i64)> {
         let position = self.find(hash, key)?;
         let item = &self.rows.items[position];
         let first = item.value.first_expiry();
+        let mut time_read = NEVER;
         if first != NEVER {
-            let now = now();
+            let now = time.unwrap_or_else(now);
+            time_read = now;
             if first > now && item.expiry() == NEVER {
                 item.mark_used();
-                return Some(position);
+                return Some((position, now));
             }
             if first <= now && item.is_present() {
                 self.remove_fields(position, now, REMOVED_TOGETHER);
             }
         }
-        self.item_at(position).map(|_| position)
+        self.item_at(position).map(|_| (position, time_read))
     }
 
     fn remove_fields(&mut self, position: usize, now: i64, most: usize) -> Vec<Value> {
@@ -347,7 +356,7 @@ fn change(
     held: &mut Locks,
     change: impl Fn(&mut Hash, usize) -> i64,
 ) -> Option<Outcome<Vec<i64>>> {
-    let changed = change_group(key, None, held, |group| {
+    let changed = change_group_at(key, None, Some(now), held, |group, _| {
         let Group::Hash(hash) = group else {
             return Err(WRONG_TYPE);
         };
@@ -464,6 +473,8 @@ pub fn show(
             Some(expiry) if in_milliseconds => (expiry - start).max(0),
             Some(expiry) => ((expiry - start).max(0) / 500 + 1) / 2,
         });
-        reply(Ok(times.collect()), replies)
+        write_integer(b'*', fields.len() as i64, replies);
+        times.for_each(|time| write_integer(b':', time, replies));
+        Some(())
     })
 }

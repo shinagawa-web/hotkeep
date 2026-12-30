@@ -130,6 +130,7 @@ const REPLIES_LIMIT: usize = 65536;
 const BULK_EXTRA: usize = 32;
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 const SPINS: usize = 200;
+const LOCK_STARTS: usize = 8;
 const LOCK_PAUSE: Duration = Duration::from_micros(20);
 const STACK: usize = 8 * 1024 * 1024;
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
@@ -191,6 +192,7 @@ const SHARDS: usize = SLOTS;
 const DATABASES: usize = 16;
 const FREE: u32 = u32::MAX;
 const NO_INDEX_LIMIT: usize = 16;
+const TOUCHED_TOGETHER: usize = 16;
 
 #[global_allocator]
 static ALLOCATOR: Jemalloc = Jemalloc;
@@ -216,6 +218,8 @@ trait Row {
     fn key(&self) -> &[u8];
     fn hash(&self) -> u32;
 }
+
+type FoundPlaces = [Option<usize>; TOUCHED_TOGETHER];
 
 struct Rows<T> {
     items: Vec<T>,
@@ -414,6 +418,10 @@ impl Locks {
         held
     }
 
+    fn is_free(&self) -> bool {
+        !self.in_multi && !self.in_script && self.tables.is_empty()
+    }
+
     fn let_go(&mut self) {
         if !self.in_multi {
             self.finish();
@@ -592,6 +600,7 @@ impl Transaction {
         client.listed.note_open(Some(self.requests.len()), 0);
         let [compared, used] = errors;
         let full = self.is_refused().then(|| EXEC_OUT_OF_MEMORY.into());
+        client.is_refused = !is_changed && full.is_some();
         let refused = if is_changed { compared } else { used.or(full) };
         let error = match (refused, read) {
             (Some(error), _) => Some(error),
@@ -622,6 +631,8 @@ impl Transaction {
 
     fn go_on(mut self, mut held: Locks, client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
         let line = mem::take(&mut client.line);
+        let started = Instant::now();
+        let mut called = Vec::with_capacity(self.requests.len());
         while let Some((name, mut request)) = self.requests.pop_front() {
             let size = measures::find_size(&request);
             let inner = measures::watch_inner(&name, &request, size, client);
@@ -629,6 +640,7 @@ impl Transaction {
             let command = calls::find_place(&name, &request);
             run(&name, &mut request, client, &mut held, replies)?;
             calls::note(command, &request, &replies[before..], client);
+            called.push((command, 1));
             if let Some(inner) = inner {
                 measures::show_line(client, client.database, client.address);
                 inner.note(&name, &request, client, replies.len() - before);
@@ -640,6 +652,7 @@ impl Transaction {
             }
         }
         client.line = line;
+        measures::share_time(started, &called);
         Some(())
     }
 }
@@ -680,12 +693,29 @@ impl Hash {
         }
     }
 
+    fn find_together(&self, names: &[Key]) -> FoundPlaces {
+        let mut places = [None; TOUCHED_TOGETHER];
+        if let Hash::Large(large) = self.plain() {
+            large.find_together(names, &mut places);
+        } else {
+            for (place, name) in places.iter_mut().zip(names) {
+                *place = self.find(name);
+            }
+        }
+        places
+    }
+
     fn value(&self, position: usize) -> &[u8] {
         match self {
             Hash::Small(packed) | Hash::Timed(packed) => packed.entry(position * 2 + 1),
             Hash::Large(large) => large.fields.items[position].pair().1,
             Hash::Expiring(expiring) => expiring.fields.value(position),
         }
+    }
+
+    fn value_at(&self, position: usize, now: i64) -> Option<&[u8]> {
+        let is_past = field_expiry::is_past(self.expiry(position), now);
+        (!is_past).then(|| self.value(position))
     }
 
     fn get(&self, field: &[u8]) -> Option<&[u8]> {
@@ -769,17 +799,16 @@ impl Hash {
         }
     }
 
-    fn remove(&mut self, field: &[u8]) -> Option<Key> {
+    fn remove(&mut self, field: &[u8], now: i64) -> Option<Key> {
         let position = self.find(field)?;
-        let is_present = !self.has_expired(position);
+        let is_present = !field_expiry::is_past(self.expiry(position), now);
         let removed = self.remove_at(position);
         is_present.then_some(removed)
     }
 
     fn remove_at(&mut self, position: usize) -> Key {
-        self.expire(position, NEVER);
         let (count, is_timed) = (self.len(), matches!(self, Hash::Timed(_)));
-        match self {
+        let removed = match self {
             Hash::Small(packed) | Hash::Timed(packed) => {
                 if is_timed {
                     packed.remove(count * 2 + position, 1);
@@ -789,7 +818,9 @@ impl Hash {
             }
             Hash::Large(large) => large.remove_at(position),
             Hash::Expiring(expiring) => expiring.remove_at(position),
-        }
+        };
+        self.leave_times();
+        removed
     }
 }
 
@@ -800,6 +831,26 @@ impl Field {
 }
 
 impl LargeHash {
+    fn find_together(&self, names: &[Key], places: &mut FoundPlaces) {
+        let mut hashes = [0; TOUCHED_TOGETHER];
+        for (hash, name) in hashes.iter_mut().zip(names) {
+            *hash = hash_member(name);
+            self.fields.touch_slot(*hash);
+        }
+        let hashes = &hashes[..names.len()];
+        for (place, hash) in places.iter_mut().zip(hashes) {
+            *place = self.fields.guess_place(*hash);
+            black_box(place.map(|place| self.fields.items[place].hash));
+        }
+        for place in places.iter().flatten() {
+            black_box(self.fields.items[*place].texts.first().copied());
+        }
+        for ((place, hash), name) in places.iter_mut().zip(hashes).zip(names) {
+            let guessed = place.filter(|place| self.fields.is_at(*place, *hash, name));
+            *place = guessed.or_else(|| self.fields.find(*hash, name));
+        }
+    }
+
     fn insert(&mut self, name: &[u8], value: &[u8]) -> (usize, Option<Key>) {
         let hash = hash_member(name);
         let length = name.len() + value.len();
@@ -1239,7 +1290,16 @@ impl<T: Row> Rows<T> {
         black_box(self.index.get(self.first_slot(hash)).copied());
     }
 
+    fn is_at(&self, position: usize, hash: u32, key: &[u8]) -> bool {
+        let item = &self.items[position];
+        item.hash() == hash && item.key() == key
+    }
+
     fn guess(&self, hash: u32) -> Option<&T> {
+        self.items.get(self.guess_place(hash)?)
+    }
+
+    fn guess_place(&self, hash: u32) -> Option<usize> {
         let mut slot = self.first_slot(hash);
         let mut content = *self.index.get(slot)?;
         let bits = self.position_bits();
@@ -1248,7 +1308,7 @@ impl<T: Row> Rows<T> {
             slot = self.next_slot(slot);
             content = self.index[slot];
         }
-        self.items.get((content & bits) as usize)
+        (content != FREE).then_some((content & bits) as usize)
     }
 
     fn find_slot(&self, hash: u32, content: u32) -> usize {
@@ -2048,10 +2108,10 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                     let start = [before, replies.len()][usize::from(is_sent)];
                     let reply = replies.get(start..).unwrap_or_default();
                     meter.uncount(is_quick);
-                    if (transaction.is_none() || reply != QUEUED)
-                        && calls::note(meter.command(), &request, reply, client)
+                    if transaction.is_some() && reply == QUEUED
+                        || calls::note(meter.command(), &request, reply, client)
                     {
-                        meter.note_rejected(is_quick);
+                        meter.leave_out(is_quick);
                     }
                 }
                 let added = replies.len().saturating_sub(before);
@@ -2515,6 +2575,7 @@ async fn answer(
         match transaction.take() {
             None => replies.extend(b"-ERR EXEC without MULTI\r\n"),
             Some(open) if open.failed || replicas::is_following() && open.changes_data() => {
+                client.is_refused = !open.failed;
                 watching.end(&mut Locks::default())?;
                 replies.extend(b"-EXECABORT Transaction discarded because of previous errors.\r\n")
             }
@@ -2887,6 +2948,19 @@ fn count_present(keys: &[Key], marks: bool, held: &mut Locks) -> Option<usize> {
     if let [key] = keys {
         return is_there(hash_key(key), key, marks, held).map(usize::from);
     }
+    let is_free = held.is_free();
+    let most = if is_free { FETCH_TOGETHER } else { keys.len() };
+    let mut found = 0;
+    for keys in keys.chunks(most) {
+        found += count_together(keys, marks, held)?;
+        if is_free {
+            held.finish();
+        }
+    }
+    Some(found)
+}
+
+fn count_together(keys: &[Key], marks: bool, held: &mut Locks) -> Option<usize> {
     let hashes = hash_all(keys, false, held)?;
     let mut found = 0;
     for (hashes, keys) in in_groups(&hashes, keys) {
@@ -3030,10 +3104,22 @@ fn read_hash(
             if name == b"HMGET" {
                 write!(replies, "*{}\r\n", request.len() - 2).ok()?;
             }
-            for field in &request[2..] {
-                match find(field) {
-                    Some(value) => bulk(value, replies)?,
-                    None => missing(protocol, replies),
+            let mut show = |value: Option<&[u8]>| match value {
+                Some(value) => bulk(value, replies),
+                None => {
+                    missing(protocol, replies);
+                    Some(())
+                }
+            };
+            for names in request[2..].chunks(TOUCHED_TOGETHER) {
+                if let [name] = names {
+                    show(find(name))?;
+                    continue;
+                }
+                let places = fields.map(|fields| fields.find_together(names));
+                let places = places.unwrap_or_default();
+                for place in &places[..names.len()] {
+                    show(place.and_then(|place| fields?.value_at(place, now)))?;
                 }
             }
         }
@@ -3083,10 +3169,20 @@ fn change_group<T>(
     held: &mut Locks,
     change: impl FnOnce(&mut Group) -> Outcome<(T, usize)>,
 ) -> Option<Outcome<Option<T>>> {
+    change_group_at(key, new, None, held, |group, _| change(group))
+}
+
+fn change_group_at<T>(
+    key: &[u8],
+    new: Option<fn() -> Group>,
+    time: Option<i64>,
+    held: &mut Locks,
+    change: impl FnOnce(&mut Group, i64) -> Outcome<(T, usize)>,
+) -> Option<Outcome<Option<T>>> {
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
     let mut removed = None;
-    let current = shard.find_current(hash, key);
+    let (current, now) = shard.find_current(hash, key, time).unzip();
     let is_new = current.is_none();
     if is_new {
         let Some(new) = new else {
@@ -3102,7 +3198,7 @@ fn change_group<T>(
         return Some(Err(WRONG_TYPE));
     };
     let before = group.len();
-    let changed = change(group);
+    let changed = change(group, now.unwrap_or(NEVER));
     let after = group.len();
     let counted = changed.as_ref().map_or(0, |(_, count)| *count);
     let changes = counted.max(before.abs_diff(after));
@@ -3125,11 +3221,11 @@ fn change_hash(
     count: usize,
     held: &mut Locks,
     replies: &mut Vec<u8>,
-    change: impl FnOnce(&mut Hash) -> Outcome<Option<i64>>,
+    change: impl FnOnce(&mut Hash, i64) -> Outcome<Option<i64>>,
 ) -> Option<()> {
     let new = (count > 0).then_some((|| Group::Hash(Hash::default())) as fn() -> Group);
-    let changed = change_group(key, new, held, |group| match group {
-        Group::Hash(hash) => Ok((change(hash)?, count)),
+    let changed = change_group_at(key, new, None, held, |group, now| match group {
+        Group::Hash(hash) => Ok((change(hash, now)?, count)),
         _ => Err(WRONG_TYPE),
     })?;
     match changed.map(|number| number.unwrap_or(Some(0))) {

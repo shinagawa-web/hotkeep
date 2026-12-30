@@ -1,12 +1,10 @@
-use std::io::Write;
-
 use crate::field_expiry::is_past;
 use crate::hashes::{WRONG_COUNT, read_fields};
 use crate::strings::read_end;
 use crate::strings_with_options::{CONDITIONS, choose};
 use crate::{
-    Group, Hash, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, WRONG_TYPE, bulk, change_group, missing,
-    now, parse_number, write_integer,
+    Group, Hash, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, WRONG_TYPE, bulk, change_group_at,
+    missing, now, parse_number, write_integer,
 };
 
 type Expiry = Result<Option<i64>, String>;
@@ -31,19 +29,21 @@ impl NewFields<'_> {
             .is_none_or(|wanted| fields.all(|value| value.is_some() == wanted)))
     }
 
-    fn write(&mut self, hash: &mut Hash) -> Vec<Key> {
+    fn write(&mut self, hash: &mut Hash, now: i64) -> Vec<Key> {
         let expiry = new_expiry(&self.expiry);
         let mut replaced = Vec::new();
         hash.reserve(self.pairs.as_flattened());
         for pair in self.pairs.iter_mut() {
-            replaced.extend(hash.set(pair, expiry).1);
+            replaced.extend(hash.set(pair, expiry, now).1);
         }
         replaced
     }
 
-    fn remove(&self, hash: &mut Hash) -> Vec<Key> {
+    fn remove(&self, hash: &mut Hash, now: i64) -> Vec<Key> {
         let fields = self.pairs.iter();
-        fields.filter_map(|[field, _]| hash.remove(field)).collect()
+        fields
+            .filter_map(|[field, _]| hash.remove(field, now))
+            .collect()
     }
 }
 
@@ -109,16 +109,20 @@ pub fn get(
     let after = new_expiry(&expiry);
     let now = now();
     let removes = after.is_some_and(|after| is_past(after, now));
-    let mut values = Vec::new();
+    let start = replies.len();
+    write_integer(b'*', fields.len() as i64, replies);
     let mut removed = Vec::new();
-    let changed = change_group(key, None, held, |group| {
+    let changed = change_group_at(key, None, Some(now), held, |group, _| {
         let Group::Hash(hash) = group else {
             return Err(WRONG_TYPE);
         };
         let mut changes = 0;
         for field in fields {
             let position = hash.find_unexpired(field, now);
-            values.push(position.map(|position| Key::from(hash.value(position))));
+            match position {
+                Some(position) => bulk(hash.value(position), replies).unwrap_or_default(),
+                None => missing(protocol, replies),
+            }
             if let (Some(position), Some(after)) = (position, after) {
                 if removes {
                     removed.push(hash.remove_at(position));
@@ -130,17 +134,12 @@ pub fn get(
         }
         Ok(((), changes))
     })?;
-    if let Err(error) = changed.map_err(String::from).and(expiry) {
-        replies.extend(error.into_bytes());
-        return Some(());
+    if changed == Ok(None) {
+        fields.iter().for_each(|_| missing(protocol, replies));
     }
-    values.resize(fields.len(), None);
-    write!(replies, "*{}\r\n", values.len()).ok()?;
-    for value in values {
-        match value {
-            Some(value) => bulk(&value, replies)?,
-            None => missing(protocol, replies),
-        }
+    if let Err(error) = changed.map_err(String::from).and(expiry) {
+        replies.truncate(start);
+        replies.extend(error.into_bytes());
     }
     Some(())
 }
@@ -158,16 +157,16 @@ pub fn set(key: &[u8], words: &mut [Key], held: &mut Locks, replies: &mut Vec<u8
     let creates = new.expiry.is_ok() && !removes && !needs_key;
     let create = creates.then_some((|| Group::Hash(Hash::default())) as fn() -> Group);
     let mut replaced = Vec::new();
-    let changed = change_group(key, create, held, |group| {
+    let changed = change_group_at(key, create, None, held, |group, now| {
         let Group::Hash(hash) = group else {
             return Err(WRONG_TYPE);
         };
         let is_set = new.check(hash);
         let writes = is_set == Ok(true) && !removes;
         if writes {
-            replaced = new.write(hash);
+            replaced = new.write(hash, now);
         } else if is_set == Ok(true) {
-            replaced = new.remove(hash);
+            replaced = new.remove(hash, now);
         }
         Ok((is_set, usize::from(writes) * new.pairs.len()))
     })?;

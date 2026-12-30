@@ -199,7 +199,7 @@ fn read_hash(rest: &mut &[u8]) -> Option<Value> {
             0 => NEVER,
             expiry => expiry,
         };
-        hash.set(&mut pair, Some(expiry));
+        hash.set(&mut pair, Some(expiry), NEVER);
     }
     Some(Value::Group(Box::new(Group::Hash(hash))))
 }

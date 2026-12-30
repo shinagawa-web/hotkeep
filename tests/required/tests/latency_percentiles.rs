@@ -193,6 +193,29 @@ fn failed_calls_count_and_rejected_calls_do_not() {
 }
 
 #[test]
+fn rejected_calls_between_others_are_left_out() {
+    let (_server, mut connection) = start_and_reset();
+    let connection = &mut connection;
+    let lines = [
+        request(&[b"GET", b"key"]),
+        request(&[b"GET"]),
+        request(&[b"STRLEN", b"key"]),
+        request(&[b"STRLEN"]),
+        request(&[b"LPUSH", b"key", b"v"]),
+    ];
+    connection.send(&lines.concat().repeat(10));
+    for _ in 0..10 {
+        connection.expect_reply(&bulk(b"v"));
+        assert!(read_line(connection).starts_with("-ERR "));
+        connection.expect_reply(ONE);
+        assert!(read_line(connection).starts_with("-ERR "));
+        connection.expect_reply(WRONG_TYPE);
+    }
+    let expected = [("get", 10), ("lpush", 10), ("strlen", 10)];
+    expect_histogram(connection, " get lpush strlen", &expected);
+}
+
+#[test]
 fn queued_commands_count_when_they_run() {
     let (_server, mut connection) = start_and_reset();
     let connection = &mut connection;

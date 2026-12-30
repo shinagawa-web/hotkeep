@@ -776,7 +776,7 @@ pub fn run(
             strays: false,
             stage: stage.clone(),
             protocol: Arc::default(),
-            tally: Tally::default(),
+            tally: Tally::new(),
             named: Named::default(),
             answer: Ok(Ok(Vec::new())),
         };
