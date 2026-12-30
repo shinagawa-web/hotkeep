@@ -60,7 +60,7 @@ fn many_numbers_stay_when_more_come() {
 #[test]
 fn large_numbers_are_found_and_removed() {
     on_connection(|connection| {
-        for number in 0..40 {
+        for number in 0..40_i64 {
             let number = 5_000_000_000 + number * 7;
             run(connection, &format!("SADD large {number}"), b":1\r\n");
         }
