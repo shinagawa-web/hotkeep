@@ -73,6 +73,10 @@ impl Subscriptions {
         }
     }
 
+    fn is_over(&self) -> bool {
+        self.names.iter().all(BTreeSet::is_empty) && self.queue.is_empty()
+    }
+
     fn join(&mut self, group: usize, name: &Key) -> Option<()> {
         if self.names[group].insert(name.clone()) {
             let mut channels = CHANNELS.lock().ok()?;
@@ -131,6 +135,9 @@ impl Client {
                 && let Ok(message) = subscriptions.queue.try_recv()
             {
                 subscriptions.write(&message, self.protocol, replies);
+            }
+            if !self.is_monitor && subscriptions.is_over() {
+                self.subscriptions = None;
             }
         }
     }
