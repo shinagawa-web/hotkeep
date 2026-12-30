@@ -7,8 +7,9 @@ use std::ops::Range;
 use crate::counts;
 use crate::{
     Group, Key, Locks, NEVER, NOT_A_COUNT, NOT_A_NUMBER, Outcome, Packed, Row, Rows, SYNTAX_ERROR,
-    Value, WRONG_TYPE, allocated, blocking, bulk, change_group, find_range, hash_key, hash_member,
-    lock_all, lock_shard, missing, parse_number, read_positions, scan, sorted_set_algebra,
+    Spot, Value, WRONG_TYPE, allocated, blocking, bulk, change_group, find_range, hash_key,
+    hash_member, lock_all, lock_shard, missing, parse_number, read_positions, scan,
+    sorted_set_algebra,
 };
 
 const SORTED_SET_MEMORY: usize = 80;
@@ -157,7 +158,7 @@ impl SortedSet {
 
     pub fn score(&self, name: &[u8]) -> Option<f64> {
         match self {
-            SortedSet::Small(packed) => Some(score_at(packed, packed.find::<2>(name)?)),
+            SortedSet::Small(packed) => Some(score_at(packed, packed.locate::<2>(name)?)),
             SortedSet::Large(large) => Some(large.members.items[large.find(name)?].score),
         }
     }
@@ -296,21 +297,22 @@ impl SortedSet {
         score: f64,
         options: &AddOptions,
     ) -> Outcome<Option<(f64, bool)>> {
-        if let SortedSet::Small(packed) = self
-            && !packed.has_room(&[name, SCORE_ROOM])
-            && packed.find::<2>(name).is_none()
-            && !packed.widen_for(&[name, SCORE_ROOM])
-        {
-            let mut large = LargeSortedSet::default();
-            for (name, score) in pairs(packed) {
-                large.insert(name.into(), score, hash_member(name));
-            }
-            *self = SortedSet::Large(Box::new(large));
+        let packed = match self {
+            SortedSet::Small(packed) => packed,
+            SortedSet::Large(large) => return large.add(name, score, options),
+        };
+        let found = packed.locate::<2>(name);
+        let added = [name, SCORE_ROOM];
+        if found.is_some() || packed.has_room(&added) || packed.widen_for(&added) {
+            return add_to_packed(packed, found, name, score, options);
         }
-        match self {
-            SortedSet::Small(packed) => add_to_packed(packed, name, score, options),
-            SortedSet::Large(large) => large.add(name, score, options),
+        let mut large = LargeSortedSet::default();
+        for (name, score) in pairs(packed) {
+            large.insert(name.into(), score, hash_member(name));
         }
+        let added = large.add(name, score, options);
+        *self = SortedSet::Large(Box::new(large));
+        added
     }
 
     pub fn put(&mut self, name: &mut Key, score: f64) -> Option<()> {
@@ -710,31 +712,35 @@ fn zeros(score: f64) -> usize {
     score.to_bits().trailing_zeros() as usize / 8
 }
 
-fn score_at(packed: &Packed, place: usize) -> f64 {
-    from_bytes(packed.entry(place + 1))
+fn score_at(packed: &Packed, pair: Spot) -> f64 {
+    from_bytes(packed.value(pair))
 }
 
 fn add_to_packed(
     packed: &mut Packed,
+    found: Option<Spot>,
     name: &[u8],
     score: f64,
     options: &AddOptions,
 ) -> Outcome<Option<(f64, bool)>> {
-    let found = packed.find::<2>(name);
-    let added = options.apply(found.map(|place| score_at(packed, place)), score)?;
+    let before = found.map(|pair| score_at(packed, pair));
+    let added = options.apply(before, score)?;
     if let Some((after, true)) = added {
         let score = after + 0.0;
         let bytes = &score.to_le_bytes()[zeros(score)..];
         let is_before = |other: &[u8], bytes: &[u8], length| {
             (last_score(bytes, length), other) <= (score, name)
         };
-        let place = packed.pairs_before(is_before) * 2;
         match found {
-            Some(start) => {
-                packed.replace(start + 1..start + 2, &[bytes]);
-                packed.shift(start..start + 2, place);
+            Some(pair) => {
+                let place = if before < Some(score) {
+                    packed.place_after(pair, is_before)
+                } else {
+                    packed.place_before(pair, is_before)
+                };
+                packed.move_pair(pair, place, [name, bytes]);
             }
-            None => packed.insert(place, &[name, bytes]),
+            None => packed.insert(packed.pairs_before(is_before) * 2, &[name, bytes]),
         }
     }
     Ok(added)

@@ -23,6 +23,12 @@ const SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;
 #[derive(Clone, Default)]
 pub struct Packed(Vec<u8>);
 
+#[derive(Clone, Copy, Default)]
+pub struct Spot {
+    position: usize,
+    start: usize,
+}
+
 impl Packed {
     pub fn len(&self) -> usize {
         match self.0[..] {
@@ -124,6 +130,10 @@ impl Packed {
     }
 
     pub fn find<const STEP: usize>(&self, wanted: &[u8]) -> Option<usize> {
+        Some(self.locate::<STEP>(wanted)?.position)
+    }
+
+    pub fn locate<const STEP: usize>(&self, wanted: &[u8]) -> Option<Spot> {
         if !self.is_short() {
             return self.find_by_tag(wanted);
         }
@@ -132,7 +142,8 @@ impl Packed {
             if usize::from(lengths[0]) == wanted.len() {
                 let entry = &self.0[start..][..wanted.len()];
                 if entry.last() == wanted.last() && entry == wanted {
-                    return Some(position * STEP);
+                    let position = position * STEP;
+                    return Some(Spot { position, start });
                 }
             }
             start += sum(lengths);
@@ -140,7 +151,7 @@ impl Packed {
         None
     }
 
-    fn find_by_tag(&self, wanted: &[u8]) -> Option<usize> {
+    fn find_by_tag(&self, wanted: &[u8]) -> Option<Spot> {
         let lengths = self.lengths();
         let (mut start, mut summed) = (0, 0);
         for position in same_tags(self.tags(), tag(wanted)).map(|pair| pair * 2) {
@@ -148,17 +159,17 @@ impl Packed {
                 start += sum(&lengths[summed..position]);
                 summed = position;
                 if self.0[start..][..wanted.len()] == *wanted {
-                    return Some(position);
+                    return Some(Spot { position, start });
                 }
             }
         }
         None
     }
 
-    pub fn find_pairs(&self, wanted: &[Key], places: &mut [Option<usize>]) {
+    pub fn find_values<'a>(&'a self, wanted: &[Key], values: &mut [Option<&'a [u8]>]) {
         if !self.is_short() {
-            for (place, name) in places.iter_mut().zip(wanted) {
-                *place = self.find_by_tag(name).map(|position| position / 2);
+            for (value, name) in values.iter_mut().zip(wanted) {
+                *value = self.find_by_tag(name).map(|pair| self.value(pair));
             }
             return;
         }
@@ -167,13 +178,13 @@ impl Packed {
             filter[mark(name)] |= 1 << number;
         }
         let mut start = 0;
-        for (position, lengths) in self.lengths().as_chunks::<2>().0.iter().enumerate() {
-            let name = &self.0[start..][..usize::from(lengths[0])];
+        for lengths in self.lengths().as_chunks::<2>().0 {
+            let (name, after) = self.0[start..].split_at(usize::from(lengths[0]));
             let mut numbers = filter[mark(name)];
             while numbers > 0 {
                 let number = numbers.trailing_zeros() as usize;
                 if *wanted[number] == *name {
-                    places[number] = Some(position);
+                    values[number] = Some(&after[..usize::from(lengths[1])]);
                 }
                 numbers &= numbers - 1;
             }
@@ -185,8 +196,18 @@ impl Packed {
         &'a self,
         is_before: impl Fn(&'a [u8], &'a [u8], usize) -> bool,
     ) -> usize {
+        let start = Spot::default();
+        self.search(start, self.len() / 2, is_before).position / 2
+    }
+
+    fn search<'a>(
+        &'a self,
+        Spot { position, start }: Spot,
+        end: usize,
+        is_before: impl Fn(&'a [u8], &'a [u8], usize) -> bool,
+    ) -> Spot {
         let pairs = self.lengths().as_chunks::<2>().0;
-        let (mut start, mut first, mut end) = (0, 0, pairs.len());
+        let (mut start, mut first, mut end) = (start, position / 2, end);
         while first < end {
             let middle = first.midpoint(end);
             let place = start + sum(pairs[first..middle].as_flattened());
@@ -197,7 +218,53 @@ impl Packed {
             first = select_unpredictable(is_before, middle + 1, first);
             end = select_unpredictable(is_before, end, middle);
         }
-        first
+        let position = first * 2;
+        Spot { position, start }
+    }
+
+    pub fn place_after<'a>(
+        &'a self,
+        pair: Spot,
+        is_before: impl Fn(&'a [u8], &'a [u8], usize) -> bool,
+    ) -> Spot {
+        let next = self.next_pair(pair);
+        let near = self.search(
+            next,
+            (next.position / 2 + 1).min(self.len() / 2),
+            &is_before,
+        );
+        if near.position == next.position {
+            near
+        } else {
+            self.search(near, self.len() / 2, is_before)
+        }
+    }
+
+    pub fn place_before<'a>(
+        &'a self,
+        pair: Spot,
+        is_before: impl Fn(&'a [u8], &'a [u8], usize) -> bool,
+    ) -> Spot {
+        let position = pair.position.saturating_sub(2);
+        let start = pair.start - sum(&self.lengths()[position..pair.position]);
+        let near = Spot { position, start };
+        if self.search(near, pair.position / 2, &is_before).position == pair.position {
+            pair
+        } else {
+            self.search(Spot::default(), position / 2, is_before)
+        }
+    }
+
+    fn next_pair(&self, Spot { position, start }: Spot) -> Spot {
+        Spot {
+            position: position + 2,
+            start: start + sum(&self.lengths()[position..position + 2]),
+        }
+    }
+
+    pub fn value(&self, Spot { position, start }: Spot) -> &[u8] {
+        let lengths = &self.lengths()[position..position + 2];
+        &self.0[start + usize::from(lengths[0])..][..usize::from(lengths[1])]
     }
 
     pub fn entries(&self, first: usize) -> impl Iterator<Item = &[u8]> {
@@ -217,15 +284,35 @@ impl Packed {
         self.replace(position..position + count, &[[]; 0]);
     }
 
-    pub fn shift(&mut self, range: Range<usize>, position: usize) {
+    pub fn move_pair(&mut self, pair: Spot, place: Spot, added: [&[u8]; 2]) {
+        let end = self.next_pair(pair);
+        let (old, new) = (end.start - pair.start, size(&added));
+        self.grow(self.0.len() + new - old);
+        self.move_lengths(pair.position, place.position, added[1].len());
+        let start = if place.start > pair.start {
+            let start = slide(&mut self.0, pair.start..end.start, place.start);
+            self.resize(start..place.start, new);
+            start
+        } else {
+            self.resize(pair.start..end.start, new);
+            slide(&mut self.0, pair.start..pair.start + new, place.start)
+        };
+        let (name, value) = self.0[start..][..new].split_at_mut(added[0].len());
+        name.copy_from_slice(added[0]);
+        value.copy_from_slice(added[1]);
+        self.shrink();
+    }
+
+    fn move_lengths(&mut self, pair: usize, place: usize, value: usize) {
         let table = self.table();
-        let bytes = self.bytes(range.clone());
-        let place = self.bytes(0..position).end;
-        rotate(&mut self.0, bytes, place);
-        rotate(&mut self.0[table..], range.clone(), position);
+        let tags = table + self.len();
+        let name = self.0[table + pair];
+        let start = slide(&mut self.0[table..], pair..pair + 2, place);
+        self.0[table + start..][..2].copy_from_slice(&[name, value as u8]);
         if !self.is_short() {
-            let tags = table + self.len();
-            rotate(&mut self.0[tags..], halves(&range), position / 2);
+            let tag = self.0[tags + pair / 2];
+            let start = slide(&mut self.0[tags..], pair / 2..pair / 2 + 1, place / 2);
+            self.0[tags + start] = tag;
         }
     }
 
@@ -261,9 +348,7 @@ impl Packed {
         }
         let width = self.width();
         self.0[after - width] = (count / width) as u8;
-        if allocated(after) < self.0.capacity() / 2 {
-            self.0.shrink_to(allocated(after));
-        }
+        self.shrink();
     }
 
     fn replace_tags(&mut self, range: Range<usize>, added: &[impl AsRef<[u8]>]) {
@@ -341,6 +426,13 @@ impl Packed {
         }
     }
 
+    fn shrink(&mut self) {
+        let room = allocated(self.0.len());
+        if room < self.0.capacity() / 2 {
+            self.0.shrink_to(room);
+        }
+    }
+
     fn grow(&mut self, length: usize) {
         if length > self.0.capacity() {
             self.0.reserve_exact(allocated(length) - self.0.len());
@@ -348,11 +440,13 @@ impl Packed {
     }
 }
 
-fn rotate(bytes: &mut [u8], range: Range<usize>, place: usize) {
-    if place <= range.start {
-        bytes[place..range.end].rotate_right(range.len());
+fn slide(bytes: &mut [u8], hole: Range<usize>, place: usize) -> usize {
+    if place <= hole.start {
+        bytes.copy_within(place..hole.start, place + hole.len());
+        place
     } else {
-        bytes[range.start..place].rotate_left(range.len());
+        bytes.copy_within(hole.end..place, hole.start);
+        place - hole.len()
     }
 }
 
