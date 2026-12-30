@@ -20,9 +20,9 @@ use crate::counts::Input;
 use crate::reader::Reader;
 use crate::{
     Item, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
-    Transaction, blocking, bulk, bulks, cluster, commands, database_count, failover, find_shard,
-    functions, hash_key, hold, keys, operating, parse_number, random, read_buffered, read_line,
-    read_request, send, shard_count, streams, values,
+    Transaction, Value, blocking, bulk, bulks, cluster, commands, database_count, failover,
+    find_shard, functions, hash_key, hold, keys, operating, parse_number, random, read_buffered,
+    read_line, read_request, send, shard_count, streams, values, write_integer,
 };
 
 pub const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
@@ -36,6 +36,8 @@ const REPEATED: [&[u8]; 11] = [
     b"HDEL", b"HSET", b"LPOP", b"LPUSH", b"RPOP", b"RPUSH", b"SADD", b"SREM", b"XADD", b"ZADD",
     b"ZREM",
 ];
+const EXPIRING: [&[u8]; 4] = [b"EXPIRE", b"EXPIREAT", b"PEXPIRE", b"PEXPIREAT"];
+const APPLIED_TOGETHER: u64 = 4 * PIECE as u64;
 const QUEUE_LIMIT: usize = 256 * 1024 * 1024;
 const POSITION_PAUSE: Duration = Duration::from_secs(1);
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
@@ -97,23 +99,56 @@ pub struct Wait {
 pub struct Changes {
     bytes: Vec<u8>,
     count: usize,
+    selected: Option<usize>,
+    texts: Vec<u8>,
+    text_count: usize,
+}
+
+struct Arrived {
+    changes: Transaction,
+    shards: Vec<usize>,
+    memory: u64,
+    in_multi: bool,
 }
 
 impl Changes {
     pub fn is_empty(&self) -> bool {
-        self.count == 0
+        self.count + self.text_count == 0
     }
 
     pub fn select(&mut self, database: usize) {
-        write_request(
-            &[b"SELECT", database.to_string().as_bytes()],
-            &mut self.bytes,
-        );
+        if self.selected != Some(database) {
+            self.write_texts();
+            self.selected = Some(database);
+            let number = database.to_string();
+            write_request(&[b"SELECT", number.as_bytes()], &mut self.bytes);
+        }
     }
 
     pub fn add(&mut self, words: &[&[u8]]) {
+        self.write_texts();
         self.count += 1;
         write_request(words, &mut self.bytes);
+    }
+
+    fn add_text(&mut self, key: &[u8], text: &[u8]) {
+        bulk(key, &mut self.texts);
+        bulk(text, &mut self.texts);
+        self.text_count += 1;
+        if self.texts.len() >= PIECE {
+            self.write_texts();
+        }
+    }
+
+    fn write_texts(&mut self) {
+        if self.text_count > 0 {
+            let name = [&b"MSET"[..], b"SET"][usize::from(self.text_count == 1)];
+            write_integer(b'*', 1 + 2 * self.text_count as i64, &mut self.bytes);
+            bulk(name, &mut self.bytes);
+            self.bytes.append(&mut self.texts);
+            self.text_count = 0;
+            self.count += 1;
+        }
     }
 
     fn put(&mut self, item: &Item) {
@@ -121,9 +156,18 @@ impl Changes {
             NEVER => 0,
             expiry => expiry.max(1),
         };
-        let (expiry, value) = (expiry.to_string(), values::to_bytes(&item.value));
-        let words = [b"RESTORE", &*item.key, expiry.as_bytes(), &value];
-        self.add(&[&words[..], &[b"ABSTTL", b"REPLACE"]].concat());
+        match (&item.value, expiry) {
+            (Value::Text(text), 0) => self.add_text(&item.key, text),
+            (Value::Text(text), _) => {
+                let expiry = expiry.to_string();
+                self.add(&[b"SET", &item.key, text, b"PXAT", expiry.as_bytes()]);
+            }
+            (value, _) => {
+                let (expiry, value) = (expiry.to_string(), values::to_bytes(value));
+                let words = [b"RESTORE", &*item.key, expiry.as_bytes(), &value];
+                self.add(&[&words[..], &[b"ABSTTL", b"REPLACE"]].concat());
+            }
+        }
     }
 
     pub fn collect(&mut self, table: &mut Table) {
@@ -141,6 +185,7 @@ impl Changes {
     }
 
     pub fn send(mut self) {
+        self.write_texts();
         if self.count > 1 {
             let mut bytes = Vec::with_capacity(self.bytes.len());
             write_request(&[b"MULTI"], &mut bytes);
@@ -238,6 +283,7 @@ impl Feed {
             changes.select(table.number / SHARDS);
             table.rows.items.iter().for_each(|item| changes.put(item));
         }
+        changes.write_texts();
         Some(changes.bytes)
     }
 
@@ -293,7 +339,8 @@ pub fn read_repeated(name: &[u8], request: &[Key], held: &mut Locks) -> Option<V
     if !are_there() {
         return None;
     }
-    let is_repeated = REPEATED.contains(&name) && request.len() > 1;
+    let sets_expiry = EXPIRING.contains(&name);
+    let is_repeated = (sets_expiry || REPEATED.contains(&name)) && request.len() > 1;
     let has_options = name == b"XADD" && streams::read_new_id(request.get(2)?).is_err();
     if !is_repeated || has_options {
         return None;
@@ -304,16 +351,25 @@ pub fn read_repeated(name: &[u8], request: &[Key], held: &mut Locks) -> Option<V
     let table = held.tables.get(number)?;
     let item = &table.rows.items[table.find(hash, &request[1])?];
     let expires = item.expiry() != NEVER || item.value.first_expiry() != NEVER;
-    let is_whole = !expires && !table.dirty.contains(&request[1]);
+    let is_whole = (sets_expiry || !expires) && !table.dirty.contains(&request[1]);
     is_whole.then(|| [&[name.into()], &request[1..]].concat())
 }
 
 pub fn note_repeated(mut words: Vec<Key>, held: &mut Locks) -> Option<()> {
-    let number = held.database * SHARDS + find_shard(hash_key(&words[1]));
+    let hash = hash_key(&words[1]);
+    let number = held.database * SHARDS + find_shard(hash);
     let place = held.tables.find(number).ok()?;
     let table = held.tables.at(place);
+    if EXPIRING.contains(&&*words[0]) {
+        let item = &table.rows.items[table.find(hash, &words[1])?];
+        words[0] = (*b"PEXPIREAT").into();
+        words[2] = item.expiry().to_string().into_bytes().into();
+        words.truncate(3);
+    }
     if table.dirty.remove(&words[1]) {
-        if let Ok(Some(stream)) = table.stream(&words[1]) {
+        if *words[0] == *b"XADD"
+            && let Ok(Some(stream)) = table.stream(&words[1])
+        {
             words[2] = stream.last.text().into();
         }
         let words: Vec<_> = words.iter().map(|word| &**word).collect();
@@ -581,7 +637,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     if mem::take(hands_over) {
         failover::note_taken();
     }
-    let mut transaction = None;
+    let mut arrived = Arrived::new(client.database);
     loop {
         let mut request = Vec::new();
         if let Some(length) = read_buffered(input.buffer(), &mut request) {
@@ -593,6 +649,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
         match &*request {
             [name, position, primary_name] if **name == *b"POSITION" => {
                 let position = parse_number(position, 0..=i64::MAX).ok_or("no position")?;
+                arrived.apply(round, &mut client).ok_or("not applied")?;
                 update_primary(round, |primary| {
                     primary.is_linked = true;
                     primary.is_whole = true;
@@ -602,37 +659,85 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
                 let mut confirmed = format!("{position}\r\n").into_bytes();
                 send(&mut output, &mut confirmed).await?;
             }
-            [name] if **name == *b"MULTI" => transaction = Some(Transaction::new(client.database)),
-            [name] if **name == *b"EXEC" => {
-                let transaction = transaction.take().ok_or("no transaction")?;
-                apply(transaction, round, &mut client).ok_or("not applied")?;
-            }
             _ => {
-                let is_alone = transaction.is_none();
-                let open = transaction.get_or_insert_with(|| Transaction::new(client.database));
-                add(open, request).ok_or("unknown change")?;
-                if is_alone && let Some(change) = transaction.take() {
-                    apply(change, round, &mut client).ok_or("not applied")?;
+                arrived.add(request).ok_or("unknown change")?;
+                if arrived.is_full() {
+                    arrived.apply(round, &mut client).ok_or("not applied")?;
                 }
             }
         }
     }
 }
 
-fn add(transaction: &mut Transaction, mut request: Vec<Key>) -> Option<()> {
-    let name = request.first()?.clone();
-    let shards = commands::find_shards(&name, &request)?;
-    transaction.add(&name, &mut request, shards)
-}
+impl Arrived {
+    fn new(database: usize) -> Arrived {
+        Arrived {
+            changes: Transaction::new(database),
+            shards: Vec::new(),
+            memory: 0,
+            in_multi: false,
+        }
+    }
 
-fn apply(mut transaction: Transaction, round: u64, client: &mut Client) -> Option<()> {
-    let mut held = Locks::new(client.database);
-    held.in_multi = true;
-    keys::lock_tables(mem::take(&mut transaction.shards), &mut held)?;
-    (ROUND.load(Relaxed) == round).then_some(())?;
-    let applied = transaction.go_on(held, client, &mut Vec::new());
-    blocking::forget_ready();
-    applied
+    fn is_full(&self) -> bool {
+        !self.in_multi && self.memory >= APPLIED_TOGETHER
+    }
+
+    fn add(&mut self, request: Vec<Key>) -> Option<()> {
+        match &*request {
+            [name] if **name == *b"MULTI" => self.in_multi = true,
+            [name] if **name == *b"EXEC" => self.in_multi = false,
+            _ => self.queue(request)?,
+        }
+        if !self.in_multi {
+            self.memory += REQUEST_LIMIT - self.changes.memory_left;
+            self.changes.memory_left = REQUEST_LIMIT;
+        }
+        Some(())
+    }
+
+    fn queue(&mut self, mut request: Vec<Key>) -> Option<()> {
+        let name = request.first()?.clone();
+        let step = match (&*name, request.len()) {
+            (b"SELECT", 2) if *request[1] == *self.changes.database.to_string().as_bytes() => {
+                return Some(());
+            }
+            (b"SET" | b"PEXPIREAT", 3..) | (b"DEL", 2) => request.len(),
+            (b"MSET", 3..) => 2,
+            _ => {
+                let shards = commands::find_shards(&name, &request)?;
+                return self.changes.add(&name, &mut request, shards);
+            }
+        };
+        let first = self.changes.database * SHARDS;
+        let keys = request[1..].iter().step_by(step);
+        self.shards
+            .extend(keys.map(|key| first + find_shard(hash_key(key))));
+        self.changes.queue(&name, request)
+    }
+
+    fn apply(&mut self, round: u64, client: &mut Client) -> Option<()> {
+        if self.changes.requests.is_empty() {
+            return Some(());
+        }
+        let next = Arrived::new(self.changes.database);
+        let Arrived {
+            mut changes,
+            mut shards,
+            ..
+        } = mem::replace(self, next);
+        shards.extend(mem::take(&mut changes.shards));
+        shards.sort_unstable();
+        shards.dedup();
+        let mut held = Locks::new(client.database);
+        held.in_multi = true;
+        held.tables.reserve(shards.len());
+        keys::lock_sorted(shards.into_iter(), &mut held)?;
+        (ROUND.load(Relaxed) == round).then_some(())?;
+        let applied = changes.go_on(held, client, &mut Vec::new());
+        blocking::forget_ready();
+        applied
+    }
 }
 
 pub fn describe() -> Option<String> {

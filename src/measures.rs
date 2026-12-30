@@ -400,6 +400,7 @@ fn is_quick_inside(name: &[u8]) -> bool {
             | b"MGET"
             | b"MSET"
             | b"PEXPIRE"
+            | b"PEXPIREAT"
             | b"PTTL"
             | b"SCARD"
             | b"STRLEN"
