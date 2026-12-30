@@ -66,7 +66,7 @@ pub fn read_id(text: &[u8], sequence: u64) -> Outcome<Id> {
     Ok(Id { time, sequence })
 }
 
-pub fn read_new_id(text: &[u8]) -> Outcome<NewId> {
+fn read_new_id(text: &[u8]) -> Outcome<NewId> {
     if text == b"*" {
         return Ok(NewId::Now(now() as u64));
     }
@@ -154,6 +154,11 @@ fn read_trim<'a>(words: &'a [Key], creates: &mut bool) -> Outcome<(Trim, &'a [Ke
     }
     trim.limit = Some(limit.unwrap_or(ABOUT_LIMIT)).filter(|limit| *limit > 0);
     Ok((trim, rest))
+}
+
+pub fn find_new_id(words: &[Key]) -> Option<&[Key]> {
+    let (_, rest) = read_trim(words, &mut true).ok()?;
+    read_new_id(rest.first()?).is_ok().then_some(rest)
 }
 
 pub fn read_streams<'a>(name: &[u8], request: &'a [Key]) -> Outcome<Read<'a>> {
