@@ -33,7 +33,7 @@ use commands::Kind::{
 };
 use commands::Shards;
 use conditions::Condition;
-use counts::{COMMANDS, CONNECTIONS, EVICTED, EXPIRED};
+use counts::{COMMANDS, CONNECTIONS, EVICTED, EXPIRED, Input, SENT};
 use field_expiry::ExpiringHash;
 use measures::{Meter, has_password, hold};
 use packed::Packed;
@@ -1779,7 +1779,7 @@ fn start(stream: TcpStream, client: Client) {
 async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
     stream.set_nodelay(true)?;
     let (input, mut output) = stream.split();
-    let mut input = BufReader::new(input);
+    let mut input = BufReader::new(Input(input));
     let mut logged_in = !has_password();
     let mut transaction = None::<Transaction>;
     let mut watching = Watching::default();
@@ -1875,8 +1875,10 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                     let start = [before, replies.len()][usize::from(is_sent)];
                     let reply = replies.get(start..).unwrap_or_default();
                     meter.uncount(is_quick);
-                    if transaction.is_none() || reply != QUEUED {
-                        calls::note(meter.command(), &request, reply, &mut client);
+                    if (transaction.is_none() || reply != QUEUED)
+                        && calls::note(meter.command(), &request, reply, &mut client)
+                    {
+                        meter.note_rejected(is_quick);
                     }
                 }
                 let added = replies.len().saturating_sub(before);
@@ -1933,7 +1935,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
         if answered.is_none() {
             client.leave();
             client.subscriptions = None;
-            output.write_all(&replies).await?;
+            send(&mut output, &mut replies).await?;
             output.shutdown().await?;
             let _ = timeout(CLOSE_LIMIT, copy(&mut input, &mut sink())).await;
             return Ok(());
@@ -1956,6 +1958,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
 }
 
 async fn send(output: &mut (impl AsyncWrite + Unpin), replies: &mut Vec<u8>) -> io::Result<()> {
+    counts::add(SENT, replies.len() as u64);
     output.write_all(replies).await?;
     if replies.capacity() > REPLIES_LIMIT {
         *replies = Vec::new();

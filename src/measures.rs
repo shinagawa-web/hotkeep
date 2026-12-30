@@ -126,6 +126,7 @@ struct Counted {
     name: Name,
     times: Arc<Times>,
     count: u32,
+    rejected: u32,
     shown: [u64; 4],
     command: usize,
 }
@@ -139,6 +140,7 @@ pub struct Meter {
     place: usize,
     command: usize,
     is_long: bool,
+    is_rejected: bool,
     quick: Vec<Counted>,
     watched: Option<Watched>,
 }
@@ -471,6 +473,14 @@ impl Meter {
         );
     }
 
+    pub fn note_rejected(&mut self, is_quick: bool) {
+        if is_quick {
+            self.quick[self.place].rejected += 1;
+        } else {
+            self.is_rejected = true;
+        }
+    }
+
     pub fn pause(&mut self) {
         self.started = None;
     }
@@ -527,6 +537,7 @@ impl Meter {
                 shown: clients::pack(&name.0[..name.1]),
                 command: calls::find_shown(&name.0[..name.1].to_ascii_lowercase()),
                 count: 0,
+                rejected: 0,
             });
         }
         client.listed.note_command(self.quick[self.place].shown);
@@ -646,11 +657,12 @@ impl Meter {
         let micros = each.as_micros() as u64;
         let bucket = (64 - micros.leading_zeros() as usize).min(BUCKETS - 1);
         for counted in self.quick.iter_mut().filter(|counted| counted.count > 0) {
-            let count = mem::take(&mut counted.count);
+            let count = mem::take(&mut counted.count) - mem::take(&mut counted.rejected);
             counted.times[bucket].fetch_add(count.into(), Relaxed);
             calls::add_time(counted.command, each, count);
         }
         if let Some(Watched { name, .. }) = watched
+            && !mem::take(&mut self.is_rejected)
             && commands::find(&name.0[..name.1]).is_some()
         {
             find_times(*name)[bucket].fetch_add(1, Relaxed);

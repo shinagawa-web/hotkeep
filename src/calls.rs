@@ -74,18 +74,20 @@ fn add_errors(word: String, count: u64) {
     *words.entry(word.into()).or_default() += count;
 }
 
-pub fn note(place: usize, request: &[Key], reply: &[u8], client: &mut Client) {
+pub fn note(place: usize, request: &[Key], reply: &[u8], client: &mut Client) -> bool {
     let is_refused = mem::take(&mut client.is_refused);
     let told = mem::take(&mut client.script_error);
     let Some(error) = find_error(reply) else {
-        return add_to_command(place, DONE, 1);
+        add_to_command(place, DONE, 1);
+        return false;
     };
     let is_valid = commands::is_valid(&request[0].to_ascii_uppercase(), request);
-    let kind = [REJECTED, FAILED][usize::from(is_valid && !is_refused)];
-    add_to_command(place, kind, 1);
+    let is_rejected = is_refused || !is_valid;
+    add_to_command(place, [FAILED, REJECTED][usize::from(is_rejected)], 1);
     if told.is_empty() || !error.starts_with(&told) {
         add_errors(first_word(error), 1);
     }
+    is_rejected
 }
 
 pub fn note_late(place: usize, reply: &[u8]) {

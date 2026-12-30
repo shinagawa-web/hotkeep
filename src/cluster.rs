@@ -594,7 +594,7 @@ fn delete_all(cluster: &mut Cluster, count: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn new_id() -> Id {
+pub fn new_id() -> Id {
     Id([(); 20].map(|()| random() as u8))
 }
 
