@@ -136,6 +136,8 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
 const NEVER: i64 = i64::MIN;
 const READ_TOGETHER: usize = 1024;
+const FETCH_TOGETHER: usize = 16;
+const FETCH_LEAST: usize = 32 * 1024;
 const REMOVED_TOGETHER: usize = 16;
 const CLOCK_START: u32 = 1 << 31;
 const REMOVE_PAUSE: Duration = Duration::from_millis(100);
@@ -438,6 +440,29 @@ impl Locks {
             self.changes.select(self.database);
             self.changes.add(words);
         }
+    }
+}
+
+impl Locks {
+    fn fetch(&self, hashes: &[u64]) -> [Option<&Item>; FETCH_TOGETHER] {
+        let mut tables = [None; FETCH_TOGETHER];
+        let mut items = [None; FETCH_TOGETHER];
+        let first = self
+            .tables
+            .get(self.database * SHARDS + find_shard(hashes[0]));
+        if !first.is_some_and(Table::is_large) {
+            return items;
+        }
+        for (table, hash) in tables.iter_mut().zip(hashes) {
+            *table = self.tables.get(self.database * SHARDS + find_shard(*hash));
+            table.inspect(|table| table.rows.touch_slot(*hash as u32));
+        }
+        for ((item, table), hash) in items.iter_mut().zip(tables).zip(hashes) {
+            *item = table.and_then(|table| table.rows.guess(*hash as u32));
+            item.inspect(|item| item.touch());
+        }
+        items.iter().flatten().for_each(|item| item.touch_key());
+        items
     }
 }
 
@@ -1099,6 +1124,20 @@ impl Item {
         expiry == NEVER || expiry > now()
     }
 
+    fn touch(&self) {
+        black_box((self.key.len(), self.hash));
+    }
+
+    fn touch_key(&self) {
+        black_box(self.key.first().copied());
+    }
+
+    fn touch_text(&self) {
+        if let Value::Text(text) = &self.value {
+            black_box(text.first().copied());
+        }
+    }
+
     fn mark_used(&self) -> &Item {
         self.used.store(CLOCK.load(Relaxed), Relaxed);
         self
@@ -1185,6 +1224,22 @@ impl<T: Row> Rows<T> {
         None
     }
 
+    fn touch_slot(&self, hash: u32) {
+        black_box(self.index.get(self.first_slot(hash)).copied());
+    }
+
+    fn guess(&self, hash: u32) -> Option<&T> {
+        let mut slot = self.first_slot(hash);
+        let mut content = *self.index.get(slot)?;
+        let bits = self.position_bits();
+        let wanted = self.slot_content(hash, 0);
+        while content != FREE && content & !bits != wanted {
+            slot = self.next_slot(slot);
+            content = self.index[slot];
+        }
+        self.items.get((content & bits) as usize)
+    }
+
     fn find_slot(&self, hash: u32, content: u32) -> usize {
         let mut slot = self.first_slot(hash);
         while self.index[slot] != content {
@@ -1256,6 +1311,10 @@ impl<T: Row> Rows<T> {
 }
 
 impl Table {
+    fn is_large(&self) -> bool {
+        self.rows.items.len() * shard_count() >= FETCH_LEAST
+    }
+
     fn find(&self, hash: u64, key: &[u8]) -> Option<usize> {
         self.rows.find(hash as u32, key)
     }
@@ -2451,8 +2510,7 @@ async fn answer(
         write_integer(b'*', request.len() as i64 - 1, replies);
         let mut keys = &request[1..];
         while !keys.is_empty() {
-            let together = &keys[..keys.len().min(READ_TOGETHER)];
-            let count = get_together(together, client, replies);
+            let count = get_together(keys, client, replies);
             scripts::REFUSED.set(scripts::REFUSED.get() & !is_sent);
             let count = count?;
             keys = &keys[count..];
@@ -2672,16 +2730,7 @@ fn run_command(
         (b"UNWATCH", [_]) => replies.extend(b"+OK\r\n"),
         (b"DISCARD", [_]) => replies.extend(b"-ERR DISCARD without MULTI\r\n"),
         (b"EXISTS" | b"TOUCH", [_, _, ..]) => {
-            let mut found = 0;
-            for key in &request[1..] {
-                let hash = hash_key(key);
-                let shard = lock_shard(hash, held)?;
-                let item = counts::found(shard.look_at(key));
-                found += usize::from(item.is_some());
-                if name == b"TOUCH" {
-                    item.map(Item::mark_used);
-                }
-            }
+            let found = count_present(&request[1..], name == b"TOUCH", held)?;
             write_integer(b':', found as i64, replies);
         }
         (b"SCAN", [_, cursor, options @ ..]) => scan::keys(cursor, options, held, replies)?,
@@ -2782,6 +2831,40 @@ fn show_text(text: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
+fn count_present(keys: &[Key], marks: bool, held: &mut Locks) -> Option<usize> {
+    if let [key] = keys {
+        return is_there(hash_key(key), key, marks, held).map(usize::from);
+    }
+    let hashes = hash_all(keys, false, held)?;
+    let mut found = 0;
+    for (hashes, keys) in in_groups(&hashes, keys) {
+        held.fetch(hashes);
+        for (hash, key) in hashes.iter().zip(keys) {
+            found += usize::from(is_there(*hash, key, marks, held)?);
+        }
+    }
+    Some(found)
+}
+
+fn is_there(hash: u64, key: &[u8], marks: bool, held: &mut Locks) -> Option<bool> {
+    let shard = lock_shard(hash, held)?;
+    let position = shard.find(hash, key);
+    let item = position.map(|position| &shard.rows.items[position]);
+    let item = counts::found(item.filter(|item| item.is_present()));
+    if marks {
+        item.map(Item::mark_used);
+    }
+    Some(item.is_some())
+}
+
+fn in_groups<'a, T>(
+    hashes: &'a [u64],
+    keys: &'a [T],
+) -> impl Iterator<Item = (&'a [u64], &'a [T])> {
+    let keys = keys.chunks(FETCH_TOGETHER);
+    hashes.chunks(FETCH_TOGETHER).zip(keys)
+}
+
 fn get(
     name: &[u8],
     key: &[u8],
@@ -2789,7 +2872,17 @@ fn get(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let hash = hash_key(key);
+    get_hashed(name, hash_key(key), key, protocol, held, replies)
+}
+
+fn get_hashed(
+    name: &[u8],
+    hash: u64,
+    key: &[u8],
+    protocol: i64,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
     let shard = lock_shard(hash, held)?;
     match counts::found(shard.get(hash, key)).map(|item| &item.value) {
         Some(Value::Text(text)) => bulk(text, replies)?,
@@ -2799,14 +2892,32 @@ fn get(
     Some(())
 }
 
+fn is_among_many(key: &[u8], held: &mut Locks) -> Option<bool> {
+    Some(lock_shard(hash_key(key), held)?.is_large())
+}
+
+fn hash_all(keys: &[Key], is_whole: bool, held: &mut Locks) -> Option<Vec<u64>> {
+    if keys.len() > 1 && (is_whole || is_among_many(&keys[0], held)?) {
+        return lock_all(keys.iter(), held);
+    }
+    Some(keys.iter().map(|key| hash_key(key)).collect())
+}
+
 fn get_together(keys: &[Key], client: &Client, replies: &mut Vec<u8>) -> Option<usize> {
     let mut held = Locks::new(client.database);
-    if keys.len() > 1 && (replicas::is_following() || scripts::WERE_RUN.load(Relaxed)) {
-        lock_all(keys.iter(), &mut held)?;
-    }
+    let is_whole = replicas::is_following() || scripts::WERE_RUN.load(Relaxed);
+    let most = [FETCH_TOGETHER, READ_TOGETHER][usize::from(is_whole)];
+    let keys = &keys[..keys.len().min(most)];
+    let hashes = hash_all(keys, is_whole, &mut held)?;
     let mut count = 0;
     while count < keys.len() && replies.len() < REPLIES_LIMIT {
-        get(b"MGET", &keys[count], client.protocol, &mut held, replies)?;
+        if count % FETCH_TOGETHER == 0 {
+            let end = keys.len().min(count + FETCH_TOGETHER);
+            let items = held.fetch(&hashes[count..end]);
+            items.iter().flatten().for_each(|item| item.touch_text());
+        }
+        let (hash, key) = (hashes[count], &keys[count]);
+        get_hashed(b"MGET", hash, key, client.protocol, &mut held, replies)?;
         count += 1;
     }
     Some(count)
@@ -3143,8 +3254,11 @@ fn delete(keys: &[Key], held: &mut Locks) -> Option<usize> {
     }
     let hashes = lock_all(keys.iter(), held)?;
     let mut deleted = 0;
-    for (hash, key) in hashes.into_iter().zip(keys) {
-        deleted += delete_one(hash, key, held)?;
+    for (hashes, keys) in in_groups(&hashes, keys) {
+        held.fetch(hashes);
+        for (hash, key) in hashes.iter().zip(keys) {
+            deleted += delete_one(*hash, key, held)?;
+        }
     }
     Some(deleted)
 }
@@ -3168,9 +3282,15 @@ fn set_all(pairs: &mut [[Key; 2]], only_new: bool, held: &mut Locks) -> Option<b
             return Some(false);
         }
     }
-    for (hash, [key, value]) in hashes.into_iter().zip(pairs) {
-        let value = Value::Text(mem::take(value));
-        lock_shard(hash, held)?.insert(hash, mem::take(key), value, NEVER);
+    for (hashes, pairs) in hashes
+        .chunks(FETCH_TOGETHER)
+        .zip(pairs.chunks_mut(FETCH_TOGETHER))
+    {
+        held.fetch(hashes);
+        for (hash, [key, value]) in hashes.iter().zip(pairs) {
+            let value = Value::Text(mem::take(value));
+            lock_shard(*hash, held)?.insert(*hash, mem::take(key), value, NEVER);
+        }
     }
     Some(true)
 }
