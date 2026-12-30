@@ -141,12 +141,16 @@ fn distance(end: i64) -> i64 {
 }
 
 pub fn change_end(database: usize, before: i64, after: i64) {
-    change(database, ENDING, before, after);
-    add_to(database, ENDS, distance(after) - distance(before));
+    if before != after {
+        change(database, ENDING, before, after);
+        add_to(database, ENDS, distance(after) - distance(before));
+    }
 }
 
 pub fn change_field_end(database: usize, before: i64, after: i64) {
-    change(database, WITH_ENDING_FIELDS, before, after);
+    if before != after {
+        change(database, WITH_ENDING_FIELDS, before, after);
+    }
 }
 
 fn of_database(database: usize) -> [i64; OF_DATABASE] {

@@ -21,6 +21,10 @@ impl Tables {
         &mut self.0[place].1
     }
 
+    pub fn reserve(&mut self, count: usize) {
+        self.0.reserve(count);
+    }
+
     pub fn insert(&mut self, place: usize, number: usize, table: Locked) {
         self.0.insert(place, (number, table));
     }

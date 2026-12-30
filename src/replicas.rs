@@ -123,10 +123,11 @@ impl Changes {
     }
 
     pub fn collect(&mut self, table: &mut Table) {
-        let dirty = mem::take(&mut table.dirty);
-        if !dirty.is_empty() {
-            self.select(table.number / SHARDS);
+        if table.dirty.is_empty() {
+            return;
         }
+        let dirty = mem::take(&mut table.dirty);
+        self.select(table.number / SHARDS);
         for key in dirty {
             match table.find(hash_key(&key), &key) {
                 Some(position) => self.put(&table.rows.items[position]),
