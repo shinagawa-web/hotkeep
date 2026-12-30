@@ -1081,6 +1081,14 @@ impl Item {
         ENTRY_MEMORY + key + value + expiry + field_expiry
     }
 
+    fn limited_memory(&self) -> usize {
+        if MEMORY_LIMIT.load(Relaxed) > 0 {
+            self.memory()
+        } else {
+            0
+        }
+    }
+
     fn is_present(&self) -> bool {
         self.is_unexpired() && !self.value.has_ended()
     }
@@ -2201,9 +2209,20 @@ fn protocol_error(text: &str) -> io::Error {
 }
 
 fn parse_number(digits: &[u8], allowed: RangeInclusive<i64>) -> Option<i64> {
-    let number = str::from_utf8(digits).ok()?.parse().ok()?;
-    let padded = matches!(digits, [b'+', ..] | [b'0', _, ..] | [b'-', b'0', ..]);
-    (allowed.contains(&number) && !padded).then_some(number)
+    let (sign, rest) = match digits {
+        [b'-', rest @ ..] => (-1, rest),
+        _ => (1, digits),
+    };
+    let padded = digits.len() > 1 && rest.first() == Some(&b'0');
+    if rest.is_empty() || padded {
+        return None;
+    }
+    let number = rest.iter().try_fold(0_i64, |number, byte| {
+        let digit = i64::from(byte.wrapping_sub(b'0'));
+        let number = number.checked_mul(10).filter(|_| digit < 10)?;
+        number.checked_add(sign * digit)
+    })?;
+    allowed.contains(&number).then_some(number)
 }
 
 fn split_words(line: &[u8]) -> Option<Vec<Key>> {
@@ -2873,7 +2892,8 @@ fn change_group<T>(
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
     let mut removed = None;
-    let is_new = shard.get_current(hash, key).is_none();
+    let current = shard.find_current(hash, key);
+    let is_new = current.is_none();
     if is_new {
         let Some(new) = new else {
             return Some(Ok(None));
@@ -2881,9 +2901,9 @@ fn change_group<T>(
         let expired = shard.insert(hash, key.into(), Value::Group(Box::new(new())), NEVER);
         shard.replaced.extend(expired);
     }
-    let position = shard.find(hash, key)?;
+    let position = current.or_else(|| shard.find(hash, key))?;
     let item = &mut shard.rows.items[position];
-    let (memory, first) = (item.memory(), item.value.first_expiry());
+    let (memory, first) = (item.limited_memory(), item.value.first_expiry());
     let Value::Group(group) = &mut item.value else {
         return Some(Err(WRONG_TYPE));
     };
@@ -2892,7 +2912,7 @@ fn change_group<T>(
     let after = group.len();
     let counted = changed.as_ref().map_or(0, |(_, count)| *count);
     let changes = counted.max(before.abs_diff(after));
-    change_stored(memory, item.memory());
+    change_stored(memory, item.limited_memory());
     let new_first = item.value.first_expiry();
     shard.change_field_end(position, first, new_first);
     if after == 0 {
@@ -2919,7 +2939,7 @@ fn change_hash(
         _ => Err(WRONG_TYPE),
     })?;
     match changed.map(|number| number.unwrap_or(Some(0))) {
-        Ok(Some(number)) => write!(replies, ":{number}\r\n").ok()?,
+        Ok(Some(number)) => write_integer(b':', number, replies),
         Ok(None) => replies.extend(b"+OK\r\n"),
         Err(error) => replies.extend(error.as_bytes()),
     }
@@ -3409,6 +3429,12 @@ fn shorten(bytes: &[u8], limit: usize) -> Vec<u8> {
             _ => *byte,
         })
         .collect()
+}
+
+fn write_integer(kind: u8, number: i64, replies: &mut Vec<u8>) {
+    replies.push(kind);
+    replies.extend(number.format_into(&mut NumBuffer::new()).as_bytes());
+    replies.extend(b"\r\n");
 }
 
 fn bulk(bytes: &[u8], replies: &mut Vec<u8>) -> Option<()> {

@@ -3,7 +3,7 @@ use std::fmt::NumBuffer;
 use std::ops::Range;
 
 use crate::stream_groups::Readers;
-use crate::{Key, Outcome, allocated, bulk};
+use crate::{BULK_EXTRA, Key, Outcome, allocated, bulk, write_integer};
 
 const ENTRY_LIMIT: usize = 100;
 const ID_LENGTH: usize = 41;
@@ -96,6 +96,19 @@ impl Id {
         text.extend(self.sequence.format_into(&mut NumBuffer::new()).as_bytes());
         text
     }
+
+    pub fn write(self, replies: &mut Vec<u8>) -> Option<()> {
+        let (mut time, mut sequence) = (NumBuffer::new(), NumBuffer::new());
+        let time = self.time.format_into(&mut time).as_bytes();
+        let sequence = self.sequence.format_into(&mut sequence).as_bytes();
+        replies.reserve(ID_LENGTH + BULK_EXTRA);
+        write_integer(b'$', (time.len() + 1 + sequence.len()) as i64, replies);
+        replies.extend(time);
+        replies.push(b'-');
+        replies.extend(sequence);
+        replies.extend(b"\r\n");
+        Some(())
+    }
 }
 
 impl<'a> Iterator for Texts<'a> {
@@ -121,10 +134,8 @@ impl Entry<'_> {
     pub fn write(&self, replies: &mut Vec<u8>) -> Option<()> {
         let count = Texts(self.names).count() + Texts(self.texts).count();
         replies.extend(b"*2\r\n");
-        bulk(&self.id.text(), replies)?;
-        replies.push(b'*');
-        replies.extend(count.format_into(&mut NumBuffer::new()).as_bytes());
-        replies.extend(b"\r\n");
+        self.id.write(replies)?;
+        write_integer(b'*', count as i64, replies);
         self.pairs().try_for_each(|text| bulk(text, replies))
     }
 }
@@ -144,10 +155,20 @@ impl Block {
     }
 
     fn memory(&self) -> usize {
-        size_of::<Block>()
-            + allocated(self.names.len())
-            + allocated(self.bytes.capacity())
-            + allocated(self.starts.capacity() * size_of::<u16>())
+        size_of::<Block>() + allocated(self.names.len()) + room(self.capacities())
+    }
+
+    fn capacities(&self) -> [usize; 2] {
+        [self.bytes.capacity(), self.starts.capacity()]
+    }
+
+    fn has_room(&self, size: usize) -> bool {
+        self.starts.len() < ENTRY_LIMIT && self.bytes.len() + size <= SIZE_LIMIT
+    }
+
+    fn close(&mut self) {
+        self.bytes.shrink_to_fit();
+        self.starts.shrink_to_fit();
     }
 
     fn start(&self, place: usize) -> usize {
@@ -224,30 +245,28 @@ impl Stream {
 
     pub fn add(&mut self, id: Id, pairs: &[Key]) {
         let size: usize = pairs.iter().map(|text| text.len()).sum();
-        let has_room = |block: &Block| {
-            block.starts.len() < ENTRY_LIMIT && block.bytes.len() + size <= SIZE_LIMIT
-        };
-        let mut block = match self.blocks.pop_back() {
-            Some(mut block) => {
-                self.memory -= block.memory();
-                if has_room(&block) {
-                    block
-                } else {
-                    block.bytes.shrink_to_fit();
-                    block.starts.shrink_to_fit();
-                    self.memory += block.memory();
-                    self.blocks.push_back(block);
-                    Block::new(id, pairs)
-                }
-            }
-            None => Block::new(id, pairs),
-        };
-        block.add(id, pairs);
-        self.memory += block.memory();
-        self.blocks.push_back(block);
+        let last = self.blocks.back();
+        if last.is_none_or(|block| !block.has_room(size)) {
+            self.change_last(Block::close);
+            let block = Block::new(id, pairs);
+            self.memory += block.memory();
+            self.blocks.push_back(block);
+        }
+        self.change_last(|block| block.add(id, pairs));
         self.length += 1;
         self.last = id;
         self.added += 1;
+    }
+
+    fn change_last(&mut self, change: impl FnOnce(&mut Block)) {
+        if let Some(block) = self.blocks.back_mut() {
+            let before = block.capacities();
+            change(block);
+            let after = block.capacities();
+            if before != after {
+                self.memory = self.memory - room(before) + room(after);
+            }
+        }
     }
 
     fn remove_from(&mut self, place: usize, entries: Range<usize>) {
@@ -334,6 +353,10 @@ impl Stream {
     pub fn last_entry(&self) -> Option<Entry<'_>> {
         self.blocks.back()?.entries(0).next_back()
     }
+}
+
+fn room([bytes, starts]: [usize; 2]) -> usize {
+    allocated(bytes) + allocated(starts * size_of::<u16>())
 }
 
 fn write_text(text: &[u8], bytes: &mut Vec<u8>) {

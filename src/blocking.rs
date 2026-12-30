@@ -160,6 +160,11 @@ pub fn count() -> usize {
     COUNTS.iter().map(|count| count.load(Relaxed)).sum()
 }
 
+pub fn is_stream_awaited() -> bool {
+    let kinds = ["group", "stream"];
+    kinds.iter().any(|kind| count_of(kind).load(Relaxed) > 0)
+}
+
 pub fn note_changed_role() {
     CHANGED.notify_waiters();
 }

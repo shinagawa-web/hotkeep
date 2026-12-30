@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::time::Duration;
 
-use crate::blocking::{nothing, read_milliseconds};
+use crate::blocking::{is_stream_awaited, nothing, read_milliseconds};
 use crate::stream::{Entry, Id, NewId, Rule, Stream, Trim};
 use crate::{
     Group, Key, Locks, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Table, WRONG_TYPE, bulk, change_group,
@@ -114,7 +114,9 @@ fn read_trim<'a>(words: &'a [Key], creates: &mut bool) -> Outcome<(Trim, &'a [Ke
     let mut trim = Trim::default();
     let mut limit = None;
     let mut rest = words;
-    while let [word, after @ ..] = rest {
+    while let [word, after @ ..] = rest
+        && word.first().is_some_and(u8::is_ascii_alphabetic)
+    {
         rest = match (&*word.to_ascii_uppercase(), after) {
             (b"NOMKSTREAM", _) if *creates => {
                 *creates = false;
@@ -241,7 +243,9 @@ pub fn change<T>(
 }
 
 pub fn note_news(key: &[u8], held: &mut Locks) {
-    if let Some(table) = lock_shard(hash_key(key), held) {
+    if is_stream_awaited()
+        && let Some(table) = lock_shard(hash_key(key), held)
+    {
         table.note_ready(key, "stream");
     }
 }
@@ -276,7 +280,7 @@ fn add(
     })?;
     note_news(key, held);
     Ok(added.and_then(|id| match id {
-        Some(id) => bulk(&id.text(), replies),
+        Some(id) => id.write(replies),
         None => {
             missing(protocol, replies);
             Some(())

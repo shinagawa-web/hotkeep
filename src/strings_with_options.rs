@@ -22,7 +22,7 @@ const WITH_WORD: [&[u8]; 8] = [
     b"EX", b"PX", b"EXAT", b"PXAT", b"BYINT", b"BYFLOAT", b"LBOUND", b"UBOUND",
 ];
 
-pub type Choice<'a> = Option<(Vec<u8>, &'a [u8])>;
+pub type Choice<'a> = Option<(&'a [u8], &'a [u8])>;
 
 struct AddOptions {
     numbers: Numbers,
@@ -45,23 +45,25 @@ struct Sum {
 
 pub fn choose<'a, const N: usize>(
     options: &'a [Key],
-    groups: [&[&[u8]]; N],
+    groups: [&[&'a [u8]]; N],
     repeats: bool,
 ) -> Outcome<[Choice<'a>; N]> {
     let mut chosen = [const { None }; N];
     let mut rest = options.iter();
     while let Some(option) = rest.next() {
-        let option = option.to_ascii_uppercase();
-        let mut names = groups.iter();
-        let group = names.position(|names| names.contains(&option.as_slice()));
-        let group = group.ok_or(SYNTAX_ERROR)?;
-        let word: &[u8] = if WITH_WORD.contains(&option.as_slice()) {
+        let mut names = groups.iter().enumerate().flat_map(|(group, names)| {
+            let names = names.iter();
+            names.map(move |name| (group, *name))
+        });
+        let found = names.find(|(_, name)| option.eq_ignore_ascii_case(name));
+        let (group, name) = found.ok_or(SYNTAX_ERROR)?;
+        let word: &[u8] = if WITH_WORD.contains(&name) {
             rest.next().ok_or(SYNTAX_ERROR)?
         } else {
             b""
         };
-        let before = chosen[group].replace((option.clone(), word));
-        if before.is_some_and(|(before, _)| !repeats || before != option) {
+        let before = chosen[group].replace((name, word));
+        if before.is_some_and(|(before, _)| !repeats || before != name) {
             return Err(SYNTAX_ERROR);
         }
     }
@@ -105,7 +107,7 @@ fn read_add_options(options: &[Key]) -> Result<AddOptions, String> {
     }
     let expiry = match time {
         Some(_) if removes_expiry => Some(NEVER),
-        Some((name, word)) => Some(read_end(&name, word, 1, "increx")?),
+        Some((name, word)) => Some(read_end(name, word, 1, "increx")?),
         None => None,
     };
     Ok(AddOptions {
@@ -249,7 +251,7 @@ fn read_pairs<'a>(
     };
     match time {
         Some((name, _)) if name == b"KEEPTTL" => options.keeps_expiry = true,
-        Some((name, word)) => options.expiry = Some(read_end(&name, word, 1, "msetex")?),
+        Some((name, word)) => options.expiry = Some(read_end(name, word, 1, "msetex")?),
         None => {}
     }
     Ok((pairs.as_chunks_mut().0, options))
