@@ -1681,7 +1681,7 @@ impl Table {
         value: Value,
         expiry: i64,
     ) -> Option<Item> {
-        if expiry != NEVER && expiry <= now() {
+        if removes_at_once(expiry, now) {
             return self.remove_as_expired(hash, &key);
         }
         self.insert(hash, key, value, expiry)
@@ -1694,7 +1694,7 @@ impl Table {
         expiry: i64,
         now: i64,
     ) -> (bool, Option<Item>) {
-        if field_expiry::is_past(expiry, now) {
+        if removes_at_once(expiry, || now) {
             let removed = self.remove_as_expired(hash, key);
             return (removed.as_ref().is_some_and(Item::is_present), removed);
         }
@@ -1821,7 +1821,7 @@ impl Table {
             return false;
         };
         let item = &self.rows.items[position];
-        if !item.is_present() {
+        if !item.is_present() && !replicas::is_following() {
             return false;
         }
         let (memory, before) = (item.memory(), item.end);
@@ -2008,6 +2008,10 @@ fn is_full(request: &[Key]) -> bool {
 
 fn is_refused(name: &[u8], request: &[Key]) -> bool {
     is_full(request) && commands::needs_room(name, request)
+}
+
+fn removes_at_once(expiry: i64, now: impl FnOnce() -> i64) -> bool {
+    expiry != NEVER && !replicas::is_following() && expiry <= now()
 }
 
 fn remove_expired() -> ! {

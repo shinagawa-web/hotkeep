@@ -581,6 +581,7 @@ fn try_shard(shard: usize, now: i64, held: &mut Locks) -> Option<Option<Key>> {
     read_present_at(shard, now, held, |table| {
         let position = random() % room::most(database);
         let item = table.rows.items.get(position);
+        let item = item.filter(|item| item.is_present());
         item.map(|item| item.key.clone())
     })
 }
