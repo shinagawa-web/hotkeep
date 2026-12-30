@@ -700,17 +700,18 @@ impl Transaction {
             .extend(keys.map(|key| client.database * SHARDS + find_shard(hash_key(key))));
         self.shards.extend(watching.shards());
         let mut is_held = false;
+        let may_change = self.may_change();
         let (errors, mut held) = loop {
             if is_held {
                 sleep(cluster::HOLD_PAUSE).await;
             }
-            cluster::wait_to_write(b"EXEC", self.may_change()).await;
+            cluster::wait_to_write(b"EXEC", may_change).await;
             let mut held = Locks::new(client.database);
             held.in_multi = true;
             self.lock(&mut held)?;
             let errors = self.check(conditions, client, &mut held)?;
             let mut found = errors.iter().flatten();
-            let is_late = cluster::is_holding(b"EXEC") && self.may_change();
+            let is_late = cluster::is_holding(b"EXEC") & may_change;
             let mut requests = self.requests.iter();
             is_held = requests.any(|(name, words)| migrate::holds(name, words, &held));
             if !is_late && !is_held && found.all(|error| error != cluster::HELD_BACK) {
