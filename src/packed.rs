@@ -33,6 +33,10 @@ impl Packed {
             && self.0.len() + added.len() + size(added) < SIZE_LIMIT + times * (TIME + 1)
     }
 
+    pub fn can_hold(count: usize, size: usize) -> bool {
+        count <= COUNT_LIMIT && size + count + 1 < SIZE_LIMIT
+    }
+
     pub fn reserve(&mut self, added: &[impl AsRef<[u8]>]) {
         if self.len() == 0 && self.has_room(added) {
             self.grow(1 + added.len() + size(added));

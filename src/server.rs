@@ -75,6 +75,7 @@ impl Value {
         let (is_small, large) = match group {
             Group::Hash(hash) => (matches!(hash, Hash::Small(_) | Hash::Timed(_)), "hashtable"),
             Group::List(list) => (matches!(list, List::Small(_)), "quicklist"),
+            Group::Set(Set::Whole(whole)) => (!whole.was_large(), "hashtable"),
             Group::Set(set) => (matches!(set, Set::Small(_)), "hashtable"),
             Group::SortedSet(set) => (matches!(set, SortedSet::Small(_)), "skiplist"),
             Group::Paths(_) => (false, "pathhash"),

@@ -1,0 +1,310 @@
+use std::cell::OnceCell;
+use std::cmp::Ordering;
+use std::fmt::NumBuffer;
+use std::mem;
+use std::ops::Deref;
+
+use crate::packed::Packed;
+use crate::{allocated, parse_number, write_integer};
+
+const MOST_WHOLE: usize = 512;
+const MOST_DIGITS: usize = 20;
+const END: usize = size_of::<u16>();
+const WIDTH: u16 = 15;
+const LARGE: u16 = 16;
+const SIZE: u32 = 5;
+const SHORT_ROOM: usize = size_of::<u128>();
+
+#[derive(Clone)]
+pub struct Whole(Box<[u8]>);
+
+#[derive(Clone)]
+pub struct Digits {
+    bytes: [u8; MOST_DIGITS],
+    length: u8,
+}
+
+pub type Shown = OnceCell<Vec<Digits>>;
+
+impl Deref for Digits {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.length)]
+    }
+}
+
+impl AsRef<[u8]> for Digits {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl From<i64> for Digits {
+    fn from(number: i64) -> Self {
+        let mut buffer = NumBuffer::new();
+        let digits = number.format_into(&mut buffer).as_bytes();
+        let mut bytes = [0; MOST_DIGITS];
+        bytes[..digits.len()].copy_from_slice(digits);
+        let length = digits.len() as u8;
+        Digits { bytes, length }
+    }
+}
+
+impl Whole {
+    pub fn read(names: &[impl AsRef<[u8]>]) -> Option<(Self, usize)> {
+        if let [name] = names {
+            return Some((Whole::of(read_whole(name.as_ref())?), 1));
+        }
+        let numbers = names.iter().map_while(|name| read_whole(name.as_ref()));
+        let mut numbers = numbers.take(MOST_WHOLE).collect::<Vec<_>>();
+        let taken = numbers.len();
+        numbers.sort_unstable();
+        numbers.dedup();
+        let width = numbers.iter().copied().map(fitting_width).max()?;
+        let size = numbers.iter().copied().map(count_digits).sum();
+        let end = find_end(numbers.len(), width, size, false)?;
+        Some((Whole(pack(&numbers, width, end)), taken))
+    }
+
+    fn of(number: i64) -> Self {
+        let size = (count_digits(number) as u16) << SIZE;
+        let width = fitting_width(number);
+        Whole(pack(&[number], width, size | width as u16))
+    }
+
+    pub fn read_large<'a>(mut names: impl Iterator<Item = &'a [u8]>) -> Option<Self> {
+        let mut whole = Whole(pack(&[], 2, LARGE | 2));
+        names.all(|name| whole.add(name).is_some()).then_some(whole)
+    }
+
+    pub fn len(&self) -> usize {
+        self.numbers_end() / self.width()
+    }
+
+    pub fn memory(&self) -> usize {
+        allocated(self.0.len())
+    }
+
+    pub fn was_large(&self) -> bool {
+        self.end() & LARGE > 0
+    }
+
+    pub fn find(&self, wanted: i64) -> Result<usize, usize> {
+        if self.width() == 2 {
+            let numbers = self.0[..self.numbers_end()].as_chunks().0;
+            return numbers
+                .binary_search_by_key(&wanted, |number| i16::from_le_bytes(*number).into());
+        }
+        let (mut start, mut end) = (0, self.len());
+        while start < end {
+            let middle = (start + end) / 2;
+            match self.number(middle).cmp(&wanted) {
+                Ordering::Less => start = middle + 1,
+                Ordering::Equal => return Ok(middle),
+                Ordering::Greater => end = middle,
+            }
+        }
+        Err(start)
+    }
+
+    pub fn digits(&self, position: usize) -> Digits {
+        self.number(position).into()
+    }
+
+    pub fn all(&self) -> impl ExactSizeIterator<Item = Digits> {
+        self.numbers().into_iter().map(Digits::from)
+    }
+
+    pub fn write(&self, kind: char, replies: &mut Vec<u8>) -> Option<()> {
+        write_integer(kind as u8, self.len() as i64, replies);
+        let room = self.len() * (3 * self.width() + 6);
+        if self.width() == 2 {
+            let numbers = self.0[..self.numbers_end()].as_chunks().0.iter();
+            let numbers = numbers.map(|number| i16::from_le_bytes(*number).into());
+            write_all(numbers, room, replies);
+        } else {
+            write_all(self.numbers().into_iter(), room, replies);
+        }
+        Some(())
+    }
+
+    pub fn add(&mut self, name: &[u8]) -> Option<bool> {
+        let number = read_whole(name)?;
+        match self.find(number) {
+            Ok(_) => Some(false),
+            Err(position) if self.len() < MOST_WHOLE => {
+                self.insert(position, number)?;
+                Some(true)
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn insert(&mut self, position: usize, number: i64) -> Option<()> {
+        let width = fitting_width(number).max(self.width());
+        let size = self.size() + count_digits(number);
+        let end = find_end(self.len() + 1, width, size, self.was_large())?;
+        if width > self.width() {
+            let mut numbers = self.numbers();
+            numbers.insert(position, number);
+            self.0 = pack(&numbers, width, end);
+            return Some(());
+        }
+        let mut bytes = mem::take(&mut self.0).into_vec();
+        let (start, before) = (position * width, bytes.len());
+        bytes.reserve_exact(width);
+        bytes.resize(before + width, 0);
+        bytes.copy_within(start..before, start + width);
+        bytes[start..][..width].copy_from_slice(&number.to_le_bytes()[..width]);
+        self.0 = bytes.into_boxed_slice();
+        self.set_end(end);
+        Some(())
+    }
+
+    pub fn remove(&mut self, position: usize) -> Digits {
+        let digits = self.digits(position);
+        let (width, end) = (self.width(), self.end());
+        let less = u16::from(end & LARGE == 0) * digits.len() as u16;
+        let mut bytes = mem::take(&mut self.0).into_vec();
+        bytes.copy_within((position + 1) * width.., position * width);
+        bytes.truncate(bytes.len() - width);
+        self.0 = bytes.into_boxed_slice();
+        self.set_end(end - (less << SIZE));
+        digits
+    }
+
+    fn numbers(&self) -> Vec<i64> {
+        let bytes = &self.0[..self.numbers_end()];
+        match self.width() {
+            2 => read_all(bytes, i16::from_le_bytes),
+            4 => read_all(bytes, i32::from_le_bytes),
+            _ => read_all(bytes, i64::from_le_bytes),
+        }
+    }
+
+    fn number(&self, position: usize) -> i64 {
+        let bytes = &self.0[..self.numbers_end()];
+        match self.width() {
+            2 => i16::from_le_bytes(bytes.as_chunks().0[position]).into(),
+            4 => i32::from_le_bytes(bytes.as_chunks().0[position]).into(),
+            _ => i64::from_le_bytes(bytes.as_chunks().0[position]),
+        }
+    }
+
+    fn width(&self) -> usize {
+        (self.end() & WIDTH).into()
+    }
+
+    fn size(&self) -> usize {
+        (self.end() >> SIZE).into()
+    }
+
+    fn end(&self) -> u16 {
+        let end = self.numbers_end();
+        u16::from_le_bytes([self.0[end], self.0[end + 1]])
+    }
+
+    fn set_end(&mut self, end: u16) {
+        let start = self.numbers_end();
+        self.0[start..].copy_from_slice(&end.to_le_bytes());
+    }
+
+    fn numbers_end(&self) -> usize {
+        self.0.len() - END
+    }
+}
+
+pub fn read_whole(name: &[u8]) -> Option<i64> {
+    parse_number(name, i64::MIN..=i64::MAX)
+}
+
+fn read_all<const WIDTH: usize, T: Into<i64>>(
+    bytes: &[u8],
+    read: fn([u8; WIDTH]) -> T,
+) -> Vec<i64> {
+    let numbers = bytes.as_chunks().0.iter();
+    numbers.map(|number| read(*number).into()).collect()
+}
+
+fn find_end(count: usize, width: usize, size: usize, was_large: bool) -> Option<u16> {
+    if was_large || !Packed::can_hold(count, size) {
+        return Some(LARGE | width as u16);
+    }
+    let is_smaller = allocated(count * width + END) <= allocated(size + count + 1);
+    is_smaller.then_some((size as u16) << SIZE | width as u16)
+}
+
+fn pack(numbers: &[i64], width: usize, end: u16) -> Box<[u8]> {
+    let mut bytes = Vec::with_capacity(numbers.len() * width + END);
+    for number in numbers {
+        bytes.extend_from_slice(&number.to_le_bytes()[..width]);
+    }
+    bytes.extend(end.to_le_bytes());
+    bytes.into_boxed_slice()
+}
+
+fn fitting_width(number: i64) -> usize {
+    if i16::try_from(number).is_ok() {
+        2
+    } else if i32::try_from(number).is_ok() {
+        4
+    } else {
+        8
+    }
+}
+
+fn count_digits(number: i64) -> usize {
+    let positive = number.unsigned_abs().max(1);
+    let digits = match u32::try_from(positive) {
+        Ok(short) => short.ilog10(),
+        Err(_) => positive.ilog10(),
+    };
+    digits as usize + 1 + usize::from(number < 0)
+}
+
+fn write_all(numbers: impl Iterator<Item = i64>, room: usize, replies: &mut Vec<u8>) {
+    let mut end = replies.len();
+    replies.resize(end + room + SHORT_ROOM, 0);
+    for number in numbers {
+        let place = &mut replies[end..];
+        end += match number {
+            0..10_000 => write_short(number as u32, place),
+            _ => write_number(number, place),
+        };
+    }
+    replies.truncate(end);
+}
+
+fn write_short(number: u32, place: &mut [u8]) -> usize {
+    let digits = [1000, 100, 10, 1].map(|unit| (number / unit % 10) as u8 + b'0');
+    let length = 1 + u8::from(number > 9) + u8::from(number > 99) + u8::from(number > 999);
+    let start = u32::from_le_bytes([b'$', length + b'0', b'\r', b'\n']);
+    let bits = 8 * u32::from(length);
+    let digits = u32::from_le_bytes(digits) >> (u32::BITS - bits);
+    let end = u128::from(u16::from_le_bytes(*b"\r\n")) << (u32::BITS + bits);
+    let text = u128::from(start) | u128::from(digits) << u32::BITS | end;
+    place[..SHORT_ROOM].copy_from_slice(&text.to_le_bytes());
+    usize::from(length) + 6
+}
+
+fn write_number(number: i64, place: &mut [u8]) -> usize {
+    let length = count_digits(number);
+    let start = if length < 10 { 4 } else { 5 };
+    let place = &mut place[..start + length + 2];
+    place[0] = b'$';
+    write_digits(length as u64, &mut place[1..start - 2]);
+    place[start - 2..start].copy_from_slice(b"\r\n");
+    place[start] = b'-';
+    let first = start + usize::from(number < 0);
+    write_digits(number.unsigned_abs(), &mut place[first..start + length]);
+    place[start + length..].copy_from_slice(b"\r\n");
+    place.len()
+}
+
+fn write_digits(mut number: u64, place: &mut [u8]) {
+    for digit in place.iter_mut().rev() {
+        *digit = (number % 10) as u8 + b'0';
+        number /= 10;
+    }
+}

@@ -5,6 +5,7 @@ use crate::counts;
 use crate::sets::check_length;
 use crate::slots::may_leave_slot;
 use crate::sorted_set::{read_score, skip_spaces};
+use crate::whole::Shown;
 use crate::{
     Group, Key, List, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Value, WRONG_TYPE, bulk,
     cluster, find_shard, hash_key, keys, lock_shard, missing, parse_number,
@@ -110,7 +111,7 @@ impl Options<'_> {
         Shards::of([key].into_iter().chain(target))
     }
 
-    fn select<'a>(&self, key: &[u8], held: &'a Locks) -> Outcome<Vec<&'a [u8]>> {
+    fn select<'a>(&self, key: &[u8], shown: &'a Shown, held: &'a Locks) -> Outcome<Vec<&'a [u8]>> {
         let hash = hash_key(key);
         let Some(item) = counts::found(held[&find_shard(hash)].get(hash, key)) else {
             return Ok(Vec::new());
@@ -119,7 +120,7 @@ impl Options<'_> {
         let mut elements: Vec<&[u8]> = match group {
             Group::List(List::Small(packed)) => packed.entries(0).collect(),
             Group::List(List::Large(large)) => large.values.iter().map(|value| &**value).collect(),
-            Group::Set(set) => set.names().collect(),
+            Group::Set(set) => set.names(shown).collect(),
             Group::SortedSet(set) => set.in_order().map(|(name, _)| name).collect(),
             Group::Hash(_) | Group::Paths(_) | Group::Stream(_) => return Err(WRONG_TYPE),
         };
@@ -202,7 +203,8 @@ pub fn run(
         }
     };
     keys::lock(options.shards(key).list().into_iter(), held)?;
-    let elements = match options.select(key, held) {
+    let shown = Shown::new();
+    let elements = match options.select(key, &shown, held) {
         Ok(elements) => elements,
         Err(error) => {
             replies.extend(error.as_bytes());
