@@ -2,6 +2,9 @@ use std::io::Write;
 
 use crate::{bulk, bulks, set_kind};
 
+type Group = [&'static str; 3];
+type Subcommand = (String, i64, Group);
+
 const NOTES: [&str; 10] = [
     "Condition keys are determined by EXEC condition tokens.",
     "For the optional BY/GET keyword. It is marked 'unknown' because the key names derive \
@@ -181,28 +184,86 @@ const GROUPS: &str = "\
     readonly noscript stale skip_monitor no_mandatory_keys movablekeys|slow \
         scripting|RO+access@2/keys:0:1:1|evalsha_ro\n\
     readonly noscript stale skip_monitor no_mandatory_keys movablekeys|slow \
-        scripting|RO+access@2/keys:0:1:1!9|eval_ro fcall_ro\n\
-    write denyoom|write stream slow|RW+insert@2|xgroup|create xgroup|createconsumer\n\
-    write|write stream slow|RW+update@2|xgroup|setid\n\
-    write|write stream slow|RW+delete@2|xgroup|delconsumer xgroup|destroy\n\
-    readonly|read stream slow|RO+access@2|xinfo|consumers xinfo|groups xinfo|stream";
+        scripting|RO+access@2/keys:0:1:1!9|eval_ro fcall_ro";
+
+const SUBCOMMANDS: &str = "\
+    noscript loading stale|slow||acl whoami:2\n\
+    noscript loading stale allow_busy|slow connection||client getname:2 id:2 no-touch:3 setinfo:4 \
+        setname:3\n\
+    noscript loading stale|slow connection||client info:2 tracking:-3\n\
+    admin noscript loading stale|admin slow dangerous connection||client kill:-3 list:-2 \
+        unpause:2\n\
+    admin noscript loading stale allow_busy|admin slow dangerous connection||client no-evict:3\n\
+    admin stale no_async_loading|admin slow dangerous||cluster addslots:-3 addslotsrange:-4 \
+        bumpepoch:2 cancelslotmigrations:2 delslots:-3 delslotsrange:-4 failover:-2 flushslots:2 \
+        forget:3 getslotmigrations:2 meet:-4 migrateslots:-4 saveconfig:2 set-config-epoch:3 \
+        setslot:-4 syncslots:-3\n\
+    admin stale|admin slow dangerous||cluster count-failure-reports:3 replicas:3 slaves:3\n\
+    stale|slow||cluster countkeysinslot:3 getkeysinslot:4 keyslot:3 links:2\n\
+    write admin no_async_loading|keyspace write admin slow dangerous||cluster flushslot:-3\n\
+    loading stale|slow||cluster help:2 info:2 myid:2 myshardid:2 nodes:2 shards:2 slot-stats:-4 \
+        slots:2\n\
+    admin noscript stale no_async_loading|admin slow dangerous||cluster replicate:-3\n\
+    admin noscript stale|admin slow dangerous||cluster reset:-2\n\
+    admin loading stale|admin slow dangerous||commandlog get:4 len:3 reset:3\n\
+    loading stale|slow connection||command count:2 getkeys:-3 info:-2\n\
+    admin noscript loading stale|admin slow dangerous||config get:-3 resetstat:2 set:-4\n\
+    write noscript|write slow scripting||function delete:3 flush:-2\n\
+    noscript|slow scripting||function dump:2 list:-2\n\
+    noscript allow_busy|slow scripting||function kill:2 stats:2\n\
+    write denyoom noscript|write slow scripting||function load:-3 restore:-3\n\
+    admin loading stale|admin slow dangerous||hotkeys get:2 reset:2\n\
+    loading stale|slow||hotkeys help:2\n\
+    admin noscript loading stale|admin slow dangerous||latency doctor:2 histogram:-2 history:3 \
+        latest:2 reset:-2\n\
+    readonly|read slow|RO@2|memory usage:-3\n\
+    admin noscript|admin slow dangerous||module list:2\n\
+    readonly|keyspace read slow|RO@2|object encoding:3 freq:3 idletime:3 refcount:3\n\
+    loading stale|keyspace slow||object help:2\n\
+    pubsub loading stale|pubsub slow||pubsub channels:-2 numpat:2 numsub:-2 shardchannels:-2 \
+        shardnumsub:-2\n\
+    noscript stale|slow scripting||script exists:-3 flush:-2 show:3\n\
+    noscript allow_busy|slow scripting||script kill:2\n\
+    denyoom noscript stale|slow scripting||script load:3\n\
+    admin loading stale|admin slow dangerous||slowlog get:-2 len:2 reset:2\n\
+    write denyoom|write stream slow|RW+insert@2|xgroup create:-5 createconsumer:5\n\
+    write|write stream slow|RW+delete@2|xgroup delconsumer:5 destroy:4\n\
+    loading stale|stream slow||xgroup help:2\n\
+    write|write stream slow|RW+update@2|xgroup setid:-5\n\
+    readonly|read stream slow|RO+access@2|xinfo consumers:4 groups:3 stream:-3\n\
+    loading stale|stream slow||xinfo help:2";
 
 const TIPS: &str = "\
-    nondeterministic_output|dump hrandfield hscan lastsave migrate phscan pttl spop \
-        srandmember sscan time ttl xadd xautoclaim xclaim xinfo|consumers xpending xtrim \
-        zrandmember zscan\n\
-    nondeterministic_output request_policy:all_shards response_policy:special|info\n\
+    nondeterministic_output|client|info client|list cluster|bumpepoch \
+        cluster|count-failure-reports cluster|getkeysinslot cluster|info cluster|links \
+        cluster|myshardid cluster|nodes cluster|replicas cluster|shards cluster|slaves \
+        cluster|slots dump hrandfield hscan lastsave migrate object|encoding object|freq \
+        object|idletime object|refcount phscan pttl spop srandmember sscan time ttl xadd \
+        xautoclaim xclaim xinfo|consumers xpending xtrim zrandmember zscan\n\
+    nondeterministic_output request_policy:all_shards response_policy:special|function|stats info\n\
     nondeterministic_output request_policy:special response_policy:special|clusterscan scan\n\
-    nondeterministic_output_order|command hgetall hkeys hvals phgetall sdiff sinter smembers \
-        sunion\n\
+    nondeterministic_output_order|command command|info function|list hgetall hkeys hvals \
+        module|list phgetall sdiff sinter smembers sunion\n\
     request_policy:all_shards nondeterministic_output_order|keys\n\
     request_policy:all_shards response_policy:agg_min|wait waitaof\n\
     request_policy:all_shards response_policy:agg_sum|dbsize\n\
-    request_policy:all_shards response_policy:all_succeeded|flushall flushdb ping\n\
+    request_policy:all_shards response_policy:all_succeeded|flushall flushdb function|delete \
+        function|flush function|load function|restore ping\n\
     request_policy:all_shards response_policy:special nondeterministic_output|randomkey\n\
     request_policy:multi_shard|mget\n\
     request_policy:multi_shard response_policy:agg_sum|del exists touch unlink\n\
-    request_policy:multi_shard response_policy:all_succeeded|mset msetex";
+    request_policy:multi_shard response_policy:all_succeeded|mset msetex\n\
+    request_policy:all_nodes response_policy:all_succeeded|client|setinfo client|setname \
+        commandlog|reset config|resetstat config|set script|flush script|load slowlog|reset\n\
+    nondeterministic_output request_policy:all_shards|cluster|slot-stats\n\
+    request_policy:all_nodes nondeterministic_output|commandlog|get slowlog|get\n\
+    request_policy:all_nodes response_policy:agg_sum nondeterministic_output|commandlog|len \
+        slowlog|len\n\
+    request_policy:all_shards response_policy:one_succeeded|function|kill script|kill\n\
+    nondeterministic_output request_policy:all_nodes response_policy:special|latency|doctor \
+        latency|histogram latency|history latency|latest\n\
+    request_policy:all_nodes response_policy:agg_sum|latency|reset\n\
+    request_policy:all_shards response_policy:agg_logical_and|script|exists";
 
 fn write_flags(kind: char, start: &str, flags: &str, separator: char, replies: &mut Vec<u8>) {
     let flags: Vec<_> = flags
@@ -284,18 +345,40 @@ fn write_tips(name: &str, kind: char, replies: &mut Vec<u8>) -> Option<()> {
     bulks(kind, tips.len(), tips.iter(), replies)
 }
 
-pub fn write(name: &str, numbers: [i64; 4], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
-    let groups = GROUPS.lines().map(|group| group.splitn(4, '|'));
-    let mut groups = groups.filter_map(|mut parts| {
-        let group = [parts.next()?, parts.next()?, parts.next()?];
-        parts
-            .next()?
-            .split(' ')
-            .any(|known| known == name)
-            .then_some(group)
+fn read_group(line: &'static str) -> Option<(Group, &'static str)> {
+    let mut parts = line.splitn(4, '|');
+    let group = [parts.next()?, parts.next()?, parts.next()?];
+    Some((group, parts.next()?))
+}
+
+fn list_subcommands(command: &str) -> Vec<Subcommand> {
+    let groups = SUBCOMMANDS.lines().filter_map(read_group);
+    let groups = groups.filter_map(|(group, names)| Some((group, names.split_once(' ')?)));
+    let groups = groups.filter(|(_, (known, _))| *known == command);
+    let words =
+        groups.flat_map(|(group, (_, words))| words.split(' ').map(move |word| (group, word)));
+    let found = words.filter_map(|(group, word)| {
+        let (name, length) = word.split_once(':')?;
+        Some((format!("{command}|{name}"), length.parse().ok()?, group))
     });
-    let [flags, categories, places] = groups.next()?;
-    let [length, first, last, step] = numbers;
+    let mut found: Vec<_> = found.collect();
+    found.sort_unstable();
+    found
+}
+
+pub fn find_subcommand(name: &str) -> Option<Subcommand> {
+    let (command, _) = name.split_once('|')?;
+    let mut known = list_subcommands(command).into_iter();
+    known.find(|(known, ..)| known == name)
+}
+
+fn write_entry(
+    name: &str,
+    [length, first, last, step]: [i64; 4],
+    [flags, categories, places]: Group,
+    protocol: i64,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
     let kind = set_kind(protocol);
     replies.extend(b"*10\r\n");
     bulk(name.as_bytes(), replies)?;
@@ -308,6 +391,29 @@ pub fn write(name: &str, numbers: [i64; 4], protocol: i64, replies: &mut Vec<u8>
     for places in places.split_whitespace() {
         write_places(places, protocol, replies)?;
     }
+    Some(())
+}
+
+pub fn write_subcommand(
+    (name, length, group): &Subcommand,
+    protocol: i64,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    let step = i64::from(!group[2].is_empty());
+    let numbers = [*length, 2 * step, 2 * step, step];
+    write_entry(name, numbers, *group, protocol, replies)?;
     replies.extend(b"*0\r\n");
+    Some(())
+}
+
+pub fn write(name: &str, numbers: [i64; 4], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+    let mut groups = GROUPS.lines().filter_map(read_group);
+    let (group, _) = groups.find(|(_, names)| names.split(' ').any(|known| known == name))?;
+    write_entry(name, numbers, group, protocol, replies)?;
+    let subcommands = list_subcommands(name);
+    write!(replies, "*{}\r\n", subcommands.len()).ok()?;
+    for subcommand in &subcommands {
+        write_subcommand(subcommand, protocol, replies)?;
+    }
     Some(())
 }

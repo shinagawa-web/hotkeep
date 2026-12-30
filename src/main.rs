@@ -1671,7 +1671,7 @@ fn lock_shard(hash: u64, held: &mut Locks) -> Option<Access<'_>> {
 }
 
 fn lock_table(number: usize, held: &mut Locks) -> Option<Access<'_>> {
-    if held.in_script {
+    if held.in_script && !held.tables.contains_key(&number) {
         keys::lock_tables([number].into(), held)?;
     }
     match held.tables.get_mut(&number) {
@@ -1980,12 +1980,16 @@ fn read_buffered(buffer: &[u8], request: &mut Vec<Key>) -> Option<usize> {
     let mut rest = buffer;
     let count = buffered_number(&mut rest, b'*', i64::MIN..=COUNT_LIMIT)?;
     for _ in 0..count {
-        let length = buffered_number(&mut rest, b'$', 0..=LENGTH_LIMIT)?;
-        let (part, after) = rest.split_at_checked(usize::try_from(length).ok()?)?;
-        rest = after.strip_prefix(b"\r\n")?;
-        request.push(part.into());
+        request.push(buffered_part(&mut rest)?.into());
     }
     Some(buffer.len() - rest.len())
+}
+
+fn buffered_part<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let length = buffered_number(rest, b'$', 0..=LENGTH_LIMIT)?;
+    let (part, after) = rest.split_at_checked(usize::try_from(length).ok()?)?;
+    *rest = after.strip_prefix(b"\r\n")?;
+    Some(part)
 }
 
 fn buffered_number(rest: &mut &[u8], kind: u8, allowed: RangeInclusive<i64>) -> Option<i64> {
@@ -2016,27 +2020,7 @@ async fn read_request(
     let mut full = Vec::new();
     let mut last = Vec::new();
     for _ in 0..count {
-        let line = read_line(&mut input, "too big bulk count string").await?;
-        let length = line.strip_prefix(b"$").ok_or_else(|| {
-            let first = line.first().filter(|byte| **byte != b'\n');
-            let first = char::from(*first.unwrap_or(&b' '));
-            protocol_error(&format!("expected '$', got '{first}'"))
-        })?;
-        let length = parse_number(length, 0..=LENGTH_LIMIT)
-            .ok_or_else(|| protocol_error("invalid bulk length"))?;
-        if !logged_in && length > LENGTH_LIMIT_BEFORE_LOGIN {
-            return Err(protocol_error("unauthenticated bulk length"));
-        }
-        input.set_limit(input.limit().saturating_sub(ARGUMENT_MEMORY));
-        let length = usize::try_from(length).map_err(io::Error::other)?;
-        let mut part = Vec::with_capacity(length.min(PIECE * 4));
-        while part.len() < length {
-            let start = part.len();
-            part.resize(length.min(start + PIECE), 0);
-            input.read_exact(&mut part[start..]).await?;
-        }
-        let part = part.into();
-        read_end(&mut input, *b"\r\n").await?;
+        let part = read_part(&mut input, logged_in).await?;
         if last.len() == LIST_PIECE {
             full.push(mem::take(&mut last));
         }
@@ -2051,6 +2035,42 @@ async fn read_request(
     }
     request.extend(last);
     Ok(request)
+}
+
+async fn read_part(
+    input: &mut Take<impl AsyncBufRead + Unpin>,
+    logged_in: bool,
+) -> io::Result<Key> {
+    let buffer = input.fill_buf().await?;
+    let mut rest = buffer;
+    if logged_in && let Some(part) = buffered_part(&mut rest) {
+        let (part, length) = (part.into(), buffer.len() - rest.len());
+        input.consume(length);
+        input.set_limit(input.limit().saturating_sub(ARGUMENT_MEMORY));
+        return Ok(part);
+    }
+    let line = read_line(input, "too big bulk count string").await?;
+    let length = line.strip_prefix(b"$").ok_or_else(|| {
+        let first = line.first().filter(|byte| **byte != b'\n');
+        let first = char::from(*first.unwrap_or(&b' '));
+        protocol_error(&format!("expected '$', got '{first}'"))
+    })?;
+    let length = parse_number(length, 0..=LENGTH_LIMIT)
+        .ok_or_else(|| protocol_error("invalid bulk length"))?;
+    if !logged_in && length > LENGTH_LIMIT_BEFORE_LOGIN {
+        return Err(protocol_error("unauthenticated bulk length"));
+    }
+    input.set_limit(input.limit().saturating_sub(ARGUMENT_MEMORY));
+    let length = usize::try_from(length).map_err(io::Error::other)?;
+    let mut part = Vec::with_capacity(length.min(PIECE * 4));
+    while part.len() < length {
+        let start = part.len();
+        part.resize(length.min(start + PIECE), 0);
+        input.read_exact(&mut part[start..]).await?;
+    }
+    let part = part.into();
+    read_end(input, *b"\r\n").await?;
+    Ok(part)
 }
 
 async fn read_line(input: &mut (impl AsyncBufRead + Unpin), too_long: &str) -> io::Result<Vec<u8>> {

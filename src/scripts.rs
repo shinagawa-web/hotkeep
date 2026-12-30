@@ -980,11 +980,14 @@ impl Run<'_> {
 }
 
 fn list(lua: &Lua, values: &[Key]) -> mlua::Result<Table> {
-    let table = lua.create_table_with_capacity(values.len(), 0)?;
-    for value in values {
-        table.raw_push(lua.create_string(value)?)?;
-    }
-    Ok(table)
+    run_raw(lua, (), |state| unsafe {
+        ffi::lua_createtable(state, values.len() as _, 0);
+        for (place, value) in values.iter().enumerate() {
+            push_text(state, value);
+            ffi::lua_rawseti(state, -2, place as i64 + 1);
+        }
+        Ok(())
+    })
 }
 
 fn wrap(lua: &Lua, name: &str, value: impl IntoLua) -> mlua::Result<Value> {
