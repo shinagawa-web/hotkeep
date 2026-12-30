@@ -37,6 +37,10 @@ impl Tables {
         self.0.clear();
     }
 
+    pub fn keep_if(&mut self, is_kept: bool) {
+        self.0.retain(|_| is_kept);
+    }
+
     pub fn numbers(&self) -> impl Iterator<Item = usize> {
         self.0.iter().map(|(number, _)| *number)
     }

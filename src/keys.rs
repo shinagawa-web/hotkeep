@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::hint::spin_loop;
 use std::io::Write;
 use std::mem;
 use std::sync::atomic::Ordering::Relaxed;
@@ -6,10 +7,10 @@ use std::sync::atomic::Ordering::Relaxed;
 use crate::clients::Client;
 use crate::watch::count_changes;
 use crate::{
-    DATA, Item, Key, Locks, MEMORY_LIMIT, NEVER, NO_DATABASE, NOT_A_NUMBER, Outcome, Row, Rows,
-    SHARDS, STORED, SYNTAX_ERROR, Table, bulk, change_stored, cluster, database_count, find_shard,
-    find_table, hash_key, lock_shard, lock_table, missing, now, parse_number, random, run_noted,
-    scan, select, shard_count, shorten, wait_for,
+    DATA, Item, Key, LOCK_STARTS, Locked, Locks, MEMORY_LIMIT, NEVER, NO_DATABASE, NOT_A_NUMBER,
+    Outcome, Row, Rows, SHARDS, SPINS, STORED, SYNTAX_ERROR, Shard, Table, bulk, change_stored,
+    cluster, database_count, find_shard, find_table, hash_key, lock_shard, lock_table, missing,
+    now, parse_number, random, run_noted, scan, select, shard_count, shorten, wait_for,
 };
 use crate::{commands, counts, operating};
 
@@ -73,7 +74,38 @@ pub fn lock(shards: impl Iterator<Item = usize>, held: &mut Locks) -> Option<()>
         numbers = sort_many(&numbers, first);
     }
     held.tables.reserve(numbers.len());
+    if held.is_free() {
+        lock_whole(&numbers, held)?;
+    }
     lock_sorted(numbers.into_iter(), held)
+}
+
+fn lock_whole(numbers: &[usize], held: &mut Locks) -> Option<()> {
+    let mut awaited = numbers.first();
+    let mut starts = 0;
+    while awaited.is_some() && starts < LOCK_STARTS {
+        held.tables.clear();
+        lock_sorted(awaited.copied().into_iter(), held)?;
+        awaited = numbers.iter().find(|number| !lock_soon(**number, held));
+        starts += 1;
+    }
+    held.tables.keep_if(awaited.is_none());
+    Some(())
+}
+
+fn lock_soon(number: usize, held: &mut Locks) -> bool {
+    let (Err(place), Some(shard)) = (held.tables.find(number), find_table(number)) else {
+        return true;
+    };
+    let table = (0..SPINS).find_map(|_| try_once(shard));
+    let taken = table.map(|table| held.tables.insert(place, number, table));
+    taken.is_some()
+}
+
+fn try_once(shard: &'static Shard) -> Option<Locked> {
+    let table = shard.try_lock();
+    table.is_none().then(spin_loop);
+    table
 }
 
 fn sort_many(numbers: &[usize], first: usize) -> Vec<usize> {

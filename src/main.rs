@@ -130,6 +130,7 @@ const REPLIES_LIMIT: usize = 65536;
 const BULK_EXTRA: usize = 32;
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 const SPINS: usize = 200;
+const LOCK_STARTS: usize = 8;
 const LOCK_PAUSE: Duration = Duration::from_micros(20);
 const STACK: usize = 8 * 1024 * 1024;
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
@@ -412,6 +413,10 @@ impl Locks {
         let mut held = Locks::default();
         held.database = database;
         held
+    }
+
+    fn is_free(&self) -> bool {
+        !self.in_multi && !self.in_script && self.tables.is_empty()
     }
 
     fn let_go(&mut self) {
@@ -2873,6 +2878,19 @@ fn count_present(keys: &[Key], marks: bool, held: &mut Locks) -> Option<usize> {
     if let [key] = keys {
         return is_there(hash_key(key), key, marks, held).map(usize::from);
     }
+    let is_free = held.is_free();
+    let most = if is_free { FETCH_TOGETHER } else { keys.len() };
+    let mut found = 0;
+    for keys in keys.chunks(most) {
+        found += count_together(keys, marks, held)?;
+        if is_free {
+            held.finish();
+        }
+    }
+    Some(found)
+}
+
+fn count_together(keys: &[Key], marks: bool, held: &mut Locks) -> Option<usize> {
     let hashes = hash_all(keys, false, held)?;
     let mut found = 0;
     for (hashes, keys) in in_groups(&hashes, keys) {
