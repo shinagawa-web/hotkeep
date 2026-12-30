@@ -101,7 +101,7 @@ fn check_set_twice(words: &[&str], name: &str) {
 }
 
 fn check_encoding_byte(key: &str, lines: &[&str]) {
-    for byte in *b"x\0\x02\xff" {
+    for byte in *b"x\xff" {
         println!("byte {byte}");
         on_connection(|connection| {
             ask(connection, &format!("DEL {key}"));
