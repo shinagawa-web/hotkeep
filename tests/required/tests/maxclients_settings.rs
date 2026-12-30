@@ -90,6 +90,7 @@ fn a_new_limit_is_shown() {
     let server = start_server();
     let connection = &mut server.connect("");
     let other = &mut server.connect("other: ");
+    run(other, "PING", b"+PONG\r\n");
     for limit in ["1", "100", "9000", "10000"] {
         set_limit(connection, limit);
         expect_limit(connection, limit);
