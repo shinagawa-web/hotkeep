@@ -3,20 +3,24 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 chmod 755 "$work"
-mkdir "$work/cargo" "$work/build"
+mkdir "$work/cargo" "$work/build" "$work/tests"
 mkdir -p "${SERVER_DIR:-$work/build}"
 ln -s "${SERVER_DIR:-$work/build}" "$work/server"
 shopt -s nullglob
 
+fetch_crates() {
+  timeout -k 5 300 docker run --rm --init --user "$(id -u):$(id -g)" \
+    --volume "$root:/hotkeep:ro" --volume "$work/cargo:/cargo" --workdir /hotkeep \
+    --env CARGO_HOME=/cargo "$rust" cargo fetch --locked
+}
+
 build_image() {
+  [ -e "$work/cargo/registry" ] || fetch_crates
   {
     echo "FROM $rust"
     echo 'RUN apt-get update && apt-get install --yes --no-install-recommends make'
     cat
   } | timeout -k 5 300 docker build --quiet --tag hotkeep-tests -
-  timeout -k 5 300 docker run --rm --init --user "$(id -u):$(id -g)" \
-    --volume "$root:/hotkeep:ro" --volume "$work/cargo:/cargo" --workdir /hotkeep \
-    --env CARGO_HOME=/cargo hotkeep-tests cargo fetch --locked
 }
 
 run_offline() {
@@ -43,6 +47,24 @@ build_server() {
     hotkeep-tests timeout -k 5 300 cargo build --locked --bin hotkeep
 }
 
+build_required_tests() {
+  run_offline --user "$(id -u):$(id -g)" --volume "$work/tests:/tests" \
+    --env CARGO_TARGET_DIR=/tests --env CARGO_INCREMENTAL=0 --env CARGO_PROFILE_DEV_DEBUG=0 \
+    "$rust" timeout -k 5 300 cargo test --locked --package required --tests --no-run --quiet
+}
+
+# The tests need nothing of the image, so they are built while the image is built.
+build_all() {
+  local tests
+  fetch_crates
+  build_required_tests &
+  tests=$!
+  build_image </dev/null
+  build_server "$@"
+  wait "$tests"
+  chmod -R a+rwX "$work/tests"
+}
+
 planned() {
   local package file
   for package in "$@"; do
@@ -67,7 +89,8 @@ compare_with_planned() {
 }
 
 run_required_tests() {
-  run_tests --volume "$work/server:/server:ro" --env SERVER_BIN=/server/debug/hotkeep "$@" \
+  run_tests --volume "$work/server:/server:ro" --env SERVER_BIN=/server/debug/hotkeep \
+    --volume "$work/tests:/tests" --env CARGO_TARGET_DIR=/tests "$@" \
     hotkeep-tests timeout -k 5 300 \
     tests/run-side-by-side.sh --package required | tee "$work/required"
   compare_with_planned "$work/required" required
