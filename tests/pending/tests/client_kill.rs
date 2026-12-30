@@ -72,10 +72,12 @@ fn subscribed(kind: &str, channel: &str, count: usize) -> Vec<u8> {
 
 fn start(count: usize) -> (OwnServer, Vec<Connection>, Vec<u64>) {
     let server = start_server();
-    let mut connections: Vec<_> = (0..count)
-        .map(|number| server.connect(&format!("connection {number}: ")))
-        .collect();
-    let ids = connections.iter_mut().map(id).collect();
+    let clients = (0..count).map(|number| {
+        let mut connection = server.connect(&format!("connection {number}: "));
+        let id = id(&mut connection);
+        (connection, id)
+    });
+    let (connections, ids) = clients.unzip();
     (server, connections, ids)
 }
 
