@@ -2049,6 +2049,7 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
         file: "nodes.conf".into(),
         timeout: 15_000,
         needs_all_slots: true,
+        joins_takers: true,
     };
     let mut addresses = vec![IpAddr::from(Ipv4Addr::LOCALHOST)];
     for words in arguments.chunk_by(|_, word| !word.starts_with("--")) {
@@ -2086,6 +2087,7 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
                 }
                 is_cluster |= words == ["--cluster-enabled", "yes"];
                 settings.needs_all_slots &= words != ["--cluster-require-full-coverage", "no"];
+                settings.joins_takers &= words != ["--cluster-allow-replica-migration", "no"];
             }
         }
     }
