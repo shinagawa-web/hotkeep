@@ -204,7 +204,7 @@ impl Feed {
         };
         WERE_THERE.store(true, Relaxed);
         change_replicas(|replicas| {
-            feed.position = POSITION.load(Relaxed);
+            feed.position = POSITION.fetch_max(1, Relaxed).max(1);
             replicas.insert(id, replica)
         });
         feed
@@ -629,9 +629,11 @@ fn apply(mut transaction: Transaction, round: u64, client: &mut Client) -> Optio
 pub fn describe() -> Option<String> {
     let mut lines = vec!["# Replication".to_string()];
     let mut name = NAME.clone();
+    let mut offset = position();
     match &*PRIMARY.lock().ok()? {
         Some(primary) => {
             name.clone_from(&primary.name);
+            offset = primary.position;
             let link = ["down", "up"][usize::from(primary.is_linked())];
             lines.extend([
                 "role:slave".into(),
@@ -655,7 +657,7 @@ pub fn describe() -> Option<String> {
         ));
     }
     lines.push(format!("master_replid:{name}"));
-    lines.push(format!("master_repl_offset:{}", position()));
+    lines.push(format!("master_repl_offset:{offset}"));
     lines.push(format!("master_failover_state:{}", failover::state()));
     Some(lines.join("\r\n") + "\r\n")
 }
