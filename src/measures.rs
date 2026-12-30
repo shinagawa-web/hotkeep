@@ -138,6 +138,8 @@ pub struct Inner {
 
 struct Counted {
     word: Key,
+    subcommand: Option<Key>,
+    has_subcommands: bool,
     name: Name,
     times: Arc<Times>,
     count: u32,
@@ -504,6 +506,13 @@ impl Inner {
     }
 }
 
+impl Counted {
+    fn is_same(&self, request: &[Key]) -> bool {
+        self.word == request[0]
+            && (!self.has_subcommands || self.subcommand.as_ref() == request.get(1))
+    }
+}
+
 impl Meter {
     pub fn command(&self) -> usize {
         self.command
@@ -552,56 +561,65 @@ impl Meter {
             self.count += 1;
             return true;
         }
-        self.turn(&request[0], client)
+        self.turn(request, client)
     }
 
     #[inline(never)]
-    fn turn(&mut self, word: &Key, client: &Client) -> bool {
+    fn turn(&mut self, request: &[Key], client: &Client) -> bool {
         if self.started.is_none() {
             self.begin(Instant::now(), client);
         }
         self.add_counted();
         self.last = 0;
-        self.is_known = self.find_known(word);
+        self.is_known = self.find_known(request);
         let is_watched = mem::take(&mut self.is_long) || self.limit == 0 || !self.is_known;
         if is_watched || !self.known[self.place].is_quick {
             return false;
         }
         client.listed.note_command(self.known[self.place].shown);
         self.command = self.known[self.place].command;
-        self.last = shorten_word(word);
+        self.last = shorten_word(&request[0]);
         self.count = 1;
         true
     }
 
-    fn find_known(&mut self, word: &Key) -> bool {
+    fn find_known(&mut self, request: &[Key]) -> bool {
         let mut known = self.known.iter();
-        if let Some(place) = known.position(|counted| counted.word == *word) {
+        if let Some(place) = known.position(|counted| counted.is_same(request)) {
             self.place = place;
             return true;
         }
+        self.known.len() < KNOWN_LIMIT && self.add_known(request).is_some()
+    }
+
+    fn add_known(&mut self, request: &[Key]) -> Option<()> {
+        let word = &request[0];
         let name = find_name(word);
-        let shown = &name.0[..name.1];
-        let found = commands::find(shown).filter(|_| !commands::has_subcommands(shown));
-        let Some((_, lengths, _)) = found.filter(|_| self.known.len() < KNOWN_LIMIT) else {
-            return false;
-        };
-        let command = calls::find_shown(&shown.to_ascii_lowercase());
+        let upper = &name.0[..name.1];
+        let (_, lengths, _) = commands::find(upper)?;
+        let shown = commands::show_name(upper, request);
+        if shown.is_empty() {
+            return None;
+        }
+        let has_subcommands = commands::has_subcommands(upper);
+        let command = calls::find_shown(&shown);
         self.place = self.known.len();
         self.known.reserve_exact(1);
         self.known.push(Counted {
             word: word.clone(),
+            subcommand: request.get(1).filter(|_| has_subcommands).cloned(),
+            has_subcommands,
             name,
             times: find_times(command),
-            shown: clients::pack(shown),
+            shown: clients::pack(&shown),
             command,
             lengths,
-            is_quick: is_quick(shown),
-            is_unchanged: is_quick_inside(shown) && !commands::is_write(shown),
+            is_quick: is_quick(upper),
+            is_unchanged: is_quick_inside(upper) && !commands::is_write(upper),
             count: 0,
             left_out: 0,
         });
-        true
+        Some(())
     }
 
     fn add_counted(&mut self) {
