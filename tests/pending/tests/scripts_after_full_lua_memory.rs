@@ -1,0 +1,115 @@
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use support::{Connection, OwnServer, bulk, exchange, request, start_server};
+
+const ONE: &[u8] = b":1\r\n";
+const TWO: &[u8] = b":2\r\n";
+const RETURN_TWO: &str = "return 2";
+const RETURN_TWO_HASH: &str = "7f923f79fe76194c868d7e1d0820de36700eb649";
+const FILL: &str = "local last for i = 1, 4000000 do last = { last } end return 1";
+const FILL_AND_CATCH: &str = "pcall(function()
+    local last for i = 1, 4000000 do last = { last } end
+end) return 1";
+const LIBRARY: &str = "#!lua name=lib
+server.register_function('two', function() return 2 end)";
+const KEEPING_LIBRARY: &str = "#!lua name=keeping
+local last
+server.register_function('keep', function()
+    for i = 1, 4000000 do last = { last } end
+    return 1
+end)";
+
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn start_alone() -> (OwnServer, MutexGuard<'static, ()>) {
+    let turn = ONE_AT_A_TIME.lock();
+    let turn = turn.unwrap_or_else(PoisonError::into_inner);
+    (start_server(), turn)
+}
+
+fn eval(script: &str) -> Vec<u8> {
+    request(&[b"EVAL", script.as_bytes(), b"0"])
+}
+
+fn load_library(connection: &mut Connection, text: &str, name: &str) {
+    let load = request(&[b"FUNCTION", b"LOAD", text.as_bytes()]);
+    exchange(connection, &load, &bulk(name.as_bytes()));
+}
+
+fn receive_line(connection: &mut Connection) {
+    let mut line = Vec::new();
+    while !line.ends_with(b"\r\n") {
+        line.extend(connection.receive_exactly(1));
+    }
+}
+
+fn expect_after(connection: &mut Connection, fill: &[u8], next: &[(Vec<u8>, &[u8])]) {
+    let requests = next.iter().flat_map(|(request, _)| request);
+    let requests: Vec<_> = fill.iter().chain(requests).copied().collect();
+    connection.send(&requests);
+    receive_line(connection);
+    for (_, reply) in next {
+        connection.expect_reply(reply);
+    }
+}
+
+#[test]
+fn new_scripts_run_after_a_script_that_fills_the_memory() {
+    let (server, _turn) = start_alone();
+    let mut connection = server.connect("");
+    let argument = request(&[b"EVAL", b"return ARGV[1]", b"0", b"text"]);
+    let next = [(eval(RETURN_TWO), TWO), (argument, b"$4\r\ntext\r\n")];
+    expect_after(&mut connection, &eval(FILL), &next);
+}
+
+#[test]
+fn new_scripts_run_after_a_script_that_catches_the_error() {
+    let (server, _turn) = start_alone();
+    let mut connection = server.connect("");
+    let next = [(eval(RETURN_TWO), TWO), (eval("return 1"), ONE)];
+    expect_after(&mut connection, &eval(FILL_AND_CATCH), &next);
+}
+
+#[test]
+fn a_loaded_script_runs_after_a_script_that_fills_the_memory() {
+    let (server, _turn) = start_alone();
+    let mut connection = server.connect("");
+    let load = request(&[b"SCRIPT", b"LOAD", RETURN_TWO.as_bytes()]);
+    let hash = bulk(RETURN_TWO_HASH.as_bytes());
+    exchange(&mut connection, &load, &hash);
+    let call = request(&[b"EVALSHA", RETURN_TWO_HASH.as_bytes(), b"0"]);
+    let next = [(call.clone(), TWO), (load, &*hash), (call, TWO)];
+    expect_after(&mut connection, &eval(FILL), &next);
+}
+
+#[test]
+fn a_function_runs_after_a_script_that_fills_the_memory() {
+    let (server, _turn) = start_alone();
+    let mut connection = server.connect("");
+    load_library(&mut connection, LIBRARY, "lib");
+    let call = request(&[b"FCALL", b"two", b"0"]);
+    exchange(&mut connection, &call, TWO);
+    let next = [(call.clone(), TWO), (call, TWO)];
+    expect_after(&mut connection, &eval(FILL), &next);
+}
+
+#[test]
+fn a_library_loads_after_a_script_that_fills_the_memory() {
+    let (server, _turn) = start_alone();
+    let mut connection = server.connect("");
+    let load = request(&[b"FUNCTION", b"LOAD", LIBRARY.as_bytes()]);
+    let call = request(&[b"FCALL", b"two", b"0"]);
+    let next = [(load, &*bulk(b"lib")), (call, TWO)];
+    expect_after(&mut connection, &eval(FILL), &next);
+}
+
+#[test]
+fn scripts_and_functions_run_after_a_function_that_keeps_much_memory() {
+    let (server, _turn) = start_alone();
+    let mut connection = server.connect("");
+    load_library(&mut connection, KEEPING_LIBRARY, "keeping");
+    load_library(&mut connection, LIBRARY, "lib");
+    let fill = request(&[b"FCALL", b"keep", b"0"]);
+    let call = request(&[b"FCALL", b"two", b"0"]);
+    let next = [(eval(RETURN_TWO), TWO), (call, TWO)];
+    expect_after(&mut connection, &fill, &next);
+}
