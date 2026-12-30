@@ -1091,6 +1091,12 @@ impl Named {
     }
 }
 
+fn explain(error: &str, name: &[u8]) -> String {
+    let name = String::from_utf8_lossy(name).to_ascii_lowercase();
+    let down = format!("ERR Can not execute a command '{name}' while the cluster is down");
+    [NOT_LOCAL, &down][usize::from(error == cluster::DOWN)].into()
+}
+
 impl Run<'_> {
     fn call_counted(&mut self, mut request: Vec<Key>) -> Reply {
         let mut named = mem::take(&mut self.named);
@@ -1143,7 +1149,8 @@ impl Run<'_> {
             let is_reading = self.client.is_reading;
             let checked =
                 cluster::check_keys(name, &keys, true, is_reading, changes_data, self.held);
-            checked.ok_or(LOCK_MISSED)?.map_err(|_| NOT_LOCAL)?;
+            let checked = checked.ok_or(LOCK_MISSED)?;
+            checked.map_err(|error| explain(&error, name))?;
             let slot = keys.first().map(|key| find_slot(key)).or(self.slot);
             let is_other = self.in_one_slot && self.slot.is_some() && slot != self.slot;
             (!is_other).then_some(()).ok_or(OTHER_SLOT)?;
