@@ -1,3 +1,4 @@
+use std::fmt::NumBuffer;
 use std::io::Write;
 use std::mem;
 
@@ -47,8 +48,11 @@ fn add(
 }
 
 pub fn show_distance(distance: f64) -> String {
-    let rounded = (distance * 10000.0).round_ties_even() / 10000.0;
-    format!("{rounded:.4}")
+    let parts = (distance * 10000.0).round_ties_even() as u64;
+    let (mut whole, mut rest) = (NumBuffer::new(), NumBuffer::new());
+    let whole = (parts / 10000).format_into(&mut whole);
+    let rest = (10000 + parts % 10000).format_into(&mut rest);
+    [whole, ".", &rest[1..]].concat()
 }
 
 pub fn write_place(place: Option<(f64, f64)>, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
