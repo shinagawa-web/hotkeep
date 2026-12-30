@@ -4,13 +4,14 @@ use std::slice;
 use crate::field_expiry::is_past;
 use crate::{Key, NEVER, allocated};
 
-const COUNT_LIMIT: usize = 128;
+pub const COUNT_LIMIT: usize = 128;
 const ENTRY_LIMIT: usize = 128;
 const SIZE_LIMIT: usize = 1536;
+pub const BLOCK_LIMIT: usize = 2048;
 const TIME: usize = size_of::<i64>();
 
 #[derive(Clone, Default)]
-pub struct Packed(Vec<u8>);
+pub struct Packed(pub Vec<u8>);
 
 impl Packed {
     pub fn len(&self) -> usize {
@@ -31,6 +32,11 @@ impl Packed {
                 .iter()
                 .all(|entry| entry.as_ref().len() <= ENTRY_LIMIT)
             && self.0.len() + added.len() + size(added) < SIZE_LIMIT + times * (TIME + 1)
+    }
+
+    pub fn has_room_at(&self, position: usize, entry: &[u8]) -> bool {
+        let others = self.0.len() - self.entry(position).len();
+        entry.len() <= usize::from(u8::MAX) && others + entry.len() <= BLOCK_LIMIT
     }
 
     pub fn can_hold(count: usize, size: usize) -> bool {
@@ -62,7 +68,11 @@ impl Packed {
     }
 
     pub fn entries(&self, first: usize) -> impl Iterator<Item = &[u8]> {
-        let mut rest = &self.0[self.bytes(0..first).end..];
+        self.entries_after(0, first)
+    }
+
+    pub fn entries_after(&self, gap: usize, first: usize) -> impl Iterator<Item = &[u8]> {
+        let mut rest = &self.0[gap + self.bytes(0..first).end..];
         self.lengths()[first..].iter().map(move |length| {
             let (entry, after) = rest.split_at(usize::from(*length));
             rest = after;
@@ -76,6 +86,33 @@ impl Packed {
 
     pub fn remove(&mut self, position: usize, count: usize) {
         self.replace(position..position + count, &[[]; 0]);
+    }
+
+    pub fn push(&mut self, entry: &[u8]) {
+        let (count, table) = (self.len(), self.table());
+        let end = table + entry.len();
+        self.grow(end + count + 2);
+        self.0.resize(end + count + 2, 0);
+        self.0.copy_within(table..table + count, end);
+        self.0[table..end].copy_from_slice(entry);
+        self.0[end + count] = entry.len() as u8;
+        self.0[end + count + 1] = count as u8 + 1;
+    }
+
+    pub fn split_off(&mut self, position: usize) -> Packed {
+        let mut after = Packed::default();
+        after.insert(0, &self.entries(position).collect::<Vec<_>>());
+        self.remove(position, self.len() - position);
+        after
+    }
+
+    pub fn join(&mut self, next: &Packed) -> bool {
+        let fits =
+            self.len() + next.len() <= COUNT_LIMIT && self.0.len() + next.0.len() <= BLOCK_LIMIT;
+        if fits {
+            self.insert(self.len(), &next.entries(0).collect::<Vec<_>>());
+        }
+        fits
     }
 
     pub fn shift(&mut self, range: Range<usize>, position: usize) {
@@ -155,15 +192,15 @@ impl Packed {
         self.table() - self.len() / 3 * TIME
     }
 
-    fn table(&self) -> usize {
+    pub fn table(&self) -> usize {
         self.0.len().saturating_sub(self.len() + 1)
     }
 
-    fn lengths(&self) -> &[u8] {
+    pub fn lengths(&self) -> &[u8] {
         &self.0[self.table()..][..self.len()]
     }
 
-    fn bytes(&self, range: Range<usize>) -> Range<usize> {
+    pub fn bytes(&self, range: Range<usize>) -> Range<usize> {
         let lengths = self.lengths();
         let start = sum(&lengths[..range.start]);
         start..start + sum(&lengths[range])
@@ -179,7 +216,7 @@ impl Packed {
         }
     }
 
-    fn grow(&mut self, length: usize) {
+    pub fn grow(&mut self, length: usize) {
         if length > self.0.capacity() {
             self.0.reserve_exact(allocated(length) - self.0.len());
         }
@@ -195,7 +232,8 @@ fn rotate(bytes: &mut [u8], range: Range<usize>, place: usize) {
 }
 
 fn sum(lengths: &[u8]) -> usize {
-    lengths.iter().map(|length| usize::from(*length)).sum()
+    let sum: u16 = lengths.iter().map(|length| u16::from(*length)).sum();
+    sum.into()
 }
 
 fn size(entries: &[impl AsRef<[u8]>]) -> usize {
