@@ -31,7 +31,7 @@ use crate::{
     ALL_KEYS, ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, NOT_AWAITED, OUT_OF_MEMORY,
     Outcome, POLICY, REDIS_VERSION, SHARDS, SPINS, STORED, TURN, bulk, cluster, database_count,
     find_shard, functions, hash_key, is_full, keys, migrate, missing, parse_number, replicas,
-    script_libraries, select, shorten, split_words, wait_for,
+    script_keys, script_libraries, select, shorten, split_words, wait_for,
 };
 
 const BUSY: &str =
@@ -53,6 +53,7 @@ const NOT_ALLOWED: &str = "ERR This Valkey command is not allowed from script";
 const NOT_LOCAL: &str = "ERR Attempted to access a non local key in a cluster node";
 const ONLY_READS: &str = "ERR Write commands are not allowed from read-only scripts.";
 const OTHER_SLOT: &str = "ERR Script attempted to access keys that do not hash to the same slot";
+const LATE_SPINS: usize = 10_000_000;
 const TOO_DEEP: &str = "-ERR reached lua stack limit\r\n";
 const MEMORY: usize = 256 * 1024 * 1024;
 const DEPTH: usize = 100;
@@ -181,8 +182,6 @@ const SHRINKING_COMMANDS: &[&[u8]] = &[
 
 const OPENING_COMMANDS: [&[u8]; 4] = [b"COPY", b"MOVE", b"SELECT", b"SWAPDB"];
 
-const WAYS_AROUND: [&str; 4] = ["_G", "load", "loadstring", "server"];
-
 const UNKNOWN: u8 = 0;
 const KEEPS: u8 = 1;
 const STRAYS: u8 = 2;
@@ -279,6 +278,7 @@ struct Run<'a> {
     slot: Option<usize>,
     strays: bool,
     may_stray: bool,
+    has_changed: bool,
     stage: Arc<AtomicU8>,
     protocol: Arc<AtomicU8>,
     tally: Tally,
@@ -302,15 +302,15 @@ impl Script {
             not_in_cluster: has("no-cluster"),
             ignores_limit: has("allow-oom"),
             adds_data: has_flags && !has("allow-oom") && !has("no-writes"),
-            names_all_keys: str::from_utf8(text).is_ok_and(names_all_keys),
+            names_all_keys: script_keys::keeps_to_keys(skip_first_line(text)),
             habit: AtomicU8::new(UNKNOWN),
         }
     }
 
     fn expected_habit(&self) -> u8 {
-        match self.names_all_keys {
-            true => KEEPS,
-            false => self.habit.load(Relaxed),
+        match self.habit.load(Relaxed) {
+            UNKNOWN if self.names_all_keys => KEEPS,
+            habit => habit,
         }
     }
 }
@@ -679,33 +679,6 @@ pub fn keeps_to_keys(name: &[u8], request: &[Key]) -> bool {
     known.is_some_and(|(_, script)| script.names_all_keys)
 }
 
-fn names_all_keys(text: &str) -> bool {
-    let mut words = text.split(|letter: char| !letter.is_ascii_alphanumeric() && letter != '_');
-    let mut parts = text.split("redis");
-    let start = parts.next().unwrap_or_default();
-    !words.any(|word| WAYS_AROUND.contains(&word))
-        && !start.contains("KEYS")
-        && parts.all(|part| skip_named_key(part).is_some_and(|rest| !rest.contains("KEYS")))
-}
-
-fn skip_named_key(part: &str) -> Option<&str> {
-    let part = part.strip_prefix('.')?;
-    let Some(call) = part.strip_prefix("call").or(part.strip_prefix("pcall")) else {
-        return part.starts_with(char::is_alphabetic).then_some(part);
-    };
-    let words = call.strip_prefix('(')?.trim_start_matches(' ');
-    let quote = ["'", "\""]
-        .into_iter()
-        .find(|quote| words.starts_with(quote))?;
-    let (name, rest) = words[1..].split_once(quote)?;
-    let has_one_key = commands::has_one_key(name.to_ascii_uppercase().as_bytes());
-    let rest = rest.trim_start_matches(' ').strip_prefix(',')?;
-    let place = rest.trim_start_matches(' ').strip_prefix("KEYS[")?;
-    let rest = place.trim_start_matches(|digit: char| digit.is_ascii_digit());
-    let rest = rest.strip_prefix(']')?.trim_start_matches(' ');
-    (has_one_key && rest.starts_with([',', ')'])).then_some(rest)
-}
-
 fn read_script(text: &[u8]) -> Result<Script, String> {
     let has_flags = text.starts_with(b"#!");
     let flags = has_flags.then(|| read_flags(text)).transpose()?;
@@ -892,6 +865,7 @@ pub fn run(
             slot,
             strays: false,
             may_stray: !script.names_all_keys,
+            has_changed: false,
             stage: stage.clone(),
             protocol: stage.clone(),
             tally: Tally::new(),
@@ -902,7 +876,7 @@ pub fn run(
             is_function.then(|| (String::from_utf8_lossy(text).into(), request.to_vec()));
         let reply =
             use_state(|state| start(state, &hash, &script, names, values, function, &mut run));
-        let (strays, tally) = (run.strays, run.tally);
+        let (strays, has_changed, tally) = (run.strays, run.has_changed, run.tally);
         NAMED.set(run.named);
         let missed = held.missed;
         let strays = strays || missed;
@@ -916,7 +890,7 @@ pub fn run(
                 .store([KEEPS, STRAYS][usize::from(strays)], Relaxed);
         }
         expected = STRAYS;
-        if !missed | in_multi {
+        if !missed | in_multi | has_changed {
             tally.end(client);
             result = Some(reply??);
         }
@@ -1145,7 +1119,7 @@ impl Run<'_> {
             false => self.call(&named, &mut request),
         };
         if self.held.missed {
-            self.stage.store(KILLED, Relaxed);
+            self.has_changed |= self.stage.swap(KILLED, Relaxed) == WROTE;
         }
         self.tally.note(place, &answer);
         self.named = named;
@@ -1206,7 +1180,7 @@ impl Run<'_> {
             return Err(ONLY_READS.into());
         }
         if named.is_write || SPREADING_COMMANDS.contains(&name) {
-            self.take_turn().ok_or(LOCK_MISSED)?;
+            self.take_turn(self.may_stray).ok_or(LOCK_MISSED)?;
         }
         if named.is_write && !commands::is_help(name, request) {
             self.check_write(name, request)?;
@@ -1255,9 +1229,11 @@ impl Run<'_> {
         (before != Err(KILLED)).then_some(()).ok_or(KILLED_REPLY)
     }
 
-    fn take_turn(&mut self) -> Option<()> {
-        if self.may_stray && self.held.turn.is_none() {
-            self.held.turn = (0..SPINS).find_map(|_| try_turn());
+    fn take_turn(&mut self, is_needed: bool) -> Option<()> {
+        if is_needed && self.held.turn.is_none() {
+            let has_changed = self.stage.load(Relaxed) == WROTE;
+            let tries = [SPINS, LATE_SPINS][usize::from(has_changed)];
+            self.held.turn = (0..tries).find_map(|_| try_turn());
             self.held.missed = self.held.turn.is_none();
         }
         (!self.held.missed).then_some(())
@@ -1272,6 +1248,7 @@ impl Run<'_> {
             let shard = find_shard(hash_key(&request[1]));
             let number = self.held.database * SHARDS + shard;
             self.strays |= !self.is_declared(number);
+            self.take_turn(self.strays && !self.may_stray)?;
             return keys::lock_sorted([number].into_iter(), self.held);
         }
         let name = &*named.name;
@@ -1283,7 +1260,7 @@ impl Run<'_> {
             }),
             shards => matches!(shards, Some(Shards::All)),
         };
-        Some(())
+        self.take_turn(self.strays && !self.may_stray)
     }
 }
 
