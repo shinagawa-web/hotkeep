@@ -1,8 +1,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
-use std::ffi::CStr;
+use std::ffi::{CStr, c_void};
 use std::io::Write;
+use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
@@ -12,8 +13,8 @@ use mlua::chunk::ChunkMode;
 use mlua::debug::Debug;
 use mlua::thread::ThreadStatus;
 use mlua::{
-    Function, HookTriggers, IntoLua, Lua, LuaOptions, StdLib, Table, Thread, Value, VmState, ffi,
-    lua_State,
+    Function, HookTriggers, IntoLua, LightUserData, Lua, LuaOptions, StdLib, Table, Thread, Value,
+    VmState, ffi, lua_State,
 };
 use tokio::task::block_in_place;
 
@@ -22,7 +23,7 @@ use crate::clients::Client;
 use crate::commands::{self, Shards};
 use crate::lua_patterns::{Part, Search};
 use crate::measures::{self, SETTINGS};
-use crate::script_libraries::{read_raw_text, run_raw};
+use crate::script_libraries::read_raw_text;
 use crate::slots::find_slot;
 use crate::{
     ENTRY_MEMORY, KEEPS_DATA, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, OUT_OF_MEMORY, Outcome,
@@ -53,6 +54,9 @@ const MEMORY: usize = 256 * 1024 * 1024;
 const DEPTH: usize = 100;
 const TABLES: usize = 1_000_000;
 const KEPT: usize = 1000;
+const HASHES: usize = 100;
+const SHORT_TEXT: usize = 1000;
+const ROOM_STEPS: usize = 4;
 const HANDOVER: Duration = Duration::from_millis(1);
 const HANDOVER_PAUSE: Duration = Duration::from_millis(100);
 const INSTRUCTIONS: u32 = 10000;
@@ -187,6 +191,8 @@ thread_local! {
     static TIME: Cell<Option<Duration>> = const { Cell::new(None) };
     static PLACE: RefCell<Option<String>> = const { RefCell::new(None) };
     static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
+    static RUN: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
+    static KNOWN: RefCell<HashMap<Key, String>> = RefCell::default();
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
@@ -220,14 +226,27 @@ pub struct State {
     lua: Lua,
     start: Function,
     load: Function,
+    push_lists: Function,
+    fields: [mlua::LuaString; 7],
     compiled: HashMap<String, Function>,
     protocol: Arc<AtomicU8>,
+}
+
+struct Answer<'a> {
+    protocol: i64,
+    tables: Cell<usize>,
+    fields: &'a [mlua::LuaString; 7],
+}
+
+struct Caller {
+    read_words: Function,
+    push_answer: Function,
 }
 
 struct Run<'a> {
     client: &'a mut Client,
     held: &'a mut Locks,
-    declared: BTreeSet<usize>,
+    declared: &'a BTreeSet<usize>,
     reads_only: bool,
     is_full: bool,
     in_one_slot: bool,
@@ -260,6 +279,7 @@ impl Script {
 impl Drop for LongRun {
     fn drop(&mut self) {
         TIME.set(None);
+        RUN.set(ptr::null_mut());
         if let Ok(mut runs) = LONG_RUNS.lock() {
             runs.retain(|run| !Arc::ptr_eq(&run.stage, &self.0));
             note_long(&runs);
@@ -347,7 +367,27 @@ pub fn sha1(text: &[u8]) -> String {
             *part = part.wrapping_add(added);
         }
     }
-    state.map(|part| format!("{part:08x}")).concat()
+    let bytes = state.into_iter().flat_map(u32::to_be_bytes);
+    let digits = bytes.flat_map(|byte| [byte >> 4, byte & 15]);
+    digits
+        .map(|digit| char::from(b"0123456789abcdef"[usize::from(digit)]))
+        .collect()
+}
+
+fn find_hash(text: &[u8]) -> String {
+    if text.len() > SHORT_TEXT {
+        return sha1(text);
+    }
+    KNOWN.with_borrow_mut(|known| {
+        if let Some(hash) = known.get(text) {
+            return hash.clone();
+        }
+        let is_full = known.len() == HASHES;
+        known.retain(|_, _| !is_full);
+        let hash = sha1(text);
+        known.insert(text.into(), hash.clone());
+        hash
+    })
 }
 
 unsafe extern "C-unwind" fn run_native(state: *mut lua_State) -> i32 {
@@ -408,15 +448,33 @@ impl State {
         lua.globals().set("redisversion", REDIS_VERSION)?;
         lua.globals().set("sha1hex", hash)?;
         lua.globals().set("setresp", set_protocol)?;
+        let caller = Caller {
+            read_words: unsafe { lua.create_c_function(read_words) }?,
+            push_answer: unsafe { lua.create_c_function(push_answer) }?,
+        };
+        let run = lua.create_function(move |lua, (words, count)| caller.run(lua, words, count))?;
+        lua.globals().set("runrequest", run)?;
+        let push_lists = unsafe { lua.create_c_function(push_lists) }?;
         script_libraries::add(&lua)?;
         let (start, load) = lua
             .load(include_str!("scripts.lua"))
             .set_name(OWN_CHUNK)
             .eval()?;
+        let fields = [
+            lua.create_string("err")?,
+            lua.create_string("ok")?,
+            lua.create_string("double")?,
+            lua.create_string("map")?,
+            lua.create_string("set")?,
+            lua.create_string("big_number")?,
+            lua.create_string("verbatim_string")?,
+        ];
         Ok(State {
+            fields,
             lua,
             start,
             load,
+            push_lists,
             compiled: HashMap::new(),
             protocol,
         })
@@ -556,7 +614,7 @@ fn read_script(text: &[u8]) -> Result<Script, String> {
 }
 
 fn load(text: &[u8]) -> Option<Result<Found, Vec<u8>>> {
-    let hash = sha1(text);
+    let hash = find_hash(text);
     if let Some(script) = SCRIPTS.lock().ok()?.get(&hash) {
         return Some(Ok((hash, script.clone())));
     }
@@ -691,7 +749,7 @@ pub fn run(
         let mut run = Run {
             client,
             held,
-            declared: declared.clone(),
+            declared: &declared,
             reads_only,
             is_full,
             in_one_slot: script.in_one_slot && cluster::is_on(),
@@ -744,29 +802,34 @@ fn start(
     let killed = [KILLED_REPLY, KILLED_FUNCTION][usize::from(function.is_some())];
     watch(&state.lua, stage.clone(), function, Duration::MAX).ok()?;
     let protocol = run.client.protocol;
-    let result = state.lua.scope(|scope| {
-        let call = scope.create_function_mut(|lua, (words, count): (Table, usize)| {
-            let Some(request) = read_request(lua, words, count)? else {
-                return wrap(lua, "err", BAD_WORDS);
-            };
-            match run.call_counted(request) {
-                Ok(reply) => read_reply(lua, &reply),
-                Err(error) => wrap(lua, "err", error),
-            }
-        })?;
-        let keys = list(&state.lua, names)?;
-        let values = list(&state.lua, values)?;
-        let value = state.start.call::<Value>((script, keys, values, call))?;
-        let mut reply = Vec::new();
-        write_value(&value, protocol, DEPTH, &Cell::new(TABLES), &mut reply)?;
-        Ok(reply)
-    });
+    RUN.set(ptr::from_mut(run).cast());
+    let result = run_script(state, script, [names, values], protocol);
     drop(long);
     if stage.load(Relaxed) == KILLED {
         let place = PLACE.take().unwrap_or_default();
         return Some(format!("{killed} script: on {place}.\r\n").into());
     }
     Some(result.unwrap_or(TOO_DEEP.into()))
+}
+
+fn run_script(
+    state: &State,
+    script: Function,
+    words: [&[Key]; 2],
+    protocol: i64,
+) -> mlua::Result<Vec<u8>> {
+    make_room(&state.lua)?;
+    let words = LightUserData(ptr::from_ref(&words).cast_mut().cast());
+    let (keys, values) = state.push_lists.call::<(Table, Table)>(words)?;
+    let value = state.start.call::<Value>((script, keys, values))?;
+    let answer = Answer {
+        protocol,
+        tables: Cell::new(TABLES),
+        fields: &state.fields,
+    };
+    let mut reply = Vec::new();
+    write_value(&value, &answer, DEPTH, &mut reply)?;
+    Ok(reply)
 }
 
 fn watch(
@@ -881,21 +944,58 @@ fn search_text(
     Ok((true, (start + 1).into_lua(lua)?, Some(end), Some(captures)))
 }
 
+fn make_room(lua: &Lua) -> mlua::Result<()> {
+    let is_large = lua.used_memory() > MEMORY / 16;
+    let steps = ROOM_STEPS * usize::from(is_large);
+    (0..steps).try_for_each(|_| lua.create_table().map(drop))
+}
+
+impl Caller {
+    fn run(&self, lua: &Lua, words: Table, count: usize) -> mlua::Result<Value> {
+        make_room(lua)?;
+        let Some(request) = self.read_request(words, count)? else {
+            return wrap(lua, "err", BAD_WORDS);
+        };
+        let run = unsafe { RUN.get().cast::<Run>().as_mut() };
+        match run.expect("a running script").call_counted(request) {
+            Ok(reply) => self.read_reply(&reply),
+            Err(error) => wrap(lua, "err", error),
+        }
+    }
+
+    fn read_request(&self, words: Table, count: usize) -> mlua::Result<Option<Vec<Key>>> {
+        let mut request = Vec::<Key>::with_capacity(count);
+        let place = LightUserData(ptr::from_mut(&mut request).cast());
+        self.read_words.call::<()>((words, count, place))?;
+        Ok((request.len() == count).then_some(request))
+    }
+
+    fn read_reply(&self, reply: &[u8]) -> mlua::Result<Value> {
+        match read_line(&mut &*reply) {
+            (b':', _, count) => Ok(Value::Number(count)),
+            (b'$', _, count) if count < 0.0 => Ok(Value::Boolean(false)),
+            _ => {
+                let place = LightUserData(ptr::from_ref(&reply).cast_mut().cast());
+                self.push_answer.call(place)
+            }
+        }
+    }
+}
+
 impl Run<'_> {
-    fn call_counted(&mut self, request: Vec<Key>) -> Result<Vec<u8>, String> {
+    fn call_counted(&mut self, mut request: Vec<Key>) -> Result<Vec<u8>, String> {
         let name = request.first().map(|first| first.to_ascii_uppercase());
-        let place = calls::find_place(&name.unwrap_or_default(), &request);
-        let answer = self.call(request);
+        let name = name.unwrap_or_default();
+        let place = calls::find_place(&name, &request);
+        let answer = self.call(&name, &mut request);
         self.tally.note(place, &answer);
         answer
     }
 
-    fn call(&mut self, mut request: Vec<Key>) -> Result<Vec<u8>, String> {
-        let first = request
-            .first()
-            .ok_or("ERR Please specify at least one argument for this call")?;
-        let name = first.to_ascii_uppercase();
-        let name = &*name;
+    fn call(&mut self, name: &[u8], request: &mut [Key]) -> Result<Vec<u8>, String> {
+        let is_empty = request.is_empty();
+        let error = "ERR Please specify at least one argument for this call";
+        (!is_empty).then_some(()).ok_or(error)?;
         if REFUSED_COMMANDS.contains(&name) {
             return Err(NOT_ALLOWED.into());
         }
@@ -910,7 +1010,7 @@ impl Run<'_> {
             return Err(NOT_ALLOWED.into());
         }
         if cluster::is_on()
-            && let Some(keys) = commands::find_valid_keys(name, &request)
+            && let Some(keys) = commands::find_valid_keys(name, request)
         {
             let keys: Vec<_> = keys.collect();
             let changes_data = commands::is_write(name);
@@ -926,24 +1026,24 @@ impl Run<'_> {
         if self.reads_only && SPREADING_COMMANDS.contains(&name) {
             return Err(ONLY_READS.into());
         }
-        if commands::is_write(name) && !commands::is_help(name, &request) {
-            self.check_write(name, &request)?;
+        if commands::is_write(name) && !commands::is_help(name, request) {
+            self.check_write(name, request)?;
         }
-        self.note_shards(name, &request);
+        self.note_shards(name, request);
         let mut reply = Vec::new();
         measures::show_line(self.client, self.client.database, self.client.address);
-        let inner = measures::watch_inner(name, &request, 0, self.client);
+        let inner = measures::watch_inner(name, request, 0, self.client);
         self.client.protocol = self.protocol.load(Relaxed).into();
         let answered = if name == b"SELECT" {
             let selected = select(&request[1]).map(|database| self.held.database = database);
             reply.extend(selected.err().unwrap_or("+OK\r\n").as_bytes());
             Some(())
         } else {
-            crate::run(name, &mut request, self.client, self.held, &mut reply)
+            crate::run(name, request, self.client, self.held, &mut reply)
         };
         if let Some(inner) = inner.filter(|_| answered.is_some()) {
             measures::show_line(self.client, self.held.database, "lua");
-            inner.note(name, &request, self.client, reply.len());
+            inner.note(name, request, self.client, reply.len());
         }
         answered.map(|()| reply).ok_or(LOCK_MISSED.into())
     }
@@ -982,15 +1082,38 @@ impl Run<'_> {
     }
 }
 
-fn list(lua: &Lua, values: &[Key]) -> mlua::Result<Table> {
-    run_raw(lua, (), |state| unsafe {
-        ffi::lua_createtable(state, values.len() as _, 0);
-        for (place, value) in values.iter().enumerate() {
-            push_text(state, value);
-            ffi::lua_rawseti(state, -2, place as i64 + 1);
+unsafe extern "C-unwind" fn push_lists(state: *mut lua_State) -> i32 {
+    unsafe {
+        let lists = *ffi::lua_touserdata(state, 1).cast::<[&[Key]; 2]>();
+        for words in lists {
+            ffi::lua_createtable(state, words.len() as _, 0);
+            for (place, word) in words.iter().enumerate() {
+                push_text(state, word);
+                ffi::lua_rawseti(state, -2, place as i64 + 1);
+            }
         }
-        Ok(())
-    })
+    }
+    2
+}
+
+unsafe extern "C-unwind" fn push_answer(state: *mut lua_State) -> i32 {
+    unsafe {
+        let mut reply = *ffi::lua_touserdata(state, 1).cast::<&[u8]>();
+        push_reply(state, &mut reply);
+    }
+    1
+}
+
+unsafe extern "C-unwind" fn read_words(state: *mut lua_State) -> i32 {
+    unsafe {
+        let request = &mut *ffi::lua_touserdata(state, 3).cast::<Vec<Key>>();
+        for place in 1..=ffi::lua_tointeger(state, 2) {
+            ffi::lua_rawgeti(state, 1, place as _);
+            request.extend(read_word(state));
+            ffi::lua_pop(state, 1);
+        }
+    }
+    0
 }
 
 fn wrap(lua: &Lua, name: &str, value: impl IntoLua) -> mlua::Result<Value> {
@@ -1078,22 +1201,6 @@ unsafe fn push_fields(state: *mut lua_State, rest: &mut &[u8], count: usize, is_
     }
 }
 
-fn read_reply(lua: &Lua, mut reply: &[u8]) -> mlua::Result<Value> {
-    let mut rest = reply;
-    match read_line(&mut rest) {
-        (b':', _, count) => Ok(Value::Number(count)),
-        (b'$', _, count) if count < 0.0 => Ok(Value::Boolean(false)),
-        (b'$', ..) => {
-            let text = rest.strip_suffix(b"\r\n").unwrap_or(rest);
-            Ok(Value::String(lua.create_string(text)?))
-        }
-        _ => run_raw(lua, (), |state| unsafe {
-            push_reply(state, &mut reply);
-            Ok(())
-        }),
-    }
-}
-
 unsafe fn read_word(state: *mut lua_State) -> Option<Key> {
     match unsafe { ffi::lua_type(state, -1) } {
         ffi::LUA_TSTRING => Some(unsafe { read_raw_text(state, -1) }.into()),
@@ -1106,19 +1213,6 @@ unsafe fn read_word(state: *mut lua_State) -> Option<Key> {
         }
         _ => None,
     }
-}
-
-fn read_request(lua: &Lua, words: Table, count: usize) -> mlua::Result<Option<Vec<Key>>> {
-    let mut request = Vec::with_capacity(count);
-    run_raw::<()>(lua, words, |state| unsafe {
-        for place in 1..=count {
-            ffi::lua_rawgeti(state, 1, place as _);
-            request.extend(read_word(state));
-            ffi::lua_pop(state, 1);
-        }
-        Ok(())
-    })?;
-    Ok((request.len() == count).then_some(request))
 }
 
 fn join_lines(text: &[u8]) -> Vec<u8> {
@@ -1135,9 +1229,8 @@ fn write_line(kind: u8, text: &[u8], reply: &mut Vec<u8>) {
 
 fn write_value(
     value: &Value,
-    protocol: i64,
+    answer: &Answer,
     depth: usize,
-    tables: &Cell<usize>,
     reply: &mut Vec<u8>,
 ) -> mlua::Result<()> {
     match value {
@@ -1148,25 +1241,26 @@ fn write_value(
         Value::Number(number) => write!(reply, ":{}\r\n", *number as i64)?,
         Value::Boolean(true) => reply.extend(b":1\r\n"),
         Value::Table(table) => {
-            let is_small = depth > 0 && tables.get() > 0;
+            let is_small = depth > 0 && answer.tables.get() > 0;
             let error = mlua::Error::runtime(TOO_DEEP);
             is_small.then_some(()).ok_or(error)?;
-            tables.set(tables.get() - 1);
-            write_table(table, protocol, depth - 1, tables, reply)?
+            answer.tables.set(answer.tables.get() - 1);
+            write_table(table, answer, depth - 1, reply)?
         }
-        _ => missing(protocol, reply),
+        _ => missing(answer.protocol, reply),
     }
     Ok(())
 }
 
 fn write_table(
     table: &Table,
-    protocol: i64,
+    answer: &Answer,
     depth: usize,
-    tables: &Cell<usize>,
     reply: &mut Vec<u8>,
 ) -> mlua::Result<()> {
-    for (name, kind) in [("err", b'-'), ("ok", b'+')] {
+    let protocol = answer.protocol;
+    let [error, status, double, map, set, big_number, verbatim] = answer.fields;
+    for (name, kind) in [(error, b'-'), (status, b'+')] {
         if let Value::String(text) = table.raw_get(name)? {
             let text = text.as_bytes();
             let mut shown = &*text;
@@ -1179,7 +1273,7 @@ fn write_table(
             return Ok(());
         }
     }
-    if let Some(number) = script_libraries::number(&table.raw_get("double")?) {
+    if let Some(number) = script_libraries::number(&table.raw_get(double)?) {
         let text = number.to_string();
         if protocol == 3 {
             write_line(b',', text.as_bytes(), reply);
@@ -1188,14 +1282,14 @@ fn write_table(
         }
         return Ok(());
     }
-    for (name, is_map) in [("map", true), ("set", false)] {
+    for (name, is_map) in [(map, true), (set, false)] {
         if let Value::Table(values) = table.raw_get(name)? {
             let (mut count, mut parts) = (0, Vec::new());
             for pair in values.pairs::<Value, Value>() {
                 let (key, value) = pair?;
-                write_value(&key, protocol, depth, tables, &mut parts)?;
+                write_value(&key, answer, depth, &mut parts)?;
                 if is_map {
-                    write_value(&value, protocol, depth, tables, &mut parts)?;
+                    write_value(&value, answer, depth, &mut parts)?;
                 }
                 count += 1;
             }
@@ -1208,7 +1302,7 @@ fn write_table(
             return Ok(());
         }
     }
-    if let Value::String(text) = table.raw_get("big_number")? {
+    if let Value::String(text) = table.raw_get(big_number)? {
         let text = join_lines(&text.as_bytes());
         if protocol == 3 {
             write_line(b'(', &text, reply);
@@ -1217,7 +1311,7 @@ fn write_table(
         }
         return Ok(());
     }
-    if let Value::Table(parts) = table.raw_get("verbatim_string")? {
+    if let Value::Table(parts) = table.raw_get(verbatim)? {
         let format = parts.raw_get::<mlua::LuaString>("format")?;
         let text = parts.raw_get::<mlua::LuaString>("string")?;
         if protocol == 3 {
@@ -1237,7 +1331,7 @@ fn write_table(
         if value.is_nil() {
             break;
         }
-        write_value(&value, protocol, depth, tables, &mut parts)?;
+        write_value(&value, answer, depth, &mut parts)?;
         count += 1;
     }
     write!(reply, "*{count}\r\n")?;
