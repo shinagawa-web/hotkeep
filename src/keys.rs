@@ -12,8 +12,8 @@ use crate::{
     DATA, DATABASES, DUE, Item, Key, LATE_TRIES, LOCK_PAUSE, LOCK_STARTS, Locked, Locks,
     MEMORY_LIMIT, NEVER, NO_DATABASE, NOT_A_NUMBER, NOT_AWAITED, Outcome, Row, Rows, SHARDS, SPINS,
     STORED, SYNTAX_ERROR, Shard, TURN, Table, bulk, change_stored, cluster, find_shard, find_table,
-    hash_key, lock_shard, lock_table, missing, now, parse_number, random, room, run_noted, scan,
-    select, shard_count, shorten, wait_for,
+    hash_key, let_others_run, lock_shard, lock_table, missing, now, parse_number, random, room,
+    run_noted, scan, select, shard_count, shorten, wait_for,
 };
 use crate::{commands, copies, counts, operating, replicas, scripts};
 
@@ -745,7 +745,7 @@ pub fn remove_all(
         removed.push(contents);
     }
     held.let_go();
-    drop(removed);
+    let_others_run(|| drop(removed));
     replies.extend(b"+OK\r\n");
     Some(())
 }
