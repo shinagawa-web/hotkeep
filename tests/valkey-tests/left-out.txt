@@ -214,12 +214,8 @@ type/incr: INCREX BYFLOAT applied delta Infinity errors
 type/incr: INCREX BYFLOAT overflow with PERSIST preserves existing TTL
 
 # Needs CONFIG RESETSTAT
-type/list: Blocking command accounted only once in commandstats
 type/list: Blocking command accounted only once in commandstats after timeout
 type/string: MSETEX active expire with all expiration options
-type/set: SRANDMEMBER with <count> on case variants of one member
-type/hash: HRANDFIELD with <count> on case variants of one field
-type/stream-cgroups: XGROUP DESTROY should unblock XREADGROUP with -NOGROUP
 expire: EXPIRE / EXPIREAT / PEXPIRE / PEXPIREAT Expiration time is already expired
 hashexpire: HGETEX EX 0/past time works correctly with 1 field
 hashexpire: HGETEX PX 0/past time works correctly with 1 field
@@ -233,23 +229,12 @@ hashexpire: HSETEX HEXPIRE 0/past time works correctly with 1 field
 hashexpire: HSETEX HPEXPIRE 0/past time works correctly with 1 field
 hashexpire: HSETEX HEXPIREAT 0/past time works correctly with 1 field
 hashexpire: HSETEX HPEXPIREAT 0/past time works correctly with 1 field
-introspection-2: command stats for GEOADD
-introspection-2: errors stats for GEOADD
-introspection-2: command stats for EXPIRE
-introspection-2: command stats for BRPOP
-introspection-2: command stats for MULTI
-introspection-2: command stats for scripts
 latency-monitor: LATENCY HISTOGRAM with empty histogram
 latency-monitor: LATENCY HISTOGRAM all commands
 latency-monitor: LATENCY HISTOGRAM sub commands
 latency-monitor: LATENCY HISTOGRAM with a subset of commands
 latency-monitor: LATENCY HISTOGRAM with wrong command name skips the invalid one
 lazyfree: lazy free a stream with deleted cgroup
-scripting: Consistent eval error reporting
-scripting: LUA redis.error_reply API
-scripting: LUA redis.error_reply API with empty string
-scripting: LUA redis.error_reply API sanitation
-scripting: LUA error function API sanitation
 
 # Needs a field of INFO that hotkeep does not have
 type/zset: ZRANGEBYLEX with LIMIT offset across leaves - listpack
