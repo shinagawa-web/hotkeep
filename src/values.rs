@@ -70,8 +70,13 @@ fn write_group(group: &Group, bytes: &mut Vec<u8>) {
     bytes.push(kind);
     write_number(group.len() as u64, bytes);
     match group {
-        Group::List(list) => {
-            let values = (0..list.len()).filter_map(|place| list.get(place));
+        Group::List(List::Small(packed)) => {
+            packed
+                .entries(0)
+                .for_each(|value| write_bytes(value, bytes));
+        }
+        Group::List(List::Large(large)) => {
+            let values = large.values(0..large.len());
             values.for_each(|value| write_bytes(value, bytes));
         }
         Group::Set(Set::Small(packed)) => {
@@ -155,10 +160,14 @@ pub fn read_number(rest: &mut &[u8]) -> Option<u64> {
 }
 
 pub fn read_bytes(rest: &mut &[u8]) -> Option<Key> {
+    read_slice(rest).map(Key::from)
+}
+
+fn read_slice<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
     let length = usize::try_from(read_number(rest)?).ok()?;
     let (text, after) = rest.split_at_checked(length)?;
     *rest = after;
-    Some(text.into())
+    Some(text)
 }
 
 pub fn read_signed(rest: &mut &[u8]) -> Option<i64> {
@@ -180,9 +189,10 @@ fn read_text(rest: &mut &[u8]) -> Option<Value> {
 }
 
 fn read_list(rest: &mut &[u8]) -> Option<Value> {
-    let values = (0..read_count(rest)?).map(|_| read_bytes(rest));
     let mut list = List::default();
-    list.push(&mut values.collect::<Option<Vec<_>>>()?, false);
+    for _ in 0..read_count(rest)? {
+        list.push_copy(read_slice(rest)?);
+    }
     Some(Value::Group(Box::new(Group::List(list))))
 }
 
