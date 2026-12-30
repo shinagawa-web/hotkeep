@@ -83,6 +83,7 @@ mod path_hashes;
 mod places;
 mod reader;
 mod replicas;
+mod room;
 mod saving;
 mod scan;
 mod script_libraries;
@@ -1443,12 +1444,21 @@ impl Table {
         if is_limited {
             change_stored(0, item.memory());
         }
+        let room = self.rows.items.capacity();
         self.rows.push(item);
+        self.note_room(room);
         counts::add_to(self.number / SHARDS, counts::KEYS, 1);
         if self.rows.items.len() == 1 {
             self.note_filled();
         }
         None
+    }
+
+    fn note_room(&self, before: usize) {
+        let after = self.rows.items.capacity();
+        if before != after {
+            room::change(self.number, before, after);
+        }
     }
 
     fn note_filled(&self) {
@@ -1520,7 +1530,9 @@ impl Table {
 
     fn remove_known(&mut self, position: usize, is_unexpired: bool) -> Item {
         let item = self.rows.remove_at(position);
+        let room = self.rows.items.capacity();
         self.rows.shrink();
+        self.note_room(room);
         if self.rows.items.is_empty() {
             self.note_filled();
         }

@@ -10,7 +10,7 @@ use crate::{
     DATA, Item, Key, LOCK_STARTS, Locked, Locks, MEMORY_LIMIT, NEVER, NO_DATABASE, NOT_A_NUMBER,
     Outcome, Row, Rows, SHARDS, SPINS, STORED, SYNTAX_ERROR, Shard, Table, bulk, change_stored,
     cluster, database_count, find_shard, find_table, hash_key, lock_shard, lock_table, missing,
-    now, parse_number, random, run_noted, scan, select, shard_count, shorten, wait_for,
+    now, parse_number, random, room, run_noted, scan, select, shard_count, shorten, wait_for,
 };
 use crate::{commands, counts, operating};
 
@@ -21,6 +21,7 @@ const BAD_TIME: &str = "-ERR invalid expire time in 'expireat' command\r\n";
 const NOT_WITH_NX: &str =
     "-ERR NX and XX, GT or LT options at the same time are not compatible\r\n";
 const GT_AND_LT: &str = "-ERR GT and LT options at the same time are not compatible\r\n";
+const MOST_TRIES: usize = 64;
 const EXPIRY_OPTIONS: [&[u8]; 4] = [b"NX", b"XX", b"GT", b"LT"];
 
 type Contents = (Rows<Item>, BTreeSet<(i64, u32)>, BTreeSet<(i64, u32)>);
@@ -28,7 +29,9 @@ type Contents = (Rows<Item>, BTreeSet<(i64, u32)>, BTreeSet<(i64, u32)>);
 impl Table {
     fn exchange(&mut self, contents: &mut Contents) {
         self.mark_all_changed();
+        let room = self.rows.items.capacity();
         mem::swap(&mut self.rows, &mut contents.0);
+        self.note_room(room);
         mem::swap(&mut self.expiries, &mut contents.1);
         mem::swap(&mut self.field_expiries, &mut contents.2);
         self.note_filled();
@@ -433,22 +436,48 @@ pub fn count(held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
 }
 
 pub fn choose(protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
-    let mut count = 0;
-    let mut chosen = None;
-    for shard in 0..shard_count() {
-        read_present(shard, held, |table| {
-            let items = &table.rows.items;
-            count += items.len();
-            if random() % count.max(1) < items.len() {
-                chosen = Some(items[random() % items.len()].key.clone());
-            }
-        })?;
+    let now = operating::removal_time();
+    for _ in 0..MOST_TRIES {
+        let Some(shard) = room::choose(held.database) else {
+            break;
+        };
+        if let Some(key) = try_shard(shard, now, held)? {
+            return bulk(&key, replies);
+        }
     }
-    match chosen {
+    match choose_from_all(now, held)? {
         Some(key) => bulk(&key, replies)?,
         None => missing(protocol, replies),
     }
     Some(())
+}
+
+fn try_shard(shard: usize, now: i64, held: &mut Locks) -> Option<Option<Key>> {
+    let database = held.database;
+    read_present_at(shard, now, held, |table| {
+        let position = random() % room::most(database);
+        let item = table.rows.items.get(position);
+        item.map(|item| item.key.clone())
+    })
+}
+
+fn choose_from_all(now: i64, held: &mut Locks) -> Option<Option<Key>> {
+    let (database, visits_all) = (held.database, held.in_script);
+    let mut count = 0;
+    let mut chosen = None;
+    for shard in 0..shard_count() {
+        if !visits_all && !room::is_opened(database, shard) {
+            continue;
+        }
+        read_present_at(shard, now, held, |table| {
+            let items = &table.rows.items;
+            count += items.len();
+            if !items.is_empty() && random() % count < items.len() {
+                chosen = Some(items[random() % items.len()].key.clone());
+            }
+        })?;
+    }
+    Some(chosen)
 }
 
 pub fn read_present<T>(
@@ -456,7 +485,15 @@ pub fn read_present<T>(
     held: &mut Locks,
     read: impl FnOnce(&Table) -> T,
 ) -> Option<T> {
-    let now = operating::removal_time();
+    read_present_at(shard, operating::removal_time(), held, read)
+}
+
+fn read_present_at<T>(
+    shard: usize,
+    now: i64,
+    held: &mut Locks,
+    read: impl FnOnce(&Table) -> T,
+) -> Option<T> {
     let mut removed = Vec::new();
     let mut table = lock_shard((shard as u64) << 32, held)?;
     removed.extend(table.remove_ended_hashes(now));
