@@ -1244,13 +1244,16 @@ pub fn write_score(text: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<(
 }
 
 fn show_score(score: f64) -> String {
+    if (1e-3..1e4).contains(&score.abs()) {
+        return score.to_string();
+    }
     let text = format!("{score:e}");
     let Some((digits, exponent)) = text.split_once('e') else {
         return text;
     };
     let power = exponent.parse::<i32>().unwrap_or(0);
     let length = digits.bytes().filter(u8::is_ascii_digit).count() as i32;
-    if (-6..8).contains(&(power + 1 - length)) || power.abs() < 4 {
+    if (-6..8).contains(&(power + 1 - length)) {
         return score.to_string();
     }
     format!("{digits}e{power:+}")
