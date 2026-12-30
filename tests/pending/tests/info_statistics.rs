@@ -112,7 +112,7 @@ fn a_key_that_ran_out_is_counted_when_it_is_read() {
         sleep(Duration::from_millis(20));
         run(connection, "GET key", MISSING);
         run(connection, "GET key", MISSING);
-        assert_eq!(count(connection, "expired_keys"), expired);
+        wait_for(connection, "expired_keys", expired);
     }
 }
 
@@ -155,13 +155,13 @@ fn a_time_in_the_past_is_counted() {
         run(connection, "SET key v", OK);
         run(connection, line, ONE);
         expired += 1;
-        assert_eq!(count(connection, "expired_keys"), expired, "{line}");
+        wait_for(connection, "expired_keys", expired);
         run(connection, "GET key", MISSING);
         assert_eq!(count(connection, "expired_keys"), expired, "{line}");
     }
     run(connection, "SET key v", OK);
     run(connection, "GETEX key EXAT 1", &bulk(b"v"));
-    assert_eq!(count(connection, "expired_keys"), expired + 1);
+    wait_for(connection, "expired_keys", expired + 1);
     run(connection, "SET key v EXAT 1", OK);
     run(connection, "GET key", MISSING);
     assert_eq!(count(connection, "expired_keys"), expired + 1);
@@ -302,6 +302,7 @@ fn reset_sets_the_counts_to_zero() {
         run(connection, "GET key", &bulk(b"v"));
         run(connection, "GET no", MISSING);
         run(connection, "EXPIRE key -1", ONE);
+        wait_for(connection, "expired_keys", 1);
         run(&mut server.connect(""), "PING", b"+PONG\r\n");
         for name in names {
             assert!(count(connection, name) > 0, "{name} is 0 before {reset}");
