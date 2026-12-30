@@ -1,25 +1,32 @@
-use std::process;
+use std::ffi::{CStr, c_char};
+use std::sync::LazyLock;
 use std::sync::atomic::Ordering::Relaxed;
+use std::{mem, process};
+
+use libc::{RUSAGE_SELF, getrusage, timeval, uname};
 
 use crate::counts::{self, shorten_size};
 use crate::{
-    KEEPS_DATA, Key, MEMORY_LIMIT, POLICY_NAMES, REDIS_VERSION, blocking, calls, clients, cluster,
-    database_count, limits, mode, replicas, saving, show_text,
+    KEEPS_DATA, Key, MEMORY_LIMIT, POLICY_NAMES, REDIS_VERSION, blocking, calls, channels, clients,
+    cluster, database_count, limits, mode, replicas, saving, show_text,
 };
 
 const DAY: u64 = 24 * 60 * 60;
 const GROUPS: [&[u8]; 3] = [b"all", b"everything", b"default"];
 const NOT_IN_DEFAULT: &[u8] = b"commandstats";
 
+static RUN_ID: LazyLock<String> = LazyLock::new(|| cluster::new_id().to_string());
+
 type Describe = fn() -> Option<String>;
 
-const SECTIONS: [(&[u8], Describe); 10] = [
+const SECTIONS: [(&[u8], Describe); 11] = [
     (b"server", describe_server),
     (b"clients", describe_clients),
     (b"memory", describe_memory),
     (b"persistence", || Some(saving::describe())),
     (b"stats", describe_stats),
     (b"replication", replicas::describe),
+    (b"cpu", describe_processor),
     (NOT_IN_DEFAULT, calls::describe_commands),
     (b"errorstats", calls::describe_errors),
     (b"cluster", describe_cluster),
@@ -32,13 +39,27 @@ fn write_section(title: &str, fields: &[(&str, String)]) -> Option<String> {
     Some(format!("# {title}\r\n{}", lines.collect::<String>()))
 }
 
+fn read_text(text: &[c_char]) -> String {
+    let text = unsafe { CStr::from_ptr(text.as_ptr()) };
+    text.to_string_lossy().into()
+}
+
+fn describe_system() -> String {
+    let mut system = unsafe { mem::zeroed() };
+    unsafe { uname(&mut system) };
+    let words = [&system.sysname, &system.release, &system.machine];
+    words.map(|word| read_text(word)).join(" ")
+}
+
 fn describe_server() -> Option<String> {
     let seconds = counts::STARTED.elapsed().as_secs();
     let fields = [
         ("redis_version", REDIS_VERSION.into()),
         ("hotkeep_version", env!("CARGO_PKG_VERSION").into()),
         ("server_mode", mode().into()),
+        ("os", describe_system()),
         ("process_id", process::id().to_string()),
+        ("run_id", RUN_ID.clone()),
         ("tcp_port", replicas::PORT.load(Relaxed).to_string()),
         ("uptime_in_seconds", seconds.to_string()),
         ("uptime_in_days", (seconds / DAY).to_string()),
@@ -85,19 +106,40 @@ fn describe_stats() -> Option<String> {
         connections,
         rejected,
         errors,
+        received,
+        sent,
     ] = counts::totals().map(|total| total.to_string());
+    let [channels, patterns] = channels::count().map(|count| count.to_string());
     let fields = [
         ("total_connections_received", connections),
         ("total_commands_processed", commands),
         ("instantaneous_ops_per_sec", counts::rate().to_string()),
+        ("total_net_input_bytes", received),
+        ("total_net_output_bytes", sent),
         ("rejected_connections", rejected),
         ("expired_keys", expired),
         ("evicted_keys", evicted),
         ("keyspace_hits", hits),
         ("keyspace_misses", misses),
+        ("pubsub_channels", channels),
+        ("pubsub_patterns", patterns),
         ("total_error_replies", errors),
     ];
     write_section("Stats", &fields)
+}
+
+fn show_time(time: timeval) -> String {
+    format!("{}.{:06}", time.tv_sec, time.tv_usec)
+}
+
+fn describe_processor() -> Option<String> {
+    let mut usage = unsafe { mem::zeroed() };
+    unsafe { getrusage(RUSAGE_SELF, &mut usage) };
+    let fields = [
+        ("used_cpu_sys", show_time(usage.ru_stime)),
+        ("used_cpu_user", show_time(usage.ru_utime)),
+    ];
+    write_section("CPU", &fields)
 }
 
 fn describe_cluster() -> Option<String> {
