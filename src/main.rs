@@ -39,7 +39,7 @@ use encodings::{LONGEST, MOST_FIELDS, MOST_MEMBERS};
 use ends::End;
 use field_expiry::ExpiringHash;
 use measures::{Meter, has_password, hold};
-use packed::Packed;
+use packed::{Packed, Spot};
 use path_hashes::PathHash;
 use reader::Reader;
 use replicas::Changes;
@@ -813,10 +813,14 @@ impl Hash {
         }
     }
 
-    fn find_together(&self, names: &[Key]) -> FoundPlaces {
+    fn find_values(&self, names: &[Key], now: i64) -> [Option<&[u8]>; TOUCHED_TOGETHER] {
+        if let Hash::Small(packed) = self {
+            let mut values = [None; TOUCHED_TOGETHER];
+            packed.find_values(names, &mut values);
+            return values;
+        }
         let mut places = [None; TOUCHED_TOGETHER];
         match self.plain() {
-            Hash::Small(packed) => packed.find_pairs(names, &mut places),
             Hash::Large(large) => large.find_together(names, &mut places),
             _ => {
                 for (place, name) in places.iter_mut().zip(names) {
@@ -824,7 +828,7 @@ impl Hash {
                 }
             }
         }
-        places
+        places.map(|place| self.value_at(place?, now))
     }
 
     fn value(&self, position: usize) -> &[u8] {
@@ -3576,10 +3580,9 @@ fn read_hash(
                     show(find(name))?;
                     continue;
                 }
-                let places = fields.map(|fields| fields.find_together(names));
-                let places = places.unwrap_or_default();
-                for place in &places[..names.len()] {
-                    show(place.and_then(|place| fields?.value_at(place, now)))?;
+                let values = fields.map(|fields| fields.find_values(names, now));
+                for value in &values.unwrap_or_default()[..names.len()] {
+                    show(*value)?;
                 }
             }
         }
