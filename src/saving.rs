@@ -10,7 +10,7 @@ use tokio::task::spawn_blocking;
 
 use crate::{
     CHANGES, DATA, Key, Outcome, Result, SHARDS, SYNTAX_ERROR, database_count, find_shard,
-    find_table, functions, hash_key, now, open, values,
+    find_table, functions, hash_key, now, open, shard_count, values,
 };
 
 const FILE: &str = "hotkeep.data";
@@ -147,7 +147,8 @@ fn change_phase(from: u8, to: u8) -> Option<()> {
 }
 
 fn count_changes() -> u64 {
-    CHANGES.iter().map(|changes| changes.load(Relaxed)).sum()
+    let used = CHANGES.iter().take(shard_count());
+    used.map(|changes| changes.load(Relaxed)).sum()
 }
 
 fn add_piece(sum: u64, piece: &[u8]) -> u64 {
