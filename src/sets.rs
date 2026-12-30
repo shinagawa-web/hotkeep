@@ -3,6 +3,7 @@ use std::io::Write;
 use std::mem;
 
 use crate::commands::split_keys;
+use crate::counts;
 use crate::lists::{limit, reply_number};
 use crate::{
     Group, Key, Locks, NEVER, NOT_A_COUNT, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Set, Value,
@@ -166,7 +167,7 @@ pub fn combine(
     let empty = Set::default();
     let sets = sources
         .iter()
-        .map(|key| Ok(find_set(key, held)?.unwrap_or(&empty)));
+        .map(|key| Ok(counts::found(find_set(key, held)?).unwrap_or(&empty)));
     let names = match sets.collect::<Outcome<Vec<_>>>() {
         Ok(sets) => combine_names(command, sets)?,
         Err(error) => {
@@ -244,7 +245,7 @@ fn count_names(sources: &[Key], most: usize, held: &Locks) -> Outcome<usize> {
     let empty = Set::default();
     let sets = sources
         .iter()
-        .map(|key| Ok(find_set(key, held)?.unwrap_or(&empty)));
+        .map(|key| Ok(counts::found(find_set(key, held)?).unwrap_or(&empty)));
     let mut sets = sets.collect::<Outcome<Vec<_>>>()?;
     sets.sort_by_key(|set| set.len());
     let is_shared = |name: &&[u8]| sets[1..].iter().all(|set| set.contains(name));

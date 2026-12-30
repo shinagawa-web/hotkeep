@@ -2,6 +2,7 @@ use std::io::Write;
 use std::sync::LazyLock;
 
 use crate::cluster::{self, NOT_A_SLOT, read_slot};
+use crate::counts;
 use crate::field_expiry::is_past;
 use crate::slots::{SLOTS, find_slot};
 use crate::{
@@ -269,7 +270,7 @@ pub fn fields(
         b"SSCAN" => "set",
         _ => "zset",
     };
-    let group = match shard.get(hash, key).map(|item| item.value.group()) {
+    let group = match counts::found(shard.get(hash, key)).map(|item| item.value.group()) {
         Some(Ok(group)) if group.kind() == kind => group,
         Some(_) => {
             replies.extend(WRONG_TYPE.as_bytes());

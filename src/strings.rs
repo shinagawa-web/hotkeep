@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::mem;
 
+use crate::counts;
 use crate::sorted_set::{NOT_A_FLOAT, read_score};
 use crate::{
     Item, Key, LENGTH_LIMIT, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, SetOptions,
@@ -22,7 +23,7 @@ pub fn read_text(
 ) -> Option<()> {
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
-    match shard.get(hash, key).map(|item| &item.value) {
+    match counts::found(shard.get(hash, key)).map(|item| &item.value) {
         Some(Value::Text(text)) => read(text, replies),
         Some(Value::Group(_)) => {
             replies.extend(WRONG_TYPE.as_bytes());
@@ -186,7 +187,7 @@ pub fn get_and_expire(
     };
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
-    match shard.get(hash, key).map(|item| (&item.value, item.expiry)) {
+    match counts::found(shard.get(hash, key)).map(|item| (&item.value, item.expiry)) {
         Some((Value::Text(text), before)) => {
             bulk(text, replies)?;
             if let Some(expiry) = expiry.filter(|expiry| before.max(*expiry) != NEVER) {

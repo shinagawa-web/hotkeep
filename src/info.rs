@@ -1,0 +1,111 @@
+use std::process;
+use std::sync::atomic::Ordering::Relaxed;
+
+use crate::counts::{self, shorten_size};
+use crate::{
+    KEEPS_DATA, Key, MEMORY_LIMIT, POLICY_NAMES, REDIS_VERSION, blocking, clients, cluster,
+    database_count, mode, replicas, saving, show_text,
+};
+
+const DAY: u64 = 24 * 60 * 60;
+const GROUPS: [&[u8]; 3] = [b"all", b"default", b"everything"];
+
+type Describe = fn() -> Option<String>;
+
+const SECTIONS: [(&[u8], Describe); 8] = [
+    (b"server", describe_server),
+    (b"clients", describe_clients),
+    (b"memory", describe_memory),
+    (b"persistence", || Some(saving::describe())),
+    (b"stats", describe_stats),
+    (b"replication", replicas::describe),
+    (b"cluster", describe_cluster),
+    (b"keyspace", describe_keyspace),
+];
+
+fn write_section(title: &str, fields: &[(&str, String)]) -> Option<String> {
+    let lines = fields.iter();
+    let lines = lines.map(|(name, value)| format!("{name}:{value}\r\n"));
+    Some(format!("# {title}\r\n{}", lines.collect::<String>()))
+}
+
+fn describe_server() -> Option<String> {
+    let seconds = counts::STARTED.elapsed().as_secs();
+    let fields = [
+        ("redis_version", REDIS_VERSION.into()),
+        ("hotkeep_version", env!("CARGO_PKG_VERSION").into()),
+        ("server_mode", mode().into()),
+        ("process_id", process::id().to_string()),
+        ("tcp_port", replicas::PORT.load(Relaxed).to_string()),
+        ("uptime_in_seconds", seconds.to_string()),
+        ("uptime_in_days", (seconds / DAY).to_string()),
+    ];
+    write_section("Server", &fields)
+}
+
+fn describe_clients() -> Option<String> {
+    let fields = [
+        ("connected_clients", clients::count()?.to_string()),
+        ("blocked_clients", blocking::count().to_string()),
+    ];
+    write_section("Clients", &fields)
+}
+
+fn describe_memory() -> Option<String> {
+    let memory = counts::measure_memory()?;
+    let limit = MEMORY_LIMIT.load(Relaxed);
+    let policy = POLICY_NAMES[usize::from(KEEPS_DATA.load(Relaxed))];
+    let ratio = memory.resident as f64 / memory.used as f64;
+    let fields = [
+        ("used_memory", memory.used.to_string()),
+        ("used_memory_human", shorten_size(memory.used)),
+        ("used_memory_rss", memory.resident.to_string()),
+        ("used_memory_rss_human", shorten_size(memory.resident)),
+        ("used_memory_peak", memory.peak.to_string()),
+        ("used_memory_peak_human", shorten_size(memory.peak)),
+        ("maxmemory", limit.to_string()),
+        ("maxmemory_human", shorten_size(limit)),
+        ("maxmemory_policy", policy.into()),
+        ("mem_fragmentation_ratio", format!("{ratio:.2}")),
+    ];
+    write_section("Memory", &fields)
+}
+
+fn describe_stats() -> Option<String> {
+    let [hits, misses, evicted, expired, commands, connections] =
+        counts::totals().map(|total| total.to_string());
+    let fields = [
+        ("total_connections_received", connections),
+        ("total_commands_processed", commands),
+        ("instantaneous_ops_per_sec", counts::rate().to_string()),
+        ("expired_keys", expired),
+        ("evicted_keys", evicted),
+        ("keyspace_hits", hits),
+        ("keyspace_misses", misses),
+    ];
+    write_section("Stats", &fields)
+}
+
+fn describe_cluster() -> Option<String> {
+    let is_on = i32::from(cluster::is_on()).to_string();
+    write_section("Cluster", &[("cluster_enabled", is_on)])
+}
+
+fn describe_keyspace() -> Option<String> {
+    let databases = (0..database_count()).filter_map(counts::describe_database);
+    Some(format!("# Keyspace\r\n{}", databases.collect::<String>()))
+}
+
+pub fn show(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+    let is_wanted = |name: &[u8]| {
+        let is_one = |section: &Key| {
+            let mut names = GROUPS.iter().chain([&name]);
+            names.any(|name| section.eq_ignore_ascii_case(name))
+        };
+        sections.is_empty() || sections.iter().any(is_one)
+    };
+    let wanted = SECTIONS.iter().filter(|(name, _)| is_wanted(name));
+    let shown = wanted.map(|(_, describe)| describe());
+    let shown = shown.collect::<Option<Vec<_>>>()?;
+    show_text(&shown.join("\r\n"), protocol, replies)
+}

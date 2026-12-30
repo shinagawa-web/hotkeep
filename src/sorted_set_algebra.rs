@@ -4,6 +4,7 @@ use std::mem;
 
 use crate::blocking::nothing;
 use crate::commands::split_keys;
+use crate::counts;
 use crate::lists::read_pick;
 use crate::sets::{check_length, choose_positions};
 use crate::sorted_set::{SortedSet, change, read, read_score, reply_score};
@@ -36,7 +37,7 @@ struct Options {
 impl<'a> Source<'a> {
     fn find(key: &[u8], held: &'a Locks) -> Outcome<Self> {
         let hash = hash_key(key);
-        let item = held[&find_shard(hash)].get(hash, key);
+        let item = counts::found(held[&find_shard(hash)].get(hash, key));
         match item.map(|item| item.value.group()).transpose()? {
             Some(Group::Set(set)) => Ok(Source::Plain(set)),
             Some(Group::SortedSet(set)) => Ok(Source::Sorted(set)),

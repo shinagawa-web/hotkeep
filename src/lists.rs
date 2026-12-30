@@ -4,6 +4,7 @@ use std::mem;
 
 use crate::blocking::nothing;
 use crate::commands::split_keys;
+use crate::counts;
 use crate::keys::NO_KEY;
 use crate::sets::{COUNT_OUT_OF_RANGE, check_length, choose_positions};
 use crate::sorted_set::{NOT_A_FLOAT, read_float};
@@ -157,10 +158,7 @@ pub fn read_fields(
 ) -> Option<()> {
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
-    match shard
-        .get_with_ended(hash, key)
-        .map(|item| item.value.group())
-    {
+    match counts::found(shard.get_with_ended(hash, key)).map(|item| item.value.group()) {
         Some(Ok(Group::Hash(hash))) => read(hash, replies),
         Some(_) => reply_text(WRONG_TYPE, replies),
         None => read(&Hash::default(), replies),

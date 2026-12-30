@@ -16,7 +16,6 @@ use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
 use std::{env, mem, slice, thread};
 
-use tikv_jemalloc_ctl::{epoch, stats};
 use tikv_jemallocator::Jemalloc;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Take, copy,
@@ -34,6 +33,7 @@ use commands::Kind::{
 };
 use commands::Shards;
 use conditions::Condition;
+use counts::{COMMANDS, CONNECTIONS, EVICTED, EXPIRED};
 use field_expiry::ExpiringHash;
 use measures::{Meter, has_password, hold};
 use packed::Packed;
@@ -54,6 +54,7 @@ mod cluster;
 mod cluster_state;
 mod commands;
 mod conditions;
+mod counts;
 mod decimal;
 mod descriptions;
 mod failover;
@@ -64,6 +65,7 @@ mod geo;
 mod geo_search;
 mod hashes;
 mod hyperloglog;
+mod info;
 mod keys;
 mod lcs;
 mod lists;
@@ -167,6 +169,7 @@ const POLICIES: [&str; 6] = [
     "allkeys-lfu",
     "allkeys-random",
 ];
+const POLICY_NAMES: [&str; 2] = ["allkeys-lru", "noeviction"];
 const UNKNOWN_POLICY: &str = "argument(s) must be one of the following: volatile-lru, \
     volatile-lfu, volatile-random, volatile-ttl, allkeys-lru, allkeys-lfu, allkeys-random, \
     noeviction";
@@ -1261,20 +1264,22 @@ impl Table {
             hash: hash as u32,
         };
         let before = found.map_or(NEVER, |position| self.rows.items[position].expiry);
-        change_expiry(&mut self.expiries, &item.key, before, expiry);
+        self.change_end(&item.key, before, expiry);
         let before = found.map_or(NEVER, |position| {
             self.rows.items[position].value.first_expiry()
         });
         let after = item.value.first_expiry();
-        change_expiry(&mut self.field_expiries, &item.key, before, after);
+        self.change_field_end(&item.key, before, after);
         let memory = item.memory();
         if let Some(position) = found {
             let replaced = mem::replace(&mut self.rows.items[position], item);
             change_stored(replaced.memory(), memory);
+            counts::add(EXPIRED, u64::from(!replaced.is_unexpired()));
             return Some(replaced);
         }
         change_stored(0, memory);
         self.rows.push(item);
+        counts::add_to(self.number / SHARDS, counts::KEYS, 1);
         if self.rows.items.len() == 1 {
             self.note_filled();
         }
@@ -1301,7 +1306,9 @@ impl Table {
         expiry: i64,
     ) -> Option<Item> {
         if expiry != NEVER && expiry <= now() {
-            return self.remove(hash, &key);
+            let removed = self.remove(hash, &key);
+            counts::add(EXPIRED, u64::from(removed.is_some()));
+            return removed;
         }
         self.insert(hash, key, value, expiry)
     }
@@ -1320,9 +1327,11 @@ impl Table {
         if self.rows.items.is_empty() {
             self.note_filled();
         }
-        change_expiry(&mut self.expiries, &item.key, item.expiry, NEVER);
+        counts::add_to(self.number / SHARDS, counts::KEYS, -1);
+        counts::add(EXPIRED, u64::from(!item.is_unexpired()));
+        self.change_end(&item.key, item.expiry, NEVER);
         let first = item.value.first_expiry();
-        change_expiry(&mut self.field_expiries, &item.key, first, NEVER);
+        self.change_field_end(&item.key, first, NEVER);
         change_stored(item.memory(), 0);
         self.mark_changed(&item.key);
         item
@@ -1337,7 +1346,19 @@ impl Table {
     fn remove_sample(&mut self, used: u32, position: usize) -> Option<Item> {
         let item = self.rows.items.get(position);
         item.filter(|item| item.used.load(Relaxed) == used)?;
-        Some(self.remove_at(position))
+        let removed = self.remove_at(position);
+        counts::add(EVICTED, u64::from(removed.is_unexpired()));
+        Some(removed)
+    }
+
+    fn change_end(&mut self, key: &[u8], before: i64, after: i64) {
+        change_expiry(&mut self.expiries, key, before, after);
+        counts::change_end(self.number / SHARDS, before, after);
+    }
+
+    fn change_field_end(&mut self, key: &[u8], before: i64, after: i64) {
+        change_expiry(&mut self.field_expiries, key, before, after);
+        counts::change_field_end(self.number / SHARDS, before, after);
     }
 
     fn expire(&mut self, hash: u64, key: &[u8], expiry: i64) -> bool {
@@ -1351,7 +1372,7 @@ impl Table {
         item.mark_used();
         let before = mem::replace(&mut item.expiry, expiry);
         change_stored(memory, item.memory());
-        change_expiry(&mut self.expiries, key, before, expiry);
+        self.change_end(key, before, expiry);
         self.mark_changed(key);
         true
     }
@@ -1371,6 +1392,7 @@ impl Table {
 fn main() -> Result<()> {
     let arguments = env::args().skip(1).collect::<Vec<_>>();
     let (port, addresses, settings, primary) = read_arguments(&arguments).ok_or(USAGE)?;
+    LazyLock::force(&counts::STARTED);
     if let Some(limit) = env::var_os("MAX_MEMORY") {
         let limit = limit.to_str().and_then(read_memory_limit);
         let limit = limit.filter(|limit| *limit > 0);
@@ -1538,6 +1560,8 @@ fn remove_expired() {
             });
         }
         if !more {
+            counts::sample_rate();
+            counts::measure_memory();
             thread::sleep(REMOVE_PAUSE);
         }
     }
@@ -1725,6 +1749,7 @@ fn find_shard(hash: u64) -> usize {
 async fn accept(listener: tokio::net::TcpListener) {
     loop {
         if let Ok((stream, address)) = listener.accept().await {
+            counts::add(CONNECTIONS, 1);
             let client = Client::new(address);
             let task = client.task.clone();
             task.get_or_init(|| tokio::spawn(serve(stream, client)).abort_handle());
@@ -2146,6 +2171,7 @@ async fn answer(
         return Some(());
     }
     if name == b"EXEC" {
+        counts::add(COMMANDS, 1);
         match transaction.take() {
             None => replies.extend(b"-ERR EXEC without MULTI\r\n"),
             Some(open) if open.failed || replicas::is_following() && open.changes_data() => {
@@ -2157,11 +2183,13 @@ async fn answer(
         return Some(());
     }
     if name == b"DISCARD" && request.len() == 1 && transaction.take().is_some() {
+        counts::add(COMMANDS, 1);
         watching.end(&mut Locks::default())?;
         replies.extend(b"+OK\r\n");
         return Some(());
     }
     if name == b"RESET" && request.len() == 1 {
+        counts::add(COMMANDS, 1);
         *logged_in = !has_password();
         client.is_monitor = false;
         *transaction = None;
@@ -2185,6 +2213,7 @@ async fn answer(
         && !cluster::is_on()
         && !client.leaves_idle_time
     {
+        counts::add(COMMANDS, 1);
         let mut is_sent = false;
         replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
         let mut keys = &request[1..];
@@ -2241,6 +2270,7 @@ async fn answer(
             return Some(());
         }
     } else if name == b"MULTI" && request.len() == 1 {
+        counts::add(COMMANDS, 1);
         let mut open = Transaction::new(client.database);
         open.is_asking = is_asking;
         *transaction = Some(open);
@@ -2248,6 +2278,7 @@ async fn answer(
         return Some(());
     } else if name == b"WATCH" && request.len() > 1 {
         drop(held);
+        counts::add(COMMANDS, 1);
         watching.add(client.database, &mut request[1..])?;
         replies.extend(b"+OK\r\n");
         return Some(());
@@ -2299,9 +2330,16 @@ fn run_command(
 ) -> Option<()> {
     let protocol = &client.protocol;
     if let (b"GET", [_, key]) = (name, &*request) {
+        counts::add(COMMANDS, 1);
         return get(name, key, *protocol, held, replies);
     }
-    let kind = commands::find(name).map(|(kind, ..)| kind);
+    let found = commands::find(name);
+    let is_run = |(_, lengths, _): &commands::Command| lengths.contains(&request.len());
+    counts::add(COMMANDS, u64::from(found.as_ref().is_some_and(is_run)));
+    let kind = found.map(|(kind, ..)| kind);
+    if matches!(kind, Some(Hashes | Streams | Blocking)) {
+        counts::note_lookups(name, request, held)?;
+    }
     match kind {
         Some(Strings) => return strings::run(name, request, *protocol, held, replies),
         Some(Hashes) => return hashes::run(name, request, *protocol, held, replies),
@@ -2350,7 +2388,7 @@ fn run_command(
         }
         (b"PING", [_]) => replies.extend(b"+PONG\r\n"),
         (b"PING" | b"ECHO", [_, message]) => bulk(message, replies)?,
-        (b"INFO", [_, sections @ ..]) => info(sections, *protocol, replies)?,
+        (b"INFO", [_, sections @ ..]) => info::show(sections, *protocol, replies)?,
         (b"REPLICAOF" | b"SLAVEOF", [_, host, port]) => replicas::follow(host, port, replies),
         (b"FAILOVER", [_, words @ ..]) => failover::run(words, replies),
         (b"ROLE", [_]) => replicas::describe_role(replies)?,
@@ -2393,7 +2431,7 @@ fn run_command(
             for key in &request[1..] {
                 let hash = hash_key(key);
                 let shard = lock_shard(hash, held)?;
-                let item = shard.look_at(key);
+                let item = counts::found(shard.look_at(key));
                 found += usize::from(item.is_some());
                 if name == b"TOUCH" {
                     item.map(Item::mark_used);
@@ -2420,7 +2458,7 @@ fn run_command(
         }
         (b"TYPE", [_, key]) => {
             let shard = lock_shard(hash_key(key), held)?;
-            let kind = shard.look_at(key).map_or("none", |item| item.value.kind());
+            let kind = counts::found(shard.look_at(key)).map_or("none", |item| item.value.kind());
             write!(replies, "+{kind}\r\n").ok()?;
         }
         (b"PERSIST", [_, key]) => {
@@ -2448,10 +2486,8 @@ fn run_command(
             }
         }
         (b"TTL" | b"PTTL", [_, key]) => {
-            let left = match lock_shard(hash_key(key), held)?
-                .look_at(key)
-                .map(|item| item.expiry)
-            {
+            let shard = lock_shard(hash_key(key), held)?;
+            let left = match counts::found(shard.look_at(key)).map(|item| item.expiry) {
                 Some(NEVER) => -1,
                 Some(expiry) if name == b"PTTL" => (expiry - now()).max(0),
                 Some(expiry) => (expiry - now()).saturating_add(500) / 1000,
@@ -2498,42 +2534,6 @@ fn mode() -> &'static str {
     ["standalone", "cluster"][usize::from(cluster::is_on())]
 }
 
-fn info(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
-    let shows = |name: &[u8]| {
-        let mut sections = sections.iter();
-        let names = [name, b"all", b"default", b"everything"];
-        let is_shown = |section: &Key| names.iter().any(|name| section.eq_ignore_ascii_case(name));
-        sections.len() == 0 || sections.any(is_shown)
-    };
-    let mut shown = Vec::new();
-    if shows(b"server") {
-        let mode = mode();
-        let version = env!("CARGO_PKG_VERSION");
-        let versions = format!("redis_version:{REDIS_VERSION}\r\nhotkeep_version:{version}");
-        shown.push(format!("# Server\r\n{versions}\r\nserver_mode:{mode}\r\n"));
-    }
-    if shows(b"clients") {
-        let blocked = blocking::count();
-        shown.push(format!("# Clients\r\nblocked_clients:{blocked}\r\n"));
-    }
-    if shows(b"memory") {
-        epoch::advance().ok()?;
-        let used = stats::allocated::read().ok()?;
-        shown.push(format!("# Memory\r\nused_memory:{used}\r\n"));
-    }
-    if shows(b"persistence") {
-        shown.push(saving::describe());
-    }
-    if shows(b"replication") {
-        shown.push(replicas::describe()?);
-    }
-    if shows(b"cluster") {
-        let enabled = i32::from(cluster::is_on());
-        shown.push(format!("# Cluster\r\ncluster_enabled:{enabled}\r\n"));
-    }
-    show_text(&shown.join("\r\n"), protocol, replies)
-}
-
 fn show_text(text: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     if protocol == 3 {
         let text = format!("txt:{text}");
@@ -2552,10 +2552,8 @@ fn get(
     replies: &mut Vec<u8>,
 ) -> Option<()> {
     let hash = hash_key(key);
-    match lock_shard(hash, held)?
-        .get(hash, key)
-        .map(|item| &item.value)
-    {
+    let shard = lock_shard(hash, held)?;
+    match counts::found(shard.get(hash, key)).map(|item| &item.value) {
         Some(Value::Text(text)) => bulk(text, replies)?,
         Some(Value::Group(_)) if name == b"GET" => replies.extend(WRONG_TYPE.as_bytes()),
         _ => missing(protocol, replies),
@@ -2585,7 +2583,7 @@ fn read_hash(
 ) -> Option<()> {
     let hash = hash_key(&request[1]);
     let shard = lock_shard(hash, held)?;
-    let item = shard.get_with_ended(hash, &request[1]);
+    let item = counts::found(shard.get_with_ended(hash, &request[1]));
     let fields = match item.map(|item| item.value.group()) {
         Some(Ok(Group::Hash(hash))) => Some(hash),
         Some(_) => {
@@ -2650,7 +2648,7 @@ fn read_list(
 ) -> Option<()> {
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
-    match shard.get(hash, key).map(|item| item.value.group()) {
+    match counts::found(shard.get(hash, key)).map(|item| item.value.group()) {
         Some(Ok(Group::List(list))) => read(list, replies),
         Some(_) => {
             replies.extend(WRONG_TYPE.as_bytes());
@@ -2668,7 +2666,7 @@ fn read_set(
 ) -> Option<()> {
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
-    match shard.get(hash, key).map(|item| item.value.group()) {
+    match counts::found(shard.get(hash, key)).map(|item| item.value.group()) {
         Some(Ok(Group::Set(set))) => read(set, replies),
         Some(_) => {
             replies.extend(WRONG_TYPE.as_bytes());
@@ -2705,7 +2703,7 @@ fn change_group<T>(
     let after = group.len();
     change_stored(memory, item.memory());
     let new_first = item.value.first_expiry();
-    change_expiry(&mut shard.field_expiries, key, first, new_first);
+    shard.change_field_end(key, first, new_first);
     if after == 0 {
         removed = Some(shard.remove_at(position));
     } else if before != after || matches!(changed, Ok((_, true))) {
@@ -2855,6 +2853,9 @@ fn set(
             let needs_text = shows_before || options.compared.is_some();
             let reads = options.keeps_expiry || options.condition.is_some() || needs_text;
             let before = if reads { shard.get(hash, key) } else { None };
+            if shows_before {
+                counts::found(before);
+            }
             if needs_text {
                 match before.map(|item| &item.value) {
                     Some(Value::Text(text)) if shows_before => bulk(text, replies)?,
@@ -2922,7 +2923,7 @@ fn get_and_remove(
 ) -> Option<()> {
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
-    match shard.get(hash, key).map(|item| &item.value) {
+    match counts::found(shard.get(hash, key)).map(|item| &item.value) {
         Some(Value::Text(text)) => {
             bulk(text, replies)?;
             let removed = shard.remove(hash, key);

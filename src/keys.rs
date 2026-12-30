@@ -11,7 +11,7 @@ use crate::{
     find_table, hash_key, lock_shard, lock_table, missing, now, parse_number, random, run_noted,
     scan, select, shard_count, shorten, wait_for,
 };
-use crate::{commands, operating};
+use crate::{commands, counts, operating};
 
 pub const NO_KEY: &str = "-ERR no such key\r\n";
 const NO_SWAP: &str = "-ERR SWAPDB is not allowed in cluster mode\r\n";
@@ -175,7 +175,7 @@ pub fn expire_at(
 
 pub fn expiry_time(name: &[u8], key: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let shard = lock_shard(hash_key(key), held)?;
-    let time = match shard.look_at(key).map(|item| item.expiry) {
+    let time = match counts::found(shard.look_at(key)).map(|item| item.expiry) {
         Some(NEVER) => -1,
         Some(expiry) if name == b"PEXPIRETIME" => expiry,
         Some(expiry) => (expiry / 500 + 1) / 2,
@@ -272,6 +272,7 @@ pub fn swap(first: &[u8], second: &[u8], held: &mut Locks, replies: &mut Vec<u8>
     lock_tables(numbers.clone().flatten().collect(), held)?;
     let words = [first, second].map(|database| database.to_string());
     held.note(&[b"SWAPDB", words[0].as_bytes(), words[1].as_bytes()]);
+    counts::swap_databases(first, second);
     for [first, second] in numbers {
         let mut contents = Contents::default();
         for number in [first, second, first] {
@@ -312,7 +313,11 @@ fn put(
     lock_tables([source, target].into(), held)?;
     let is_taken = lock_table(target, held)?.look_at(to).is_some();
     let mut shard = lock_table(source, held)?;
-    let Some(item) = shard.get(old, from) else {
+    let item = shard.get(old, from);
+    if !moves {
+        counts::found(item);
+    }
+    let Some(item) = item else {
         return Some(Err(NO_KEY));
     };
     if source == target && *from == **to || is_taken && !replaces {
@@ -413,11 +418,13 @@ pub fn remove_all(
     } else {
         held.database..held.database + 1
     };
+    let emptied = databases.clone();
     let numbers = databases.start * SHARDS..databases.end * SHARDS;
     let shards = databases
         .flat_map(|database| (0..shard_count()).map(move |shard| database * SHARDS + shard));
     lock_tables(shards.collect(), held)?;
     held.note(&[name]);
+    emptied.for_each(counts::forget_database);
     let mut removed = Vec::new();
     for (_, table) in held.tables.range_mut(numbers) {
         if MEMORY_LIMIT.load(Relaxed) > 0 {

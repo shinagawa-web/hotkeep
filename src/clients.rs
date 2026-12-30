@@ -127,6 +127,10 @@ fn lock() -> Option<MutexGuard<'static, BTreeMap<u64, Listed>>> {
     CLIENTS.lock().ok()
 }
 
+pub fn count() -> Option<usize> {
+    Some(lock()?.len())
+}
+
 pub fn check(subcommand: &[u8], count: usize) -> Result<&'static str, Vec<u8>> {
     let mut known = SUBCOMMANDS.iter();
     match known.find(|(name, _)| subcommand.eq_ignore_ascii_case(name.as_bytes())) {

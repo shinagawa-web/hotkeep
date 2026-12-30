@@ -1,0 +1,207 @@
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
+use std::{array, fs};
+
+use tikv_jemalloc_ctl::{epoch, stats};
+
+use crate::measures::hold;
+use crate::{DATABASES, Key, Locks, NEVER, commands, hash_key, lock_shard, now};
+
+pub const HITS: usize = 0;
+pub const MISSES: usize = 1;
+pub const EVICTED: usize = 2;
+pub const EXPIRED: usize = 3;
+pub const COMMANDS: usize = 4;
+pub const CONNECTIONS: usize = 5;
+const TOTALS: usize = 6;
+
+pub const KEYS: usize = 0;
+const ENDING: usize = 1;
+const ENDS: usize = 2;
+const WITH_ENDING_FIELDS: usize = 3;
+const OF_DATABASE: usize = 4;
+
+const PLACES: usize = TOTALS + DATABASES * OF_DATABASE;
+const RATE_SAMPLES: usize = 16;
+const ENDS_START: i64 = 1_767_225_600_000;
+const FARTHEST: i64 = 1 << 40;
+const PAGE: usize = 4096;
+const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
+
+#[repr(align(128))]
+struct Counts([AtomicU64; PLACES]);
+
+struct Rate {
+    time: Option<Instant>,
+    count: u64,
+    samples: [u64; RATE_SAMPLES],
+    next: usize,
+}
+
+pub struct Memory {
+    pub used: usize,
+    pub resident: usize,
+    pub peak: usize,
+}
+
+static ALL: Mutex<Vec<&'static Counts>> = Mutex::new(Vec::new());
+static BEFORE: Mutex<[u64; TOTALS]> = Mutex::new([0; TOTALS]);
+static RATE: Mutex<Rate> = Mutex::new(Rate {
+    time: None,
+    count: 0,
+    samples: [0; RATE_SAMPLES],
+    next: 0,
+});
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+pub static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+thread_local! {
+    static OWN: &'static Counts = register();
+}
+
+fn register() -> &'static Counts {
+    let own = Box::leak(Box::new(Counts([const { AtomicU64::new(0) }; PLACES])));
+    hold(&ALL).push(own);
+    own
+}
+
+#[inline(always)]
+pub fn add(place: usize, added: u64) {
+    OWN.with(|own| {
+        let count = &own.0[place];
+        count.store(count.load(Relaxed).wrapping_add(added), Relaxed);
+    });
+}
+
+#[inline(always)]
+pub fn found<T>(item: Option<T>) -> Option<T> {
+    add([HITS, MISSES][usize::from(item.is_none())], 1);
+    item
+}
+
+fn sum(place: usize) -> u64 {
+    let all = hold(&ALL);
+    let counts = all.iter().map(|counts| counts.0[place].load(Relaxed));
+    counts.fold(0, u64::wrapping_add)
+}
+
+fn place(database: usize, count: usize) -> usize {
+    TOTALS + database * OF_DATABASE + count
+}
+
+pub fn add_to(database: usize, count: usize, added: i64) {
+    add(place(database, count), added as u64);
+}
+
+fn change(database: usize, count: usize, before: i64, after: i64) {
+    let added = i64::from(after != NEVER) - i64::from(before != NEVER);
+    add_to(database, count, added);
+}
+
+fn distance(end: i64) -> i64 {
+    let distance = end.saturating_sub(ENDS_START);
+    distance.clamp(-FARTHEST, FARTHEST) * i64::from(end != NEVER)
+}
+
+pub fn change_end(database: usize, before: i64, after: i64) {
+    change(database, ENDING, before, after);
+    add_to(database, ENDS, distance(after) - distance(before));
+}
+
+pub fn change_field_end(database: usize, before: i64, after: i64) {
+    change(database, WITH_ENDING_FIELDS, before, after);
+}
+
+fn of_database(database: usize) -> [i64; OF_DATABASE] {
+    array::from_fn(|count| sum(place(database, count)) as i64)
+}
+
+fn set_database(database: usize, before: [i64; OF_DATABASE], after: [i64; OF_DATABASE]) {
+    for (count, (before, after)) in before.into_iter().zip(after).enumerate() {
+        add_to(database, count, after.wrapping_sub(before));
+    }
+}
+
+pub fn forget_database(database: usize) {
+    set_database(database, of_database(database), [0; OF_DATABASE]);
+}
+
+pub fn swap_databases(first: usize, second: usize) {
+    let (one, other) = (of_database(first), of_database(second));
+    set_database(first, one, other);
+    set_database(second, other, one);
+}
+
+fn lookups(name: &[u8]) -> usize {
+    match name {
+        b"XREAD" | b"XREADGROUP" => 2,
+        b"HGETEX" | b"PHGET" | b"PHGETALL" | b"PHMGET" | b"PHPATHCOUNT" | b"PHPATHEXISTS"
+        | b"PHPATHSCAN" | b"PHPREFIXES" | b"PHSCAN" | b"XACK" | b"XAUTOCLAIM" | b"XCLAIM"
+        | b"XINFO" | b"XLEN" | b"XPENDING" | b"XRANGE" | b"XREVRANGE" => 1,
+        _ => 0,
+    }
+}
+
+pub fn note_lookups(name: &[u8], request: &[Key], held: &mut Locks) -> Option<()> {
+    for _ in 0..lookups(name) {
+        let keys = commands::find_valid_keys(name, request);
+        for key in keys.into_iter().flatten() {
+            found(lock_shard(hash_key(key), held)?.look_at(key));
+        }
+    }
+    Some(())
+}
+
+pub fn totals() -> [u64; TOTALS] {
+    let before = hold(&BEFORE);
+    array::from_fn(|place| sum(place).wrapping_sub(before[place]))
+}
+
+pub fn reset() {
+    *hold(&BEFORE) = array::from_fn(sum);
+    hold(&RATE).samples = [0; RATE_SAMPLES];
+}
+
+pub fn sample_rate() {
+    let count = sum(COMMANDS);
+    let mut rate = hold(&RATE);
+    let now = Instant::now();
+    let passed = now - rate.time.replace(now).unwrap_or(now);
+    let place = rate.next % RATE_SAMPLES;
+    rate.samples[place] = (count - rate.count) * 1000 / (passed.as_millis() as u64).max(1);
+    rate.next += 1;
+    rate.count = count;
+}
+
+pub fn rate() -> u64 {
+    hold(&RATE).samples.iter().sum::<u64>() / RATE_SAMPLES as u64
+}
+
+pub fn measure_memory() -> Option<Memory> {
+    epoch::advance().ok()?;
+    let used = stats::allocated::read().ok()?;
+    let mapped = stats::resident::read().ok()?;
+    let status = fs::read_to_string("/proc/self/statm").unwrap_or_default();
+    let pages = status.split(' ').nth(1).and_then(|word| word.parse().ok());
+    Some(Memory {
+        used,
+        resident: pages.map_or(mapped, |pages: usize| pages * PAGE),
+        peak: PEAK.fetch_max(used, Relaxed).max(used),
+    })
+}
+
+pub fn shorten_size(size: usize) -> String {
+    let unit = (size.max(1).ilog2() / 10).min(UNITS.len() as u32 - 1);
+    let decimals = 2 * usize::from(unit > 0);
+    let number = size as f64 / (1_u64 << (10 * unit)) as f64;
+    format!("{number:.decimals$}{}", UNITS[unit as usize])
+}
+
+pub fn describe_database(database: usize) -> Option<String> {
+    let [keys, ending, ends, fields] = of_database(database);
+    let left = ENDS_START.wrapping_add(ends / ending.max(1)) - now();
+    let left = left.max(0) * i64::from(ending > 0);
+    let shown = format!("db{database}:keys={keys},expires={ending},avg_ttl={left}");
+    (keys > 0).then_some(format!("{shown},keys_with_volatile_items={fields}\r\n"))
+}

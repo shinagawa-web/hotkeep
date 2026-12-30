@@ -4,6 +4,7 @@ use std::iter::from_fn;
 use std::mem;
 use std::ops::Range;
 
+use crate::counts;
 use crate::{
     Group, Key, Locks, NEVER, NOT_A_COUNT, NOT_A_NUMBER, Outcome, Packed, Row, Rows, SYNTAX_ERROR,
     Value, WRONG_TYPE, allocated, blocking, bulk, change_group, find_range, hash_key, hash_member,
@@ -951,7 +952,7 @@ pub fn read(
 ) -> Option<()> {
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
-    match shard.get(hash, key).map(|item| item.value.group()) {
+    match counts::found(shard.get(hash, key)).map(|item| item.value.group()) {
         Some(Ok(Group::SortedSet(set))) => read(set, replies),
         Some(_) => {
             replies.extend(WRONG_TYPE.as_bytes());
