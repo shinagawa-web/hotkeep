@@ -2732,12 +2732,13 @@ fn change_group<T>(
     key: &[u8],
     new: Option<fn() -> Group>,
     held: &mut Locks,
-    change: impl FnOnce(&mut Group) -> Outcome<(T, bool)>,
+    change: impl FnOnce(&mut Group) -> Outcome<(T, usize)>,
 ) -> Option<Outcome<Option<T>>> {
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
     let mut removed = None;
-    if shard.get_current(hash, key).is_none() {
+    let is_new = shard.get_current(hash, key).is_none();
+    if is_new {
         let Some(new) = new else {
             return Some(Ok(None));
         };
@@ -2753,13 +2754,16 @@ fn change_group<T>(
     let before = group.len();
     let changed = change(group);
     let after = group.len();
+    let counted = changed.as_ref().map_or(0, |(_, count)| *count);
+    let changes = counted.max(before.abs_diff(after));
     change_stored(memory, item.memory());
     let new_first = item.value.first_expiry();
     shard.change_field_end(key, first, new_first);
     if after == 0 {
         removed = Some(shard.remove_at(position));
-    } else if before != after || matches!(changed, Ok((_, true))) {
-        shard.mark_changed(key);
+        shard.count_changes(changes.saturating_sub(1) as i64);
+    } else if changes > usize::from(is_new) {
+        shard.mark_changes(key, changes - usize::from(is_new));
     }
     drop(shard);
     drop(removed);
@@ -2768,14 +2772,14 @@ fn change_group<T>(
 
 fn change_hash(
     key: &[u8],
-    create: bool,
+    count: usize,
     held: &mut Locks,
     replies: &mut Vec<u8>,
     change: impl FnOnce(&mut Hash) -> Outcome<Option<i64>>,
 ) -> Option<()> {
-    let new = create.then_some((|| Group::Hash(Hash::default())) as fn() -> Group);
+    let new = (count > 0).then_some((|| Group::Hash(Hash::default())) as fn() -> Group);
     let changed = change_group(key, new, held, |group| match group {
-        Group::Hash(hash) => Ok((change(hash)?, create)),
+        Group::Hash(hash) => Ok((change(hash)?, count)),
         _ => Err(WRONG_TYPE),
     })?;
     match changed.map(|number| number.unwrap_or(Some(0))) {
@@ -2794,7 +2798,7 @@ fn change_list<T>(
 ) -> Option<Outcome<Option<T>>> {
     let new = create.then_some((|| Group::List(List::default())) as fn() -> Group);
     change_group(key, new, held, |group| match group {
-        Group::List(list) => Ok((change(list), false)),
+        Group::List(list) => Ok((change(list), 0)),
         _ => Err(WRONG_TYPE),
     })
 }
@@ -2807,7 +2811,7 @@ fn change_set<T>(
 ) -> Option<Outcome<Option<T>>> {
     let new = create.then_some((|| Group::Set(Set::default())) as fn() -> Group);
     change_group(key, new, held, |group| match group {
-        Group::Set(set) => Ok((change(set), false)),
+        Group::Set(set) => Ok((change(set), 0)),
         _ => Err(WRONG_TYPE),
     })
 }

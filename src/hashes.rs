@@ -28,7 +28,7 @@ fn get_and_remove(
                 values.push(hash.get(field).map(Key::from));
                 removed.extend(hash.remove(field));
             }
-            Ok(((), false))
+            Ok(((), 0))
         })?,
         Err(error) => Err(error),
     };
@@ -77,7 +77,7 @@ pub fn run(
             if !fields.is_empty() && fields.len() % 2 == 0 =>
         {
             let mut replaced = Vec::new();
-            change_hash(key, true, held, replies, |hash| {
+            change_hash(key, fields.len() / 2, held, replies, |hash| {
                 let mut added = 0;
                 hash.reserve(fields);
                 for pair in fields.as_chunks_mut().0 {
@@ -88,7 +88,7 @@ pub fn run(
                 Ok((name == b"HSET").then_some(added))
             })?;
         }
-        (b"HSETNX", [_, key, field, value]) => change_hash(key, true, held, replies, |hash| {
+        (b"HSETNX", [_, key, field, value]) => change_hash(key, 1, held, replies, |hash| {
             if hash.get(field).is_some() {
                 return Err(":0\r\n");
             }
@@ -97,7 +97,7 @@ pub fn run(
         })?,
         (b"HDEL", [_, key, fields @ ..]) if !fields.is_empty() => {
             let mut removed = Vec::new();
-            change_hash(key, false, held, replies, |hash| {
+            change_hash(key, 0, held, replies, |hash| {
                 removed.extend(fields.iter().filter_map(|field| hash.remove(field)));
                 Ok(Some(removed.len() as i64))
             })?;
@@ -125,7 +125,7 @@ pub fn run(
             field_expiry::persist(key, words, held, replies)?
         }
         (b"HINCRBY", [_, key, field, step]) => match parse_number(step, i64::MIN..=i64::MAX) {
-            Some(step) => change_hash(key, true, held, replies, |hash| {
+            Some(step) => change_hash(key, 1, held, replies, |hash| {
                 let before = hash.get(field);
                 let sum = add_step(before, step, "-ERR hash value is not an integer\r\n")?;
                 hash.set(

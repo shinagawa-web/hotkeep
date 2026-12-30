@@ -115,7 +115,7 @@ pub fn get(
         let Group::Hash(hash) = group else {
             return Err(WRONG_TYPE);
         };
-        let mut is_changed = false;
+        let mut changes = 0;
         for field in fields {
             let position = hash.find_unexpired(field, now);
             values.push(position.map(|position| Key::from(hash.value(position))));
@@ -123,12 +123,12 @@ pub fn get(
                 if removes {
                     removed.push(hash.remove_at(position));
                 } else {
-                    is_changed |= hash.expiry(position).max(after) != NEVER;
+                    changes += usize::from(hash.expiry(position).max(after) != NEVER);
                     hash.expire(position, after);
                 }
             }
         }
-        Ok(((), is_changed))
+        Ok(((), changes))
     })?;
     if let Err(error) = changed.map_err(String::from).and(expiry) {
         replies.extend(error.into_bytes());
@@ -169,7 +169,7 @@ pub fn set(key: &[u8], words: &mut [Key], held: &mut Locks, replies: &mut Vec<u8
         } else if is_set == Ok(true) {
             replaced = new.remove(hash);
         }
-        Ok((is_set, writes))
+        Ok((is_set, usize::from(writes) * new.pairs.len()))
     })?;
     let is_set = match changed {
         Ok(is_set) => is_set.unwrap_or_else(|| new.check(&Hash::default())),

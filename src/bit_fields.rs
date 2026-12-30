@@ -191,7 +191,8 @@ fn change(
 ) -> Option<()> {
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
-    let mut is_changed = match shard.get(hash, key).map(|item| &item.value) {
+    let is_new = shard.get(hash, key).is_none();
+    let grows = match shard.get(hash, key).map(|item| &item.value) {
         Some(Value::Text(text)) => text.len() < end,
         Some(Value::Group(_)) => {
             replies.extend(WRONG_TYPE.as_bytes());
@@ -200,13 +201,14 @@ fn change(
         None => true,
     };
     replies.extend(format!("*{}\r\n", fields.len()).into_bytes());
+    let mut changes = 0;
     let replaced = change_text(&mut shard, hash, key, end, |text| {
         for field in fields {
             let before = field.read(text);
             let after = field.change(before);
-            if let Some(after) = after.filter(|after| *after != before) {
+            if let Some(after) = after.filter(|after| grows || *after != before) {
                 field.write(after, text);
-                is_changed = true;
+                changes += usize::from(!matches!(field.operation, Get));
             }
             let shown = match field.operation {
                 Add(_) => after,
@@ -218,8 +220,8 @@ fn change(
             }
         }
     })?;
-    if is_changed {
-        shard.mark_changed(key);
+    if grows || changes > 0 {
+        shard.mark_changes(key, changes.saturating_sub(is_new.into()));
     }
     drop(shard);
     drop(replaced);

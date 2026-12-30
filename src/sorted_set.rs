@@ -93,6 +93,16 @@ struct Selection<'a> {
     needs_key: bool,
 }
 
+impl Limit<'_> {
+    fn allows(&self, name: &[u8], is_least: bool) -> bool {
+        match *self {
+            Limit::Name(limit, is_open) => before(limit, is_open == is_least)(name) != is_least,
+            Limit::End => !is_least,
+            _ => is_least,
+        }
+    }
+}
+
 impl Row for Scored {
     fn key(&self) -> &[u8] {
         &self.name
@@ -352,31 +362,65 @@ impl SortedSet {
         Some(copy)
     }
 
-    fn between(&self, (least, most): &Limits) -> Range<usize> {
+    fn has_mixed_scores(&self) -> bool {
+        let first = self.in_order().next();
+        first.is_some_and(|(_, score)| self.rank_of_score(score, true) < self.len())
+    }
+
+    fn walk_names(&self, limits: &Limits, reversed: bool, skipped: usize) -> Range<usize> {
+        let mut names: Vec<_> = self.in_order().map(|(name, _)| name).collect();
+        let mut tests = [(&limits.0, true), (&limits.1, false)];
+        let ends = [names[names.len() - 1], names[0]];
+        let mut ends = ends.iter().zip(tests);
+        if !ends.all(|(name, (limit, is_least))| limit.allows(name, is_least)) {
+            return 0..0;
+        }
+        if reversed {
+            names.reverse();
+            tests.reverse();
+        }
+        let [(first, starts_least), (last, ends_least)] = tests;
+        let starts = |name: &&[u8]| first.allows(name, starts_least);
+        let goes_on = |name: &&[u8]| last.allows(name, ends_least);
+        let start = names.iter().take_while(|name| !starts(name)).count();
+        let is_found = names.get(start).is_some_and(goes_on);
+        let start = start.saturating_add(skipped).min(names.len());
+        let found = names[start..].iter().take_while(|name| goes_on(name));
+        start..start + found.count() * usize::from(is_found)
+    }
+
+    fn between(&self, limits: &Limits, reversed: bool, skipped: usize) -> Range<usize> {
+        let (least, most) = limits;
+        if !matches!(least, Limit::Score(..)) && self.has_mixed_scores() {
+            return self.walk_names(limits, reversed, skipped);
+        }
         let end = self.rank_of_limit(most, false);
-        self.rank_of_limit(least, true).min(end)..end
+        let start = self.rank_of_limit(least, true).min(end);
+        let Range { start, end } = self.turn(start..end, reversed);
+        start.saturating_add(skipped).min(end)..end
+    }
+
+    fn turn(&self, range: Range<usize>, reversed: bool) -> Range<usize> {
+        if reversed {
+            self.len() - range.end..self.len() - range.start
+        } else {
+            range
+        }
     }
 
     fn select(&self, selection: &Selection) -> Range<usize> {
         let length = self.len();
-        let turn = |range: Range<usize>| {
-            if selection.reversed {
-                length - range.end..length - range.start
-            } else {
-                range
-            }
-        };
-        turn(match &selection.wanted {
+        let range = match &selection.wanted {
             Wanted::First(count) => 0..length.min(*count),
             Wanted::Positions(positions) => find_range(*positions, length),
             Wanted::Between(limits, (skipped, count)) => {
-                let Range { start, end } = turn(self.between(limits));
                 let skipped = usize::try_from(*skipped).unwrap_or(usize::MAX);
-                let start = start.saturating_add(skipped).min(end);
+                let Range { start, end } = self.between(limits, selection.reversed, skipped);
                 let count = usize::try_from(*count).unwrap_or(usize::MAX);
                 start..start.saturating_add(count).min(end)
             }
-        })
+        };
+        self.turn(range, selection.reversed)
     }
 
     pub fn walk(
@@ -704,7 +748,7 @@ pub fn add(
         }
         let new = set.len() - before;
         let count = if options.ch { changes } else { new };
-        Ok(((last, count), changes > 0))
+        Ok(((last, count), changes))
     })?;
     match added.map(Option::unwrap_or_default) {
         Ok((score, _)) if options.incr => reply_score(score, protocol, replies)?,
@@ -729,7 +773,7 @@ fn remove_between(
 ) -> Option<()> {
     match limits {
         Ok(limits) => take(key, held, replies, |set| {
-            set.remove_range(set.between(&limits))
+            set.remove_range(set.between(&limits, false, 0))
         })?,
         Err(error) => replies.extend(error.as_bytes()),
     }
@@ -783,7 +827,7 @@ pub fn change<T>(
     change: impl FnOnce(&mut SortedSet) -> T,
 ) -> Option<Outcome<Option<T>>> {
     change_group(key, None, held, |group| match group {
-        Group::SortedSet(set) => Ok((change(set), false)),
+        Group::SortedSet(set) => Ok((change(set), 0)),
         _ => Err(WRONG_TYPE),
     })
 }
@@ -809,7 +853,7 @@ fn count_between(
 ) -> Option<()> {
     match limits {
         Ok(limits) => read(key, held, replies, |set, replies| {
-            write!(replies, ":{}\r\n", set.between(&limits).len()).ok()
+            write!(replies, ":{}\r\n", set.between(&limits, false, 0).len()).ok()
         })?,
         Err(error) => replies.extend(error.as_bytes()),
     }

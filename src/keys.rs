@@ -5,6 +5,7 @@ use std::mem;
 use std::sync::atomic::Ordering::Relaxed;
 
 use crate::clients::Client;
+use crate::watch::count_changes;
 use crate::{
     DATA, Item, Key, Locks, MEMORY_LIMIT, NEVER, NO_DATABASE, NOT_A_NUMBER, Outcome, Row, Rows,
     SHARDS, STORED, SYNTAX_ERROR, Table, bulk, change_stored, cluster, database_count, find_shard,
@@ -44,7 +45,7 @@ impl Table {
             position.is_some_and(|position| self.rows.items[position].is_unexpired())
         });
         for key in changed.cloned().collect::<Vec<_>>() {
-            self.mark_changed(&key);
+            self.mark_changes(&key, 0);
             let item = self.find(hash_key(&key), &key);
             let kind = item.map(|position| self.rows.items[position].value.kind());
             self.note_ready(&key, kind.unwrap_or_default());
@@ -273,6 +274,7 @@ pub fn swap(first: &[u8], second: &[u8], held: &mut Locks, replies: &mut Vec<u8>
     let words = [first, second].map(|database| database.to_string());
     held.note(&[b"SWAPDB", words[0].as_bytes(), words[1].as_bytes()]);
     counts::swap_databases(first, second);
+    count_changes(0, 1);
     for [first, second] in numbers {
         let mut contents = Contents::default();
         for number in [first, second, first] {
@@ -331,6 +333,7 @@ fn put(
     };
     let mut table = lock_table(target, held)?;
     let replaced = table.remove(new, to);
+    table.count_changes(-i64::from(moves) - i64::from(replaced.is_some()));
     table.insert(new, mem::take(to), value, expiry);
     drop(table);
     held.let_go();
@@ -433,6 +436,7 @@ pub fn remove_all(
         }
         let mut contents = Contents::default();
         table.exchange(&mut contents);
+        table.count_changes(contents.0.items.len() as i64);
         removed.push(contents);
     }
     held.let_go();
