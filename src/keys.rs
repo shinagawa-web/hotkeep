@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::hint::spin_loop;
 use std::io::Write;
+use std::iter::successors;
 use std::mem;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -473,17 +474,37 @@ pub fn next_shard(from: usize, held: &Locks) -> usize {
     }
 }
 
+fn list_used(held: &Locks) -> Vec<usize> {
+    let first = next_shard(0, held);
+    let shards = successors(Some(first), |shard| Some(next_shard(shard + 1, held)));
+    shards.take_while(|shard| *shard < shard_count()).collect()
+}
+
+fn lock_used(held: &mut Locks) -> Option<Vec<usize>> {
+    let shards = list_used(held);
+    if !held.is_free() {
+        return Some(shards);
+    }
+    lock(shards.iter().copied(), held)?;
+    let first = held.database * SHARDS;
+    let used = list_used(held);
+    if used.iter().all(|shard| held.tables.has(first + shard)) {
+        return Some(used);
+    }
+    held.tables.clear();
+    lock(0..shard_count(), held)?;
+    Some(list_used(held))
+}
+
 pub fn find(pattern: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let mut count = 0;
     let mut bulks = Vec::new();
     let now = now();
-    let mut shard = next_shard(0, held);
-    while shard < shard_count() {
+    for shard in lock_used(held)? {
         let table = lock_shard((shard as u64) << 32, held)?;
         count += table.list_matching(pattern, now, &mut bulks)?;
-        drop(table);
-        shard = next_shard(shard + 1, held);
     }
+    held.let_go();
     write!(replies, "*{count}\r\n").ok()?;
     replies.extend(bulks);
     Some(())
