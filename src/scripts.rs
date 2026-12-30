@@ -24,7 +24,7 @@ use crate::slots::find_slot;
 use crate::{
     ENTRY_MEMORY, KEEPS_DATA, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, OUT_OF_MEMORY, Outcome,
     REDIS_VERSION, SHARDS, STORED, bulk, cluster, find_shard, functions, hash_key, is_full, keys,
-    missing, parse_number, replicas, script_libraries, select, shorten,
+    missing, parse_number, replicas, script_libraries, select, shorten, split_words,
 };
 
 const BUSY: &str =
@@ -42,6 +42,7 @@ const LOCK_MISSED: &str = "ERR Script used a key it did not declare while that k
 const NO_CLUSTER: &str = "-ERR Can not run script on cluster, 'no-cluster' flag is set.\r\n";
 const NOT_ALLOWED: &str = "ERR This Valkey command is not allowed from script";
 const NOT_LOCAL: &str = "ERR Attempted to access a non local key in a cluster node";
+const ONLY_READS: &str = "ERR Write commands are not allowed from read-only scripts.";
 const OTHER_SLOT: &str = "ERR Script attempted to access keys that do not hash to the same slot";
 const TOO_DEEP: &str = "-ERR reached lua stack limit\r\n";
 const MEMORY: usize = 256 * 1024 * 1024;
@@ -83,8 +84,10 @@ const NEVER_REFUSED: &[&[u8]] = &[
     b"WATCH",
 ];
 const REFUSED_COMMANDS: &[&[u8]] = &[
+    b"ACL",
     b"ASKING",
     b"AUTH",
+    b"BGSAVE",
     b"CLIENT",
     b"CONFIG",
     b"DEBUG",
@@ -94,11 +97,14 @@ const REFUSED_COMMANDS: &[&[u8]] = &[
     b"EVALSHA_RO",
     b"EVAL_RO",
     b"EXEC",
+    b"FAILOVER",
     b"FCALL",
     b"FCALL_RO",
     b"FUNCTION",
     b"HELLO",
+    b"LATENCY",
     b"MIGRATE",
+    b"MODULE",
     b"MONITOR",
     b"MULTI",
     b"PSUBSCRIBE",
@@ -108,6 +114,8 @@ const REFUSED_COMMANDS: &[&[u8]] = &[
     b"READWRITE",
     b"REPLICAOF",
     b"RESET",
+    b"ROLE",
+    b"SAVE",
     b"SCRIPT",
     b"SHUTDOWN",
     b"SLAVEOF",
@@ -118,6 +126,7 @@ const REFUSED_COMMANDS: &[&[u8]] = &[
     b"UNWATCH",
     b"WATCH",
 ];
+const SPREADING_COMMANDS: &[&[u8]] = &[b"PFCOUNT", b"PUBLISH", b"SPUBLISH"];
 const SHRINKING_COMMANDS: &[&[u8]] = &[
     b"BLPOP",
     b"BRPOP",
@@ -488,14 +497,20 @@ pub fn use_state<T>(action: impl FnOnce(&mut State) -> T) -> Option<T> {
     })
 }
 
+pub fn read_first_line(line: &[u8]) -> Option<(String, Vec<String>)> {
+    let words = split_words(line)?;
+    let mut words = words.iter().map(|word| String::from_utf8_lossy(word));
+    let engine = words.next()?[2..].into();
+    Some((engine, words.map(Into::into).collect()))
+}
+
 fn read_flags(text: &[u8]) -> Result<Vec<String>, String> {
     let end = text.iter().position(|byte| *byte == b'\n');
     let end = end.ok_or("Invalid script shebang")?;
-    let line = String::from_utf8_lossy(&text[2..end]);
-    let mut words = line.split(char::is_whitespace);
-    let engine = words.next().unwrap_or_default();
+    let words = read_first_line(&text[..end]);
+    let (engine, words) = words.ok_or("Invalid engine in script shebang")?;
     let mut flags = Vec::new();
-    for word in words.filter(|word| !word.is_empty()) {
+    for word in words {
         let given = word.strip_prefix("flags=");
         let given = given.ok_or(format!("Unknown lua shebang option: {word}"))?;
         for flag in given.split(',').filter(|_| !given.is_empty()) {
@@ -717,9 +732,12 @@ fn start(
     watch(&state.lua, stage.clone(), function, Duration::MAX).ok()?;
     let protocol = run.client.protocol;
     let result = state.lua.scope(|scope| {
-        let call = scope.create_function_mut(|lua, words: Vec<mlua::LuaString>| {
-            let words = words.iter().map(|word| (*word.as_bytes()).into()).collect();
-            match run.call(words) {
+        let call = scope.create_function_mut(|lua, words: mlua::Table| {
+            let words = (1..=words.raw_len()).map(|place| {
+                let word = words.raw_get::<mlua::LuaString>(place)?;
+                Ok(Key::from(&*word.as_bytes()))
+            });
+            match run.call(words.collect::<mlua::Result<_>>()?) {
                 Ok(reply) => read_reply(lua, &mut &*reply),
                 Err(error) => wrap(lua, "err", error),
             }
@@ -885,6 +903,9 @@ impl Run<'_> {
             (!is_other).then_some(()).ok_or(OTHER_SLOT)?;
             self.slot = slot;
         }
+        if self.reads_only && SPREADING_COMMANDS.contains(&name) {
+            return Err(ONLY_READS.into());
+        }
         if commands::is_write(name) {
             self.check_write(name, &request)?;
         }
@@ -913,7 +934,7 @@ impl Run<'_> {
             return Err(OUT_OF_MEMORY.trim_start_matches('-').trim_end());
         }
         if self.reads_only {
-            return Err("ERR Write commands are not allowed from read-only scripts.");
+            return Err(ONLY_READS);
         }
         if replicas::is_following() {
             return Err(replicas::READ_ONLY.trim_start_matches('-').trim_end());
@@ -998,12 +1019,15 @@ fn read_reply(lua: &Lua, rest: &mut &[u8]) -> mlua::Result<Value> {
     }
 }
 
+fn join_lines(text: &[u8]) -> Vec<u8> {
+    let bytes = text.iter();
+    let bytes = bytes.map(|byte| if b"\r\n".contains(byte) { b' ' } else { *byte });
+    bytes.collect()
+}
+
 fn write_line(kind: u8, text: &[u8], reply: &mut Vec<u8>) {
     reply.push(kind);
-    reply.extend(
-        text.iter()
-            .map(|byte| if b"\r\n".contains(byte) { b' ' } else { *byte }),
-    );
+    reply.extend(join_lines(text));
     reply.extend(b"\r\n");
 }
 
@@ -1042,7 +1066,14 @@ fn write_table(
 ) -> mlua::Result<()> {
     for (name, kind) in [("err", b'-'), ("ok", b'+')] {
         if let Value::String(text) = table.raw_get(name)? {
-            write_line(kind, &text.as_bytes(), reply);
+            let text = text.as_bytes();
+            let mut shown = &*text;
+            while kind == b'-'
+                && let [rest @ .., b'\r' | b'\n'] = shown
+            {
+                shown = rest;
+            }
+            write_line(kind, shown, reply);
             return Ok(());
         }
     }
@@ -1076,10 +1107,11 @@ fn write_table(
         }
     }
     if let Value::String(text) = table.raw_get("big_number")? {
+        let text = join_lines(&text.as_bytes());
         if protocol == 3 {
-            write_line(b'(', &text.as_bytes(), reply);
+            write_line(b'(', &text, reply);
         } else {
-            bulk(&text.as_bytes(), reply);
+            bulk(&text, reply);
         }
         return Ok(());
     }
@@ -1087,7 +1119,8 @@ fn write_table(
         let format = parts.raw_get::<mlua::LuaString>("format")?;
         let text = parts.raw_get::<mlua::LuaString>("string")?;
         if protocol == 3 {
-            let whole = [&*format.as_bytes(), b":", &*text.as_bytes()].concat();
+            let format = [&*format.as_bytes(), b"   "].concat();
+            let whole = [&format[..3], b":", &*text.as_bytes()].concat();
             write!(reply, "={}\r\n", whole.len())?;
             reply.extend(whole);
             reply.extend(b"\r\n");
