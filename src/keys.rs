@@ -481,19 +481,14 @@ fn list_used(held: &Locks) -> Vec<usize> {
 }
 
 fn lock_used(held: &mut Locks) -> Option<Vec<usize>> {
-    let shards = list_used(held);
-    if !held.is_free() {
-        return Some(shards);
+    let (first, is_free) = (held.database * SHARDS, held.is_free());
+    let mut used = list_used(held);
+    while is_free && !used.iter().all(|shard| held.tables.has(first + shard)) {
+        held.tables.clear();
+        lock(used.into_iter(), held)?;
+        used = list_used(held);
     }
-    lock(shards.iter().copied(), held)?;
-    let first = held.database * SHARDS;
-    let used = list_used(held);
-    if used.iter().all(|shard| held.tables.has(first + shard)) {
-        return Some(used);
-    }
-    held.tables.clear();
-    lock(0..shard_count(), held)?;
-    Some(list_used(held))
+    Some(used)
 }
 
 pub fn find(pattern: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
