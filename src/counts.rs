@@ -10,7 +10,7 @@ use tikv_jemalloc_ctl::{epoch, stats};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::net::tcp::ReadHalf;
 
-use crate::measures::hold;
+use crate::measures::{self, hold};
 use crate::{DATABASES, Key, Locks, NEVER, calls, commands, hash_key, lock_shard, now};
 
 pub const HITS: usize = 0;
@@ -209,6 +209,7 @@ pub fn of_command(command: usize) -> [u64; OF_COMMAND] {
 
 pub fn reset() {
     calls::forget_errors();
+    measures::forget_times();
     *hold(&BEFORE) = array::from_fn(sum);
     hold(&RATE).samples = [0; RATE_SAMPLES];
 }

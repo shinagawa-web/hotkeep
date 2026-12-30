@@ -9,8 +9,8 @@ use crate::measures::{self, SETTINGS, SPIKED, hold};
 use crate::saving::{self, After, Saving};
 use crate::{
     ERROR_LIMIT, KEEPS_DATA, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR,
-    Value, bulk, bulks, channels, commands, hash_key, keys, limits, lock_shard, missing, now,
-    parse_number, read_memory_limit, read_memory_policy, set_kind, shorten, show_text,
+    Value, bulk, bulks, calls, channels, commands, hash_key, keys, limits, lock_shard, missing,
+    now, parse_number, read_memory_limit, read_memory_policy, set_kind, shorten, show_text,
     wrong_number,
 };
 
@@ -289,15 +289,13 @@ fn latency(words: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()> {
 }
 
 fn histograms(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()> {
-    let is_wanted = |name: &&&[u8]| {
-        let mut names_left = names.iter();
-        names.is_empty() || names_left.any(|wanted| wanted.eq_ignore_ascii_case(name))
+    let is_wanted = |name: &[u8]| {
+        let container = name.split(|byte| *byte == b'|').next();
+        let mut parts = [name].into_iter().chain(container);
+        parts.any(|part| names.iter().any(|wanted| wanted.eq_ignore_ascii_case(part)))
     };
-    let known = commands::NAMES.iter().filter(is_wanted);
-    let found = known.map(|name| (name.to_ascii_lowercase(), measures::histogram(name)));
-    let found: Vec<_> = found
-        .filter(|(_, counts)| counts.iter().any(|count| *count > 0))
-        .collect();
+    let mut found = calls::list_times();
+    found.retain(|(name, _)| names.is_empty() || is_wanted(name));
     replies.extend(map(found.len(), protocol).into_bytes());
     for (name, counts) in found {
         bulk(&name, replies).ok_or("")?;
