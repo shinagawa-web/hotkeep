@@ -22,7 +22,8 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, Take, copy, sink,
 };
 use tokio::net::TcpStream;
-use tokio::runtime::Builder;
+use tokio::runtime::{Builder, Handle, RuntimeFlavor};
+use tokio::task::block_in_place;
 use tokio::time::{sleep, timeout};
 
 use blocking::Waiter;
@@ -2623,6 +2624,15 @@ async fn let_others_read() {
         Poll::Pending
     })
     .await
+}
+
+fn let_others_run(work: impl FnOnce()) {
+    let runtime = Handle::try_current().map(|runtime| runtime.runtime_flavor());
+    if runtime.is_ok_and(|flavor| flavor == RuntimeFlavor::MultiThread) {
+        block_in_place(work);
+    } else {
+        work();
+    }
 }
 
 fn read_buffered(buffer: &[u8], request: &mut Vec<Key>) -> Option<usize> {
