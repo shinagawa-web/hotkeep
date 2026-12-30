@@ -6,8 +6,7 @@ if nothing_to_run | report; then
   exit
 fi
 
-build_image </dev/null
-build_server
+build_all
 run_required_tests
 
 planned pending >"$work/planned"
