@@ -550,7 +550,11 @@ fn point_to(slot: usize, state: u8) -> Option<String> {
     let cluster = &held.cluster;
     let (word, id) = match state {
         ELSEWHERE | TAKING | FOLLOWED => ("MOVED", cluster.owners[slot]?),
-        GIVING => ("ASK", cluster.open.get(&(slot as u16))?.other),
+        GIVING => {
+            let moved = ("MOVED", cluster.owners[slot]?);
+            let open = cluster.open.get(&(slot as u16));
+            open.map_or(moved, |open| ("ASK", open.other))
+        }
         _ => return None,
     };
     let place = cluster.nodes.get(&id)?.place;
