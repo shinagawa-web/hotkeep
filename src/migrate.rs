@@ -1,18 +1,18 @@
 use std::collections::VecDeque;
-use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
+use std::{io, mem};
 
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use crate::counts;
 use crate::watch::Watching;
 use crate::{
-    CLOCK, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REMOVE_PAUSE, SYNTAX_ERROR, Value,
-    bulk, bulks, cluster, find_shard, hash_key, keys, lock_shard, missing, now, parse_number,
-    read_line, values,
+    CLOCK, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REMOVE_PAUSE, SYNTAX_ERROR, Table,
+    Value, bulk, bulks, cluster, commands, find_shard, hash_key, keys, lock_shard, missing, now,
+    parse_number, read_line, scripts, values,
 };
 
 const BUSY: &str = "-BUSYKEY Target key name already exists.\r\n";
@@ -52,7 +52,6 @@ pub struct MigrateOptions<'a> {
 
 pub struct Migration {
     from: usize,
-    names: Vec<Key>,
     keys: VecDeque<(Key, usize)>,
     address: String,
     limit: Duration,
@@ -66,6 +65,12 @@ struct Sent {
     key: Key,
     tries: usize,
     watching: Watching,
+    is_removed: bool,
+}
+
+struct Batch {
+    from: usize,
+    sent: Vec<Sent>,
 }
 
 struct Target {
@@ -141,7 +146,13 @@ pub fn restore(
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
     let is_taken = !options.replaces && shard.get(hash, key).is_some();
-    match if is_taken { Err(BUSY) } else { read } {
+    let is_leaving = cluster::is_on() && shard.leaving.contains(key);
+    let read = match (is_taken, is_leaving) {
+        (true, _) => Err(BUSY),
+        (_, true) => Err(cluster::TRY_AGAIN),
+        _ => read,
+    };
+    match read {
         Ok((value, expiry)) => {
             let replaced = shard.remove(hash, key);
             shard.insert_unless_past(hash, key.clone(), value, expiry);
@@ -217,7 +228,6 @@ impl MigrateOptions<'_> {
         greeting.push(vec![b"SELECT"[..].into(), database.into()]);
         Migration {
             from,
-            names: self.keys.to_vec(),
             keys: self.keys.iter().map(|key| (key.clone(), 0)).collect(),
             address: self.address,
             limit: self.limit,
@@ -254,9 +264,9 @@ impl Migration {
         }
         let mut refused = Ok(());
         while !self.keys.is_empty() {
-            let (requests, sent) = self.next_requests()?;
+            let (requests, mut batch) = self.next_requests().await?;
             target.write(&requests).await?;
-            for mut sent in sent {
+            for sent in &mut batch.sent {
                 if cluster::is_on() {
                     let _ = target.read_reply().await?;
                 }
@@ -264,17 +274,18 @@ impl Migration {
                 if reply.is_err() {
                     refused = refused.and(reply);
                 } else if !self.copies {
-                    let is_done = remove(self.from, &sent.key, &mut sent.watching).unwrap_or(true);
-                    self.keys
-                        .extend((!is_done).then_some((sent.key, sent.tries + 1)));
+                    sent.is_removed = until_free(|| remove(self.from, sent)).await;
+                    let again = (!sent.is_removed).then(|| (sent.key.clone(), sent.tries + 1));
+                    self.keys.extend(again);
                 }
             }
         }
         refused
     }
 
-    fn next_requests(&mut self) -> Outcome<(Vec<u8>, Vec<Sent>)> {
-        let (mut requests, mut sent) = (Vec::new(), Vec::new());
+    async fn next_requests(&mut self) -> Outcome<(Vec<u8>, Batch)> {
+        let (from, sent) = (self.from, Vec::new());
+        let (mut requests, mut batch) = (Vec::new(), Batch { from, sent });
         while requests.len() < PIECE
             && let Some((key, tries)) = self.keys.pop_front()
         {
@@ -283,7 +294,10 @@ impl Migration {
             self.is_holding |= tries > 0;
             let mut watching = Watching::default();
             let gone = (values::to_bytes(&Value::Text(Key::default())), 1);
-            let found = read_key(self.from, &key, &mut watching);
+            let found = until_free(|| read_key(from, &key, &mut watching)).await;
+            if found.is_none() && cluster::is_on() {
+                continue;
+            }
             let (bytes, expiry) = found.unwrap_or(gone);
             let expiry = expiry.max(0).to_string();
             let words = [b"RESTORE", &*key, expiry.as_bytes(), &bytes, b"ABSTTL"];
@@ -293,25 +307,51 @@ impl Migration {
                 bulks('*', 1, [b"ASKING"].iter(), &mut requests);
             }
             bulks('*', words.clone().count(), words, &mut requests);
-            sent.push(Sent {
+            batch.sent.push(Sent {
                 key,
                 tries,
                 watching,
+                is_removed: false,
             });
         }
-        Ok((requests, sent))
+        Ok((requests, batch))
     }
 }
 
 impl Drop for Migration {
     fn drop(&mut self) {
         HOLDING.fetch_sub(usize::from(self.is_holding), Relaxed);
-        for key in &self.names {
-            let mut held = Locks::new(self.from);
-            let table = lock_shard(hash_key(key), &mut held);
-            table.map(|mut table| table.leaving.remove(key));
-        }
     }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        let (from, sent) = (self.from, mem::take(&mut self.sent));
+        tokio::spawn(async move {
+            for sent in sent.iter().filter(|sent| !sent.is_removed) {
+                until_free(|| stay(from, &sent.key)).await;
+            }
+        });
+    }
+}
+
+impl Table {
+    fn holds(&self, name: &[u8], request: &[Key]) -> bool {
+        if self.leaving.is_empty() || name.starts_with(b"RESTORE") {
+            return false;
+        }
+        let mut keys = commands::find_valid_keys(name, request)
+            .into_iter()
+            .flatten();
+        let is_free = commands::is_script(name) && !scripts::keeps_to_keys(name, request);
+        let changes_data = commands::is_write(name) || scripts::may_change(name, request);
+        let is_touched = is_free | keys.any(|key| self.leaving.contains(key));
+        changes_data & (is_touched | self.has_mover_to(&self.leaving))
+    }
+}
+
+pub fn holds(name: &[u8], request: &[Key], held: &Locks) -> bool {
+    cluster::is_on() && held.tables.values().any(|table| table.holds(name, request))
 }
 
 impl Target {
@@ -346,25 +386,42 @@ fn is_present(database: usize, key: &[u8]) -> bool {
     shard.is_some_and(|shard| shard.get(hash, key).is_some())
 }
 
-fn read_key(database: usize, key: &Key, watching: &mut Watching) -> Option<(Vec<u8>, i64)> {
+async fn until_free<T>(mut work: impl FnMut() -> Option<T>) -> T {
+    loop {
+        if let Some(done) = work() {
+            return done;
+        }
+        scripts::REFUSED.set(false);
+        sleep(cluster::HOLD_PAUSE).await;
+    }
+}
+
+fn read_key(database: usize, key: &Key, watching: &mut Watching) -> Option<Option<(Vec<u8>, i64)>> {
     watching.add(database, &mut [key.clone()])?;
     let hash = hash_key(key);
     let mut held = Locks::new(database);
     let mut shard = lock_shard(hash, &mut held)?;
-    shard.leaving.insert(key.clone());
-    let item = shard.get(hash, key)?;
-    Some((values::to_bytes(&item.value), item.expiry()))
+    let found = shard.get(hash, key);
+    let found = found.map(|item| (values::to_bytes(&item.value), item.expiry()));
+    let is_first = found.is_some() && cluster::is_on() && shard.leaving.insert(key.clone());
+    Some(found.filter(|_| is_first || !cluster::is_on()))
 }
 
-fn remove(database: usize, key: &[u8], watching: &mut Watching) -> Option<bool> {
-    let hash = hash_key(key);
+fn stay(database: usize, key: &[u8]) -> Option<bool> {
+    let mut held = Locks::new(database);
+    let mut shard = lock_shard(hash_key(key), &mut held)?;
+    Some(shard.leaving.remove(key))
+}
+
+fn remove(database: usize, sent: &mut Sent) -> Option<bool> {
+    let hash = hash_key(&sent.key);
     let mut held = Locks::new(database);
     keys::lock([find_shard(hash)].into_iter(), &mut held)?;
-    let is_same = !watching.end(&mut held)?;
+    let is_same = !sent.watching.end(&mut held)? || cluster::is_on();
     let mut shard = lock_shard(hash, &mut held)?;
     let removed = is_same.then(|| {
-        shard.leaving.remove(key);
-        shard.remove(hash, key)
+        shard.leaving.remove(&sent.key);
+        shard.remove(hash, &sent.key)
     });
     drop(shard);
     drop(held);

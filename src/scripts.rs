@@ -29,7 +29,7 @@ use crate::slots::find_slot;
 use crate::{
     ALL_KEYS, ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, NOT_AWAITED, OUT_OF_MEMORY,
     Outcome, POLICY, REDIS_VERSION, SHARDS, STORED, TURN, bulk, cluster, database_count,
-    find_shard, functions, hash_key, is_full, keys, missing, parse_number, replicas,
+    find_shard, functions, hash_key, is_full, keys, migrate, missing, parse_number, replicas,
     script_libraries, select, shorten, split_words, wait_for,
 };
 
@@ -46,6 +46,7 @@ const KILLED_FUNCTION: &str = "-ERR Script killed by user with FUNCTION KILL.";
 const BAD_WORDS: &str = "ERR Command arguments must be strings or integers";
 const BAD_COUNT: &str = "-ERR Bad number of keys provided\r\n";
 const LOCK_MISSED: &str = "ERR Script used a key it did not declare while that key was busy";
+const TRY_LATER: &str = "TRYAGAIN Script changes a key that is being moved";
 const NO_CLUSTER: &str = "-ERR Can not run script on cluster, 'no-cluster' flag is set.\r\n";
 const NOT_ALLOWED: &str = "ERR This Valkey command is not allowed from script";
 const NOT_LOCAL: &str = "ERR Attempted to access a non local key in a cluster node";
@@ -1178,6 +1179,8 @@ impl Run<'_> {
             let error = checked.err();
             let error = error.filter(|error| (error != cluster::HELD_BACK) | !is_early);
             error.map_or(Ok(()), |error| Err(explain(&error, name)))?;
+            let is_held = migrate::holds(name, request, self.held);
+            (!is_held).then_some(()).ok_or(TRY_LATER)?;
             let slot = keys.first().map(|key| find_slot(key)).or(self.slot);
             let is_other = self.in_one_slot && self.slot.is_some() && slot != self.slot;
             (!is_other).then_some(()).ok_or(OTHER_SLOT)?;
