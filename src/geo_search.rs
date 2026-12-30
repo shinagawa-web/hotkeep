@@ -203,9 +203,17 @@ impl<'a> Search<'a> {
         Ok(rest)
     }
 
-    fn holds(&self, (longitude, latitude): Place, distance_to_center: f64) -> bool {
+    fn distance_inside(&self, place: Place) -> Option<f64> {
+        let is_circle = self.by == b"BYRADIUS";
+        if !is_circle && !self.holds(place) {
+            return None;
+        }
+        let distance = distance(self.center, place);
+        (!is_circle || distance <= self.reach.0).then_some(distance)
+    }
+
+    fn holds(&self, (longitude, latitude): Place) -> bool {
         match self.by {
-            b"BYRADIUS" => distance_to_center <= self.reach.0,
             b"BYBOX" => {
                 let place = (longitude, latitude);
                 distance(place, (longitude, self.center.1)) <= self.reach.1
@@ -303,8 +311,8 @@ impl<'a> Search<'a> {
         let members = ranges.flat_map(|range| set.with_scores(range));
         let found = members.filter_map(|(name, score)| {
             let place = center(score as u64);
-            let distance = distance(self.center, place);
-            self.holds(place, distance).then_some(Found {
+            let distance = self.distance_inside(place)?;
+            Some(Found {
                 name,
                 score,
                 place,
