@@ -184,6 +184,7 @@ pub fn serve_ready() {
         }
         for (database, key) in ready {
             while serve_first(database, &key).is_some() {}
+            meet_waiters(database, &key);
         }
     }
 }
@@ -212,6 +213,21 @@ fn serve_first(database: usize, key: &[u8]) -> Option<()> {
         try_now(name, request, waiter.protocol, &mut held, &mut reply)?;
         drop(held);
         let _ = sender.send(reply);
+    }
+    Some(())
+}
+
+fn meet_waiters(database: usize, key: &[u8]) -> Option<()> {
+    let mut held = Locks::new(database);
+    let waiters = lock_shard(hash_key(key), &mut held)?
+        .waiting
+        .get(key)?
+        .clone();
+    for waiter in waiters.iter().filter(|waiter| waiter.kind == "group") {
+        let shards = find_shards(&waiter.name, &waiter.request)?;
+        let mut held = Locks::new(database);
+        keys::lock(shards.list().into_iter(), &mut held)?;
+        stream_groups::meet(&waiter.request, &mut held);
     }
     Some(())
 }

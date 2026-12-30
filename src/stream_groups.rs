@@ -7,8 +7,8 @@ use crate::blocking::nothing;
 use crate::commands::find_valid_keys;
 use crate::stream::{Entry, Id, Stream};
 use crate::streams::{
-    NO_KEY, change, look, read_end, read_id, read_number, read_start, read_streams, write_found,
-    write_name,
+    NO_KEY, change, look, note_news, read_end, read_id, read_number, read_start, read_streams,
+    write_found, write_name,
 };
 use crate::{
     ERROR_LIMIT, Key, Locks, Outcome, SYNTAX_ERROR, Table, allocated, bulk, missing, now,
@@ -602,7 +602,11 @@ fn change_groups(
             let is_removed = stream.groups.remove(name).is_some();
             Ok((Some(usize::from(is_removed)), is_removed))
         })?;
-        removed.map(Option::flatten)
+        let removed = removed.map(Option::flatten);
+        if removed == Some(Some(1)) {
+            note_news(key, held);
+        }
+        removed
     } else {
         change_readers(key, name, held, |group, _| {
             if action == b"CREATECONSUMER" {
@@ -665,7 +669,7 @@ fn read(
                 }
             };
             let count = count.unwrap_or(0);
-            if count > 0 {
+            if count > 0 && start.is_none() && read.acknowledges {
                 group.note_active(&consumer);
             }
             if count > 0 || start.is_some() {
@@ -689,6 +693,16 @@ pub fn read_new(
 ) -> Option<()> {
     let done = read(request, protocol, held, replies);
     reply_error(done, replies)
+}
+
+pub fn meet(request: &[Key], held: &mut Locks) {
+    let read = read_streams(b"XREADGROUP", request).ok();
+    let named = read.and_then(|read| Some((read.keys, read.group?)));
+    if let Some((keys, [name, consumer])) = named {
+        for key in keys {
+            let _ = change_readers(key, name, held, |group, _| Ok(((), group.see(consumer).1)));
+        }
+    }
 }
 
 fn acknowledge(
@@ -736,6 +750,7 @@ fn delete(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Answer<Option<()>> {
+    look(key, held, |_| Ok(Some(())))?;
     let (references, ids) = read_deleted(words)?;
     let changed = match name {
         Some(name) => change_readers(key, name, held, |group, stream| {
@@ -797,6 +812,9 @@ fn show_pending(
         return look_at_group(key, name, held, |group| {
             write_summary(group, protocol, replies)
         });
+    }
+    if !(3..=6).contains(&words.len()) {
+        return Err(SYNTAX_ERROR.into());
     }
     let (least_idle, rest) = match words {
         [word, idle, rest @ ..] if word.eq_ignore_ascii_case(b"IDLE") => (read_number(idle)?, rest),
