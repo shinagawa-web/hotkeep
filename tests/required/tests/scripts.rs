@@ -111,7 +111,7 @@ fn start_busy_soon() -> OwnServer {
 }
 
 fn wait_until_busy(connection: &mut Connection) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         connection.send(&request(&[b"PING"]));
         if receive_line(connection).as_bytes() == BUSY {
@@ -597,7 +597,12 @@ fn script_that_wrote_is_not_stopped() {
     wait_until_busy(&mut other);
     run(&mut other, "GET a", BUSY);
     run(&mut other, "SCRIPT KILL", b"-UNKILLABLE Sorry the script already executed write commands against the dataset. You can either wait the script termination or kill the server in a hard way using the SHUTDOWN NOSAVE command.\r\n");
-    runner.expect_reply(b":2\r\n");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut reply = Vec::new();
+    while reply.is_empty() && Instant::now() < deadline {
+        reply = runner.receive_for(Duration::from_millis(20)).0;
+    }
+    assert_eq!(reply.escape_ascii().to_string(), r":2\r\n");
     run(&mut other, "GET a", b"$1\r\n2\r\n");
 }
 

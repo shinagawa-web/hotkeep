@@ -97,7 +97,7 @@ fn check_allowed(steps: &[(&str, &[u8])]) {
 }
 
 fn wait_until_blocked(connection: &mut Connection) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         send(connection, "INFO clients");
         let start = read_line(connection);

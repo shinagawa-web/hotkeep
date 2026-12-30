@@ -1,5 +1,5 @@
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use support::{Connection, OK, exchange, on_connection, request, run, start_server};
 
 const NOT_ALLOWED: &[u8] =
@@ -29,6 +29,22 @@ fn check_line(line: &str, reply: &[u8]) {
     on_connection(|connection| run(connection, line, reply));
 }
 
+fn wait_until_busy(connection: &mut Connection) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        connection.send(&request(&[b"PING"]));
+        let mut line = Vec::new();
+        while !line.ends_with(b"\r\n") {
+            line.extend(connection.receive_exactly(1));
+        }
+        if line.starts_with(b"-BUSY ") {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the server is not busy");
+        sleep(Duration::from_millis(10));
+    }
+}
+
 fn check_killed(call: &[&[u8]], kill: &str, reply: &[u8]) {
     let server = start_server();
     let mut runner = server.connect("runner: ");
@@ -38,7 +54,7 @@ fn check_killed(call: &[&[u8]], kill: &str, reply: &[u8]) {
         flags = {'no-writes'}, callback = function() while true do end end}";
     load(&mut other, code, b"$7\r\nendless\r\n");
     runner.send(&request(call));
-    sleep(Duration::from_millis(300));
+    wait_until_busy(&mut other);
     run(&mut other, kill, OK);
     runner.expect_reply(reply);
 }

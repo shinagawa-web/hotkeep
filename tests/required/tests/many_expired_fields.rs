@@ -196,12 +196,10 @@ fn hscan_while_fields_expire_and_are_removed() {
 #[test]
 fn exec_does_not_run_when_a_field_expires_after_watch() {
     on_both("watch-later", |connection, key| {
-        run(
-            connection,
-            &format!("HPEXPIRE {key} 500 FIELDS 1 stay0"),
-            b"*1\r\n:1\r\n",
-        );
-        run(connection, &format!("WATCH {key}"), OK);
+        send(connection, &format!("HPEXPIRE {key} 500 FIELDS 1 stay0"));
+        send(connection, &format!("WATCH {key}"));
+        connection.expect_reply(b"*1\r\n:1\r\n");
+        connection.expect_reply(OK);
         sleep(Duration::from_millis(1000));
         run(connection, "MULTI", OK);
         run(connection, "PING", b"+QUEUED\r\n");

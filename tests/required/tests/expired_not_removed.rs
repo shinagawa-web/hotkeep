@@ -19,9 +19,9 @@ fn start() -> (OwnServer, Connection) {
 
 fn set_expired(connection: &mut Connection, keys: &[&str]) {
     for key in keys {
-        run(connection, &format!("SET {key} value PX 20"), OK);
+        run(connection, &format!("SET {key} value PX 100"), OK);
     }
-    sleep(Duration::from_millis(40));
+    sleep(Duration::from_millis(120));
 }
 
 fn expect_left(steps: &[(&str, &[u8])], left: &[u8]) {
