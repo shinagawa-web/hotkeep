@@ -157,6 +157,12 @@ fn of_database(database: usize) -> [i64; OF_DATABASE] {
     array::from_fn(|count| sum(place(database, count)) as i64)
 }
 
+pub fn has_ends(database: usize) -> bool {
+    [ENDING, WITH_ENDING_FIELDS]
+        .iter()
+        .any(|count| sum(place(database, *count)) != 0)
+}
+
 fn set_database(database: usize, before: [i64; OF_DATABASE], after: [i64; OF_DATABASE]) {
     for (count, (before, after)) in before.into_iter().zip(after).enumerate() {
         add_to(database, count, after.wrapping_sub(before));

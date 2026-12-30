@@ -7,12 +7,13 @@ use std::sync::atomic::Ordering::Relaxed;
 use crate::clients::Client;
 use crate::watch::count_changes;
 use crate::{
-    DATA, Item, Key, LOCK_STARTS, Locked, Locks, MEMORY_LIMIT, NEVER, NO_DATABASE, NOT_A_NUMBER,
-    Outcome, Row, Rows, SHARDS, SPINS, STORED, SYNTAX_ERROR, Shard, Table, bulk, change_stored,
-    cluster, database_count, find_shard, find_table, hash_key, lock_shard, lock_table, missing,
-    now, parse_number, random, room, run_noted, scan, select, shard_count, shorten, wait_for,
+    DATA, DUE, Item, Key, LOCK_STARTS, Locked, Locks, MEMORY_LIMIT, NEVER, NO_DATABASE,
+    NOT_A_NUMBER, Outcome, Row, Rows, SHARDS, SPINS, STORED, SYNTAX_ERROR, Shard, Table, bulk,
+    change_stored, cluster, database_count, find_shard, find_table, hash_key, lock_shard,
+    lock_table, missing, now, parse_number, random, room, run_noted, scan, select, shard_count,
+    shorten, wait_for,
 };
-use crate::{commands, counts, operating};
+use crate::{commands, counts, operating, scripts};
 
 pub const NO_KEY: &str = "-ERR no such key\r\n";
 const NO_SWAP: &str = "-ERR SWAPDB is not allowed in cluster mode\r\n";
@@ -489,6 +490,30 @@ pub fn find(pattern: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<(
 }
 
 pub fn count(held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+    let count = if held.is_free() && !scripts::is_busy() {
+        remove_all_due(held)?;
+        room::keys(held.database) as usize
+    } else {
+        count_one_by_one(held)?
+    };
+    write!(replies, ":{count}\r\n").ok()
+}
+
+fn remove_all_due(held: &mut Locks) -> Option<()> {
+    if !counts::has_ends(held.database) {
+        return Some(());
+    }
+    let now = operating::removal_time();
+    let due = &DUE[held.database][..shard_count()];
+    for (shard, due) in due.iter().enumerate() {
+        if due.load(Relaxed) <= now {
+            read_present_at(shard, now, held, |_| ())?;
+        }
+    }
+    Some(())
+}
+
+fn count_one_by_one(held: &mut Locks) -> Option<usize> {
     let mut count = 0;
     let now = operating::removal_time();
     let mut shard = next_shard(0, held);
@@ -496,7 +521,7 @@ pub fn count(held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
         count += read_present_at(shard, now, held, |table| table.rows.items.len())?;
         shard = next_shard(shard + 1, held);
     }
-    write!(replies, ":{count}\r\n").ok()
+    Some(count)
 }
 
 pub fn choose(protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
