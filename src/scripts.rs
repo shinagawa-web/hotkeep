@@ -22,9 +22,9 @@ use crate::lua_patterns::{Part, Search};
 use crate::measures::{self, SETTINGS};
 use crate::slots::find_slot;
 use crate::{
-    ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome, SHARDS, STORED, bulk, cluster,
-    find_shard, functions, hash_key, keys, missing, parse_number, replicas, script_libraries,
-    select, shorten,
+    ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome, REDIS_VERSION, SHARDS, STORED,
+    bulk, cluster, find_shard, functions, hash_key, keys, missing, parse_number, replicas,
+    script_libraries, select, shorten,
 };
 
 const BUSY: &str =
@@ -383,6 +383,7 @@ impl State {
         let place = lua.create_function(|lua, ()| Ok(find_place(lua)))?;
         lua.globals().set("findplace", place)?;
         lua.globals().set("ownversion", env!("CARGO_PKG_VERSION"))?;
+        lua.globals().set("redisversion", REDIS_VERSION)?;
         lua.globals().set("sha1hex", hash)?;
         lua.globals().set("setresp", set_protocol)?;
         script_libraries::add(&lua)?;

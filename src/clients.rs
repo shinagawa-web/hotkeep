@@ -32,8 +32,8 @@ const SUBCOMMANDS: [(&str, usize); 10] = [
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static CLIENTS: Mutex<BTreeMap<u64, Listed>> = Mutex::new(BTreeMap::new());
 
-#[derive(Default)]
 struct Listed {
+    address: SocketAddr,
     name: Key,
     protocol: i64,
     database: usize,
@@ -88,7 +88,12 @@ impl Client {
     pub fn change(&mut self, protocol: i64, name: Option<Key>) -> Option<()> {
         self.protocol = protocol;
         let mut clients = lock()?;
-        let listed = clients.entry(self.id).or_default();
+        let listed = clients.entry(self.id).or_insert_with(|| Listed {
+            address: self.address,
+            name: Key::default(),
+            protocol,
+            database: 0,
+        });
         listed.protocol = protocol;
         if let Some(name) = name {
             listed.name = name;
@@ -184,8 +189,14 @@ fn show(first: u64, last: u64, protocol: i64, replies: &mut Vec<u8>) -> Option<(
     let mut text = String::new();
     for (id, listed) in lock()?.range(first..=last) {
         let name = String::from_utf8_lossy(&listed.name);
-        let (database, version) = (listed.database, listed.protocol);
-        writeln!(text, "id={id} name={name} db={database} resp={version}").ok()?;
+        let Listed {
+            address,
+            protocol,
+            database,
+            ..
+        } = listed;
+        let line = format!("id={id} addr={address} name={name} db={database} resp={protocol}");
+        writeln!(text, "{line}").ok()?;
     }
     show_text(&text, protocol, replies)
 }
