@@ -242,6 +242,7 @@ pub fn run(
         let mut list = List::default();
         list.push(&mut values, false);
         let value = Value::Group(Box::new(Group::List(list)));
+        table.count_changes(count as i64 - 1);
         table.insert(hash, target.clone(), value, NEVER)
     };
     drop(table);

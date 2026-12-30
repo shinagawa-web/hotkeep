@@ -177,7 +177,8 @@ fn set(
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
     let mut replaced = None;
-    if shard.get(hash, key).is_none() {
+    let is_new = shard.get(hash, key).is_none();
+    if is_new {
         replaced = shard.insert(hash, key.into(), Value::Text(Key::default()), NEVER);
     }
     let found = shard.find(hash, key)?;
@@ -201,7 +202,7 @@ fn set(
         text[place] ^= mask;
     }
     change_stored(memory, item.memory());
-    if grows || before != bit {
+    if !is_new && (grows || before != bit) {
         shard.mark_changed(key);
     }
     drop(shard);

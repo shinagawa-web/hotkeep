@@ -235,7 +235,7 @@ pub fn change<T>(
         if let Group::Stream(stream) = group {
             changed = change(stream);
         }
-        changed
+        changed.map(|(result, is_changed)| (result, usize::from(is_changed)))
     });
     changed.transpose()
 }
@@ -417,6 +417,12 @@ pub fn read_new(
 ) -> Option<()> {
     let done = read(request, protocol, held, replies);
     reply_error(done, replies)
+}
+
+pub fn meets_another_type(key: &[u8], keys: &[Key], held: &mut Locks) -> bool {
+    let is_stream = look(key, held, |stream| Ok(stream.map(|_| ())));
+    let mut keys = keys.iter();
+    is_stream == Ok(Some(())) && keys.any(|key| look(key, held, |_| Ok(Some(()))).is_err())
 }
 
 pub fn set_ends(request: &mut [Key], count: usize, held: &mut Locks) -> Option<()> {
