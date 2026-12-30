@@ -3301,8 +3301,10 @@ fn add(key: &mut Key, step: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Opt
     match add_step(before.map(Deref::deref), step, NOT_A_NUMBER) {
         Ok(sum) => {
             let text = sum.to_string().into_bytes();
+            replies.push(b':');
+            replies.extend(&text);
+            replies.extend(b"\r\n");
             shard.insert(hash, mem::take(key), Value::Text(text.into()), expiry);
-            replies.extend(format!(":{sum}\r\n").into_bytes());
         }
         Err(error) => replies.extend(error.as_bytes()),
     }

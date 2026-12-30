@@ -26,7 +26,7 @@ thread_local! {
 
 #[derive(Default)]
 pub struct Tally {
-    calls: BTreeMap<(usize, usize), u64>,
+    calls: Vec<((usize, usize), u64)>,
     words: BTreeMap<String, u64>,
     last_error: Vec<u8>,
 }
@@ -57,8 +57,9 @@ pub fn add_time(place: usize, spent: Duration, count: u32) {
 }
 
 fn find_error(reply: &[u8]) -> Option<&[u8]> {
-    let line = reply.split(|byte| *byte == b'\r').next()?;
-    line.starts_with(b"-").then_some(line)
+    let is_error = reply.starts_with(b"-");
+    let mut lines = reply.split(|byte| *byte == b'\r');
+    is_error.then(|| lines.next())?
 }
 
 fn first_word(error: &[u8]) -> String {
@@ -107,10 +108,17 @@ impl Tally {
         let reply = reply.or(answer.as_deref().ok()).unwrap_or_default();
         let error = find_error(reply);
         let kind = error.map_or(DONE, |_| kind);
-        *self.calls.entry((place, kind)).or_default() += 1;
+        self.count((place, kind));
         if let Some(error) = error {
             *self.words.entry(first_word(error)).or_default() += 1;
             self.last_error = error.into();
+        }
+    }
+
+    fn count(&mut self, call: (usize, usize)) {
+        match self.calls.iter_mut().find(|(other, _)| *other == call) {
+            Some((_, count)) => *count += 1,
+            None => self.calls.push((call, 1)),
         }
     }
 

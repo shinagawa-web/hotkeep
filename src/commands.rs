@@ -457,6 +457,10 @@ pub fn has_subcommands(name: &[u8]) -> bool {
     CONTAINERS.contains(&name)
 }
 
+pub fn has_one_key(name: &[u8]) -> bool {
+    matches!(find(name), Some((_, _, First))) && name != b"MOVE"
+}
+
 pub fn show_name(name: &[u8], request: &[Key]) -> Vec<u8> {
     let has_subcommand = has_subcommands(name) && request.len() > 1;
     let words = &request[..request.len().min(1 + usize::from(has_subcommand))];

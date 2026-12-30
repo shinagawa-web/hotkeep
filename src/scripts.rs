@@ -3,11 +3,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::ffi::{CStr, c_void};
 use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime};
+use std::{mem, thread};
 
 use mlua::chunk::ChunkMode;
 use mlua::debug::Debug;
@@ -20,7 +21,7 @@ use tokio::task::block_in_place;
 
 use crate::calls::{self, Tally};
 use crate::clients::Client;
-use crate::commands::{self, Shards};
+use crate::commands::{self, Command, Shards};
 use crate::lua_patterns::{Part, Search};
 use crate::measures::{self, SETTINGS};
 use crate::script_libraries::read_raw_text;
@@ -57,6 +58,9 @@ const KEPT: usize = 1000;
 const HASHES: usize = 100;
 const SHORT_TEXT: usize = 1000;
 const ROOM_STEPS: usize = 4;
+const SHORT_REPLY: usize = 1024 * 1024;
+const REPLY_ROOM: usize = 64;
+const EXACT_DIGITS: usize = 15;
 const HANDOVER: Duration = Duration::from_millis(1);
 const HANDOVER_PAUSE: Duration = Duration::from_millis(100);
 const INSTRUCTIONS: u32 = 10000;
@@ -239,8 +243,20 @@ struct Answer<'a> {
 }
 
 struct Caller {
-    read_words: Function,
     push_answer: Function,
+}
+
+type Reply = Result<Vec<u8>, String>;
+
+#[derive(Default)]
+struct Named {
+    word: Key,
+    name: Vec<u8>,
+    place: Option<usize>,
+    command: Option<Command>,
+    is_refused: bool,
+    is_write: bool,
+    has_one_key: bool,
 }
 
 struct Run<'a> {
@@ -255,6 +271,8 @@ struct Run<'a> {
     stage: Arc<AtomicU8>,
     protocol: Arc<AtomicU8>,
     tally: Tally,
+    named: Named,
+    answer: thread::Result<Reply>,
 }
 
 pub type Found = (String, Arc<Script>);
@@ -449,11 +467,12 @@ impl State {
         lua.globals().set("sha1hex", hash)?;
         lua.globals().set("setresp", set_protocol)?;
         let caller = Caller {
-            read_words: unsafe { lua.create_c_function(read_words) }?,
             push_answer: unsafe { lua.create_c_function(push_answer) }?,
         };
-        let run = lua.create_function(move |lua, (words, count)| caller.run(lua, words, count))?;
-        lua.globals().set("runrequest", run)?;
+        let read = lua.create_function(move |lua, ()| caller.read_answer(lua))?;
+        lua.globals().set("readanswer", read)?;
+        let run_short = unsafe { lua.create_c_function(run_short) }?;
+        lua.globals().set("runshort", run_short)?;
         let push_lists = unsafe { lua.create_c_function(push_lists) }?;
         script_libraries::add(&lua)?;
         let (start, load) = lua
@@ -758,6 +777,8 @@ pub fn run(
             stage: stage.clone(),
             protocol: Arc::default(),
             tally: Tally::default(),
+            named: Named::default(),
+            answer: Ok(Ok(Vec::new())),
         };
         let function =
             is_function.then(|| (String::from_utf8_lossy(text).into(), request.to_vec()));
@@ -951,55 +972,75 @@ fn make_room(lua: &Lua) -> mlua::Result<()> {
 }
 
 impl Caller {
-    fn run(&self, lua: &Lua, words: Table, count: usize) -> mlua::Result<Value> {
+    fn read_answer(&self, lua: &Lua) -> mlua::Result<Value> {
         make_room(lua)?;
-        let Some(request) = self.read_request(words, count)? else {
-            return wrap(lua, "err", BAD_WORDS);
-        };
         let run = unsafe { RUN.get().cast::<Run>().as_mut() };
-        match run.expect("a running script").call_counted(request) {
-            Ok(reply) => self.read_reply(&reply),
-            Err(error) => wrap(lua, "err", error),
-        }
-    }
-
-    fn read_request(&self, words: Table, count: usize) -> mlua::Result<Option<Vec<Key>>> {
-        let mut request = Vec::<Key>::with_capacity(count);
-        let place = LightUserData(ptr::from_mut(&mut request).cast());
-        self.read_words.call::<()>((words, count, place))?;
-        Ok((request.len() == count).then_some(request))
-    }
-
-    fn read_reply(&self, reply: &[u8]) -> mlua::Result<Value> {
-        match read_line(&mut &*reply) {
-            (b':', _, count) => Ok(Value::Number(count)),
-            (b'$', _, count) if count < 0.0 => Ok(Value::Boolean(false)),
-            _ => {
+        let answer = &mut run.expect("a running script").answer;
+        let answer = mem::replace(answer, Ok(Ok(Vec::new())));
+        let Ok(answer) = answer.map_err(resume_unwind);
+        match answer {
+            Ok(reply) => {
+                let reply = &*reply;
                 let place = LightUserData(ptr::from_ref(&reply).cast_mut().cast());
                 self.push_answer.call(place)
             }
+            Err(error) => wrap(lua, "err", error),
+        }
+    }
+}
+
+impl Named {
+    fn new(word: &[u8], request: &[Key]) -> Named {
+        let name = word.to_ascii_uppercase();
+        let command = commands::find(&name);
+        let is_whole = command.is_some() && !commands::has_subcommands(&name);
+        Named {
+            word: word.into(),
+            place: is_whole.then(|| calls::find_place(&name, request)),
+            is_refused: REFUSED_COMMANDS.contains(&&*name),
+            is_write: commands::is_write(&name),
+            has_one_key: is_whole && commands::has_one_key(&name),
+            command,
+            name,
         }
     }
 }
 
 impl Run<'_> {
-    fn call_counted(&mut self, mut request: Vec<Key>) -> Result<Vec<u8>, String> {
-        let name = request.first().map(|first| first.to_ascii_uppercase());
-        let name = name.unwrap_or_default();
-        let place = calls::find_place(&name, &request);
-        let answer = self.call(&name, &mut request);
+    fn call_counted(&mut self, mut request: Vec<Key>) -> Reply {
+        let mut named = mem::take(&mut self.named);
+        let word = request.first().map_or(&b""[..], |word| word);
+        if *word != *named.word {
+            named = Named::new(word, &request);
+        }
+        let place = named.place;
+        let place = place.unwrap_or_else(|| calls::find_place(&named.name, &request));
+        let answer = self.call(&named, &mut request);
         self.tally.note(place, &answer);
+        self.named = named;
         answer
     }
 
-    fn call(&mut self, name: &[u8], request: &mut [Key]) -> Result<Vec<u8>, String> {
+    fn keep_answer(&mut self, request: Vec<Key>) {
+        self.answer = catch_unwind(AssertUnwindSafe(|| self.call_counted(request)));
+    }
+
+    fn short_answer(&self) -> Option<&[u8]> {
+        let reply = self.answer.as_ref().ok()?.as_deref().ok()?;
+        let is_plain = matches!(reply.first(), Some(b':' | b'$' | b'+'));
+        (is_plain && reply.len() < SHORT_REPLY).then_some(reply)
+    }
+
+    fn call(&mut self, named: &Named, request: &mut [Key]) -> Reply {
+        let name = &*named.name;
         let is_empty = request.is_empty();
         let error = "ERR Please specify at least one argument for this call";
         (!is_empty).then_some(()).ok_or(error)?;
-        if REFUSED_COMMANDS.contains(&name) {
+        if named.is_refused {
             return Err(NOT_ALLOWED.into());
         }
-        let command = commands::find(name).ok_or("ERR Unknown command called from script")?;
+        let command = named.command.as_ref();
+        let command = command.ok_or("ERR Unknown command called from script")?;
         if !command.1.contains(&request.len()) {
             return Err("ERR Wrong number of args calling command from script".into());
         }
@@ -1026,11 +1067,11 @@ impl Run<'_> {
         if self.reads_only && SPREADING_COMMANDS.contains(&name) {
             return Err(ONLY_READS.into());
         }
-        if commands::is_write(name) && !commands::is_help(name, request) {
+        if named.is_write && !commands::is_help(name, request) {
             self.check_write(name, request)?;
         }
-        self.note_shards(name, request);
-        let mut reply = Vec::new();
+        self.note_shards(named, request);
+        let mut reply = Vec::with_capacity(REPLY_ROOM);
         measures::show_line(self.client, self.client.database, self.client.address);
         let inner = measures::watch_inner(name, request, 0, self.client);
         self.client.protocol = self.protocol.load(Relaxed).into();
@@ -1070,7 +1111,14 @@ impl Run<'_> {
         (before != Err(KILLED)).then_some(()).ok_or(KILLED_REPLY)
     }
 
-    fn note_shards(&mut self, name: &[u8], request: &[Key]) {
+    fn note_shards(&mut self, named: &Named, request: &[Key]) {
+        if named.has_one_key {
+            let shard = find_shard(hash_key(&request[1]));
+            let number = self.held.database * SHARDS + shard;
+            self.strays |= !self.declared.contains(&number);
+            return;
+        }
+        let name = &*named.name;
         let databases = keys::find_databases(name, request, self.held.database);
         self.strays |= match commands::find_shards(name, request) {
             Some(Shards::Certain(shards)) => databases.iter().any(|database| {
@@ -1104,16 +1152,35 @@ unsafe extern "C-unwind" fn push_answer(state: *mut lua_State) -> i32 {
     1
 }
 
-unsafe extern "C-unwind" fn read_words(state: *mut lua_State) -> i32 {
+unsafe extern "C-unwind" fn run_short(state: *mut lua_State) -> i32 {
     unsafe {
-        let request = &mut *ffi::lua_touserdata(state, 3).cast::<Vec<Key>>();
-        for place in 1..=ffi::lua_tointeger(state, 2) {
-            ffi::lua_rawgeti(state, 1, place as _);
-            request.extend(read_word(state));
-            ffi::lua_pop(state, 1);
-        }
+        let used = ffi::lua_gc(state, ffi::LUA_GCCOUNT, 0) as usize * 1024;
+        let run = RUN.get().cast::<Run>().as_mut();
+        let run = run.expect("a running script");
+        run_arguments(state, run);
+        let reply = run.short_answer().filter(|_| used < MEMORY / 16);
+        let Some(mut reply) = reply else {
+            ffi::lua_pushboolean(state, 0);
+            return 1;
+        };
+        ffi::lua_pushboolean(state, 1);
+        push_reply(state, &mut reply);
     }
-    0
+    2
+}
+
+unsafe fn run_arguments(state: *mut lua_State, run: &mut Run) {
+    let count = unsafe { ffi::lua_gettop(state) };
+    let mut request = Vec::with_capacity(count as usize);
+    for place in 1..=count {
+        request.extend(unsafe { read_word(state, place) });
+    }
+    unsafe { ffi::lua_settop(state, 0) };
+    if request.len() == count as usize {
+        run.keep_answer(request);
+    } else {
+        run.answer = Ok(Err(BAD_WORDS.into()));
+    }
 }
 
 fn wrap(lua: &Lua, name: &str, value: impl IntoLua) -> mlua::Result<Value> {
@@ -1139,10 +1206,17 @@ fn read_line<'a>(rest: &mut &'a [u8]) -> (u8, &'a [u8], f64) {
     let (line, after) = rest.split_at(end.unwrap_or(0));
     let (kind, text) = line.split_first().unwrap_or((&b'_', b""));
     *rest = after.get(2..).unwrap_or_default();
-    let number = str::from_utf8(text)
-        .ok()
-        .and_then(|text| text.parse::<f64>().ok());
-    (*kind, text, number.unwrap_or_default())
+    (*kind, text, read_number(text))
+}
+
+fn read_number(text: &[u8]) -> f64 {
+    if text.len() <= EXACT_DIGITS && text.iter().all(u8::is_ascii_digit) {
+        let digits = text.iter().map(|digit| i64::from(digit - b'0'));
+        return digits.fold(0, |sum, digit| sum * 10 + digit) as f64;
+    }
+    let number = str::from_utf8(text).ok();
+    let number = number.and_then(|text| text.parse().ok());
+    number.unwrap_or_default()
 }
 
 unsafe fn push_reply(state: *mut lua_State, rest: &mut &[u8]) {
@@ -1201,13 +1275,13 @@ unsafe fn push_fields(state: *mut lua_State, rest: &mut &[u8], count: usize, is_
     }
 }
 
-unsafe fn read_word(state: *mut lua_State) -> Option<Key> {
-    match unsafe { ffi::lua_type(state, -1) } {
-        ffi::LUA_TSTRING => Some(unsafe { read_raw_text(state, -1) }.into()),
+unsafe fn read_word(state: *mut lua_State, place: i32) -> Option<Key> {
+    match unsafe { ffi::lua_type(state, place) } {
+        ffi::LUA_TSTRING => Some(unsafe { read_raw_text(state, place) }.into()),
         ffi::LUA_TNUMBER => {
             let mut shown = [0; 32];
             let start = shown.as_mut_ptr().cast();
-            let number = unsafe { ffi::lua_tonumber(state, -1) };
+            let number = unsafe { ffi::lua_tonumber(state, place) };
             let length = unsafe { libc::snprintf(start, shown.len(), c"%.17g".as_ptr(), number) };
             Some(shown[..length as usize].into())
         }
