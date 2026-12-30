@@ -312,15 +312,6 @@ type/stream: XADD/XTRIM strip redundant LIMIT when rewriting for propagation
 type/stream: XADD/XTRIM strip every repeated LIMIT when rewriting for propagation
 other: EXPIRES after AOF reload (without rewrite)
 
-# Other reply: ZRANGEBYLEX with mixed scores
-type/zset: ZRANGEBYLEX/ZREVRANGEBYLEX/ZRANGESTORE BYLEX with mixed scores - listpack
-type/zset: ZRANGEBYLEX/ZREVRANGEBYLEX/ZRANGESTORE BYLEX with mixed scores - btree
-
-# Counts rdb_changes_since_last_save as Valkey does
-type/list: BLPOP/BLMOVE should increase dirty
-type/path_hash: Path Hash write commands account server dirty by logical mutations
-bitops: SETBIT/BITFIELD only increase dirty when the value changed
-
 # Restores a payload in a format of Redis that hotkeep does not read
 type/stream-cgroups: Loading from legacy (Redis <= v6.2.x, rdb_ver < 10) persistence
 type/stream-cgroups: Loading from legacy (Redis <= v7.0.x, rdb_ver < 11) persistence

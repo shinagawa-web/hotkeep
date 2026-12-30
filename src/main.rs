@@ -33,7 +33,7 @@ use commands::Kind::{
 };
 use commands::Shards;
 use conditions::Condition;
-use counts::{COMMANDS, CONNECTIONS, EVICTED, EXPIRED};
+use counts::{COMMANDS, CONNECTIONS, EVICTED, EXPIRED, Input, SENT};
 use field_expiry::ExpiringHash;
 use measures::{Meter, has_password, hold};
 use packed::Packed;
@@ -1439,6 +1439,7 @@ fn main() -> Result<()> {
     }
 
     let mut workers = Vec::new();
+    let mut accepting = Vec::new();
     for _ in 0..thread::available_parallelism()?.get() {
         let runtime = Builder::new_multi_thread()
             .worker_threads(1)
@@ -1450,7 +1451,7 @@ fn main() -> Result<()> {
             let listener = listener.try_clone()?;
             let listener =
                 runtime.block_on(async { tokio::net::TcpListener::from_std(listener) })?;
-            runtime.spawn(accept(listener));
+            accepting.push((runtime.handle().clone(), listener));
         }
         workers.push(runtime);
     }
@@ -1458,6 +1459,9 @@ fn main() -> Result<()> {
         let entered = workers[0].enter();
         replicas::follow_from_start(&host, &port)?;
         drop(entered);
+    }
+    for (runtime, listener) in accepting {
+        runtime.spawn(accept(listener));
     }
     thread::scope(|scope| {
         for runtime in workers.into_iter().chain(links) {
@@ -1690,7 +1694,7 @@ fn lock_shard(hash: u64, held: &mut Locks) -> Option<Access<'_>> {
 }
 
 fn lock_table(number: usize, held: &mut Locks) -> Option<Access<'_>> {
-    if held.in_script {
+    if held.in_script && !held.tables.contains_key(&number) {
         keys::lock_tables([number].into(), held)?;
     }
     match held.tables.get_mut(&number) {
@@ -1794,7 +1798,7 @@ fn start(stream: TcpStream, client: Client) {
 async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
     stream.set_nodelay(true)?;
     let (input, mut output) = stream.split();
-    let mut input = BufReader::new(input);
+    let mut input = BufReader::new(Input(input));
     let mut logged_in = !has_password();
     let mut transaction = None::<Transaction>;
     let mut watching = Watching::default();
@@ -1890,8 +1894,10 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                     let start = [before, replies.len()][usize::from(is_sent)];
                     let reply = replies.get(start..).unwrap_or_default();
                     meter.uncount(is_quick);
-                    if transaction.is_none() || reply != QUEUED {
-                        calls::note(meter.command(), &request, reply, &mut client);
+                    if (transaction.is_none() || reply != QUEUED)
+                        && calls::note(meter.command(), &request, reply, &mut client)
+                    {
+                        meter.note_rejected(is_quick);
                     }
                 }
                 let added = replies.len().saturating_sub(before);
@@ -1948,7 +1954,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
         if answered.is_none() {
             client.leave();
             client.subscriptions = None;
-            output.write_all(&replies).await?;
+            send(&mut output, &mut replies).await?;
             output.shutdown().await?;
             let _ = timeout(CLOSE_LIMIT, copy(&mut input, &mut sink())).await;
             return Ok(());
@@ -1971,6 +1977,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
 }
 
 async fn send(output: &mut (impl AsyncWrite + Unpin), replies: &mut Vec<u8>) -> io::Result<()> {
+    counts::add(SENT, replies.len() as u64);
     output.write_all(replies).await?;
     if replies.capacity() > REPLIES_LIMIT {
         *replies = Vec::new();
@@ -1996,12 +2003,16 @@ fn read_buffered(buffer: &[u8], request: &mut Vec<Key>) -> Option<usize> {
     let mut rest = buffer;
     let count = buffered_number(&mut rest, b'*', i64::MIN..=COUNT_LIMIT)?;
     for _ in 0..count {
-        let length = buffered_number(&mut rest, b'$', 0..=LENGTH_LIMIT)?;
-        let (part, after) = rest.split_at_checked(usize::try_from(length).ok()?)?;
-        rest = after.strip_prefix(b"\r\n")?;
-        request.push(part.into());
+        request.push(buffered_part(&mut rest)?.into());
     }
     Some(buffer.len() - rest.len())
+}
+
+fn buffered_part<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let length = buffered_number(rest, b'$', 0..=LENGTH_LIMIT)?;
+    let (part, after) = rest.split_at_checked(usize::try_from(length).ok()?)?;
+    *rest = after.strip_prefix(b"\r\n")?;
+    Some(part)
 }
 
 fn buffered_number(rest: &mut &[u8], kind: u8, allowed: RangeInclusive<i64>) -> Option<i64> {
@@ -2032,27 +2043,7 @@ async fn read_request(
     let mut full = Vec::new();
     let mut last = Vec::new();
     for _ in 0..count {
-        let line = read_line(&mut input, "too big bulk count string").await?;
-        let length = line.strip_prefix(b"$").ok_or_else(|| {
-            let first = line.first().filter(|byte| **byte != b'\n');
-            let first = char::from(*first.unwrap_or(&b' '));
-            protocol_error(&format!("expected '$', got '{first}'"))
-        })?;
-        let length = parse_number(length, 0..=LENGTH_LIMIT)
-            .ok_or_else(|| protocol_error("invalid bulk length"))?;
-        if !logged_in && length > LENGTH_LIMIT_BEFORE_LOGIN {
-            return Err(protocol_error("unauthenticated bulk length"));
-        }
-        input.set_limit(input.limit().saturating_sub(ARGUMENT_MEMORY));
-        let length = usize::try_from(length).map_err(io::Error::other)?;
-        let mut part = Vec::with_capacity(length.min(PIECE * 4));
-        while part.len() < length {
-            let start = part.len();
-            part.resize(length.min(start + PIECE), 0);
-            input.read_exact(&mut part[start..]).await?;
-        }
-        let part = part.into();
-        read_end(&mut input, *b"\r\n").await?;
+        let part = read_part(&mut input, logged_in).await?;
         if last.len() == LIST_PIECE {
             full.push(mem::take(&mut last));
         }
@@ -2067,6 +2058,42 @@ async fn read_request(
     }
     request.extend(last);
     Ok(request)
+}
+
+async fn read_part(
+    input: &mut Take<impl AsyncBufRead + Unpin>,
+    logged_in: bool,
+) -> io::Result<Key> {
+    let buffer = input.fill_buf().await?;
+    let mut rest = buffer;
+    if logged_in && let Some(part) = buffered_part(&mut rest) {
+        let (part, length) = (part.into(), buffer.len() - rest.len());
+        input.consume(length);
+        input.set_limit(input.limit().saturating_sub(ARGUMENT_MEMORY));
+        return Ok(part);
+    }
+    let line = read_line(input, "too big bulk count string").await?;
+    let length = line.strip_prefix(b"$").ok_or_else(|| {
+        let first = line.first().filter(|byte| **byte != b'\n');
+        let first = char::from(*first.unwrap_or(&b' '));
+        protocol_error(&format!("expected '$', got '{first}'"))
+    })?;
+    let length = parse_number(length, 0..=LENGTH_LIMIT)
+        .ok_or_else(|| protocol_error("invalid bulk length"))?;
+    if !logged_in && length > LENGTH_LIMIT_BEFORE_LOGIN {
+        return Err(protocol_error("unauthenticated bulk length"));
+    }
+    input.set_limit(input.limit().saturating_sub(ARGUMENT_MEMORY));
+    let length = usize::try_from(length).map_err(io::Error::other)?;
+    let mut part = Vec::with_capacity(length.min(PIECE * 4));
+    while part.len() < length {
+        let start = part.len();
+        part.resize(length.min(start + PIECE), 0);
+        input.read_exact(&mut part[start..]).await?;
+    }
+    let part = part.into();
+    read_end(input, *b"\r\n").await?;
+    Ok(part)
 }
 
 async fn read_line(input: &mut (impl AsyncBufRead + Unpin), too_long: &str) -> io::Result<Vec<u8>> {

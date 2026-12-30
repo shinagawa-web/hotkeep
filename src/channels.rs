@@ -265,6 +265,11 @@ pub fn publish_sharded(channel: &[u8], text: &[u8], replies: &mut Vec<u8>) -> Op
     write!(replies, ":{receivers}\r\n").ok()
 }
 
+pub fn count() -> [usize; 2] {
+    let [names, patterns, _] = &*hold(&CHANNELS);
+    [names.len(), patterns.len()]
+}
+
 pub fn describe(request: &[Key], replies: &mut Vec<u8>) -> Option<()> {
     let channels = CHANNELS.lock().ok()?;
     let [names, patterns, sharded] = &*channels;

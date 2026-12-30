@@ -7,15 +7,16 @@ use std::task::Poll;
 use std::time::Duration;
 use std::{future::poll_fn, mem};
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{ReadHalf, WriteHalf};
+use tokio::net::tcp::WriteHalf;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
 
 use crate::clients::{Client, PRIMARY as FROM_PRIMARY, REPLICA};
+use crate::counts::Input;
 use crate::{
     Item, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, blocking, bulk, bulks, cluster, commands, database_count, failover, find_shard,
@@ -353,7 +354,7 @@ pub fn accept(port: &Key, client: &mut Client, replies: &mut Vec<u8>) -> Option<
 pub async fn feed(
     port: &[u8],
     client: &Client,
-    input: &mut BufReader<ReadHalf<'_>>,
+    input: &mut BufReader<Input<'_>>,
     output: &mut WriteHalf<'_>,
 ) -> Result<()> {
     let host = input.get_ref().peer_addr()?.ip().to_string();
@@ -415,7 +416,7 @@ impl Wait {
 
     pub async fn run(
         self,
-        input: &mut BufReader<ReadHalf<'_>>,
+        input: &mut BufReader<Input<'_>>,
         output: &mut WriteHalf<'_>,
         replies: &mut Vec<u8>,
     ) -> io::Result<()> {
@@ -561,8 +562,8 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     let mut client = Client::new(&stream, address, usize::MAX).ok_or("refused")?;
     client.listed.set(FROM_PRIMARY, true);
     let (input, mut output) = stream.split();
-    output.write_all(&greeting).await?;
-    let mut input = BufReader::with_capacity(PIECE, input);
+    send(&mut output, &mut greeting).await?;
+    let mut input = BufReader::with_capacity(PIECE, Input(input));
     for _ in 0..1 + usize::from(password.is_some()) + usize::from(*hands_over) {
         let line = timeout(LINK_LIMIT, read_line(&mut input, "")).await??;
         line.starts_with(b"+").then_some(()).ok_or("refused")?;
@@ -589,9 +590,8 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
                     primary.position = position as u64;
                     primary.name = String::from_utf8_lossy(primary_name).into();
                 });
-                output
-                    .write_all(format!("{position}\r\n").as_bytes())
-                    .await?;
+                let mut confirmed = format!("{position}\r\n").into_bytes();
+                send(&mut output, &mut confirmed).await?;
             }
             [name] if **name == *b"MULTI" => transaction = Some(Transaction::new(client.database)),
             [name] if **name == *b"EXEC" => {

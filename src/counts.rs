@@ -1,9 +1,14 @@
+use std::ops::Deref;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex};
+use std::task::{Context, Poll};
 use std::time::Instant;
-use std::{array, fs};
+use std::{array, fs, io};
 
 use tikv_jemalloc_ctl::{epoch, stats};
+use tokio::io::{AsyncRead, ReadBuf};
+use tokio::net::tcp::ReadHalf;
 
 use crate::measures::hold;
 use crate::{DATABASES, Key, Locks, NEVER, calls, commands, hash_key, lock_shard, now};
@@ -16,7 +21,9 @@ pub const COMMANDS: usize = 4;
 pub const CONNECTIONS: usize = 5;
 pub const REJECTED: usize = 6;
 pub const ERRORS: usize = 7;
-const TOTALS: usize = 8;
+pub const RECEIVED: usize = 8;
+pub const SENT: usize = 9;
+const TOTALS: usize = 10;
 
 pub const KEYS: usize = 0;
 const ENDING: usize = 1;
@@ -45,6 +52,8 @@ struct Rate {
     next: usize,
 }
 
+pub struct Input<'a>(pub ReadHalf<'a>);
+
 pub struct Memory {
     pub used: usize,
     pub resident: usize,
@@ -64,6 +73,27 @@ pub static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 thread_local! {
     static OWN: &'static Counts = register();
+}
+
+impl<'a> Deref for Input<'a> {
+    type Target = ReadHalf<'a>;
+
+    fn deref(&self) -> &ReadHalf<'a> {
+        &self.0
+    }
+}
+
+impl AsyncRead for Input<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context,
+        buffer: &mut ReadBuf,
+    ) -> Poll<io::Result<()>> {
+        let before = buffer.filled().len();
+        let read = Pin::new(&mut self.0).poll_read(context, buffer);
+        add(RECEIVED, (buffer.filled().len() - before) as u64);
+        read
+    }
 }
 
 fn register() -> &'static Counts {

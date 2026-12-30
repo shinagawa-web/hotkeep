@@ -255,7 +255,7 @@ fn time(replies: &mut Vec<u8>) -> Option<()> {
 }
 
 fn describe_command(
-    name: &[u8],
+    name: &str,
     (_, lengths, places): Command,
     protocol: i64,
     replies: &mut Vec<u8>,
@@ -270,7 +270,6 @@ fn describe_command(
         Nothing | AllShards | NotInMulti | Counted | CountedPairs | TimeoutAndCounted
         | AfterStreams | OfSubcommand => (0, 0, 0),
         First | FirstAndStored | Sorted | TargetAndCounted => (1, 1, 1),
-        Second => (2, 2, 1),
         FirstTwo => (1, 2, 1),
         Migrated => (3, 3, 1),
         All | AllNotInMulti => (1, -1, 1),
@@ -278,8 +277,7 @@ fn describe_command(
         AllButLast => (1, -2, 1),
         EverySecond => (1, -1, 2),
     };
-    let name = String::from_utf8_lossy(name).to_ascii_lowercase();
-    descriptions::write(&name, [length, first, last, step], protocol, replies)
+    descriptions::write(name, [length, first, last, step], protocol, replies)
 }
 
 fn describe_commands(
@@ -289,10 +287,12 @@ fn describe_commands(
 ) -> Option<()> {
     write!(replies, "*{}\r\n", names.len()).ok()?;
     for name in names {
-        let name = name.as_ref().to_ascii_uppercase();
-        match commands::find_with_subcommand(&name) {
-            Some(command) => describe_command(&name, command, protocol, replies)?,
-            None => missing(protocol, replies),
+        let name = String::from_utf8_lossy(name.as_ref()).to_ascii_lowercase();
+        let command = commands::find(name.to_ascii_uppercase().as_bytes());
+        match (command, descriptions::find_subcommand(&name)) {
+            (Some(command), _) => describe_command(&name, command, protocol, replies)?,
+            (_, Some(found)) => descriptions::write_subcommand(&found, protocol, replies)?,
+            _ => missing(protocol, replies),
         }
     }
     Some(())
