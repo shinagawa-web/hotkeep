@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Write};
 use std::pin::pin;
@@ -52,6 +53,10 @@ static ROUND: AtomicU64 = AtomicU64::new(0);
 static LAST_ROUND: AtomicU64 = AtomicU64::new(0);
 static PRIMARY: Mutex<Option<Primary>> = Mutex::new(None);
 static PASSWORD: Mutex<Option<Key>> = Mutex::new(None);
+
+thread_local! {
+    static IS_APPLYING: Cell<bool> = const { Cell::new(false) };
+}
 
 type Message = (u64, Arc<Vec<u8>>);
 pub type Address = (String, u16);
@@ -343,6 +348,10 @@ pub fn position() -> u64 {
 
 pub fn is_following() -> bool {
     ROUND.load(Relaxed) != 0
+}
+
+pub fn is_applying() -> bool {
+    IS_APPLYING.get()
 }
 
 pub fn is_current(round: u64) -> bool {
@@ -711,7 +720,9 @@ impl Arrived {
         held.tables.reserve(shards.len());
         keys::lock_sorted(shards.into_iter(), &mut held)?;
         is_current(round).then_some(())?;
+        IS_APPLYING.set(true);
         let applied = changes.go_on(held, client, &mut Vec::new());
+        IS_APPLYING.set(false);
         blocking::forget_ready();
         applied
     }

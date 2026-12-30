@@ -40,6 +40,7 @@ impl Watching {
             let start = now();
             table.end_fields(hash, key);
             let expired = table.find_expired(hash, key);
+            let expired = expired.filter(|_| !replicas::is_following());
             let removed = expired.map(|position| table.remove_at(position));
             let marks = table.watched.entry(key.clone()).or_default();
             marks.push((self.changed.clone(), start));

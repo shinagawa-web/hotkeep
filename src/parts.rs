@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use crate::stream::{Id, Stream};
-use crate::streams::{read_new_id, read_streams};
+use crate::streams::{find_new_id, read_streams};
 use crate::{
     Group, Item, Key, Locks, NEVER, SHARDS, Table, Value, commands, find_shard, hash_key, keys,
     lists, parse_number, read_buffered, replicas,
@@ -69,13 +69,14 @@ pub struct Command {
 
 struct Before {
     key: Key,
+    expiry: i64,
     length: usize,
     last: Id,
 }
 
 fn is_short(name: &[u8], request: &[Key]) -> bool {
     match name {
-        b"XADD" => request.get(2).is_some_and(|id| read_new_id(id).is_ok()),
+        b"XADD" => request.get(2..).and_then(find_new_id).is_some(),
         _ => [&REPEATED[..], &REWRITTEN, &EXPIRING, &FIELD_EXPIRING]
             .iter()
             .any(|names| names.contains(&name)),
@@ -103,7 +104,7 @@ fn can_be_short(item: &Item, name: &[u8], request: &[Key]) -> bool {
     } else {
         item.value.first_expiry() == NEVER
     };
-    is_kept && item.expiry() == NEVER
+    is_kept && item.is_present()
 }
 
 fn length(value: &Value) -> usize {
@@ -140,6 +141,7 @@ impl Before {
         let last = (name == b"XREADGROUP").then(|| last_read(&item.value, request));
         is_short.then(|| Before {
             key: key.clone(),
+            expiry: item.expiry(),
             length: length(&item.value),
             last: last.flatten().unwrap_or_default(),
         })
@@ -214,16 +216,14 @@ impl Command {
 
     fn shorten(&self, before: &Before, item: &Item, reply: &[u8]) -> Option<Cow<'_, [Key]>> {
         let (words, key, value) = (&self.words, &before.key, &item.value);
+        let is_same = EXPIRING.contains(&&*words[0]) || item.expiry() == before.expiry;
+        is_same.then_some(())?;
         match &*words[0] {
             b"EXPIRE" | b"EXPIREAT" | b"PEXPIRE" | b"PEXPIREAT" => {
                 join(b"PEXPIREAT", &[key, item.expiry().to_string().as_bytes()])
             }
             name if FIELD_EXPIRING.contains(&name) => self.expire_fields(before, value),
-            b"XADD" => {
-                let mut words = words.clone();
-                words[2] = stream(value)?.last.text().into();
-                Some(Cow::Owned(words))
-            }
+            b"XADD" => self.add_entry(stream(value)?),
             b"XTRIM" => {
                 let length = stream(value)?.length.to_string();
                 join(b"XTRIM", &[key, b"MAXLEN", b"=", length.as_bytes()])
@@ -248,6 +248,16 @@ impl Command {
             }
             _ => Some(Cow::Borrowed(words)),
         }
+    }
+
+    fn add_entry(&self, stream: &Stream) -> Option<Cow<'_, [Key]>> {
+        let (start, words) = self.words.split_at(2);
+        let new = find_new_id(words)?;
+        let (id, length) = (stream.last.text(), stream.length.to_string());
+        let trim = [&b"MAXLEN"[..], b"=", length.as_bytes()];
+        let trim = &trim[..trim.len() * usize::from(new.len() < words.len())];
+        let pairs: Vec<_> = new[1..].iter().map(|word| &**word).collect();
+        join(&start[0], &[&[&*start[1]], trim, &[&*id], &pairs].concat())
     }
 
     fn expire_fields(&self, before: &Before, value: &Value) -> Option<Cow<'_, [Key]>> {
