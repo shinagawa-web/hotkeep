@@ -204,7 +204,7 @@ pub fn add(
     let item = shard.get(hash, key);
     let wanted = options.condition;
     let allowed = wanted.is_none_or(|wanted| wanted == item.is_some());
-    let (before, expiry) = match item.map(|item| (&item.value, item.expiry)) {
+    let (before, expiry) = match item.map(|item| (&item.value, item.expiry())) {
         Some((Value::Text(text), expiry)) => (&**text, expiry),
         Some((Value::Group(_), _)) => {
             replies.extend(WRONG_TYPE.as_bytes());
@@ -295,7 +295,7 @@ fn set_pairs(pairs: &mut [[Key; 2]], options: &SetOptions, held: &mut Locks) -> 
         let mut shard = lock_shard(hash, held)?;
         let mut expiry = options.expiry;
         if options.keeps_expiry {
-            expiry = shard.get(hash, key).map(|item| item.expiry);
+            expiry = shard.get(hash, key).map(|item| item.expiry());
         }
         let value = Value::Text(mem::take(value));
         replaced.extend(shard.insert(hash, mem::take(key), value, expiry.unwrap_or(NEVER)));

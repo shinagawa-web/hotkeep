@@ -151,13 +151,14 @@ pub fn expire(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
+    let expiry = expiry.max(0);
     let conditions = read_conditions(options);
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
     let allowed = options.is_empty()
         || shard
             .get(hash, key)
-            .is_some_and(|item| allows(conditions, item.expiry, expiry));
+            .is_some_and(|item| allows(conditions, item.expiry(), expiry));
     let changed = allowed && shard.expire(hash, key, expiry);
     drop(shard);
     write!(replies, ":{}\r\n", i32::from(changed)).ok()
@@ -174,7 +175,7 @@ pub fn expire_at(
     let unit = if name == b"EXPIREAT" { 1000 } else { 1 };
     let time = parse_number(time, i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER);
     match time.and_then(|time| time.checked_mul(unit).ok_or(BAD_TIME)) {
-        Ok(expiry) => expire(key, expiry.max(0), options, held, replies)?,
+        Ok(expiry) => expire(key, expiry, options, held, replies)?,
         Err(error) => replies.extend(error.as_bytes()),
     }
     Some(())
@@ -182,7 +183,7 @@ pub fn expire_at(
 
 pub fn expiry_time(name: &[u8], key: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let shard = lock_shard(hash_key(key), held)?;
-    let time = match counts::found(shard.look_at(key)).map(|item| item.expiry) {
+    let time = match counts::found(shard.look_at(key)).map(Item::expiry) {
         Some(NEVER) => -1,
         Some(expiry) if name == b"PEXPIRETIME" => expiry,
         Some(expiry) => (expiry / 500 + 1) / 2,
@@ -331,7 +332,7 @@ fn put(
     if source == target && *from == **to || is_taken && !replaces {
         return Some(Ok(false));
     }
-    let expiry = item.expiry;
+    let expiry = item.expiry();
     let value = if moves {
         shard.remove(old, from)?.value
     } else {
