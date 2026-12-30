@@ -11,9 +11,9 @@ use crate::sets::{COUNT_OUT_OF_RANGE, check_length, choose_positions};
 use crate::sorted_set::NOT_A_FLOAT;
 use crate::{
     Field, Group, Hash, Key, LargeList, List, Locks, NOT_A_COUNT, NOT_A_NUMBER, Outcome,
-    SYNTAX_ERROR, WRONG_TYPE, allocated, bulk, bulks, change_group, change_list, find_range,
-    from_start, hash_key, lock_all, lock_shard, missing, parse_number, push, random, read_list,
-    read_positions, take, trim, wrong_number,
+    SYNTAX_ERROR, WRONG_TYPE, allocated, bulk, bulks, change_group, change_group_at, change_list,
+    find_range, from_start, hash_key, lock_all, lock_shard, missing, parse_number, push, random,
+    read_list, read_positions, take, trim, wrong_number,
 };
 
 const STEP_NOT_FINITE: &str = "-ERR value is NaN or Infinity\r\n";
@@ -201,14 +201,14 @@ pub fn add_float(
         None => return reply_text(NOT_A_FLOAT, replies),
     };
     let new = || Group::Hash(Hash::default());
-    let changed = change_group(key, Some(new), held, |group| {
+    let changed = change_group_at(key, Some(new), None, held, |group, now| {
         let Group::Hash(hash) = group else {
             return Err(WRONG_TYPE);
         };
-        let before = hash.get(field).unwrap_or(b"0");
+        let before = hash.get_at(field, now).unwrap_or(b"0");
         let before = LongFloat::read(before).ok_or(VALUE_NOT_A_FLOAT)?;
         let sum = before.show_sum(step)?;
-        hash.set(&mut [mem::take(field), sum.as_bytes().into()], None);
+        hash.set(&mut [mem::take(field), sum.as_bytes().into()], None, now);
         Ok((sum, 1))
     })?;
     match changed {
