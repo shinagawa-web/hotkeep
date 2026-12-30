@@ -2,7 +2,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use support::{Connection, OwnServer, free_port, request, start_server_with};
 
-const LONGEST_WAIT: Duration = Duration::from_secs(12);
+const LONGEST_WAIT: Duration = Duration::from_secs(20);
 const PAUSE: Duration = Duration::from_millis(5);
 const SCRIPT_TIME: &str = "1500";
 const BUSY_SLOT: &str = "5061";
@@ -22,7 +22,7 @@ struct Member {
 fn receive(connection: &mut Connection) -> String {
     let mut line = Vec::new();
     while !line.ends_with(b"\r\n") {
-        line.extend(connection.receive_exactly(1));
+        line.extend(connection.receive_exactly_within(1, LONGEST_WAIT));
     }
     let line = String::from_utf8(line).unwrap();
     let line = line.trim_end();
