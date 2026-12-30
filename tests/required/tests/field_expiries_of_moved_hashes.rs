@@ -82,12 +82,30 @@ fn wait_for_size(connection: &mut Connection, size: usize) {
     }
 }
 
+fn wait_for_length(connection: &mut Connection, key: &[u8], fields: usize) {
+    let deadline = Instant::now() + LIMIT;
+    let wanted = format!(":{fields}\r\n");
+    loop {
+        connection.send(&request(&[b"HLEN", key]));
+        let reply = connection.receive_exactly(wanted.len());
+        if reply == wanted.as_bytes() {
+            break;
+        }
+        let (key, reply) = (key.escape_ascii(), reply.escape_ascii());
+        assert!(
+            Instant::now() < deadline,
+            "HLEN {key} gives {reply}, not {fields}"
+        );
+        sleep(PAUSE);
+    }
+}
+
 fn expect_left(connection: &mut Connection, left: &[(Vec<u8>, Vec<u8>, usize)]) {
     wait_for_size(connection, left.len());
     let mut steps = Vec::new();
     for (key, value, kind) in left {
         let is_long = *kind == LONG;
-        let fields = 1 + usize::from(is_long);
+        wait_for_length(connection, key, 1 + usize::from(is_long));
         let ending = if is_long {
             bulk(value)
         } else {
@@ -96,8 +114,6 @@ fn expect_left(connection: &mut Connection, left: &[(Vec<u8>, Vec<u8>, usize)]) 
         let kept = request(&[b"HGET", key, b"kept"]);
         steps.push((kept, bulk(value)));
         steps.push((request(&[b"HGET", key, b"ending"]), ending));
-        let length = format!(":{fields}\r\n").into_bytes();
-        steps.push((request(&[b"HLEN", key]), length));
     }
     send_all(connection, steps);
 }

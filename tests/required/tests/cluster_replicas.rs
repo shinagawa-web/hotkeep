@@ -330,15 +330,17 @@ fn check_replicas(asked: &Member, primary: &Member, replicas: &[&Member]) {
     let mut expected: Vec<_> = replicas.iter().map(|one| one.replica_of(primary)).collect();
     expected.sort();
     for name in ["REPLICAS", "SLAVES"] {
-        let reply = asked.ask(&format!("CLUSTER {name} {}", primary.id));
-        let words: Vec<_> = reply.split(' ').collect();
-        assert_eq!(words[0], format!("*{}", replicas.len()), "{reply}");
-        let mut lines: Vec<_> = words[1..]
-            .chunks(8)
-            .map(|words| words[..4].join(" ").replace("myself,", ""))
-            .collect();
-        lines.sort();
-        assert_eq!(lines, expected, "{reply}");
+        let count = format!("*{}", replicas.len());
+        wait_until((count, expected.clone()), || {
+            let reply = asked.ask(&format!("CLUSTER {name} {}", primary.id));
+            let words: Vec<_> = reply.split(' ').collect();
+            let mut lines: Vec<_> = words[1..]
+                .chunks(8)
+                .map(|words| words[..4].join(" ").replace("myself,", ""))
+                .collect();
+            lines.sort();
+            (words[0].to_string(), lines)
+        });
     }
 }
 
