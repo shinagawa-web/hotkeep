@@ -1,6 +1,6 @@
 use std::sync::{Barrier, Once};
 use std::thread::scope;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use support::{Connection, OK, connect, exchange, key, request};
 
 const KEYS: usize = 400;
@@ -102,21 +102,31 @@ fn touch_of_keys_changed_together() {
     expect_all_or_none("TOUCH");
 }
 
+fn set_all_before_their_end(connection: &mut Connection, keys: &[Vec<u8>]) {
+    let mut life = LIFE;
+    loop {
+        let end = (UNIX_EPOCH.elapsed().unwrap() + life).as_millis();
+        let options = [b"PXAT".to_vec(), end.to_string().into_bytes()];
+        let sets = keys.iter().flat_map(|key| {
+            let words = [key.clone(), key.clone()].into_iter();
+            command("SET", &words.chain(options.clone()).collect::<Vec<_>>())
+        });
+        let sets = sets.collect::<Vec<_>>();
+        exchange(connection, &sets, OK.repeat(KEYS).as_slice());
+        if UNIX_EPOCH.elapsed().unwrap().as_millis() < end {
+            return;
+        }
+        life *= 2;
+    }
+}
+
 #[test]
 fn exists_of_keys_that_end_together() {
     let keys: Vec<_> = (0..KEYS).map(|number| key("ending", number)).collect();
     let count = command("EXISTS", &keys);
     let mut connection = connect("the client: ");
     for _ in 0..ENDS {
-        let end = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + LIFE).as_millis();
-        let end = end.to_string().into_bytes();
-        let options = [b"PXAT".to_vec(), end];
-        let sets = keys.iter().flat_map(|key| {
-            let words = [key.clone(), key.clone()].into_iter();
-            command("SET", &words.chain(options.clone()).collect::<Vec<_>>())
-        });
-        let sets = sets.collect::<Vec<_>>();
-        exchange(&mut connection, &sets, OK.repeat(KEYS).as_slice());
+        set_all_before_their_end(&mut connection, &keys);
         let mut found = KEYS;
         while found > 0 {
             assert_eq!(found, KEYS, "keys of one end are counted in part");
