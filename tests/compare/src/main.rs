@@ -2970,6 +2970,11 @@ fn any_key(random: &mut Random, name: &[u8]) -> Vec<u8> {
     random.pick(keys).to_vec()
 }
 
+fn any_unique_time(random: &mut Random) -> usize {
+    let time = 100_000 + random.below(1_000_000_000);
+    time - time % 1000 / 500 * 500
+}
+
 fn add_option(random: &mut Random, options: &[&[u8]], words: &mut Vec<Vec<u8>>) {
     let option = random.pick(options);
     words.push(any_case(random, option));
@@ -3395,9 +3400,7 @@ fn any_words_of(
             }
             UniqueTime => words.push(match random.below(8) {
                 0 => random.pick(&WRONG_TIMES).to_vec(),
-                _ => (100_000 + random.below(1_000_000_000))
-                    .to_string()
-                    .into_bytes(),
+                _ => any_unique_time(random).to_string().into_bytes(),
             }),
             User => words.push(random.pick(&USERS).to_vec()),
             Word => words.push(any_text(random, b"aAb", 100)),
