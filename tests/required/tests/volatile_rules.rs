@@ -182,6 +182,27 @@ fn keys_used_just_now_stay() {
 }
 
 #[test]
+fn keys_read_between_removals_stay() {
+    const FIRST: usize = 6500;
+    for rule in ["allkeys-lru", "volatile-lru"] {
+        let (_server, mut connection) = start_with(rule, "16mb");
+        set_ending(&mut connection, "used", 0..HALF, 5000);
+        set_ending(&mut connection, "unused", 0..HALF, 5000);
+        sleep(TICK);
+        set_ending(&mut connection, "new", 0..FIRST, 5000);
+        let kept = count_present(&mut connection, "used", 0..HALF);
+        for number in 0..HALF {
+            ask(&mut connection, &[b"STRLEN", &key("used", number)]);
+        }
+        sleep(TICK);
+        set_ending(&mut connection, "new", FIRST..FIRST + 2000, 5000);
+        let lost = kept - count_present(&mut connection, "used", 0..HALF);
+        let gone = HALF - count_present(&mut connection, "unused", 0..HALF);
+        assert!(gone > 300 && gone > 3 * lost, "{gone} and {lost} are gone");
+    }
+}
+
+#[test]
 fn keys_that_end_late_stay() {
     let (_server, mut connection) = start_with("volatile-lru", "16mb");
     choose(&mut connection, "volatile-ttl");
