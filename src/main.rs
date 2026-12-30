@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::num::NonZeroU16;
 use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
 use std::sync::atomic::{
-    AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed,
+    AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed,
 };
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::task::Poll;
@@ -117,7 +117,8 @@ const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--cluster-enabled yes|no] [--cluster-port <port>] [--cluster-config-file <name>] \
     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
     [--cluster-allow-replica-migration yes|no] [--enable-debug-command yes|no] \
-    [--replicaof <host> <port>]";
+    [--replicaof <host> <port>] \
+    [--maxmemory-policy allkeys-lru|noeviction|volatile-lru|volatile-ttl]";
 const REDIS_VERSION: &str = "7.2.4";
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
 const ARGUMENT_MEMORY: u64 = 56;
@@ -155,6 +156,7 @@ const CLOCK_START: u32 = 1 << 31;
 const REMOVE_PAUSE: Duration = Duration::from_millis(100);
 
 const SAMPLES: usize = 8;
+const GUESSES: usize = 8;
 const ENTRY_MEMORY: usize = 65;
 const EXPIRY_MEMORY: usize = 35;
 const FIELD_EXPIRY_MEMORY: usize = 35;
@@ -186,19 +188,21 @@ const OUT_OF_MEMORY: &str = "-OOM command not allowed when used memory > 'maxmem
 const DISCARDED: &str = "-EXECABORT Transaction discarded because of previous errors.\r\n";
 const EXEC_OUT_OF_MEMORY: &str = "-EXECABORT Transaction discarded because of: \
     OOM command not allowed when used memory > 'maxmemory'.\r\n";
-const POLICIES: [&str; 6] = [
-    "volatile-lru",
+const POLICIES: [&str; 4] = [
     "volatile-lfu",
     "volatile-random",
-    "volatile-ttl",
     "allkeys-lfu",
     "allkeys-random",
 ];
-const POLICY_NAMES: [&str; 2] = ["allkeys-lru", "noeviction"];
+const POLICY_NAMES: [&str; 4] = ["allkeys-lru", "noeviction", "volatile-lru", "volatile-ttl"];
+const ALL_KEYS: u8 = 0;
+const KEEPS_DATA: u8 = 1;
+const SOONEST: u8 = 3;
 const UNKNOWN_POLICY: &str = "argument(s) must be one of the following: volatile-lru, \
     volatile-lfu, volatile-random, volatile-ttl, allkeys-lru, allkeys-lfu, allkeys-random, \
     noeviction";
-const MISSING_POLICY: &str = "hotkeep does not have this rule yet, only allkeys-lru and noeviction";
+const MISSING_POLICY: &str = "hotkeep does not have this rule yet, only allkeys-lru, \
+    noeviction, volatile-lru and volatile-ttl";
 
 const SHARDS: usize = SLOTS;
 const BESIDE: usize = 16;
@@ -214,11 +218,13 @@ static ALLOCATOR: Jemalloc = Jemalloc;
 static DATA: [OnceLock<Box<[Shard]>>; DATABASES] = [const { OnceLock::new() }; DATABASES];
 static FILLED: [Filled; DATABASES] =
     [const { [const { AtomicU64::new(0) }; SHARDS / 64] }; DATABASES];
+static ENDING: [Filled; DATABASES] =
+    [const { [const { AtomicU64::new(0) }; SHARDS / 64] }; DATABASES];
 static DUE: [[AtomicI64; SHARDS]; DATABASES] =
     [const { [const { AtomicI64::new(0) }; SHARDS] }; DATABASES];
 static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 static MEMORY_LIMIT: AtomicUsize = AtomicUsize::new(0);
-static KEEPS_DATA: AtomicBool = AtomicBool::new(false);
+static POLICY: AtomicU8 = AtomicU8::new(ALL_KEYS);
 static PASSWORD: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static STORED: Stored = Stored(AtomicUsize::new(0));
 static CHANGES: [AtomicU64; SHARDS] = [const { AtomicU64::new(0) }; SHARDS];
@@ -1708,10 +1714,18 @@ impl Table {
     }
 
     fn note_filled(&self) {
+        self.note_in(&FILLED, self.rows.items.is_empty());
+    }
+
+    fn note_ending(&self) {
+        self.note_in(&ENDING, self.expiries.is_empty());
+    }
+
+    fn note_in(&self, tables: &[Filled; DATABASES], is_empty: bool) {
         if MEMORY_LIMIT.load(Relaxed) > 0 {
             let shard = self.number % SHARDS;
-            let word = &FILLED[self.number / SHARDS][shard / 64];
-            if self.rows.items.is_empty() {
+            let word = &tables[self.number / SHARDS][shard / 64];
+            if is_empty {
                 word.fetch_and(!(1 << (shard % 64)), Relaxed);
             } else {
                 word.fetch_or(1 << (shard % 64), Relaxed);
@@ -1797,15 +1811,51 @@ impl Table {
         item
     }
 
-    fn sample(&self) -> Option<(u32, usize)> {
-        let position = random() % self.rows.items.len().max(1);
-        let item = self.rows.items.get(position)?;
-        Some((item.used.load(Relaxed), position))
+    fn sample(&mut self, policy: u8) -> Option<(i64, usize)> {
+        let position = match policy {
+            ALL_KEYS => random() % self.rows.items.len().max(1),
+            SOONEST => self.find_soonest()?,
+            _ => self.choose_ending()?,
+        };
+        Some((self.rank(position, policy)?, position))
     }
 
-    fn remove_sample(&mut self, used: u32, position: usize) -> Option<Item> {
-        let item = self.rows.items.get(position);
-        item.filter(|item| item.used.load(Relaxed) == used)?;
+    fn rank(&self, position: usize, policy: u8) -> Option<i64> {
+        let item = self.rows.items.get(position)?;
+        let end = item.end.time();
+        let rank = match policy {
+            SOONEST => end,
+            _ => item.used.load(Relaxed).into(),
+        };
+        (policy == ALL_KEYS || end != NEVER).then_some(rank)
+    }
+
+    fn find_soonest(&mut self) -> Option<usize> {
+        loop {
+            let (held, position) = *self.expiries.first()?;
+            let position = position as usize;
+            if self.rows.items[position].end.time() == held {
+                return Some(position);
+            }
+            self.hold_whole_end(position);
+        }
+    }
+
+    fn choose_ending(&self) -> Option<usize> {
+        let items = &self.rows.items;
+        let count = self.expiries.len();
+        if count * GUESSES < items.len() {
+            let mut ending = self.expiries.iter();
+            let chosen = ending.nth(random() % count.max(1));
+            return chosen.map(|(_, position)| *position as usize);
+        }
+        let mut guesses = (0..4 * GUESSES).map(|_| random() % items.len().max(1));
+        guesses.find(|position| self.rank(*position, SOONEST).is_some())
+    }
+
+    fn remove_sample(&mut self, rank: i64, position: usize, policy: u8) -> Option<Item> {
+        let found = self.rank(position, policy);
+        found.filter(|found| *found == rank)?;
         let is_unexpired = self.rows.items[position].is_unexpired();
         counts::add(EVICTED, u64::from(is_unexpired));
         Some(self.remove_known(position, is_unexpired))
@@ -1818,9 +1868,18 @@ impl Table {
     }
 
     fn hold_end(&mut self, position: usize, before: End, after: i64) -> End {
+        let was_empty = self.expiries.is_empty();
         change_expiry(&mut self.expiries, position, before.held(), after);
+        if self.expiries.is_empty() != was_empty {
+            self.note_ending();
+        }
         self.note_due(after);
         End::new(after)
+    }
+
+    fn hold_whole_end(&mut self, position: usize) {
+        let end = self.rows.items[position].end;
+        self.rows.items[position].end = self.hold_end(position, end, end.time());
     }
 
     fn move_ends(&mut self, position: usize) {
@@ -1885,11 +1944,10 @@ impl Table {
             let Some(position) = self.first_held(now) else {
                 break;
             };
-            let end = self.rows.items[position].end;
-            if end.time() <= now {
+            if self.rows.items[position].end.time() <= now {
                 removed.push(self.remove_at(position));
             } else {
-                self.rows.items[position].end = self.hold_end(position, end, end.time());
+                self.hold_whole_end(position);
             }
         }
         removed
@@ -1996,6 +2054,9 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
             "--port" => port = Some(value.parse().ok()?),
             "--cluster-port" => settings.bus_port = Some(value.parse().ok()?),
             "--cluster-node-timeout" => settings.timeout = value.parse::<u32>().ok()?.into(),
+            "--maxmemory-policy" => {
+                POLICY.store(read_memory_policy(value.as_bytes()).ok()?, Relaxed);
+            }
             "--cluster-config-file" => settings.file = value.clone(),
             name => {
                 let switches = [
@@ -2035,21 +2096,32 @@ fn read_memory_limit(text: &str) -> Option<usize> {
     number.parse::<usize>().ok()?.checked_mul(unit)
 }
 
-fn read_memory_policy(text: &[u8]) -> Outcome<bool> {
+fn read_memory_policy(text: &[u8]) -> Outcome<u8> {
     let is_one = |policy: &str| text.eq_ignore_ascii_case(policy.as_bytes());
     let is_known = POLICIES.into_iter().any(is_one);
     let error = [UNKNOWN_POLICY, MISSING_POLICY][usize::from(is_known)];
-    let is_ours = is_one("noeviction") || is_one("allkeys-lru");
-    is_ours.then(|| is_one("noeviction")).ok_or(error)
+    let ours = POLICY_NAMES.into_iter().position(is_one);
+    ours.map(|policy| policy as u8).ok_or(error)
 }
 
 fn is_full(request: &[Key]) -> bool {
     let limit = MEMORY_LIMIT.load(Relaxed);
     let added = || request.iter().map(|part| part.len()).sum();
-    KEEPS_DATA.load(Relaxed)
+    let policy = POLICY.load(Relaxed);
+    policy != ALL_KEYS
         && limit > 0
         && !copies::holds_data()
         && STORED.0.load(Relaxed).saturating_add(added()) > limit
+        && !can_remove(policy)
+}
+
+fn can_remove(policy: u8) -> bool {
+    let has_ending = |filled: &Filled| filled.iter().any(|word| word.load(Relaxed) != 0);
+    match policy {
+        ALL_KEYS => true,
+        KEEPS_DATA => false,
+        _ => ENDING.iter().any(has_ending),
+    }
 }
 
 fn is_refused(name: &[u8], request: &[Key]) -> bool {
@@ -2101,8 +2173,12 @@ fn is_over_limit() -> bool {
 
 async fn make_room() {
     let mut tried = 0;
-    while is_over_limit() && !KEEPS_DATA.load(Relaxed) {
-        remove_unused();
+    while is_over_limit() {
+        let policy = POLICY.load(Relaxed);
+        if !can_remove(policy) {
+            return;
+        }
+        remove_unused(policy);
         tried += 1;
         if tried % REMOVED_TOGETHER == 0 {
             let_others_read().await;
@@ -2110,19 +2186,20 @@ async fn make_room() {
     }
 }
 
-fn remove_unused() {
-    let databases = DATA.iter().zip(&FILLED);
+fn remove_unused(policy: u8) {
+    let filled = [&ENDING, &FILLED][usize::from(policy == ALL_KEYS)];
+    let databases = DATA.iter().zip(filled);
     let opened = databases.filter_map(|(shards, filled)| Some((shards.get()?, filled)));
     let samples = opened.flat_map(|database| [database; SAMPLES]);
     let samples = samples.filter_map(|(shards, filled)| {
         let shard = &shards[choose_filled(filled)?];
-        let (used, position) = shard.try_lock()?.sample()?;
-        Some((used, position, shard))
+        let (rank, position) = shard.try_lock()?.sample(policy)?;
+        Some((rank, position, shard))
     });
-    if let Some((used, position, shard)) = samples.min_by_key(|(used, ..)| *used) {
+    if let Some((rank, position, shard)) = samples.min_by_key(|(rank, ..)| *rank) {
         let removed = shard
             .try_lock()
-            .map(|mut table| table.remove_sample(used, position));
+            .map(|mut table| table.remove_sample(rank, position, policy));
         drop(removed);
     }
 }

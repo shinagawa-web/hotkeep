@@ -7,7 +7,7 @@ use libc::{RUSAGE_SELF, getrusage, timeval, uname};
 
 use crate::counts::{self, shorten_size};
 use crate::{
-    DATA, KEEPS_DATA, Key, MEMORY_LIMIT, POLICY_NAMES, REDIS_VERSION, blocking, calls, channels,
+    DATA, Key, MEMORY_LIMIT, POLICY, POLICY_NAMES, REDIS_VERSION, blocking, calls, channels,
     clients, cluster, database_count, limits, mode, replicas, saving, show_text,
 };
 
@@ -81,7 +81,7 @@ fn describe_clients() -> Option<String> {
 fn describe_memory() -> Option<String> {
     let memory = counts::measure_memory()?;
     let limit = MEMORY_LIMIT.load(Relaxed);
-    let policy = POLICY_NAMES[usize::from(KEEPS_DATA.load(Relaxed))];
+    let policy = POLICY_NAMES[usize::from(POLICY.load(Relaxed))];
     let ratio = memory.resident as f64 / memory.used as f64;
     let fields = [
         ("used_memory", memory.used.to_string()),
