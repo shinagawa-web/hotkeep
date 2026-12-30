@@ -1,3 +1,5 @@
+use std::hint::select_unpredictable;
+use std::iter::from_fn;
 use std::ops::Range;
 use std::slice;
 
@@ -10,9 +12,13 @@ const ENTRY_LIMIT: usize = 128;
 const SIZE_LIMIT: usize = 1536;
 const PAIR_SIZE_LIMIT: usize = 4096;
 const WIDE: u8 = u8::MAX;
-const SUMMED: usize = 128;
 const FILTER: usize = 64;
 const TIME: usize = size_of::<i64>();
+const WORD: usize = size_of::<u64>();
+const EACH: u64 = u64::MAX / 0xff;
+const EVEN: u64 = u64::MAX / 0x101;
+const EACH_SUM: u64 = u64::MAX / 0xffff;
+const SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;
 
 #[derive(Clone, Default)]
 pub struct Packed(Vec<u8>);
@@ -48,28 +54,38 @@ impl Packed {
     pub fn widen_for(&mut self, added: &[impl AsRef<[u8]>]) -> bool {
         let can_widen = self.is_short() && self.fits_wide(added);
         if can_widen {
-            let pairs = self.len() / 2;
+            let tags: Vec<_> = self.entries(0).step_by(2).map(tag).collect();
             self.0.pop();
-            self.grow(self.0.len() + 2);
-            self.0.extend([pairs as u8, WIDE]);
+            self.grow(self.0.len() + tags.len() + 2);
+            self.0.extend(&tags);
+            self.0.extend([tags.len() as u8, WIDE]);
         }
         can_widen
     }
 
     fn fits_wide(&self, added: &[impl AsRef<[u8]>]) -> bool {
-        self.has_room_within(PAIR_COUNT_LIMIT, PAIR_SIZE_LIMIT, added)
+        let tags = (self.len() + added.len()) / 2;
+        self.has_room_within(
+            PAIR_COUNT_LIMIT,
+            PAIR_SIZE_LIMIT.saturating_sub(tags),
+            added,
+        )
     }
 
     fn limits(&self) -> (usize, usize) {
         if self.is_short() {
             (COUNT_LIMIT, SIZE_LIMIT)
         } else {
-            (PAIR_COUNT_LIMIT, PAIR_SIZE_LIMIT)
+            (PAIR_COUNT_LIMIT, PAIR_SIZE_LIMIT - 1)
         }
     }
 
-    fn end(&self) -> usize {
+    fn width(&self) -> usize {
         1 + usize::from(!self.is_short())
+    }
+
+    fn end(&self, count: usize) -> usize {
+        if self.is_short() { 1 } else { 2 + count / 2 }
     }
 
     pub fn has_room_beside(&self, times: usize, added: &[impl AsRef<[u8]>]) -> bool {
@@ -90,7 +106,11 @@ impl Packed {
 
     pub fn reserve(&mut self, added: &[impl AsRef<[u8]>]) {
         if self.len() == 0 && self.fits_wide(added) {
-            let end = 1 + usize::from(!self.has_room(added));
+            let end = if self.has_room(added) {
+                1
+            } else {
+                2 + added.len() / 2
+            };
             self.grow(end + added.len() + size(added));
         }
     }
@@ -100,6 +120,9 @@ impl Packed {
     }
 
     pub fn find<const STEP: usize>(&self, wanted: &[u8]) -> Option<usize> {
+        if !self.is_short() {
+            return self.find_by_tag(wanted);
+        }
         let mut start = 0;
         for (position, lengths) in self.lengths().as_chunks::<STEP>().0.iter().enumerate() {
             if usize::from(lengths[0]) == wanted.len() {
@@ -113,7 +136,28 @@ impl Packed {
         None
     }
 
+    fn find_by_tag(&self, wanted: &[u8]) -> Option<usize> {
+        let lengths = self.lengths();
+        let (mut start, mut summed) = (0, 0);
+        for position in same_tags(self.tags(), tag(wanted)).map(|pair| pair * 2) {
+            if usize::from(lengths[position]) == wanted.len() {
+                start += sum(&lengths[summed..position]);
+                summed = position;
+                if self.0[start..][..wanted.len()] == *wanted {
+                    return Some(position);
+                }
+            }
+        }
+        None
+    }
+
     pub fn find_pairs(&self, wanted: &[Key], places: &mut [Option<usize>]) {
+        if !self.is_short() {
+            for (place, name) in places.iter_mut().zip(wanted) {
+                *place = self.find_by_tag(name).map(|position| position / 2);
+            }
+            return;
+        }
         let mut filter = [0_u32; FILTER];
         for (number, name) in wanted.iter().enumerate() {
             filter[mark(name)] |= 1 << number;
@@ -133,20 +177,21 @@ impl Packed {
         }
     }
 
-    pub fn pairs_before<'a>(&'a self, is_before: impl Fn(&'a [u8], &'a [u8]) -> bool) -> usize {
+    pub fn pairs_before<'a>(
+        &'a self,
+        is_before: impl Fn(&'a [u8], &'a [u8], usize) -> bool,
+    ) -> usize {
         let pairs = self.lengths().as_chunks::<2>().0;
         let (mut start, mut first, mut end) = (0, 0, pairs.len());
         while first < end {
             let middle = first.midpoint(end);
             let place = start + sum(pairs[first..middle].as_flattened());
             let [name, value] = pairs[middle].map(usize::from);
-            let (name, after) = self.0[place..].split_at(name);
-            if is_before(name, &after[..value]) {
-                start = place + name.len() + value;
-                first = middle + 1;
-            } else {
-                end = middle;
-            }
+            let after = place + name + value;
+            let is_before = is_before(&self.0[place..][..name], &self.0[..after], value);
+            start = select_unpredictable(is_before, after, start);
+            first = select_unpredictable(is_before, middle + 1, first);
+            end = select_unpredictable(is_before, end, middle);
         }
         first
     }
@@ -173,7 +218,11 @@ impl Packed {
         let bytes = self.bytes(range.clone());
         let place = self.bytes(0..position).end;
         rotate(&mut self.0, bytes, place);
-        rotate(&mut self.0[table..], range, position);
+        rotate(&mut self.0[table..], range.clone(), position);
+        if !self.is_short() {
+            let tags = table + self.len();
+            rotate(&mut self.0[tags..], halves(&range), position / 2);
+        }
     }
 
     pub fn put(&mut self, position: usize, entry: &Key) {
@@ -187,12 +236,15 @@ impl Packed {
 
     pub fn replace(&mut self, range: Range<usize>, added: &[impl AsRef<[u8]>]) {
         let count = self.len() + added.len() - range.len();
-        let (table, end) = (self.table(), self.end());
+        let (table, end) = (self.table(), self.end(count));
         let bytes = self.bytes(range.clone());
         let after = table - bytes.len() + size(added) + count + end;
         self.grow(after);
         if self.0.is_empty() {
             self.0.push(0);
+        }
+        if !self.is_short() {
+            self.replace_tags(halves(&range), added);
         }
         self.resize(table + range.start..table + range.end, added.len());
         self.resize(bytes.clone(), size(added));
@@ -203,9 +255,19 @@ impl Packed {
             self.0[table + range.start + position] = entry.len() as u8;
             start += entry.len();
         }
-        self.0[after - end] = (count / end) as u8;
+        let width = self.width();
+        self.0[after - width] = (count / width) as u8;
         if allocated(after) < self.0.capacity() / 2 {
             self.0.shrink_to(allocated(after));
+        }
+    }
+
+    fn replace_tags(&mut self, range: Range<usize>, added: &[impl AsRef<[u8]>]) {
+        let start = self.table() + self.len();
+        self.resize(start + range.start..start + range.end, added.len() / 2);
+        let pairs = added.as_chunks::<2>().0;
+        for (place, [name, _]) in self.0[start + range.start..].iter_mut().zip(pairs) {
+            *place = tag(name.as_ref());
         }
     }
 
@@ -246,11 +308,17 @@ impl Packed {
     }
 
     fn table(&self) -> usize {
-        self.0.len().saturating_sub(self.len() + self.end())
+        self.0
+            .len()
+            .saturating_sub(self.len() + self.end(self.len()))
     }
 
     fn lengths(&self) -> &[u8] {
         &self.0[self.table()..][..self.len()]
+    }
+
+    fn tags(&self) -> &[u8] {
+        &self.0[self.table() + self.len()..self.0.len() - self.width()]
     }
 
     fn bytes(&self, range: Range<usize>) -> Range<usize> {
@@ -284,9 +352,54 @@ fn rotate(bytes: &mut [u8], range: Range<usize>, place: usize) {
     }
 }
 
+fn halves(range: &Range<usize>) -> Range<usize> {
+    range.start.div_ceil(2)..range.end.div_ceil(2)
+}
+
+fn tag(name: &[u8]) -> u8 {
+    let (words, rest) = name.as_chunks::<WORD>();
+    let last = rest
+        .iter()
+        .fold(name.len() as u64, |bits, byte| bits << 8 | u64::from(*byte));
+    let mix = |bits: u64, word: u64| (bits.rotate_left(29) ^ word).wrapping_mul(SPREAD);
+    let bits = words
+        .iter()
+        .map(|word| u64::from_le_bytes(*word))
+        .fold(0, mix);
+    (mix(bits, last) >> 56) as u8
+}
+
+fn same_tags(tags: &[u8], wanted: u8) -> impl Iterator<Item = usize> {
+    let (groups, rest) = tags.as_chunks::<WORD>();
+    let rest = rest
+        .iter()
+        .enumerate()
+        .filter(move |(_, tag)| **tag == wanted);
+    let last = groups.len() * WORD;
+    let in_groups = groups.iter().enumerate().flat_map(move |(number, group)| {
+        let mut same = zero_bytes(u64::from_le_bytes(*group) ^ (EACH * u64::from(wanted)));
+        from_fn(move || {
+            let place = same.trailing_zeros() as usize / 8;
+            same &= same.wrapping_sub(1);
+            (place < WORD).then_some(number * WORD + place)
+        })
+    });
+    in_groups.chain(rest.map(move |(place, _)| last + place))
+}
+
+fn zero_bytes(word: u64) -> u64 {
+    word.wrapping_sub(EACH) & !word & (EACH << 7)
+}
+
 fn sum(lengths: &[u8]) -> usize {
-    let add = |lengths: &[u8]| lengths.iter().copied().map(u16::from).sum::<u16>();
-    lengths.chunks(SUMMED).map(add).map(usize::from).sum()
+    let (words, rest) = lengths.as_chunks::<WORD>();
+    let add = |sums, word: &[u8; WORD]| {
+        let word = u64::from_le_bytes(*word);
+        sums + (word & EVEN) + (word >> 8 & EVEN)
+    };
+    let sums: u64 = words.iter().fold(0, add);
+    let rest: usize = rest.iter().copied().map(usize::from).sum();
+    (sums.wrapping_mul(EACH_SUM) >> 48) as usize + rest
 }
 
 fn mark(name: &[u8]) -> usize {

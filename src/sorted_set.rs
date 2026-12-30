@@ -253,7 +253,7 @@ impl SortedSet {
         let is_before = before(score, after_equal);
         match self {
             SortedSet::Small(packed) => {
-                packed.pairs_before(|_, other| is_before(from_bytes(other)))
+                packed.pairs_before(|_, bytes, length| is_before(last_score(bytes, length)))
             }
             SortedSet::Large(large) => {
                 large.rank(large.find_place(score, |member| is_before(member.score)))
@@ -264,7 +264,7 @@ impl SortedSet {
     fn rank_of_name(&self, name: &[u8], after_equal: bool) -> usize {
         let is_before = before(name, after_equal);
         match self {
-            SortedSet::Small(packed) => packed.pairs_before(|other, _| is_before(other)),
+            SortedSet::Small(packed) => packed.pairs_before(|other, _, _| is_before(other)),
             SortedSet::Large(large) => large.rank(
                 large.search(|place| is_before(&large.members.items[place.position as usize].name)),
             ),
@@ -697,6 +697,15 @@ fn from_bytes(bytes: &[u8]) -> f64 {
     bytes.try_into().map_or_else(shorter, f64::from_le_bytes)
 }
 
+fn last_score(bytes: &[u8], length: usize) -> f64 {
+    let Some(last) = bytes.last_chunk() else {
+        return from_bytes(&bytes[bytes.len() - length..]);
+    };
+    let unused = 64 - 8 * length as u32;
+    let kept = u64::MAX.checked_shl(unused).unwrap_or(0);
+    f64::from_bits(u64::from_le_bytes(*last) & kept)
+}
+
 fn zeros(score: f64) -> usize {
     score.to_bits().trailing_zeros() as usize / 8
 }
@@ -716,7 +725,9 @@ fn add_to_packed(
     if let Some((after, true)) = added {
         let score = after + 0.0;
         let bytes = &score.to_le_bytes()[zeros(score)..];
-        let is_before = |other: &[u8], bytes: &[u8]| (from_bytes(bytes), other) <= (score, name);
+        let is_before = |other: &[u8], bytes: &[u8], length| {
+            (last_score(bytes, length), other) <= (score, name)
+        };
         let place = packed.pairs_before(is_before) * 2;
         match found {
             Some(start) => {
