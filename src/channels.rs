@@ -49,19 +49,19 @@ impl Subscriber {
 }
 
 impl Subscriptions {
-    fn new(client: &Client) -> Subscriptions {
+    fn new(client: &Client) -> Box<Subscriptions> {
         let (sender, queue) = unbounded_channel();
         let subscriber = Subscriber {
             queue: sender,
             waiting: AtomicUsize::new(0),
             task: client.task.clone(),
         };
-        Subscriptions {
+        Box::new(Subscriptions {
             id: client.id,
             subscriber: Arc::new(subscriber),
             queue,
             names: Default::default(),
-        }
+        })
     }
 
     fn count(&self, group: usize) -> usize {

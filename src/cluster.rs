@@ -305,7 +305,7 @@ pub fn is_holding() -> bool {
 
 pub async fn wait_to_write(changes_data: bool) {
     while changes_data && is_holding() {
-        sleep(HOLD_PAUSE).await;
+        Box::pin(sleep(HOLD_PAUSE)).await;
     }
 }
 

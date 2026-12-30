@@ -9,7 +9,7 @@ use std::io::{self, ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::num::NonZeroU16;
 use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::task::Poll;
@@ -599,7 +599,7 @@ impl Transaction {
             }
             if client.migration.is_some() {
                 self.shards = held.tables.numbers().collect();
-                client.stopped = Some(self);
+                client.stopped = Some(Box::new(self));
                 break;
             }
         }
@@ -1834,13 +1834,14 @@ async fn accept(listener: tokio::net::TcpListener) {
     }
 }
 
-fn start(stream: TcpStream, client: Client) {
+fn start(mut stream: TcpStream, mut client: Client) {
     counts::add(CONNECTIONS, 1);
     let task = client.task.clone();
-    task.get_or_init(|| tokio::spawn(serve(stream, client)).abort_handle());
+    let served = async move { serve(&mut stream, &mut client).await };
+    task.get_or_init(|| tokio::spawn(served).abort_handle());
 }
 
-async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
+async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
     stream.set_nodelay(true)?;
     let (input, mut output) = stream.split();
     let mut input = BufReader::new(Input(input));
@@ -1867,7 +1868,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                     });
                     if let Poll::Ready(filled) = filled.await {
                         filled?;
-                        meter.begin(Instant::now(), &client);
+                        meter.begin(Instant::now(), client);
                         break;
                     }
                 }
@@ -1882,7 +1883,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             let limit = transaction
                 .as_ref()
                 .map_or(REQUEST_LIMIT, |open| open.memory_left);
-            let mut next = pin!(read_request((&mut input).take(limit), logged_in));
+            let mut next = Box::pin(read_request((&mut input).take(limit), logged_in));
             let read = match poll_fn(|context| Poll::Ready(next.as_mut().poll(context))).await {
                 Poll::Ready(read) => read,
                 Poll::Pending => loop {
@@ -1914,22 +1915,22 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                     writing = failover::start_write(&request, transaction.as_ref()).await;
                 }
                 let before = replies.len();
-                let is_quick = meter.is_quick(&request, &client);
+                let is_quick = meter.is_quick(&request, client);
                 is_plain = is_quick && is_usual && !is_full(&request);
-                let is_refused = !is_quick
-                    && meter.watch(&request, transaction.is_some(), &mut client, &mut replies);
+                let is_refused =
+                    !is_quick && meter.watch(&request, transaction.is_some(), client, &mut replies);
                 scripts::REFUSED.set(false);
                 let answered = if is_refused {
                     Some(())
                 } else if is_plain {
-                    answer_plain(&mut request, &mut client, &mut replies)
+                    answer_plain(&mut request, client, &mut replies)
                 } else {
                     answer(
                         &mut request,
                         &mut logged_in,
                         &mut transaction,
                         &mut watching,
-                        &mut client,
+                        client,
                         &mut output,
                         &mut replies,
                     )
@@ -1948,7 +1949,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                     let reply = replies.get(start..).unwrap_or_default();
                     meter.uncount(is_quick);
                     if (transaction.is_none() || reply != QUEUED)
-                        && calls::note(meter.command(), &request, reply, &mut client)
+                        && calls::note(meter.command(), &request, reply, client)
                     {
                         meter.note_rejected(is_quick);
                     }
@@ -1956,7 +1957,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                 let added = replies.len().saturating_sub(before);
                 if meter.is_noted(added) {
                     let is_hidden = !logged_in || meter.was_open() && transaction.is_some();
-                    meter.note(&request, &mut client, added, is_hidden);
+                    meter.note(&request, client, added, is_hidden);
                 }
                 if !is_plain {
                     let queued = transaction.as_ref().map(|open| open.requests.len());
@@ -1977,7 +1978,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
                 send(&mut output, &mut replies).await?;
                 Box::pin(migration.run(&mut replies)).await;
                 let stopped = client.stopped.take();
-                answered = stopped.map_or(Some(()), |rest| rest.resume(&mut client, &mut replies));
+                answered = stopped.map_or(Some(()), |rest| rest.resume(client, &mut replies));
                 blocking::serve_ready();
             }
             drop(writing);
@@ -1990,7 +1991,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             }
             if let Some(port) = client.follower.take() {
                 send(&mut output, &mut replies).await?;
-                return Box::pin(replicas::feed(&port, &client, &mut input, &mut output)).await;
+                return Box::pin(replicas::feed(&port, client, &mut input, &mut output)).await;
             }
             if let Some(wait) = client.wait.take() {
                 client.listed.set(BLOCKED, true);
@@ -2003,7 +2004,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             }
         }
         if input.buffer().is_empty() {
-            meter.end(&request, &mut client);
+            meter.end(&request, client);
         }
         request.clear();
         if request.capacity() > KEPT_ARGUMENTS {
@@ -2035,7 +2036,7 @@ async fn serve(mut stream: TcpStream, mut client: Client) -> Result<()> {
             Box::pin(waiting.wait(input.get_ref(), &mut replies)).await?;
             client.listed.set(BLOCKED, false);
             calls::note_late(meter.command(), &replies);
-            meter.note(&request, &mut client, replies.len(), false);
+            meter.note(&request, client, replies.len(), false);
         }
     }
 }
@@ -2330,7 +2331,9 @@ async fn answer(
     }
     let runs_others = [&b"EXEC"[..], b"EVAL", b"EVALSHA"].contains(&name);
     let changes_data = || commands::is_valid_write(name, request) | runs_others;
-    cluster::wait_to_write(cluster::is_holding() && changes_data()).await;
+    if cluster::is_holding() {
+        cluster::wait_to_write(changes_data()).await;
+    }
     if name == b"EXEC" && scripts::is_busy() && transaction.take().is_some() {
         watching.end(&mut Locks::default());
         scripts::REFUSED.set(false);
@@ -2354,7 +2357,9 @@ async fn answer(
                 watching.end(&mut Locks::default())?;
                 replies.extend(b"-EXECABORT Transaction discarded because of previous errors.\r\n")
             }
-            Some(open) => open.run(&request[1..], watching, client, replies).await?,
+            Some(open) => {
+                Box::pin(open.run(&request[1..], watching, client, replies)).await?;
+            }
         }
         return Some(());
     }
@@ -2413,7 +2418,9 @@ async fn answer(
     let is_asking = mem::replace(&mut client.is_asking, name == b"ASKING") || is_asking;
     let is_asking = is_asking || name == b"RESTORE-ASKING";
     let (error, mut held) = loop {
-        cluster::wait_to_write(cluster::is_holding() && changes_data()).await;
+        if cluster::is_holding() {
+            cluster::wait_to_write(changes_data()).await;
+        }
         let mut held = Locks::new(client.database);
         let error = check_request(name, request, is_asking, client, &mut held)?;
         if error.as_deref() != Some(cluster::HELD_BACK) {
@@ -2692,7 +2699,7 @@ fn run_command(
             migrate::restore(key, [time, bytes], options, held, replies)?
         }
         (b"MIGRATE", words) if words.len() > 5 => match migrate::read(words) {
-            Ok(options) => client.migration = Some(options.start(held.database)),
+            Ok(options) => client.migration = Some(Box::new(options.start(held.database))),
             Err(error) => replies.extend(error.as_bytes()),
         },
         (b"SWAPDB", [_, first, second]) => keys::swap(first, second, held, replies)?,

@@ -3,7 +3,7 @@ use std::fmt::Write;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::slice;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -60,14 +60,14 @@ pub struct Listed {
     task: Arc<OnceLock<AbortHandle>>,
     names: Mutex<[Key; 3]>,
     waiter: Mutex<Weak<Waiter>>,
-    protocol: AtomicI64,
-    database: AtomicUsize,
-    last_use: AtomicU64,
+    protocol: AtomicU8,
+    database: AtomicU8,
+    last_use: AtomicU32,
     command: [AtomicU64; 4],
     flags: [AtomicBool; 6],
-    subscriptions: [AtomicUsize; 3],
-    queued: AtomicI64,
-    watched: AtomicUsize,
+    subscriptions: [AtomicU32; 3],
+    queued: AtomicI32,
+    watched: AtomicU32,
     is_killed: AtomicBool,
 }
 
@@ -91,13 +91,13 @@ pub struct Client {
     pub is_reading: bool,
     pub leaves_idle_time: bool,
     pub waiting: Option<Waiting>,
-    pub migration: Option<Migration>,
-    pub stopped: Option<Transaction>,
+    pub migration: Option<Box<Migration>>,
+    pub stopped: Option<Box<Transaction>>,
     pub follower: Option<Key>,
     pub wait: Option<Wait>,
-    pub saving: Option<Saving>,
+    pub saving: Option<Box<Saving>>,
     pub task: Arc<OnceLock<AbortHandle>>,
-    pub subscriptions: Option<Subscriptions>,
+    pub subscriptions: Option<Box<Subscriptions>>,
     pub address: SocketAddr,
     pub is_monitor: bool,
     pub line: String,
@@ -145,7 +145,7 @@ impl Client {
 
     pub fn change(&mut self, protocol: i64, name: Option<&Key>) {
         self.protocol = protocol;
-        self.listed.protocol.store(protocol, Relaxed);
+        self.listed.protocol.store(protocol as u8, Relaxed);
         if let Some(name) = name {
             hold(&self.listed.names)[0].clone_from(name);
         }
@@ -157,7 +157,7 @@ impl Client {
 
     pub fn select(&mut self, database: usize) {
         self.database = database;
-        self.listed.database.store(database, Relaxed);
+        self.listed.database.store(database as u8, Relaxed);
     }
 
     pub fn is_usual(&self) -> bool {
@@ -186,20 +186,21 @@ impl Listed {
             task: Arc::default(),
             names: Mutex::default(),
             waiter: Mutex::default(),
-            protocol: AtomicI64::new(2),
-            database: AtomicUsize::new(0),
-            last_use: AtomicU64::new(0),
+            protocol: AtomicU8::new(2),
+            database: AtomicU8::new(0),
+            last_use: AtomicU32::new(0),
             command: Default::default(),
             flags: Default::default(),
             subscriptions: Default::default(),
-            queued: AtomicI64::new(-1),
-            watched: AtomicUsize::new(0),
+            queued: AtomicI32::new(-1),
+            watched: AtomicU32::new(0),
             is_killed: AtomicBool::new(false),
         }
     }
 
     pub fn note_use(&self, now: Instant) {
-        self.last_use.store((now - self.start).as_secs(), Relaxed);
+        let seconds = (now - self.start).as_secs() as u32;
+        self.last_use.store(seconds, Relaxed);
     }
 
     pub fn note_command(&self, name: [u64; 4]) {
@@ -210,16 +211,16 @@ impl Listed {
 
     pub fn note_open(&self, queued: Option<usize>, watched: usize) {
         let was_used = self.queued.load(Relaxed) >= 0 || watched > 0;
-        let without = i64::from(was_used) - 1;
-        let count = queued.map_or(without, |count| count as i64);
+        let without = i32::from(was_used) - 1;
+        let count = queued.map_or(without, |count| count as i32);
         self.queued.store(count, Relaxed);
-        self.watched.store(watched, Relaxed);
+        self.watched.store(watched as u32, Relaxed);
         self.set(OPEN, queued.is_some());
     }
 
     pub fn note_subscriptions(&self, counts: [usize; 3]) {
         for (count, new) in self.subscriptions.iter().zip(counts) {
-            count.store(new, Relaxed);
+            count.store(new as u32, Relaxed);
         }
         self.set(SUBSCRIBED, counts != [0; 3]);
     }
@@ -254,7 +255,8 @@ impl Listed {
     }
 
     fn idle(&self) -> u64 {
-        self.age().saturating_sub(self.last_use.load(Relaxed))
+        self.age()
+            .saturating_sub(self.last_use.load(Relaxed).into())
     }
 
     fn flags(&self) -> String {

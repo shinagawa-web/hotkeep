@@ -95,9 +95,12 @@ pub fn run(
             b"HOTKEYS" => hot_keys(words, client.protocol, replies),
             b"MODULE" => bulks('*', 0, [""; 0].iter(), replies).ok_or(""),
             b"MONITOR" => monitor(client, held.in_multi, replies),
-            b"SHUTDOWN" => shut_down(words).map(|saving| client.saving = saving),
-            b"SAVE" => Saving::start(After::Reply).map(|saving| client.saving = Some(saving)),
-            b"BGSAVE" => saving::save_behind(words, replies).map(|saving| client.saving = saving),
+            b"SHUTDOWN" => shut_down(words).map(|saving| client.saving = saving.map(Box::new)),
+            b"SAVE" => {
+                Saving::start(After::Reply).map(|saving| client.saving = Some(Box::new(saving)))
+            }
+            b"BGSAVE" => saving::save_behind(words, replies)
+                .map(|saving| client.saving = saving.map(Box::new)),
             b"BGREWRITEAOF" => {
                 replies.extend(b"+Background append only file rewriting started\r\n");
                 Ok(())

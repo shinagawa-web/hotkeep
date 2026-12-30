@@ -581,6 +581,7 @@ impl Meter {
         };
         let command = calls::find_shown(&shown.to_ascii_lowercase());
         self.place = self.known.len();
+        self.known.reserve_exact(1);
         self.known.push(Counted {
             word: word.clone(),
             name,
