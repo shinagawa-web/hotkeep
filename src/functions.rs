@@ -12,6 +12,7 @@ use crate::{ERROR_LIMIT, Key, bulk, bulks, missing, set_kind, shorten, values};
 
 const NOT_FOUND: &str = "-ERR Function not found\r\n";
 const NOT_READ_ONLY: &str = "-ERR Can not execute a script with write flag using *_ro command.\r\n";
+const BAD_FIRST_LINE: &str = "Invalid library metadata";
 const BAD_NAME: &str = "Library names can only contain letters, numbers, or underscores(_) \
     and must be at least one character long";
 const BAD_POLICY: &str =
@@ -40,19 +41,17 @@ struct Function {
 }
 
 fn read_name(text: &[u8]) -> Loaded<String> {
-    let line = text.split(|byte| *byte == b'\n').next().unwrap_or_default();
-    let line = String::from_utf8_lossy(line);
-    let line = line.strip_prefix("#!").ok_or("Missing library metadata")?;
-    let mut words = line.split_whitespace();
-    let engine = words.next().unwrap_or_default();
-    let is_lua = engine.eq_ignore_ascii_case("lua");
-    is_lua
-        .then_some(())
-        .ok_or(format!("Engine '{engine}' not found"))?;
+    let has_start = text.starts_with(b"#!");
+    has_start.then_some(()).ok_or("Missing library metadata")?;
+    let end = text.iter().position(|byte| *byte == b'\n');
+    let end = end.ok_or(BAD_FIRST_LINE)?;
+    let words = scripts::read_first_line(&text[..end]);
+    let (engine, words) = words.ok_or(BAD_FIRST_LINE)?;
     let mut name = None;
-    for word in words {
-        let value = word.strip_prefix("name=");
-        let value = value.ok_or(format!("Invalid metadata value given: {word}"))?;
+    for word in &words {
+        let value = word.split_once('=');
+        let value = value.filter(|(option, _)| option.eq_ignore_ascii_case("name"));
+        let (_, value) = value.ok_or(format!("Invalid metadata value given: {word}"))?;
         let is_first = name.replace(value).is_none();
         is_first
             .then_some(())
@@ -62,6 +61,10 @@ fn read_name(text: &[u8]) -> Loaded<String> {
     let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
     let is_good = !name.is_empty() && name.bytes().all(is_plain);
     is_good.then_some(()).ok_or(BAD_NAME)?;
+    let is_lua = engine.eq_ignore_ascii_case("lua");
+    is_lua
+        .then_some(())
+        .ok_or(format!("Engine '{engine}' not found"))?;
     Ok(name.into())
 }
 

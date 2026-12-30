@@ -18,12 +18,22 @@ const SHORT: usize = 44;
 const PASSWORD_SETTINGS: [&[u8]; 2] = [b"primaryauth", b"masterauth"];
 const NO_FREQUENCY: &str =
     "-ERR An LFU maxmemory policy is not selected, access frequency not tracked\r\n";
-const OBJECT_HELP: &str = "*5\r\n\
-    +ENCODING <key>: the name of the form of the value\r\n\
-    +FREQ <key>: refused, since uses are not counted\r\n\
-    +HELP: these lines\r\n\
-    +IDLETIME <key>: the seconds since the key was last used\r\n\
-    +REFCOUNT <key>: the number of references to the value\r\n";
+const OBJECT_HELP: &str = "*15\r\n\
+    +OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:\r\n\
+    +ENCODING <key>\r\n\
+    +    Return the kind of internal representation used in order to store the value\r\n\
+    +    associated with a <key>.\r\n\
+    +FREQ <key>\r\n\
+    +    Return the access frequency index of the <key>. The returned integer is\r\n\
+    +    proportional to the logarithm of the recent access frequency of the key.\r\n\
+    +IDLETIME <key>\r\n\
+    +    Return the idle time of the <key>, that is the approximated number of\r\n\
+    +    seconds elapsed since the last access to the key.\r\n\
+    +REFCOUNT <key>\r\n\
+    +    Return the number of references of the value associated with the specified\r\n\
+    +    <key>.\r\n\
+    +HELP\r\n\
+    +    Print this help.\r\n";
 
 impl Table {
     pub fn look_at(&self, key: &[u8]) -> Option<&Item> {
@@ -222,6 +232,7 @@ fn settings(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let threshold = measures::SETTINGS[measures::BUSY].get().to_string();
     settings.push(["lua-time-limit", &threshold]);
     let names: Vec<_> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
+    settings.sort_unstable();
     settings.retain(|[setting, _]| {
         let mut names = names.iter();
         names.any(|name| scan::matches(name, setting.as_bytes()))

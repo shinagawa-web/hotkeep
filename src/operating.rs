@@ -32,6 +32,12 @@ const BAD_TIMEOUT: &str = "-ERR timeout is not an integer or out of range\r\n";
 const NEGATIVE_TIMEOUT: &str = "-ERR timeout is negative\r\n";
 const NO_KEY: &str = "-ERR no such key\r\n";
 const BIG_NUMBER: &str = "1234567999999999999999999999999999999";
+const OTHER_SETTINGS: [&str; 4] = [
+    "lua-time-limit",
+    "maxmemory",
+    "maxmemory-policy",
+    "requirepass",
+];
 const HOT_KEYS_HELP: &str = "*3\r\n\
     +GET: the keys used most in the last second\r\n\
     +HELP: these lines\r\n\
@@ -108,7 +114,26 @@ pub fn run(
     Some(())
 }
 
+fn refuse_repeats(pairs: &[Key]) -> Result<(), String> {
+    let mut before = Vec::new();
+    for pair in pairs.chunks(2) {
+        let shown = String::from_utf8_lossy(&pair[0]);
+        let name = shown.to_lowercase();
+        let is_measured = SETTINGS.iter().any(|setting| setting.name == name);
+        if !is_measured && !OTHER_SETTINGS.contains(&&*name) {
+            break;
+        }
+        let start = "-ERR CONFIG SET failed (possibly related to argument";
+        let error = format!("{start} '{shown}') - duplicate parameter\r\n");
+        let is_new = !before.contains(&name);
+        is_new.then_some(()).ok_or(error)?;
+        before.push(name);
+    }
+    Ok(())
+}
+
 pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
+    refuse_repeats(pairs)?;
     let mut changes = Vec::new();
     let (mut password, mut memory_limit, mut memory_policy) = (None, None, None);
     for pair in pairs.chunks(2) {
@@ -147,11 +172,6 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
         let read = setting.read(value);
         let read = read.map_err(|error| format!("{start}{error}\r\n"))?;
         changes.push((setting, read));
-        let is_new = changes[1..]
-            .iter()
-            .all(|(before, _)| before.name != changes[0].0.name);
-        let error = format!("{start}duplicate parameter\r\n");
-        is_new.then_some(()).ok_or(error)?;
     }
     if let Some(limit) = memory_limit {
         keys::change_memory_limit(limit, held).ok_or("")?;

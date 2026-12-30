@@ -614,6 +614,10 @@ pub fn needs_room(name: &[u8], request: &[Key]) -> bool {
     find_valid(name, request).is_some() && adds_data(name, request)
 }
 
+pub fn is_script(name: &[u8]) -> bool {
+    name.starts_with(b"EVAL") || name.starts_with(b"FCALL")
+}
+
 pub fn is_valid_write(name: &[u8], request: &[Key]) -> bool {
     (is_write(name) || functions::is_change(name, request)) && find_valid(name, request).is_some()
 }
@@ -693,7 +697,7 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Shards> {
     Some(match places {
         NotInMulti | AllNotInMulti => return None,
         AllShards => Shards::All,
-        TimeoutAndCounted if name.starts_with(b"EVAL") || name.starts_with(b"FCALL") => Shards::All,
+        TimeoutAndCounted if is_script(name) => Shards::All,
         Sorted if sort::reads_other_keys(name, &request[2..]) => Shards::All,
         _ => find_keys(name, request, &places).map_or(Shards::Nowhere, Shards::of),
     })

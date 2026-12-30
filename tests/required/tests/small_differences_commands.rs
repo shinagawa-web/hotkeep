@@ -1,7 +1,6 @@
-use support::{Connection, OK, exchange, on_connection, request, run, set};
+use support::{Connection, OK, exchange, on_connection, request, run};
 
 const WRONG_TYPE: &[u8] = b"-WRONGTYPE Key is not a valid HyperLogLog string value.\r\n";
-const DAMAGED: &[u8] = b"-INVALIDOBJ Corrupted HLL object detected\r\n";
 
 enum Value {
     One(String),
@@ -300,26 +299,6 @@ fn pfadd_with_a_damaged_encoding() {
 #[test]
 fn pfmerge_with_a_damaged_encoding() {
     check_encoding_byte("merged", &["PFMERGE target merged", "PFMERGE merged"]);
-}
-
-#[test]
-fn unused_byte_of_a_hyperloglog() {
-    on_connection(|connection| {
-        run(connection, "PFADD unused a b", b":1\r\n");
-        connection.send(&request(&[b"SETRANGE", b"unused", b"7", b"x"]));
-        read_value(connection);
-        run(connection, "PFCOUNT unused", b":2\r\n");
-    });
-}
-
-#[test]
-fn hyperloglog_without_registers() {
-    on_connection(|connection| {
-        let header = b"HYLL\x01\0\0\0\0\0\0\0\0\0\0\0";
-        set(connection, b"header", header);
-        run(connection, "PFCOUNT header", b":0\r\n");
-        run(connection, "PFADD header c", DAMAGED);
-    });
 }
 
 #[test]

@@ -12,6 +12,7 @@ const REGISTERS: usize = 16384;
 const REGISTER_BITS: u32 = REGISTERS.ilog2();
 const RANK_BITS: u32 = 6;
 const RANKS: usize = 1 << RANK_BITS;
+const FIRST_BYTES: u8 = ((REGISTERS * RANKS) >> 16) as u8;
 const SMALL_LIMIT: usize = 1000;
 const LARGE_LENGTH: usize = MARK.len() + REGISTERS / 4 * 3;
 const NOT_VALID: &str = "-WRONGTYPE Key is not a valid HyperLogLog string value.\r\n";
@@ -40,9 +41,12 @@ fn split(entry: Entry) -> (usize, u8) {
 
 fn check(text: &[u8]) -> Outcome<()> {
     let content = text.strip_prefix(MARK).ok_or(NOT_VALID)?;
+    let is_large = text.len() == LARGE_LENGTH;
+    let starts_well = is_large || content.first().is_none_or(|byte| *byte < FIRST_BYTES);
+    starts_well.then_some(()).ok_or(NOT_VALID)?;
     let (entries, rest) = content.as_chunks();
     let mut registers = entries.iter().map(|entry| split(*entry).0);
-    let is_valid = text.len() == LARGE_LENGTH
+    let is_valid = is_large
         || rest.is_empty()
             && entries.len() <= SMALL_LIMIT
             && registers
