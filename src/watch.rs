@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::{
     CHANGES, Key, Locks, NEVER, REQUEST_LIMIT, SHARDS, Table, copies, find_shard, find_table,
-    hash_key, lock_table, now, replicas, scripts, wait_for,
+    hash_key, lock_table, now, replicas, scripts,
 };
 
 const WATCH_MEMORY: u64 = 256;
@@ -31,7 +31,7 @@ impl Watching {
             let key = &watched.1;
             self.memory += key.len() as u64 * 2 + WATCH_MEMORY;
             (self.memory <= REQUEST_LIMIT).then_some(())?;
-            let table = wait_for(find_table(number)?);
+            let table = find_table(number)?.wait();
             if scripts::REFUSED.take() {
                 self.changed.store(true, Relaxed);
                 continue;

@@ -723,6 +723,7 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Shards> {
     Some(match places {
         NotInMulti | AllNotInMulti => return None,
         AllShards => Shards::All,
+        First if name == b"CLUSTERSCAN" => Shards::All,
         TimeoutAndCounted if is_script(name) => Shards::All,
         Sorted if sort::reads_other_keys(name, &request[2..]) => Shards::All,
         _ => find_keys(name, request, &places).map_or(Shards::Nowhere, Shards::of),

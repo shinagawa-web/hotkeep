@@ -2,16 +2,17 @@ use std::collections::BTreeSet;
 use std::hint::spin_loop;
 use std::io::Write;
 use std::iter::successors;
-use std::mem;
 use std::sync::atomic::Ordering::Relaxed;
+use std::{mem, thread};
 
 use crate::clients::Client;
 use crate::watch::count_changes;
 use crate::{
-    DATA, DATABASES, DUE, Item, Key, LOCK_STARTS, Locked, Locks, MEMORY_LIMIT, NEVER, NO_DATABASE,
-    NOT_A_NUMBER, Outcome, Row, Rows, SHARDS, SPINS, STORED, SYNTAX_ERROR, Shard, Table, bulk,
-    change_stored, cluster, find_shard, find_table, hash_key, lock_shard, lock_table, missing, now,
-    parse_number, random, room, run_noted, scan, select, shard_count, shorten, wait_for,
+    DATA, DATABASES, DUE, Item, Key, LOCK_PAUSE, LOCK_STARTS, Locked, Locks, MEMORY_LIMIT, NEVER,
+    NO_DATABASE, NOT_A_NUMBER, Outcome, Row, Rows, SHARDS, SPINS, STORED, SYNTAX_ERROR, Shard,
+    Table, bulk, change_stored, cluster, find_shard, find_table, hash_key, lock_shard, lock_table,
+    missing, now, parse_number, random, room, run_noted, scan, select, shard_count, shorten,
+    wait_for,
 };
 use crate::{commands, copies, counts, operating, replicas, scripts};
 
@@ -187,14 +188,43 @@ pub fn lock_sorted(numbers: impl Iterator<Item = usize>, held: &mut Locks) -> Op
         if let Err(place) = held.tables.find(number)
             && let Some(table) = find_table(number)
         {
-            let table = if held.in_script {
-                table.try_lock()
-            } else {
-                wait_for(table)
+            if !held.in_script {
+                lock_in_order(number, held)?;
+                continue;
+            }
+            let table = match held.turn {
+                Some(_) => lock_first(table),
+                None => table.try_lock(),
             };
             held.missed |= table.is_none();
             held.tables.insert(place, number, table?);
         }
+    }
+    Some(())
+}
+
+fn lock_first(table: &'static Shard) -> Option<Locked> {
+    table.try_lock().or_else(|| {
+        scripts::IS_STRAYING.store(true, Relaxed);
+        let table = table.lock();
+        scripts::IS_STRAYING.store(false, Relaxed);
+        table
+    })
+}
+
+fn lock_in_order(number: usize, held: &mut Locks) -> Option<()> {
+    let mut wanted = vec![number];
+    while let Some(number) = wanted.pop() {
+        let table = wait_for(&find_table(number)?.0, !held.tables.is_empty())?;
+        if let (Some(table), Err(place)) = (table, held.tables.find(number)) {
+            held.tables.insert(place, number, Locked(table));
+            continue;
+        }
+        wanted.push(number);
+        wanted.extend(held.tables.numbers());
+        wanted.sort_unstable_by(|number, other| other.cmp(number));
+        held.tables.clear();
+        thread::sleep(LOCK_PAUSE);
     }
     Some(())
 }
