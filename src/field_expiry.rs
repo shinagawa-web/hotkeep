@@ -257,7 +257,18 @@ impl Hash {
         last
     }
 
-    pub fn has_ended(&self) -> bool {
+    fn remove_past(&mut self, now: i64) -> usize {
+        let Hash::Timed(packed) = self else {
+            return 0;
+        };
+        let kept = packed.without_past(now);
+        let removed = (packed.len() - kept.len()) / 3;
+        *packed = kept;
+        self.leave_times();
+        removed
+    }
+
+    pub fn has_ended(&self, now: impl FnOnce() -> i64) -> bool {
         match self {
             Hash::Timed(packed) => {
                 let now = now();
@@ -286,11 +297,16 @@ impl Value {
     }
 
     pub fn has_ended(&self) -> bool {
-        self.hash().is_some_and(Hash::has_ended)
+        self.hash().is_some_and(|hash| hash.has_ended(now))
     }
 
     fn remove_expired(&mut self, now: i64, most: usize) -> Vec<Value> {
         let mut removed = Vec::new();
+        if let Value::Group(group) = self
+            && let Group::Hash(hash) = &mut **group
+        {
+            removed.resize_with(hash.remove_past(now), || Value::Text(Key::default()));
+        }
         while removed.len() < most
             && let Some(position) = self.hash().and_then(|hash| hash.first_expired(now))
             && let Value::Group(group) = self
