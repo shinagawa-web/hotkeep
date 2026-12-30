@@ -180,6 +180,18 @@ fn large_requests_and_replies_are_logged() {
 }
 
 #[test]
+fn a_large_reply_in_a_transaction_is_logged() {
+    let server = start_server();
+    let mut connection = server.connect("");
+    run(&mut connection, "SETRANGE key 1100000 x", b":1100001\r\n");
+    run(&mut connection, "MULTI", OK);
+    run(&mut connection, "GETRANGE key 0 -1", QUEUED);
+    ask(&mut connection, "EXEC");
+    let reply = ask(&mut connection, "COMMANDLOG GET -1 large-reply");
+    assert!(reply.iter().any(|text| text == "GETRANGE"), "{reply:?}");
+}
+
+#[test]
 fn the_command_log_shares_slow_commands_with_the_slow_log() {
     let server = start_server();
     let mut connection = server.connect("");
