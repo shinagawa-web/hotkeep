@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::io::Write;
 use std::mem;
 
@@ -6,14 +5,15 @@ use crate::blocking::nothing;
 use crate::commands::split_keys;
 use crate::counts;
 use crate::keys::NO_KEY;
+use crate::large_list::find_equal;
 use crate::long_float::LongFloat;
 use crate::sets::{COUNT_OUT_OF_RANGE, check_length, choose_positions};
 use crate::sorted_set::NOT_A_FLOAT;
 use crate::{
-    Field, Group, Hash, Key, LargeList, List, Locks, NOT_A_COUNT, NOT_A_NUMBER, Outcome,
-    SYNTAX_ERROR, WRONG_TYPE, allocated, bulk, bulks, change_group, change_group_at, change_list,
-    find_range, from_start, hash_key, lock_all, lock_shard, missing, parse_number, push, random,
-    read_list, read_positions, take, trim, wrong_number,
+    Field, Group, Hash, Key, List, Locks, NOT_A_COUNT, NOT_A_NUMBER, Outcome, SYNTAX_ERROR,
+    WRONG_TYPE, bulk, bulks, change_group, change_group_at, change_list, find_range, from_start,
+    hash_key, lock_all, lock_shard, missing, parse_number, push, random, read_list, read_positions,
+    take, trim, wrong_number,
 };
 
 const STEP_NOT_FINITE: &str = "-ERR value is NaN or Infinity\r\n";
@@ -48,10 +48,10 @@ impl Hash {
 
 impl List {
     fn enlarge_for(&mut self, value: &Key) {
-        if matches!(self, List::Small(packed) if !packed.has_room(&[value])) {
-            let mut large = LargeList::default();
-            large.push(&mut self.take(0..self.len()), false);
-            *self = List::Large(Box::new(large));
+        if let List::Small(packed) = self
+            && !packed.has_room(&[value])
+        {
+            *self = List::Large(Box::new(mem::take(packed).into()));
         }
     }
 
@@ -59,11 +59,7 @@ impl List {
         self.enlarge_for(value);
         match self {
             List::Small(packed) => packed.replace(position..position + 1, &[value]),
-            List::Large(large) => {
-                large.memory += allocated(value.len());
-                mem::swap(&mut large.values[position], value);
-                large.memory -= allocated(value.len());
-            }
+            List::Large(large) => large.replace(position, value),
         }
     }
 
@@ -71,55 +67,44 @@ impl List {
         self.enlarge_for(value);
         match self {
             List::Small(packed) => packed.insert(position, &[value]),
-            List::Large(large) => {
-                large.memory += allocated(value.len());
-                large.values.insert(position, mem::take(value));
-            }
+            List::Large(large) => large.insert(position, value),
         }
     }
 
     fn find(&self, wanted: &[u8], from_end: bool, most: usize) -> impl Iterator<Item = usize> {
-        let length = self.len();
-        (0..most.min(length))
-            .map(move |distance| place(distance, from_end, length))
-            .filter(move |position| self.get(*position) == Some(wanted))
+        let most = most.min(self.len());
+        let first = if from_end { self.len() - most } else { 0 };
+        let (small, large) = match self {
+            List::Small(packed) => {
+                let entries = packed.entries(first).take(most);
+                (find_equal(entries, first, wanted, from_end), None)
+            }
+            List::Large(large) => {
+                let found = large.find(wanted, from_end, first..first + most);
+                (Vec::new(), Some(found))
+            }
+        };
+        small.into_iter().chain(large.into_iter().flatten())
     }
 
     fn take_equal(&mut self, wanted: &[u8], from_end: bool, most: usize) -> Vec<Key> {
-        let length = self.len();
-        let List::Large(large) = self else {
-            let found = self.find(wanted, from_end, length).take(most);
-            let found = found.collect::<BTreeSet<_>>().into_iter().rev();
-            return found
-                .flat_map(|position| self.take(position..position + 1))
-                .collect();
-        };
-        let mut kept = 0;
-        for distance in 0..length {
-            let position = place(distance, from_end, length);
-            if distance - kept == most || *large.values[position] != *wanted {
-                large.values.swap(position, place(kept, from_end, length));
-                kept += 1;
-            }
+        let found = self.find(wanted, from_end, usize::MAX).take(most);
+        let mut found = found.collect::<Vec<_>>();
+        if !from_end {
+            found.reverse();
         }
-        large.take(if from_end {
-            0..length - kept
-        } else {
-            kept..length
-        })
+        match self {
+            List::Large(large) if !found.is_empty() => large.take_each(&found),
+            _ => found
+                .into_iter()
+                .flat_map(|position| self.take(position..position + 1))
+                .collect(),
+        }
     }
 
     fn take_end(&mut self, in_front: bool) -> Vec<Key> {
-        let position = place(0, !in_front, self.len());
+        let position = if in_front { 0 } else { self.len() - 1 };
         self.take(position..position + 1)
-    }
-}
-
-fn place(distance: usize, from_end: bool, length: usize) -> usize {
-    if from_end {
-        length - 1 - distance
-    } else {
-        distance
     }
 }
 

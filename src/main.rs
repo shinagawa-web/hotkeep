@@ -36,6 +36,7 @@ use conditions::Condition;
 use counts::{COMMANDS, CONNECTIONS, EVICTED, EXPIRED, SENT};
 use ends::End;
 use field_expiry::ExpiringHash;
+use large_list::LargeList;
 use measures::{Meter, has_password, hold};
 use packed::Packed;
 use path_hashes::PathHash;
@@ -73,6 +74,7 @@ mod held;
 mod hyperloglog;
 mod info;
 mod keys;
+mod large_list;
 mod large_whole;
 mod lcs;
 mod limits;
@@ -302,12 +304,6 @@ struct LargeHash {
 enum List {
     Small(Packed),
     Large(Box<LargeList>),
-}
-
-#[derive(Clone, Default)]
-struct LargeList {
-    values: VecDeque<Key>,
-    memory: usize,
 }
 
 #[derive(Clone)]
@@ -1008,17 +1004,14 @@ impl List {
     fn len(&self) -> usize {
         match self {
             List::Small(packed) => packed.len(),
-            List::Large(large) => large.values.len(),
+            List::Large(large) => large.len(),
         }
     }
 
     fn memory(&self) -> usize {
         match self {
             List::Small(packed) => packed.memory(),
-            List::Large(large) => {
-                let room = allocated(large.values.capacity() * size_of::<Key>());
-                LIST_MEMORY + room + large.memory
-            }
+            List::Large(large) => large.memory(),
         }
     }
 
@@ -1026,7 +1019,7 @@ impl List {
         match self {
             List::Small(packed) if position < packed.len() => Some(packed.entry(position)),
             List::Small(_) => None,
-            List::Large(large) => large.values.get(position).map(Deref::deref),
+            List::Large(large) => large.get(position),
         }
     }
 
@@ -1037,7 +1030,10 @@ impl List {
                 let entries = packed.entries(range.start);
                 bulks('*', count, entries.take(count), replies)
             }
-            List::Large(large) => bulks('*', count, large.values.range(range), replies),
+            List::Large(large) => {
+                write_integer(b'*', count as i64, replies);
+                large.write(range, replies)
+            }
         }
     }
 
@@ -1052,10 +1048,7 @@ impl List {
                 }
                 return;
             }
-            let mut large = LargeList::default();
-            let before = packed.entries(0).map(Key::from);
-            large.push(&mut before.collect::<Vec<_>>(), false);
-            *self = List::Large(Box::new(large));
+            *self = List::Large(Box::new(mem::take(packed).into()));
         }
         if let List::Large(large) = self {
             large.push(values, in_front);
@@ -1073,28 +1066,6 @@ impl List {
             }
             List::Large(large) => large.take(range),
         }
-    }
-}
-
-impl LargeList {
-    fn push(&mut self, values: &mut [Key], in_front: bool) {
-        self.memory += values_memory(values);
-        self.values.reserve(values.len());
-        let values = values.iter_mut().map(mem::take);
-        if in_front {
-            values.for_each(|value| self.values.push_front(value));
-        } else {
-            self.values.extend(values);
-        }
-    }
-
-    fn take(&mut self, range: Range<usize>) -> Vec<Key> {
-        let taken = self.values.drain(range).collect::<Vec<_>>();
-        self.memory -= values_memory(&taken);
-        if self.values.len() < self.values.capacity() / 4 {
-            self.values.shrink_to(self.values.len() * 2);
-        }
-        taken
     }
 }
 
@@ -2113,10 +2084,6 @@ fn allocated(length: usize) -> usize {
 
 fn fitting<T>(count: usize) -> usize {
     allocated(count * size_of::<T>()) / size_of::<T>()
-}
-
-fn values_memory(values: &[Key]) -> usize {
-    values.iter().map(|value| allocated(value.len())).sum()
 }
 
 fn change_stored(before: usize, after: usize) {
