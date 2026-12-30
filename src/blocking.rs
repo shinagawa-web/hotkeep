@@ -20,8 +20,8 @@ use crate::commands::find_shards;
 use crate::replicas::first_of;
 use crate::sorted_set::read_float;
 use crate::{
-    Key, Locks, Outcome, Table, hash_key, keys, lists, lock_shard, now, parse_number,
-    sorted_set_algebra, stream_groups, streams, wrong_number,
+    Key, Locks, OUT_OF_MEMORY, Outcome, Table, hash_key, is_refused, keys, lists, lock_shard, now,
+    parse_number, sorted_set_algebra, stream_groups, streams, wrong_number,
 };
 
 const NOT_A_TIMEOUT: &str = "-ERR timeout is not a float or out of range\r\n";
@@ -209,7 +209,11 @@ fn serve_first(database: usize, key: &[u8]) -> Option<()> {
     if let Some(sender) = sender {
         let mut reply = Vec::new();
         let (name, request) = (&waiter.name, &waiter.request);
-        try_now(name, request, waiter.protocol, &mut held, &mut reply)?;
+        if is_refused(name, request) {
+            reply.extend(OUT_OF_MEMORY.as_bytes());
+        } else {
+            try_now(name, request, waiter.protocol, &mut held, &mut reply)?;
+        }
         drop(held);
         let _ = sender.send(reply);
     }
