@@ -141,6 +141,7 @@ const STACK: usize = 8 * 1024 * 1024;
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
 const NEVER: i64 = i64::MIN;
+const KEPT_BLOCK: usize = 64;
 const READ_TOGETHER: usize = 1024;
 const FETCH_TOGETHER: usize = 16;
 const FETCH_AHEAD: usize = 8;
@@ -1360,6 +1361,17 @@ impl Item {
         }
     }
 
+    fn keep_blocks(&mut self, before: &mut Item) {
+        mem::swap(&mut self.key, &mut before.key);
+        if let (Value::Text(text), Value::Text(other)) = (&mut self.value, &mut before.value)
+            && text.len() == other.len()
+            && text.len() <= KEPT_BLOCK
+        {
+            text.swap_with_slice(other);
+            mem::swap(text, other);
+        }
+    }
+
     fn mark_used(&self) -> &Item {
         self.used.store(CLOCK.load(Relaxed), Relaxed);
         self
@@ -1608,7 +1620,8 @@ impl Table {
         self.change_field_end(position, before, after);
         let is_limited = MEMORY_LIMIT.load(Relaxed) > 0;
         if let Some(position) = found {
-            let replaced = mem::replace(&mut self.rows.items[position], item);
+            let mut replaced = mem::replace(&mut self.rows.items[position], item);
+            self.rows.items[position].keep_blocks(&mut replaced);
             if is_limited {
                 change_stored(replaced.memory(), self.rows.items[position].memory());
             }

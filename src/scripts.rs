@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::ffi::{CStr, c_void};
 use std::io::Write;
@@ -262,7 +262,7 @@ struct Named {
 struct Run<'a> {
     client: &'a mut Client,
     held: &'a mut Locks,
-    declared: &'a BTreeSet<usize>,
+    declared: &'a [usize],
     reads_only: bool,
     is_full: bool,
     in_one_slot: bool,
@@ -747,7 +747,7 @@ pub fn run(
     let found = if is_function {
         functions::find(text, name.ends_with(b"_RO"))?
     } else if name.starts_with(b"EVALSHA") {
-        find(text)?.ok_or(NO_SCRIPT.into())
+        find(text)?.ok_or_else(|| NO_SCRIPT.into())
     } else {
         load(text)?
     };
@@ -768,7 +768,9 @@ pub fn run(
     let first = held.database * SHARDS;
     let (names, values) = words.split_at(count);
     let declared = names.iter().map(|key| first + find_shard(hash_key(key)));
-    let declared: BTreeSet<_> = declared.collect();
+    let mut declared: Vec<_> = declared.collect();
+    declared.sort_unstable();
+    declared.dedup();
     let (database, in_multi, protocol) = (held.database, held.in_multi, client.protocol);
     let mut result = None;
     while result.is_none() {
@@ -787,10 +789,13 @@ pub fn run(
             reads_only,
             is_full,
             in_one_slot: script.in_one_slot && cluster::is_on(),
-            slot: names.first().map(|key| find_slot(key)),
+            slot: names
+                .first()
+                .filter(|_| cluster::is_on())
+                .map(|key| find_slot(key)),
             strays: false,
             stage: stage.clone(),
-            protocol: Arc::default(),
+            protocol: stage.clone(),
             tally: Tally::new(),
             named: NAMED.take(),
             answer: Ok(Ok(Vec::new())),
@@ -863,7 +868,7 @@ fn run_script(
         tables: Cell::new(TABLES),
         fields: &state.fields,
     };
-    let mut reply = Vec::new();
+    let mut reply = Vec::with_capacity(REPLY_ROOM);
     write_value(&value, &answer, DEPTH, &mut reply)?;
     Ok(reply)
 }
@@ -1126,11 +1131,15 @@ impl Run<'_> {
         (before != Err(KILLED)).then_some(()).ok_or(KILLED_REPLY)
     }
 
+    fn is_declared(&self, number: usize) -> bool {
+        self.declared.binary_search(&number).is_ok()
+    }
+
     fn note_shards(&mut self, named: &Named, request: &[Key]) {
         if named.has_one_key {
             let shard = find_shard(hash_key(&request[1]));
             let number = self.held.database * SHARDS + shard;
-            self.strays |= !self.declared.contains(&number);
+            self.strays |= !self.is_declared(number);
             return;
         }
         let name = &*named.name;
@@ -1138,7 +1147,7 @@ impl Run<'_> {
         self.strays |= match commands::find_shards(name, request) {
             Some(Shards::Certain(shards)) => databases.iter().any(|database| {
                 let mut numbers = shards.iter().map(|shard| database * SHARDS + shard);
-                numbers.any(|number| !self.declared.contains(&number))
+                numbers.any(|number| !self.is_declared(number))
             }),
             shards => matches!(shards, Some(Shards::All)),
         };
@@ -1304,10 +1313,15 @@ unsafe fn read_word(state: *mut lua_State, place: i32) -> Option<Key> {
     }
 }
 
-fn join_lines(text: &[u8]) -> Vec<u8> {
+fn join_lines(text: &[u8]) -> impl Iterator<Item = u8> {
     let bytes = text.iter();
-    let bytes = bytes.map(|byte| if b"\r\n".contains(byte) { b' ' } else { *byte });
-    bytes.collect()
+    bytes.map(|byte| if b"\r\n".contains(byte) { b' ' } else { *byte })
+}
+
+fn write_whole(number: i64, reply: &mut Vec<u8>) {
+    reply.push(b':');
+    reply.extend(number.to_string().as_bytes());
+    reply.extend(b"\r\n");
 }
 
 fn write_line(kind: u8, text: &[u8], reply: &mut Vec<u8>) {
@@ -1326,8 +1340,8 @@ fn write_value(
         Value::String(text) => {
             bulk(&text.as_bytes(), reply);
         }
-        Value::Integer(number) => write!(reply, ":{number}\r\n")?,
-        Value::Number(number) => write!(reply, ":{}\r\n", *number as i64)?,
+        Value::Integer(number) => write_whole(*number, reply),
+        Value::Number(number) => write_whole(*number as i64, reply),
         Value::Boolean(true) => reply.extend(b":1\r\n"),
         Value::Table(table) => {
             let is_small = depth > 0 && answer.tables.get() > 0;
@@ -1392,7 +1406,7 @@ fn write_table(
         }
     }
     if let Value::String(text) = table.raw_get(big_number)? {
-        let text = join_lines(&text.as_bytes());
+        let text: Vec<_> = join_lines(&text.as_bytes()).collect();
         if protocol == 3 {
             write_line(b'(', &text, reply);
         } else {
