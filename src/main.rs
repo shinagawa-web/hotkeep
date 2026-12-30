@@ -1316,6 +1316,7 @@ impl Table {
 
     fn remove_at(&mut self, position: usize) -> Item {
         let item = self.rows.remove_at(position);
+        self.rows.shrink();
         if self.rows.items.is_empty() {
             self.note_filled();
         }
@@ -1336,9 +1337,7 @@ impl Table {
     fn remove_sample(&mut self, used: u32, position: usize) -> Option<Item> {
         let item = self.rows.items.get(position);
         item.filter(|item| item.used.load(Relaxed) == used)?;
-        let removed = self.remove_at(position);
-        self.rows.shrink();
-        Some(removed)
+        Some(self.remove_at(position))
     }
 
     fn expire(&mut self, hash: u64, key: &[u8], expiry: i64) -> bool {
@@ -2701,7 +2700,7 @@ fn change_group<T>(
     let Value::Group(group) = &mut item.value else {
         return Some(Err(WRONG_TYPE));
     };
-    let (before, kind) = (group.len(), group.kind());
+    let before = group.len();
     let changed = change(group);
     let after = group.len();
     change_stored(memory, item.memory());
@@ -2711,9 +2710,6 @@ fn change_group<T>(
         removed = Some(shard.remove_at(position));
     } else if before != after || matches!(changed, Ok((_, true))) {
         shard.mark_changed(key);
-        if kind == "stream" {
-            shard.note_ready(key, kind);
-        }
     }
     drop(shard);
     drop(removed);

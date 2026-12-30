@@ -227,6 +227,10 @@ fn build(words: &[&[u8]]) -> Option<Message> {
     Some(Arc::new(message))
 }
 
+fn matches(pattern: &[u8], channel: &[u8]) -> bool {
+    scan::matches(pattern, channel) && (pattern != b"*" || !channel.is_empty())
+}
+
 pub fn publish(channel: &[u8], text: &[u8], replies: &mut Vec<u8>) -> Option<()> {
     let mut receivers = 0;
     let channels = CHANNELS.lock().ok()?;
@@ -237,7 +241,7 @@ pub fn publish(channel: &[u8], text: &[u8], replies: &mut Vec<u8>) -> Option<()>
         receivers += subscribers.len();
     }
     for (pattern, subscribers) in patterns {
-        if scan::matches(pattern, channel) {
+        if matches(pattern, channel) {
             let message = build(&[b"pmessage", pattern, channel, text])?;
             subscribers.values().for_each(|one| one.send(&message));
             receivers += subscribers.len();
@@ -277,7 +281,7 @@ pub fn describe(request: &[Key], replies: &mut Vec<u8>) -> Option<()> {
             Some(())
         }
         (_, words @ ([] | [_])) => {
-            let is_wanted = |name: &&Key| words.iter().all(|word| scan::matches(word, name));
+            let is_wanted = |name: &&Key| words.iter().all(|word| matches(word, name));
             let found: Vec<_> = names.keys().filter(is_wanted).collect();
             bulks('*', found.len(), found.iter(), replies)
         }

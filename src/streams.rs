@@ -39,8 +39,6 @@ const DELETED_TOO_LARGE: &str = "-ERR The ID specified in XSETID is smaller than
     max_deleted_entry_id\r\n";
 const BELOW_DELETED: &str = "-ERR The ID specified in XSETID is smaller than current \
     max_deleted_entry_id\r\n";
-const INFO_WORDS: &str =
-    "-ERR unknown subcommand or wrong number of arguments for 'STREAM'. Try XINFO HELP.\r\n";
 const ABOUT_LIMIT: usize = 10000;
 const FULL_COUNT: usize = 10;
 
@@ -242,6 +240,12 @@ pub fn change<T>(
     changed.transpose()
 }
 
+pub fn note_news(key: &[u8], held: &mut Locks) {
+    if let Some(table) = lock_shard(hash_key(key), held) {
+        table.note_ready(key, "stream");
+    }
+}
+
 pub fn write_entries(entries: &[Entry], replies: &mut Vec<u8>) -> Option<()> {
     write!(replies, "*{}\r\n", entries.len()).ok()?;
     entries.iter().try_for_each(|entry| entry.write(replies))
@@ -270,6 +274,7 @@ fn add(
         stream.trim(&trim);
         Ok((id, true))
     })?;
+    note_news(key, held);
     Ok(added.and_then(|id| match id {
         Some(id) => bulk(&id.text(), replies),
         None => {
@@ -475,7 +480,7 @@ fn set_last(
 }
 
 fn describe(
-    key: &[u8],
+    [subcommand, key]: [&Key; 2],
     options: &[Key],
     protocol: i64,
     held: &mut Locks,
@@ -490,7 +495,12 @@ fn describe(
             [full, word, count] if is_full(full) && word.eq_ignore_ascii_case(b"COUNT") => {
                 Some(count_or_all(read_number(count)?))
             }
-            _ => return Err(INFO_WORDS),
+            _ => {
+                replies.extend(b"-ERR unknown subcommand or wrong number of arguments for '");
+                replies.extend(&**subcommand);
+                replies.extend(b"'. Try XINFO HELP.\r\n");
+                return Ok(Some(()));
+            }
         };
         Ok(write_description(stream, shown, protocol, replies))
     })
@@ -582,7 +592,9 @@ pub fn run(
         (b"XSETID", [_, key, words @ ..]) if !words.is_empty() => {
             set_last(key, words, held, replies)
         }
-        (b"XINFO", [_, _, key, options @ ..]) => describe(key, options, protocol, held, replies),
+        (b"XINFO", [_, subcommand, key, options @ ..]) => {
+            describe([subcommand, key], options, protocol, held, replies)
+        }
         _ => {
             wrong_number(name, replies);
             return Some(());

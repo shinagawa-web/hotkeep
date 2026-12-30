@@ -16,8 +16,9 @@ use crate::{
 const MANY: usize = usize::MAX;
 const SHORT: usize = 44;
 const PASSWORD_SETTINGS: [&[u8]; 2] = [b"primaryauth", b"masterauth"];
-const NO_FREQUENCY: &str =
-    "-ERR An LFU maxmemory policy is not selected, access frequency not tracked\r\n";
+const NO_FREQUENCY: &str = "-ERR An LFU maxmemory policy is not selected, access frequency not tracked. \
+    Please note that when switching between policies at runtime LRU and LFU data \
+    will take some time to adjust.\r\n";
 const OBJECT_HELP: &str = "*15\r\n\
     +OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:\r\n\
     +ENCODING <key>\r\n\

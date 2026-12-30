@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use mlua::Table;
 
 use crate::cluster::map;
-use crate::replicas::Changes;
+use crate::replicas::{self, Changes};
 use crate::scan::matches;
 use crate::scripts::{self, Found, Loaded, Script};
 use crate::{ERROR_LIMIT, Key, bulk, bulks, missing, set_kind, shorten, values};
@@ -26,7 +26,11 @@ const DUMP_START: &[u8] = b"functions\x01";
 
 static LIBRARIES: Mutex<Libraries> = Mutex::new(Libraries::new());
 
-type Libraries = BTreeMap<String, Arc<Library>>;
+#[derive(Clone)]
+struct Libraries {
+    all: BTreeMap<String, Arc<Library>>,
+    owners: BTreeMap<String, String>,
+}
 
 struct Library {
     text: Key,
@@ -102,35 +106,63 @@ fn read_library(text: &[u8]) -> Loaded<(String, Library)> {
     ))
 }
 
-fn add(
-    libraries: &mut Libraries,
-    (name, library): (String, Library),
-    replaces: bool,
-    quote: &str,
-) -> Loaded<()> {
-    let is_new = libraries.remove(&name).is_none();
-    (is_new || replaces)
-        .then_some(())
-        .ok_or(format!("Library {quote}{name}{quote} already exists"))?;
-    for (key, function) in &library.functions {
-        let mut others = libraries.values();
-        let is_free = others.all(|other| !other.functions.contains_key(key));
-        is_free
-            .then_some(())
-            .ok_or(format!("Function {} already exists", function.name))?;
+impl Libraries {
+    const fn new() -> Self {
+        Libraries {
+            all: BTreeMap::new(),
+            owners: BTreeMap::new(),
+        }
     }
-    libraries.insert(name, Arc::new(library));
-    Ok(())
+
+    fn check(&self, name: &str, library: &Library, replaces: bool, quote: &str) -> Loaded<()> {
+        (replaces || !self.all.contains_key(name))
+            .then_some(())
+            .ok_or(format!("Library {quote}{name}{quote} already exists"))?;
+        for (key, function) in &library.functions {
+            let is_free = self.owners.get(key).is_none_or(|owner| owner == name);
+            is_free
+                .then_some(())
+                .ok_or(format!("Function {} already exists", function.name))?;
+        }
+        Ok(())
+    }
+
+    fn add(
+        &mut self,
+        (name, library): (String, Library),
+        replaces: bool,
+        quote: &str,
+    ) -> Loaded<()> {
+        self.check(&name, &library, replaces, quote)?;
+        self.remove(&name);
+        let keys = library.functions.keys().cloned();
+        self.owners.extend(keys.map(|key| (key, name.clone())));
+        self.all.insert(name, Arc::new(library));
+        Ok(())
+    }
+
+    fn remove(&mut self, name: &str) -> Option<()> {
+        let library = self.all.remove(name)?;
+        for key in library.functions.keys() {
+            self.owners.remove(key);
+        }
+        Some(())
+    }
+
+    fn find(&self, name: &str) -> Option<&Function> {
+        let library = self.all.get(self.owners.get(name)?)?;
+        library.functions.get(name)
+    }
 }
 
 fn change(update: impl FnOnce(&mut Libraries) -> Loaded<()>) -> Loaded<()> {
     let mut libraries = LIBRARIES.lock().ok().ok_or(NO_LIBRARIES)?;
-    let mut next = libraries.clone();
-    update(&mut next)?;
-    *libraries = next;
-    let mut changes = Changes::default();
-    changes.add(&[b"FUNCTION", b"RESTORE", &to_bytes(&libraries), b"FLUSH"]);
-    changes.send();
+    update(&mut libraries)?;
+    if replicas::are_there() {
+        let mut changes = Changes::default();
+        changes.add(&[b"FUNCTION", b"RESTORE", &to_bytes(&libraries), b"FLUSH"]);
+        changes.send();
+    }
     Ok(())
 }
 
@@ -140,7 +172,7 @@ pub fn dump() -> Option<Vec<u8>> {
 
 fn to_bytes(libraries: &Libraries) -> Vec<u8> {
     let mut bytes = DUMP_START.to_vec();
-    for library in libraries.values() {
+    for library in libraries.all.values() {
         values::write_bytes(&library.text, &mut bytes);
     }
     let sum = values::add_up(&bytes);
@@ -169,7 +201,7 @@ fn load(options: &[Key], text: &[u8], replies: &mut Vec<u8>) -> Loaded<()> {
     }
     let library = read_library(text)?;
     let name = library.0.clone();
-    change(|libraries| add(libraries, library, !options.is_empty(), "'"))?;
+    change(|libraries| libraries.add(library, !options.is_empty(), "'"))?;
     bulk(name.as_bytes(), replies);
     Ok(())
 }
@@ -182,10 +214,15 @@ pub fn restore(bytes: &[u8], policy: Option<&Key>) -> Loaded<()> {
     let read = texts.iter().map(|text| read_library(text));
     let read = read.collect::<Loaded<Vec<_>>>()?;
     change(|libraries| {
-        libraries.retain(|_, _| policy != b"FLUSH");
+        let mut next = match &*policy {
+            b"FLUSH" => Libraries::new(),
+            _ => libraries.clone(),
+        };
         let replaces = policy == b"REPLACE";
         read.into_iter()
-            .try_for_each(|library| add(libraries, library, replaces, ""))
+            .try_for_each(|library| next.add(library, replaces, ""))?;
+        *libraries = next;
+        Ok(())
     })
 }
 
@@ -230,6 +267,7 @@ fn list(mut options: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Loaded<()>
     let libraries = LIBRARIES.lock().ok().ok_or(NO_LIBRARIES)?;
     let pattern = pattern.unwrap_or(b"*".into());
     let found = libraries
+        .all
         .iter()
         .filter(|(name, _)| matches(&pattern, name.to_lowercase().as_bytes()));
     let found = found.collect::<Vec<_>>();
@@ -267,9 +305,12 @@ fn describe_run(protocol: i64, replies: &mut Vec<u8>) -> Loaded<()> {
         None => missing(protocol, replies),
     }
     let libraries = LIBRARIES.lock().ok().ok_or(NO_LIBRARIES)?;
-    let functions = libraries.values().map(|library| library.functions.len());
+    let functions = libraries
+        .all
+        .values()
+        .map(|library| library.functions.len());
     let (one, two) = (map(protocol, 1), map(protocol, 2));
-    let (count, functions) = (libraries.len(), functions.sum::<usize>());
+    let (count, functions) = (libraries.all.len(), functions.sum::<usize>());
     write!(
         replies,
         "$7\r\nengines\r\n{one}$3\r\nLUA\r\n{two}$15\r\nlibraries_count\r\n:{count}\r\n\
@@ -298,8 +339,7 @@ fn answer(name: &[u8], request: &[Key], protocol: i64, replies: &mut Vec<u8>) ->
         (b"RESTORE", [bytes, policy @ ..]) => restore(bytes, policy.first())?,
         (b"DELETE", [name]) => change(|libraries| {
             let name = String::from_utf8_lossy(name);
-            let removed = libraries.remove(&*name).map(drop);
-            Ok(removed.ok_or("Library not found")?)
+            Ok(libraries.remove(&name).ok_or("Library not found")?)
         })?,
         (b"FLUSH", modes) => {
             let is_mode = |mode: &Key| {
@@ -310,7 +350,7 @@ fn answer(name: &[u8], request: &[Key], protocol: i64, replies: &mut Vec<u8>) ->
                 .then_some(())
                 .ok_or("FUNCTION FLUSH only supports SYNC|ASYNC option")?;
             change(|libraries| {
-                libraries.clear();
+                *libraries = Libraries::new();
                 Ok(())
             })?;
         }
@@ -333,9 +373,7 @@ pub fn manage(name: &[u8], request: &[Key], protocol: i64, replies: &mut Vec<u8>
 pub fn find(name: &[u8], only_reads: bool) -> Option<Result<Found, Vec<u8>>> {
     let name = String::from_utf8_lossy(name).to_lowercase();
     let libraries = LIBRARIES.lock().ok()?;
-    let mut functions = libraries.values().map(|library| &library.functions);
-    let function = functions.find_map(|functions| functions.get(&name));
-    let found = function.ok_or(NOT_FOUND).and_then(|function| {
+    let found = libraries.find(&name).ok_or(NOT_FOUND).and_then(|function| {
         let is_allowed = !only_reads || function.script.1.reads_only;
         is_allowed.then_some(&function.script).ok_or(NOT_READ_ONLY)
     });
