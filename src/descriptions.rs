@@ -1,8 +1,7 @@
 use std::collections::HashMap;
-use std::io::Write;
 use std::sync::LazyLock;
 
-use crate::{bulk, bulks, set_kind};
+use crate::{bulk, bulks, set_kind, write_integer};
 
 type Group = [&'static str; 3];
 type Subcommand = (String, i64, Group);
@@ -286,13 +285,12 @@ const TIPS: &str = "\
     request_policy:all_shards response_policy:agg_logical_and|script|exists";
 
 fn write_flags(kind: char, start: &str, flags: &str, separator: char, replies: &mut Vec<u8>) {
-    let flags: Vec<_> = flags
-        .split(separator)
-        .filter(|flag| !flag.is_empty())
-        .collect();
-    replies.extend(format!("{kind}{}\r\n", flags.len()).into_bytes());
+    let flags = flags.split(separator).filter(|flag| !flag.is_empty());
+    write_integer(kind as u8, flags.clone().count() as i64, replies);
     for flag in flags {
-        replies.extend(format!("+{start}{flag}\r\n").into_bytes());
+        for part in ["+", start, flag, "\r\n"] {
+            replies.extend(part.as_bytes());
+        }
     }
 }
 
@@ -303,18 +301,18 @@ fn write_part(
     protocol: i64,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let sign = if protocol == 3 { '%' } else { '*' };
+    let sign = if protocol == 3 { b'%' } else { b'*' };
     let count = |pairs: usize| if protocol == 3 { pairs } else { pairs * 2 };
     bulk(part.as_bytes(), replies)?;
-    write!(replies, "{sign}{}\r\n", count(2)).ok()?;
+    write_integer(sign, count(2) as i64, replies);
     for text in ["type", kind, "spec"] {
         bulk(text.as_bytes(), replies)?;
     }
-    write!(replies, "{sign}{}\r\n", count(values.len())).ok()?;
+    write_integer(sign, count(values.len()) as i64, replies);
     for (name, value) in values {
         bulk(name.as_bytes(), replies)?;
         match value.parse::<i64>() {
-            Ok(number) => write!(replies, ":{number}\r\n").ok()?,
+            Ok(number) => write_integer(b':', number, replies),
             Err(_) => bulk(value.as_bytes(), replies)?,
         }
     }
@@ -328,8 +326,8 @@ fn write_places(text: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> 
     let (start, found) = places.split_once('/').unwrap_or((places, "0:1:0"));
     let parts = 3 + usize::from(note.is_some());
     match protocol {
-        3 => write!(replies, "%{parts}\r\n").ok()?,
-        _ => write!(replies, "*{}\r\n", parts * 2).ok()?,
+        3 => write_integer(b'%', parts as i64, replies),
+        _ => write_integer(b'*', parts as i64 * 2, replies),
     }
     if let Some(note) = note {
         bulk(b"notes", replies)?;
@@ -400,12 +398,15 @@ fn write_entry(
     let kind = set_kind(protocol);
     replies.extend(b"*10\r\n");
     bulk(name.as_bytes(), replies)?;
-    write!(replies, ":{length}\r\n").ok()?;
+    write_integer(b':', length, replies);
     write_flags(kind, "", flags, ' ', replies);
-    write!(replies, ":{first}\r\n:{last}\r\n:{step}\r\n").ok()?;
+    for number in [first, last, step] {
+        write_integer(b':', number, replies);
+    }
     write_flags(kind, "@", categories, ' ', replies);
     write_tips(name, kind, replies)?;
-    write!(replies, "{kind}{}\r\n", places.split_whitespace().count()).ok()?;
+    let count = places.split_whitespace().count();
+    write_integer(kind as u8, count as i64, replies);
     for places in places.split_whitespace() {
         write_places(places, protocol, replies)?;
     }
@@ -427,7 +428,7 @@ pub fn write_subcommand(
 pub fn write(name: &str, numbers: [i64; 4], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     write_entry(name, numbers, *KNOWN_GROUPS.get(name)?, protocol, replies)?;
     let subcommands = KNOWN_SUBCOMMANDS.get(name).map_or(&[][..], |known| known);
-    write!(replies, "*{}\r\n", subcommands.len()).ok()?;
+    write_integer(b'*', subcommands.len() as i64, replies);
     for subcommand in subcommands {
         write_subcommand(subcommand, protocol, replies)?;
     }
