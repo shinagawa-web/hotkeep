@@ -211,6 +211,36 @@ impl Readers {
         Some(group)
     }
 
+    pub fn last(&self) -> Id {
+        self.last
+    }
+
+    pub fn part(&self, consumer: &[u8], after: Id) -> Option<Vec<u8>> {
+        let (name, known) = self.consumers.get_key_value(consumer)?;
+        let pending = self.pending.range((Excluded(after), Unbounded));
+        let own = pending.filter(|(_, pending)| pending.consumer == *name);
+        let part = Readers {
+            last: self.last,
+            read: self.read,
+            pending: own.map(|(id, pending)| (*id, pending.clone())).collect(),
+            consumers: [(name.clone(), known.clone())].into(),
+            names_memory: 0,
+        };
+        let mut bytes = Vec::new();
+        part.save(&mut bytes);
+        Some(bytes)
+    }
+
+    fn add_part(&mut self, part: Readers) {
+        self.last = part.last;
+        self.read = part.read;
+        self.pending.extend(part.pending);
+        for (name, consumer) in part.consumers {
+            self.add_consumer(&name);
+            self.consumers.insert(name, consumer);
+        }
+    }
+
     fn add_consumer(&mut self, name: &[u8]) -> bool {
         let is_new = !self.consumers.contains_key(name);
         if is_new {
@@ -397,6 +427,12 @@ fn change_readers<T>(
         Ok((Some(result), changes))
     })?;
     Ok(changed.map(Option::flatten))
+}
+
+pub fn add_part(key: &[u8], name: &[u8], part: &[u8], held: &mut Locks) -> Option<()> {
+    let part = Readers::load(&mut &part[..])?;
+    let add = |group: &mut Readers, _: &mut Stream| Ok((group.add_part(part), 1));
+    change_readers(key, name, held, add).ok()?.map(drop)
 }
 
 fn look_at_group<T>(

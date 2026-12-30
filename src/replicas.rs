@@ -18,12 +18,13 @@ use tokio::time::{sleep, timeout};
 use crate::clients::{Client, PRIMARY as FROM_PRIMARY, REPLICA};
 use crate::copies::Copy;
 use crate::counts::Input;
+use crate::parts::PART_OF_GROUP;
 use crate::reader::Reader;
 use crate::{
     Item, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, Value, blocking, bulk, bulks, cluster, commands, database_count, failover,
     find_shard, functions, hash_key, hold, keys, operating, parse_number, random, read_buffered,
-    read_line, read_request, send, shard_count, streams, values, write_integer,
+    read_line, read_request, send, shard_count, values, write_integer,
 };
 
 pub const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
@@ -33,11 +34,6 @@ const NO_LINK: &str = "-NOMASTERLINK This replica has no whole copy yet.\r\n";
 const BAD_PORT: &str = "-ERR Invalid master port\r\n";
 const NO_WAIT: &str = "-ERR WAIT cannot be used with replica instances. \
     Writes to a replica are refused, so that there is nothing to wait for.\r\n";
-const REPEATED: [&[u8]; 11] = [
-    b"HDEL", b"HSET", b"LPOP", b"LPUSH", b"RPOP", b"RPUSH", b"SADD", b"SREM", b"XADD", b"ZADD",
-    b"ZREM",
-];
-const EXPIRING: [&[u8]; 4] = [b"EXPIRE", b"EXPIREAT", b"PEXPIRE", b"PEXPIREAT"];
 const APPLIED_TOGETHER: u64 = 4 * PIECE as u64;
 const QUEUE_LIMIT: usize = 256 * 1024 * 1024;
 const POSITION_PAUSE: Duration = Duration::from_secs(1);
@@ -335,50 +331,6 @@ fn send_to_all(message: Vec<u8>) {
 
 pub fn are_there() -> bool {
     ARE_THERE.load(Relaxed)
-}
-
-pub fn read_repeated(name: &[u8], request: &[Key], held: &mut Locks) -> Option<Vec<Key>> {
-    if !are_there() {
-        return None;
-    }
-    let sets_expiry = EXPIRING.contains(&name);
-    let is_repeated = (sets_expiry || REPEATED.contains(&name)) && request.len() > 1;
-    let has_options = name == b"XADD" && streams::read_new_id(request.get(2)?).is_err();
-    if !is_repeated || has_options {
-        return None;
-    }
-    let hash = hash_key(&request[1]);
-    let number = held.database * SHARDS + find_shard(hash);
-    keys::lock_tables([number].into(), held)?;
-    let table = held.tables.get(number)?;
-    let item = &table.rows.items[table.find(hash, &request[1])?];
-    let expires = item.expiry() != NEVER || item.value.first_expiry() != NEVER;
-    let is_whole = (sets_expiry || !expires) && !table.dirty.contains(&request[1]);
-    is_whole.then(|| [&[name.into()], &request[1..]].concat())
-}
-
-pub fn note_repeated(mut words: Vec<Key>, held: &mut Locks) -> Option<()> {
-    let hash = hash_key(&words[1]);
-    let number = held.database * SHARDS + find_shard(hash);
-    let place = held.tables.find(number).ok()?;
-    let table = held.tables.at(place);
-    if table.dirty.contains(&words[1]) && EXPIRING.contains(&&*words[0]) {
-        let item = &table.rows.items[table.find(hash, &words[1])?];
-        words[0] = (*b"PEXPIREAT").into();
-        words[2] = item.expiry().to_string().into_bytes().into();
-        words.truncate(3);
-    }
-    if table.dirty.remove(&words[1]) {
-        if *words[0] == *b"XADD"
-            && let Ok(Some(stream)) = table.stream(&words[1])
-        {
-            words[2] = stream.last.text().into();
-        }
-        let words: Vec<_> = words.iter().map(|word| &**word).collect();
-        held.changes.select(held.database);
-        held.changes.add(&words);
-    }
-    Some(())
 }
 
 pub fn were_there() -> bool {
@@ -727,7 +679,7 @@ impl Arrived {
             (b"SELECT", 2) if *request[1] == *self.changes.database.to_string().as_bytes() => {
                 return Some(());
             }
-            (b"SET" | b"PEXPIREAT", 3..) | (b"DEL", 2) => request.len(),
+            (b"SET" | b"PEXPIREAT", 3..) | (b"DEL", 2) | (PART_OF_GROUP, 4) => request.len(),
             (b"MSET", 3..) => 2,
             _ => {
                 let shards = commands::find_shards(&name, &request)?;
