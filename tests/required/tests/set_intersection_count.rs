@@ -305,3 +305,25 @@ fn inside_multi() {
         run(connection, "EXEC", ABORTED);
     });
 }
+
+#[test]
+fn whole_numbers_and_texts() {
+    on_connection(|connection| {
+        add(connection, "whole-a", "-70000 -3 0 7 12 500");
+        add(connection, "whole-b", "-70000 0 7 13 500 9000000000 8");
+        add(connection, "whole-c", "-3 0 007 12 +7 500 x y");
+        check_counts(
+            connection,
+            &[
+                ("2 whole-a whole-b", 4),
+                ("2 whole-a whole-b LIMIT 0", 4),
+                ("2 whole-a whole-b LIMIT 3", 3),
+                ("2 whole-b whole-a LIMIT 9", 4),
+                ("2 whole-a whole-c", 4),
+                ("2 whole-c whole-b LIMIT 1", 1),
+                ("3 whole-a whole-b whole-c", 2),
+                ("2 whole-a whole-none", 0),
+            ],
+        );
+    });
+}

@@ -194,3 +194,41 @@ fn after_hello_3() {
         run(connection, "keys resp3:none*", b"*0\r\n");
     });
 }
+
+#[test]
+fn a_name_without_wildcards_finds_no_expired_key() {
+    on_connection(|connection| {
+        run(connection, "SET one:expired value PX 1", OK);
+        run(connection, "SET one:later value EX 1000", OK);
+        sleep(Duration::from_millis(50));
+        expect_keys(connection, b"one:expired", &[] as &[&str]);
+        expect_keys(connection, b"one:later", &["one:later"]);
+    });
+}
+
+#[test]
+fn names_and_patterns_in_a_transaction() {
+    on_connection(|connection| {
+        run(connection, "SET inside:a value", OK);
+        run(connection, "MULTI", OK);
+        for command in [
+            "KEYS inside:b",
+            "SET inside:b value",
+            "KEYS inside:b",
+            "KEYS inside:?",
+            "DEL inside:a",
+            "KEYS inside:a",
+            "KEYS inside:?",
+        ] {
+            run(connection, command, b"+QUEUED\r\n");
+        }
+        run(
+            connection,
+            "EXEC",
+            b"*7\r\n*0\r\n+OK\r\n*1\r\n$8\r\ninside:b\r\n",
+        );
+        expect_members(connection, b"*2\r\n", &["inside:a", "inside:b"]);
+        let rest = b":1\r\n*0\r\n*1\r\n$8\r\ninside:b\r\n";
+        assert_eq!(connection.receive_exactly(rest.len()), rest);
+    });
+}
