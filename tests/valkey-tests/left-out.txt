@@ -158,6 +158,11 @@ protocol: test bool parsing
 protocol: test verbatim str parsing
 querybuf: query buffer resized correctly when not idle
 replybufsize: verify reply buffer limits
+cluster/replica-in-sync: Check digest and replica state
+cluster/cluster-multiple-meets: Multiple MEETs from Node 1 to Node 0 should work
+cluster/slot-ownership: Primary lost a slot during the manual failover pausing
+cluster/replica-detach: Replica survives CLUSTER REPLICATE sent by its primary
+cluster/replica-detach: Replica full syncs after CLUSTER REPLICATE NO ONE sent by its primary
 
 # Reads what is sent to a replica, with the command SYNC and settings that hotkeep does not have
 type/zset: ZMPOP propagate as pop with count command to replica
@@ -290,6 +295,7 @@ type/stream-cgroups: Loading from legacy (Redis <= v7.0.x, rdb_ver < 11) persist
 
 # Uses the value of a test that is left out
 type/hash: Hash ziplist of various encodings - sanitize dump
+cluster/cluster-shards: Verify information about the shards
 
 # Checks the address of an object in memory
 type/incr: INCR can modify objects in-place
@@ -310,6 +316,13 @@ introspection: CONFIG SET rollback on apply error
 introspection: CONFIG SET set immutable
 introspection: CONFIG GET hidden configs
 introspection: CONFIG GET multiple args
+cluster/cluster-shards: Set cluster hostnames and verify they are propagated
+cluster/cluster-shards: Test the replica reports a loading state while it's loading
+cluster/manual-takeover: Replica resyncs when its primary changes while it loads a full sync
+cluster/consistency-check: Slave expired keys is loaded when restarted: appendonly=no
+cluster/consistency-check: Slave expired keys is loaded when restarted: appendonly=yes
+cluster/diskless-load-swapdb: Main db not affected when fail to diskless load
+cluster/replica-in-sync: Replica in loading state is hidden
 
 # Needs the setting import-mode
 expire: import-source can be closed when import-mode is off
@@ -367,6 +380,13 @@ introspection: CLIENT LIST with CAPA filter
 introspection: CLIENT LIST with NOT-FLAGS filter
 introspection: CLIENT LIST with NOT-CAPA filter
 introspection: client input output and command process statistics
+cluster/replica-redirect: keyless commands are redirected with redirect capa
+cluster/replica-redirect: keyless commands execute on replica with redirect capa and READONLY
+cluster/replica-redirect: non-read & non-write keyless commands are not affected by redirect capa
+cluster/replica-redirect: CLIENT INFO reports redirect capa
+cluster/replica-redirect: keyless commands inside MULTI are individually redirected with redirect capa
+cluster/replica-redirect: EXEC with all-keyless commands is redirected after failover with redirect capa
+cluster/replica-redirect: redirect capa handles both keyed and keyless redirects
 
 # Needs COMMAND LIST, COMMAND DOCS or COMMAND GETKEYSANDFLAGS
 introspection-2: COMMAND DOCS marks sorted-set numeric arguments as doubles
@@ -581,6 +601,7 @@ pause: Test both active and passive expires are skipped during client pause
 pause: Test that client pause starts at the end of a transaction
 pause: Test the randomkey command will not cause the server to get into an infinite loop during the client pause write
 pause: CLIENT UNBLOCK is not allow to unblock client blocked by CLIENT PAUSE
+cluster/slot-ownership: Primary lost a slot during the client pause command
 
 # Needs CLIENT LIST with ID or another filter
 protocol: Partial command after blocking command is completed on unblock
@@ -683,6 +704,16 @@ scripting: test RESP3/3 verbatim protocol parsing #4
 scripting: test RESP3/3 true protocol parsing #4
 scripting: test RESP3/3 false protocol parsing #4
 scripting: test resp3 attribute protocol parsing #4
+
+# Needs CLUSTER SAVECONFIG
+cluster/cluster-shards: CLUSTER MYSHARDID reports same shard id after shard restart
+cluster/cluster-shards: CLUSTER MYSHARDID reports same shard id after cluster restart
+
+# Other reply: SHUTDOWN does not wait for the replicas
+cluster/slot-ownership: Primary lost a slot during the shutdown waiting
+
+# Other reply: a node that follows one it is still meeting keeps the name of its primary
+cluster/replica-detach: Replica whose primary was deleted survives a primary claiming an unassigned slot
 
 # Needs CLUSTER HELP
 cluster/base: Coverage: CLUSTER HELP
