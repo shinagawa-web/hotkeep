@@ -68,6 +68,16 @@ proc s {args} {
     uplevel 1 [list original_s {*}$args]
 }
 
+# The same for a server of a cluster, which R finds by its number.
+rename R original_R
+proc R {n args} {
+    if {$::cur_test eq "" && [regexp -nocase {^(config set|debug) } $args]} {
+        catch {uplevel 1 [list original_R $n {*}$args]} reply
+        return $reply
+    }
+    uplevel 1 [list original_R $n {*}$args]
+}
+
 # The suite waits for a reply without an end. Here a reply that does not come in time is an error.
 proc ::valkey::wait_for_reply {fd} {
     if {![fconfigure $fd -blocking] || [chan pending input $fd] > 0} return

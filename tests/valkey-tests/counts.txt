@@ -1,3 +1,11 @@
+cluster/faildet 8
+cluster/base 13
+cluster/cluster-nodes-slots 4
+cluster/pubsubshard 7
+cluster/multi-slot-operations 5
+cluster/scripting 10
+cluster/path_hash 2
+pubsubshard 11
 hyperloglog 29
 functions 105
 tracking 75
