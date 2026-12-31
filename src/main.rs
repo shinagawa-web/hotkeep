@@ -667,6 +667,14 @@ impl Transaction {
         requests.any(|(name, _)| commands::is_write(name))
     }
 
+    fn only_names_channels(&self) -> bool {
+        let mut requests = self.requests.iter();
+        requests.all(|(name, words)| {
+            let keys = commands::find_valid_keys(name, words);
+            commands::names_channels(name) || keys.is_none_or(|mut keys| keys.next().is_none())
+        })
+    }
+
     fn may_change(&self) -> bool {
         let mut requests = self.requests.iter();
         requests.any(|(name, words)| commands::is_write(name) || scripts::may_change(name, words))
@@ -699,13 +707,14 @@ impl Transaction {
         let requests = self.requests.iter();
         let used = requests.filter_map(|(name, words)| commands::find_valid_keys(name, words));
         let compared: Vec<_> = conditions.iter().map(|condition| condition.key).collect();
+        let is_reading = client.is_reading || compared.is_empty() && self.only_names_channels();
         let used: Vec<_> = compared.iter().copied().chain(used.flatten()).collect();
         let mut check = |keys: &[&Key]| {
             let checked = cluster::check_keys(
                 b"EXEC",
                 keys,
                 self.is_asking,
-                client.is_reading,
+                is_reading,
                 self.changes_data(),
                 held,
             );
@@ -3135,7 +3144,7 @@ fn is_usual() -> bool {
 
 fn pass_on(name: &[u8], channel: &[u8], text: &[u8]) {
     if cluster::is_on() {
-        cluster::publish(channel, text);
+        cluster::publish(name, channel, text);
     } else {
         replicas::publish(name, channel, text);
     }
@@ -3453,7 +3462,7 @@ fn run_command(
             channels::publish(channel, text, replies)?
         }
         (b"SPUBLISH", [_, channel, text]) => {
-            replicas::publish(name, channel, text);
+            pass_on(name, channel, text);
             channels::publish_sharded(channel, text, replies)?
         }
         (b"PING" | b"ECHO", [_, message]) => bulk(message, replies)?,

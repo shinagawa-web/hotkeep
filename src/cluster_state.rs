@@ -568,6 +568,13 @@ impl Cluster {
         others.map(|node| node.place).collect()
     }
 
+    pub fn others_of_shard(&self) -> Vec<Place> {
+        let mine = self.my_primary().map_or(self.me, |primary| primary.id);
+        let nodes = self.nodes.values().filter(|node| node.id != self.me);
+        let mates = nodes.filter(|node| node.id == mine || node.primary == Some(mine));
+        mates.map(|node| node.place).collect()
+    }
+
     pub fn tell_all(&mut self) -> Vec<Letter> {
         self.send_all(PONG)
     }
