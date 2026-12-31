@@ -13,4 +13,6 @@ run_tests --volume "$work/server:/server:ro" --env HOTKEEP_BIN=/server/debug/hot
   --env VALKEY_BIN=/usr/local/bin/valkey-server \
   --env FIRST_SEED --env SEQUENCES --env MOST_DIFFERENCES \
   hotkeep-tests timeout -k 5 "${TIME_LIMIT:-120}" sh -c \
-  'cargo run --locked --package compare && SEQUENCES=100 cargo run --locked --package compare -- clusters'
+  'cargo run --locked --package compare &&
+    SEQUENCES=100 cargo run --locked --package compare -- clusters open &&
+    SEQUENCES=30 cargo run --locked --package compare -- clusters replicas'
