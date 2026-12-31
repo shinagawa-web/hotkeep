@@ -892,17 +892,16 @@ fn bulks_alone(texts: &[&str], replies: &mut Vec<u8>) -> Option<()> {
 }
 
 fn show_shards(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
-    let primaries = cluster.nodes.values().filter(|node| node.primary.is_none());
-    write!(replies, "*{}\r\n", primaries.clone().count()).ok()?;
-    for node in primaries {
-        let ranges = cluster.ranges_of(node.id);
+    let shards = cluster.shards();
+    write!(replies, "*{}\r\n", shards.len()).ok()?;
+    for (shard, nodes) in shards {
+        let ranges = nodes.iter().flat_map(|node| cluster.ranges_of(node.id));
+        let ranges: Vec<_> = ranges.collect();
         replies.extend(map(protocol, 3).into_bytes());
         write!(replies, "$5\r\nslots\r\n*{}\r\n", ranges.len() * 2).ok()?;
         for (first, last) in ranges {
             write!(replies, ":{first}\r\n:{last}\r\n").ok()?;
         }
-        let nodes = [node].into_iter().chain(cluster.replicas_of(node.id));
-        let nodes: Vec<_> = nodes.collect();
         write!(replies, "$5\r\nnodes\r\n*{}\r\n", nodes.len()).ok()?;
         for node in nodes {
             replies.extend(map(protocol, 7).into_bytes());
@@ -918,7 +917,7 @@ fn show_shards(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Optio
             write!(replies, "$18\r\nreplication-offset\r\n:{offset}\r\n").ok()?;
             bulks_alone(&["health", health], replies)?;
         }
-        bulks_alone(&["id", &node.shard.to_string()], replies)?;
+        bulks_alone(&["id", &shard.to_string()], replies)?;
     }
     Some(())
 }

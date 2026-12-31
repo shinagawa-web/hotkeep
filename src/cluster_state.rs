@@ -367,6 +367,17 @@ impl Cluster {
         nodes.filter(move |node| node.primary == Some(id))
     }
 
+    pub fn shards(&self) -> BTreeMap<Id, Vec<&Node>> {
+        let mut shards = BTreeMap::<_, Vec<_>>::new();
+        for node in self.nodes.values() {
+            shards.entry(node.shard).or_default().push(node);
+        }
+        for nodes in shards.values_mut() {
+            nodes.sort_by_key(|node| node.primary.is_some());
+        }
+        shards
+    }
+
     pub fn is_holding(&self) -> bool {
         !self.held.is_empty()
     }
