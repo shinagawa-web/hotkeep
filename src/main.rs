@@ -3129,7 +3129,7 @@ fn check_request(
         &keys.collect::<Vec<_>>(),
         is_asking,
         client.is_reading,
-        commands::is_write(name),
+        commands::is_write(name) || scripts::is_write(name, request),
         held,
     );
     Some(checked?.err())
@@ -3317,7 +3317,8 @@ async fn answer(
         replies.extend(error.as_bytes());
         return Some(());
     }
-    if replicas::is_following() && commands::is_valid_write(name, request) {
+    let is_write = commands::is_valid_write(name, request) || scripts::is_write(name, request);
+    if replicas::is_following() && is_write {
         if let Some(open) = transaction {
             open.failed = true;
         }
