@@ -3153,7 +3153,7 @@ fn check_request(
     client: &Client,
     held: &mut Locks,
 ) -> Option<Option<String>> {
-    if !cluster::is_on() {
+    if !cluster::is_on() || is_queued && name == b"WATCH" {
         return Some(None);
     }
     let Some(keys) = commands::find_valid_keys(name, request) else {
