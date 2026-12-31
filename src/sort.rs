@@ -68,13 +68,18 @@ fn read_options<'a>(command: &[u8], key: &[u8], words: &'a [Key]) -> Outcome<Opt
                 after
             }
             (b"BY", [pattern, after @ ..]) => {
-                check_slot(pattern, key, BY_REFUSED)?;
-                options.keeps_order |= !pattern.contains(&b'*');
+                if pattern.contains(&b'*') {
+                    check_slot(pattern, key, BY_REFUSED)?;
+                } else {
+                    options.keeps_order = true;
+                }
                 options.by = Some(pattern);
                 after
             }
             (b"GET", [pattern, after @ ..]) => {
-                check_slot(pattern, key, GET_REFUSED)?;
+                if **pattern != *b"#" {
+                    check_slot(pattern, key, GET_REFUSED)?;
+                }
                 options.patterns.push(pattern);
                 after
             }
