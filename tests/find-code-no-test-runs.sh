@@ -44,18 +44,21 @@ jq --raw-output "[$places]"'
 ' "$work/coverage" >"$work/never-run"
 
 list_never_run() {
-  local file line column end_line end_column text list
   rm -f "$work/code" "$work/allowed"
-  while IFS=$'\t' read -r file line column end_line end_column; do
-    text=$(sed -n "${line}p" "$root/$file")
-    list=code
-    if [ "$line:$((column + 1))" = "$end_line:$end_column" ]; then
-      case $(printf '%s' "$text" | cut -b "$column") in
-        '?' | '}') list=allowed ;;
-      esac
-    fi
-    echo "    $file:$line:$column: $text" >>"$work/$list"
-  done <"$work/never-run"
+  LC_ALL=C awk -F '\t' -v root="$root" -v work="$work" '
+    !($1 in known) {
+      known[$1]
+      path = root "/" $1
+      for (line = 1; (getline text <path) > 0; line++) lines[$1, line] = text
+      close(path)
+    }
+    {
+      text = lines[$1, $2]
+      is_one_byte = $2 == $4 && $3 + 1 == $5
+      list = is_one_byte && index("?}", substr(text, $3, 1)) ? "allowed" : "code"
+      print "    " $1 ":" $2 ":" $3 ": " text >(work "/" list)
+    }
+  ' "$work/never-run"
 }
 
 # Some counts are the difference of two counters. A server that is killed between
