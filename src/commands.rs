@@ -428,7 +428,7 @@ fn find_counted(words: &[Key]) -> Option<&[Key]> {
 
 fn find_paired(words: &[Key]) -> Option<&[Key]> {
     let count = parse_number(&words[0], 1..=COUNT_LIMIT)? as usize;
-    words.get(1..count * 2)
+    words.get(1..=count * 2)
 }
 
 pub fn count_pair_words(count: &[u8], words: &[Key]) -> Outcome<usize> {
