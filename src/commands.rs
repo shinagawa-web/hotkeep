@@ -101,8 +101,14 @@ impl Shards {
     pub fn list(self) -> Vec<usize> {
         match self {
             Shards::All => (0..shard_count()).collect(),
+            shards => shards.certain(),
+        }
+    }
+
+    pub fn certain(self) -> Vec<usize> {
+        match self {
             Shards::Certain(shards) => shards,
-            Shards::Nowhere => Vec::new(),
+            _ => Vec::new(),
         }
     }
 }

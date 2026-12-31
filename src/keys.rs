@@ -96,6 +96,20 @@ impl Table {
         self.first_held(now).is_some() || first.is_some_and(|(expiry, _)| *expiry <= now)
     }
 
+    fn remove_due(&mut self, now: i64) -> Vec<Item> {
+        if !self.has_due(now) {
+            return Vec::new();
+        }
+        let mut removed: Vec<_> = self.remove_ended_hashes(now).into_iter().collect();
+        loop {
+            let expired = self.remove_expired(now);
+            if expired.is_empty() {
+                return removed;
+            }
+            removed.extend(expired);
+        }
+    }
+
     fn remove_last(&mut self, count: usize) -> Vec<Item> {
         let items = self.rows.items.iter().enumerate().rev();
         let kept = items.filter(|(_, item)| !self.leaving.contains(&item.key));
@@ -565,6 +579,28 @@ pub fn next_shard(from: usize, held: &Locks) -> usize {
     }
 }
 
+pub fn list_numbers(database: usize, takes_all: bool) -> Vec<usize> {
+    let first = database * SHARDS;
+    if takes_all {
+        let numbers = first..first + shard_count();
+        let opened = numbers.filter(|number| find_table(*number).is_some());
+        return opened.collect();
+    }
+    let used = room::list_used(&[database]).into_iter();
+    used.map(|shard| first + shard).collect()
+}
+
+pub fn lock_until_held(list: impl Fn(&Locks) -> Vec<usize>, held: &mut Locks) -> Option<()> {
+    let mut wanted = list(held);
+    while !held.tables.has_all(&wanted) {
+        held.tables.clear();
+        held.tables.reserve(wanted.len());
+        lock_sorted(wanted.into_iter(), held)?;
+        wanted = list(held);
+    }
+    Some(())
+}
+
 fn list_used(held: &Locks) -> Vec<usize> {
     let first = next_shard(0, held);
     let shards = successors(Some(first), |shard| Some(next_shard(shard + 1, held)));
@@ -631,6 +667,8 @@ pub fn count(held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let count = if held.is_free() && !scripts::is_busy() {
         remove_all_due(held)?;
         room::keys(held.database) as usize
+    } else if held.in_multi && !held.in_script {
+        count_held(held)
     } else {
         count_one_by_one(held)?
     };
@@ -649,6 +687,18 @@ fn remove_all_due(held: &mut Locks) -> Option<()> {
         }
     }
     Some(())
+}
+
+fn count_held(held: &mut Locks) -> usize {
+    let now = operating::removal_time();
+    let database = held.database;
+    let tables = held.tables.values_mut();
+    let tables = tables.filter(|table| table.number / SHARDS == database);
+    let counts = tables.map(|table| {
+        drop(table.remove_due(now));
+        table.rows.items.len()
+    });
+    counts.sum()
 }
 
 fn count_one_by_one(held: &mut Locks) -> Option<usize> {
@@ -733,17 +783,8 @@ fn read_present_at<T>(
 ) -> Option<T> {
     let mut removed = Vec::new();
     let mut table = lock_shard((shard as u64) << 32, held)?;
-    if !table.has_due(now) {
-        return Some(read(&table));
-    }
-    removed.extend(table.remove_ended_hashes(now));
-    loop {
-        let expired = table.remove_expired(now);
-        if expired.is_empty() {
-            return Some(read(&table));
-        }
-        removed.extend(expired);
-    }
+    removed.extend(table.remove_due(now));
+    Some(read(&table))
 }
 
 pub fn remove_from(slot: usize, count: usize, held: &mut Locks) -> Option<Vec<Item>> {
