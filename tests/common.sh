@@ -44,24 +44,37 @@ build_server() {
   run_offline --user "$(id -u):$(id -g)" --volume "$work/server:/server" \
     --env CARGO_TARGET_DIR=/server --env CARGO_PROFILE_DEV_OPT_LEVEL=1 \
     --env CARGO_PROFILE_DEV_DEBUG=0 --env SERVER_FLAGS= "$@" \
-    hotkeep-tests timeout -k 5 300 \
+    "${server_image:-hotkeep-tests}" timeout -k 5 300 \
     sh -c 'cargo rustc --locked --bin hotkeep -- $SERVER_FLAGS'
 }
 
-build_required_tests() {
+build_tests() {
+  local package packages=()
+  for package in "$@"; do
+    packages+=(--package "$package")
+  done
   run_offline --user "$(id -u):$(id -g)" --volume "$work/tests:/tests" \
     --env CARGO_TARGET_DIR=/tests --env CARGO_INCREMENTAL=0 --env CARGO_PROFILE_DEV_DEBUG=0 \
-    "$rust" timeout -k 5 300 cargo test --locked --package required --tests --no-run --quiet
+    "$rust" timeout -k 5 300 cargo test --locked "${packages[@]}" --tests --no-run --quiet
 }
 
 # The tests need nothing of the image, so they are built while the image is built.
+# The server needs make of the image only for the crates it uses, which are in the
+# cache. Without a cache it is built after the image.
 build_all() {
-  local tests
+  local tests image server_image=hotkeep-tests
   fetch_crates
-  build_required_tests &
+  build_tests required &
   tests=$!
-  build_image </dev/null
+  build_image </dev/null &
+  image=$!
+  if [ -e "$work/server/debug" ]; then
+    server_image=$rust
+  else
+    wait "$image"
+  fi
   build_server "$@"
+  wait "$image"
   wait "$tests"
   chmod -R a+rwX "$work/tests"
 }
