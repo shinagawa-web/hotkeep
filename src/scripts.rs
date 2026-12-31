@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::{CStr, c_void};
 use std::hint::spin_loop;
@@ -206,7 +206,7 @@ thread_local! {
     static PLACE: RefCell<Option<String>> = const { RefCell::new(None) };
     static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
     static RUN: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
-    static KNOWN: RefCell<HashMap<Key, String>> = RefCell::default();
+    static KNOWN: RefCell<BTreeMap<Key, String>> = const { RefCell::new(BTreeMap::new()) };
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     static NAMED: Cell<Named> = Cell::default();
 }
@@ -243,7 +243,7 @@ pub struct State {
     start: Function,
     load: Function,
     fields: [mlua::LuaString; 7],
-    compiled: HashMap<String, Function>,
+    compiled: BTreeMap<String, Function>,
     protocol: Arc<AtomicU8>,
 }
 
@@ -536,7 +536,7 @@ impl State {
             lua,
             start,
             load,
-            compiled: HashMap::new(),
+            compiled: BTreeMap::new(),
             protocol,
         })
     }
