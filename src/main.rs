@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
@@ -271,18 +272,20 @@ struct Rows<T> {
 }
 
 #[derive(Default)]
+#[repr(C)]
 struct Table {
     number: usize,
     rows: Rows<Item>,
+    counted: usize,
+    past: RefCell<BTreeSet<u32>>,
+    dirty: BTreeSet<Key>,
+    ended: Vec<(Key, Vec<Key>)>,
     expiries: BTreeSet<(i64, u32)>,
     field_expiries: BTreeSet<(i64, u32)>,
     watched: BTreeMap<Key, Vec<Mark>>,
     waiting: BTreeMap<Key, Vec<Arc<Waiter>>>,
     replaced: Vec<Item>,
-    dirty: BTreeSet<Key>,
-    ended: Vec<(Key, Vec<Key>)>,
     leaving: BTreeSet<Key>,
-    counted: usize,
 }
 
 struct Locked(MutexGuard<'static, Table>);
@@ -463,6 +466,9 @@ impl DerefMut for Locked {
 
 impl Drop for Locked {
     fn drop(&mut self) {
+        if !self.past.get_mut().is_empty() {
+            self.remove_past();
+        }
         room::count_keys(self.number / SHARDS, self.count_new());
         if !self.dirty.is_empty() || !self.ended.is_empty() {
             let mut changes = Changes::default();
@@ -1861,13 +1867,44 @@ impl Table {
     }
 
     fn get_with_ended(&self, hash: u64, key: &[u8]) -> Option<&Item> {
-        let item = &self.rows.items[self.find(hash, key)?];
-        item.is_unexpired().then(|| item.mark_used())
+        let position = self.find(hash, key)?;
+        let item = &self.rows.items[position];
+        if !item.is_unexpired() {
+            self.note_past(position);
+            return None;
+        }
+        Some(item.mark_used())
     }
 
     fn item_at(&self, position: usize) -> Option<&Item> {
+        Some(self.present_at(position)?.mark_used())
+    }
+
+    fn present_at(&self, position: usize) -> Option<&Item> {
         let item = &self.rows.items[position];
-        item.is_present().then(|| item.mark_used())
+        if !item.is_present() {
+            self.note_past(position);
+            return None;
+        }
+        Some(item)
+    }
+
+    #[cold]
+    fn note_past(&self, position: usize) {
+        self.past.borrow_mut().insert(position as u32);
+    }
+
+    #[cold]
+    fn remove_past(&mut self) {
+        let places = mem::take(self.past.get_mut());
+        let places = places.into_iter().filter(|_| !replicas::is_following());
+        for position in places.map(|place| place as usize).rev() {
+            let item = self.rows.items.get(position);
+            if item.is_some_and(|item| !item.is_unexpired()) {
+                let removed = self.remove_at(position);
+                self.drop_later(Some(removed));
+            }
+        }
     }
 
     fn insert(&mut self, hash: u64, key: Key, value: Value, expiry: i64) -> Option<Item> {
@@ -2184,10 +2221,10 @@ impl Table {
         let Some(position) = self.find(hash, key) else {
             return false;
         };
-        let item = &self.rows.items[position];
-        if !item.is_present() && !replicas::is_following() {
+        if self.present_at(position).is_none() && !replicas::is_following() {
             return false;
         }
+        let item = &self.rows.items[position];
         let (memory, before) = (item.memory(), item.end);
         item.mark_used();
         let end = self.change_end(position, before, expiry);
@@ -3747,8 +3784,7 @@ fn count_held(hashes: &[u64], keys: &[Key], marks: bool, held: &mut Locks) -> Op
 fn is_there(hash: u64, key: &[u8], marks: bool, held: &mut Locks) -> Option<bool> {
     let shard = lock_shard(hash, held)?;
     let position = shard.find(hash, key);
-    let item = position.map(|position| &shard.rows.items[position]);
-    let item = item.filter(|item| item.is_present());
+    let item = position.and_then(|position| shard.present_at(position));
     if marks {
         item.map(Item::mark_used);
     }
