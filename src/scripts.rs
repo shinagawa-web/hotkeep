@@ -1566,6 +1566,11 @@ fn join_lines(text: &[u8]) -> impl Iterator<Item = u8> {
     bytes.map(|byte| if b"\r\n".contains(byte) { b' ' } else { *byte })
 }
 
+fn to_whole(number: f64) -> i64 {
+    let has_room = number < -(i64::MIN as f64);
+    [i64::MIN, number as i64][usize::from(has_room)]
+}
+
 fn write_whole(number: i64, reply: &mut Vec<u8>) {
     reply.push(b':');
     reply.extend(number.to_string().as_bytes());
@@ -1597,8 +1602,8 @@ fn write_value(
         Value::String(text) => {
             bulk(&text.as_bytes(), reply);
         }
-        Value::Integer(number) => write_whole(*number, reply),
-        Value::Number(number) => write_whole(*number as i64, reply),
+        Value::Integer(number) => write_whole(to_whole(*number as f64), reply),
+        Value::Number(number) => write_whole(to_whole(*number), reply),
         Value::Boolean(value) if answer.shows_booleans => {
             reply.extend(boolean(*value, answer.protocol).as_bytes());
         }
