@@ -902,13 +902,15 @@ fn lock_all_used(databases: Range<usize>, held: &mut Locks) -> Option<bool> {
     if !held.is_free() || scripts::is_busy() {
         return Some(false);
     }
-    lock_used(held)?;
-    let is_alone = find_opened(databases).all(|database| database == held.database);
-    let holds_all = is_alone && !replicas::are_there();
-    if !holds_all {
-        held.tables.clear();
-    }
+    lock_until_held(|_| list_all_used(databases.clone()), held)?;
+    let holds_all = !replicas::are_there();
+    held.tables.keep_if(holds_all);
     Some(holds_all)
+}
+
+fn list_all_used(databases: Range<usize>) -> Vec<usize> {
+    let used = find_opened(databases).flat_map(|database| list_numbers(database, false));
+    used.collect()
 }
 
 pub fn lock_everything(count: usize, held: &mut Locks) -> Option<()> {
