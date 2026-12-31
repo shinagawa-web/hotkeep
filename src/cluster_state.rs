@@ -5,6 +5,7 @@ use std::mem;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::OnceLock;
 
+use crate::cluster::new_id;
 use crate::slots::SLOTS;
 
 const START: [u8; 4] = *b"HKC4";
@@ -65,6 +66,11 @@ pub struct Node {
 pub struct Open {
     pub other: Id,
     pub is_taken: bool,
+}
+
+struct Meeting {
+    id: Id,
+    until: u64,
 }
 
 struct Gossip {
@@ -132,7 +138,7 @@ pub struct Cluster {
     needs_all_slots: bool,
     joins_takers: bool,
     taker: Option<Id>,
-    meeting: BTreeMap<Place, u64>,
+    meeting: BTreeMap<Place, Meeting>,
     forgotten: BTreeMap<Id, u64>,
     told_to_forget: BTreeMap<Id, u64>,
     left: BTreeMap<Id, u64>,
@@ -157,6 +163,10 @@ impl Display for Id {
 }
 
 impl Place {
+    fn is_at(&self, other: &Place) -> bool {
+        (self.address, self.port) == (other.address, other.port)
+    }
+
     pub fn show_address(&self) -> String {
         let mut shown = [self.address.to_string(), String::new()];
         mem::take(&mut shown[usize::from(self.address.is_unspecified())])
@@ -366,6 +376,27 @@ impl Cluster {
         self.nodes.get(&self.nodes.get(&self.me)?.primary?)
     }
 
+    pub fn followed_place(&self) -> Option<Place> {
+        let met = || self.met_primary().map(|(place, _)| *place);
+        self.my_primary().map(|primary| primary.place).or_else(met)
+    }
+
+    fn met_primary(&self) -> Option<(&Place, &Meeting)> {
+        let primary = self.nodes.get(&self.me)?.primary?;
+        let mut meeting = self.meeting.iter();
+        meeting.find(|(_, meeting)| meeting.id == primary)
+    }
+
+    pub fn is_replica(&self) -> bool {
+        let me = self.nodes.get(&self.me);
+        me.is_some_and(|me| me.primary.is_some())
+    }
+
+    pub fn find_met(&self, name: &[u8]) -> Option<Id> {
+        let mut ids = self.meeting.values().map(|meeting| meeting.id);
+        ids.find(|id| id.to_string().as_bytes() == name)
+    }
+
     pub fn replicas_of(&self, id: Id) -> impl Iterator<Item = &Node> {
         let nodes = self.nodes.values();
         nodes.filter(move |node| node.primary == Some(id))
@@ -388,6 +419,15 @@ impl Cluster {
 
     pub fn follow(&mut self, id: Id) -> Option<()> {
         let shard = self.nodes.get(&id)?.shard;
+        self.follow_as(id, shard)
+    }
+
+    pub fn follow_met(&mut self, id: Id) -> Option<()> {
+        let shard = self.nodes.get(&self.me)?.shard;
+        self.follow_as(id, shard)
+    }
+
+    fn follow_as(&mut self, id: Id, shard: Id) -> Option<()> {
         let me = self.nodes.get_mut(&self.me)?;
         (me.primary, me.shard) = (Some(id), shard);
         self.open.clear();
@@ -630,7 +670,11 @@ impl Cluster {
 
     pub fn meet(&mut self, place: Place, now: u64) {
         let until = now + self.timeout.max(MEETING_TIME);
-        self.meeting.entry(place).or_insert(until);
+        let meeting = || Meeting {
+            id: new_id(),
+            until,
+        };
+        self.meeting.entry(place).or_insert_with(meeting);
     }
 
     pub fn set_epoch(&mut self, epoch: u64) -> Result<(), &'static str> {
@@ -963,8 +1007,9 @@ impl Cluster {
         }
         let place = message.place;
         let count = self.meeting.len();
-        self.meeting
-            .retain(|met, _| (met.address, met.port) != (place.address, place.port));
+        let met = self.met_primary().map(|(place, _)| *place);
+        let is_followed = met.is_some_and(|met| met.is_at(&place));
+        self.meeting.retain(|met, _| !met.is_at(&place));
         let has_left = self.left.get(&from) > Some(&now);
         let is_met = self.meeting.len() < count || message.kind == MEET && !has_left;
         if !is_met && !self.nodes.contains_key(&from) {
@@ -978,6 +1023,7 @@ impl Cluster {
         let mut letters: Vec<_> = updates.collect();
         let followed = self.my_primary().map(|primary| primary.id);
         self.learn(&message, now);
+        is_followed.then(|| self.follow(from));
         self.note_open(&message);
         self.close_slots();
         if is_met {
@@ -1035,7 +1081,7 @@ impl Cluster {
     }
 
     pub fn tick(&mut self, now: u64) -> Vec<Letter> {
-        self.meeting.retain(|_, until| *until >= now);
+        self.meeting.retain(|_, meeting| meeting.until >= now);
         self.held.retain(|_, until| now < *until);
         self.told_to_forget.retain(|_, until| now < *until);
         let meeting = self.meeting.keys().map(|place| (*place, MEET));
@@ -1083,7 +1129,15 @@ impl Cluster {
     }
 
     pub fn show_nodes(&self) -> String {
-        self.nodes.values().map(|node| self.show(node)).collect()
+        let nodes = self.nodes.values().map(|node| self.show(node));
+        let meeting = self.meeting.iter();
+        let meeting = meeting.map(|(place, meeting)| {
+            format!(
+                "{} {}:{}@{} handshake - 0 0 0 disconnected\n",
+                meeting.id, place.address, place.port, place.bus_port
+            )
+        });
+        nodes.chain(meeting).collect()
     }
 
     pub fn show(&self, node: &Node) -> String {
@@ -1097,7 +1151,9 @@ impl Cluster {
             let arrow = ["->-", "-<-"][usize::from(open.is_taken)];
             format!(" [{slot}{arrow}{}]", open.other)
         });
-        let primary = node.primary.filter(|id| self.nodes.contains_key(id));
+        let met = self.met_primary().map(|(_, meeting)| meeting.id);
+        let is_known = |id: &Id| self.nodes.contains_key(id) || met == Some(*id);
+        let primary = node.primary.filter(is_known);
         let down = usize::from(node.suspected) + usize::from(node.failed);
         format!(
             "{} {}:{}@{} {}{}{} {} {} {} {} {}{}{}\n",

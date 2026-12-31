@@ -17,7 +17,7 @@ use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 
-use crate::cluster_state::{Cluster, HOLD, Id, Letter, Message, Node, Open, Place};
+use crate::cluster_state::{Cluster, HOLD, Id, Letter, Message, Open, Place};
 use crate::commands::TAKE_NO_KEYS;
 use crate::measures::hold;
 use crate::slots::{SLOTS, find_slot};
@@ -142,13 +142,15 @@ impl State {
         let bytes = self.cluster.save();
         let (is_ok, is_holding) = (self.cluster.is_ok(), self.cluster.is_holding());
         let health = Some((is_ok, is_holding));
-        if bytes != self.next.bytes || health != self.next.health {
+        let primary = self.cluster.followed_place().map(show_place);
+        let is_same = (health, &primary) == (self.next.health, &self.next.primary);
+        if bytes != self.next.bytes || !is_same {
             self.next = Picture {
                 bytes,
                 states: self.find_states(!is_ok, is_holding),
                 mine: self.find_mine(),
                 health,
-                primary: self.cluster.my_primary().map(show_place),
+                primary,
                 version: self.next.version + 1,
             };
         }
@@ -396,8 +398,8 @@ fn write_changes() -> Option<()> {
     state.follow()
 }
 
-fn show_place(node: &Node) -> (String, u16) {
-    (node.place.show_address(), node.place.port)
+fn show_place(place: Place) -> (String, u16) {
+    (place.show_address(), place.port)
 }
 
 fn apply(version: u64, held: &mut Locks) -> Option<()> {
@@ -770,13 +772,19 @@ fn replicate(cluster: &mut Cluster, words: &[Key], count: usize) -> Result<(), S
     let [name] = words else {
         return Err(NOT_ONE_NODE.into());
     };
+    let has_slots = cluster.has_slots(cluster.me);
+    let is_free = cluster.is_replica() || count == 0 && !has_slots;
+    let is_free = is_free.then_some(()).ok_or(FOLLOW_WITH_DATA);
+    if let Some(id) = cluster.find_met(name) {
+        is_free?;
+        cluster.follow_met(id);
+        return Ok(());
+    }
     let id = find_node(cluster, name, "Unknown node")?;
     (id != cluster.me).then_some(()).ok_or(FOLLOW_MYSELF)?;
     let is_primary = cluster.nodes[&id].primary.is_none();
     is_primary.then_some(()).ok_or(FOLLOW_REPLICA)?;
-    let has_slots = cluster.has_slots(cluster.me);
-    let is_free = cluster.my_primary().is_some() || count == 0 && !has_slots;
-    is_free.then_some(()).ok_or(FOLLOW_WITH_DATA)?;
+    is_free?;
     cluster.follow(id);
     Ok(())
 }
