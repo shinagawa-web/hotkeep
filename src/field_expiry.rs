@@ -201,7 +201,7 @@ impl Hash {
             Hash::Small(packed) => packed.times().position(|time| is_past(time, now)),
             Hash::Expiring(expiring) => {
                 let expired = expiring.order.range(..Due::new(now + 1, 0)).next_back();
-                expired.map(|due| due.position as usize)
+                expired.map(|due| due.position())
             }
             _ => None,
         }
@@ -222,7 +222,7 @@ impl Hash {
         let expired: Vec<_> = match self {
             Hash::Expiring(expiring) => {
                 let expired = expiring.order.range(..Due::new(now + 1, 0)).take(most);
-                expired.map(|due| due.position as usize).collect()
+                expired.map(|due| due.position()).collect()
             }
             _ => {
                 let places = 0..self.len();
