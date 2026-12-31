@@ -574,6 +574,11 @@ fn point_to(slot: usize, state: u8) -> Option<String> {
     Some(format!("-{word} {slot} {address}:{}\r\n", place.port))
 }
 
+fn is_giving(slot: usize) -> Option<bool> {
+    let state = STATE.get()?.lock().ok()?;
+    Some(state.cluster.open.contains_key(&(slot as u16)))
+}
+
 fn refuse(slot: usize, state: u8) -> String {
     let refused = [NOT_SERVED, DOWN, HELD_BACK]
         [usize::from(state == STOPPED) + 2 * usize::from(state == HELD)];
@@ -597,12 +602,12 @@ pub fn check_keys(
     }
     keys::lock([slot].into_iter(), held)?;
     let state = OWNERS[slot].load(Relaxed);
-    let is_readable = is_reading && state == FOLLOWED || state == HELD;
+    let is_readable = !changes_data && (is_reading && state == FOLLOWED || state == HELD);
     let rest = TIMEOUT.load(Relaxed) * u64::from(!changes_data);
     if is_late(rest) && state != NOBODY {
         return Some(Err(DOWN.into()));
     }
-    if state == HERE || is_readable && !changes_data {
+    if state == HERE {
         return Some(Ok(()));
     }
     let table = lock_shard((slot as u64) << 32, held)?;
@@ -610,6 +615,10 @@ pub fn check_keys(
     let missing = keys.iter().filter(is_missing);
     let missing = missing.filter(|key| !table.leaving.contains(**key)).count();
     let missing = missing * usize::from(name != b"MIGRATE" && !TAKE_NO_KEYS.contains(&name));
+    if is_readable && (missing == 0 || !is_giving(slot)?) {
+        return Some(Ok(()));
+    }
+    let state = [state, GIVING][usize::from(is_readable)];
     let is_open = state == GIVING || state == TAKING && is_asking;
     let is_answered = missing == 0 || state == TAKING && keys.len() == 1;
     let is_mixed = state == TAKING || missing < keys.len();
