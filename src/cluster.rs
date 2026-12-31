@@ -612,8 +612,10 @@ fn point_to(slot: usize, state: u8) -> Option<String> {
 }
 
 fn find_server(slot: usize) -> Option<u8> {
-    let is_other = STATE.get()?.lock().ok()?.ends_channels(slot);
-    Some([HERE, ELSEWHERE][usize::from(is_other)])
+    let state = STATE.get()?.lock().ok()?;
+    let is_open = state.cluster.open.contains_key(&(slot as u16));
+    let other = [ELSEWHERE, TAKING][usize::from(is_open)];
+    Some([HERE, other][usize::from(state.ends_channels(slot))])
 }
 
 fn is_giving(slot: usize) -> Option<bool> {
