@@ -22,9 +22,9 @@ use crate::commands::TAKE_NO_KEYS;
 use crate::measures::hold;
 use crate::slots::{SLOTS, find_slot};
 use crate::{
-    Key, Locks, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, blocking, bulk, bulks, channels,
-    hash_key, keys, lock_shard, migrate, now, parse_number, random, replicas, show_text,
-    write_integer,
+    Key, Locks, NOT_A_NUMBER, Outcome, PASSWORD, SHARDS, SYNTAX_ERROR, blocking, bulk, bulks,
+    channels, commands, hash_key, keys, lock_shard, migrate, now, parse_number, random, replicas,
+    show_text, write_integer,
 };
 
 pub const MESSAGE: &[u8] = b"HOTKEEPMESSAGE";
@@ -586,6 +586,15 @@ fn refuse(slot: usize, state: u8) -> String {
     let refused = [NOT_SERVED, DOWN, HELD_BACK]
         [usize::from(state == STOPPED) + 2 * usize::from(state == HELD)];
     point_to(slot, state).unwrap_or(refused.into())
+}
+
+pub fn lock_open(name: &[u8], request: &[Key], held: &mut Locks) -> Option<()> {
+    let mut keys = commands::find_valid_keys(name, request)?;
+    let slot = find_slot(keys.next()?);
+    let is_alone = keys.next().is_none();
+    keys::lock_sorted([held.database * SHARDS + slot].into_iter(), held)?;
+    let is_open = is_alone && OWNERS[slot].load(Relaxed) == HERE && !is_late(0);
+    (is_open && !is_holding(name) && !migrate::holds(name, request, held)).then_some(())
 }
 
 pub fn check_keys(
