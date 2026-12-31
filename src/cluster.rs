@@ -681,6 +681,9 @@ pub fn check_keys(
     if state == HERE {
         return Some(Ok(()));
     }
+    if name == b"MOVE" && [GIVING, TAKING].contains(&state) {
+        return Some(Err(TRY_AGAIN.into()));
+    }
     let table = lock_shard((slot as u64) << 32, held)?;
     let is_missing = |key: &&&Key| table.get(hash_key(key), key).is_none();
     let missing = keys.iter().filter(is_missing);
