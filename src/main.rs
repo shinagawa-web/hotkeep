@@ -3346,8 +3346,10 @@ fn run_command(
         (b"FAILOVER", [_, words @ ..]) => failover::run(words, replies),
         (b"ROLE", [_]) => replicas::describe_role(replies)?,
         (b"WAIT", [_, count, time]) => replicas::wait(count, time, client, held, replies)?,
-        (parts::PART_OF_GROUP, [_, key, group, part]) if client.listed.has(clients::PRIMARY) => {
-            stream_groups::add_part(key, group, part, held)?
+        (parts::PART_OF_GROUP, [_, key, group, part, taken @ ..])
+            if client.listed.has(clients::PRIMARY) =>
+        {
+            stream_groups::add_part([key, group, part], taken, held)?
         }
         (b"QUIT", _) => {
             replies.extend(b"+OK\r\n");

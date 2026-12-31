@@ -749,7 +749,7 @@ impl Arrived {
     fn queue(&mut self, mut request: Vec<Key>) -> Option<()> {
         let name = request.first()?.clone();
         let step = match (&*name, request.len()) {
-            (b"SET" | b"PEXPIREAT", 3..) | (b"DEL", 2) | (PART_OF_GROUP, 4) => request.len(),
+            (b"SET" | b"PEXPIREAT", 3..) | (b"DEL", 2) | (PART_OF_GROUP, 4..) => request.len(),
             (b"MSET", 3..) => 2,
             _ => {
                 let shards = commands::find_shards(&name, &request)?;
