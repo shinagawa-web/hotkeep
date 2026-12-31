@@ -406,7 +406,7 @@ fn is_present(database: usize, key: &[u8]) -> bool {
     shard.is_some_and(|shard| shard.get(hash, key).is_some())
 }
 
-async fn until_free<T>(mut work: impl FnMut() -> Option<T>) -> T {
+pub async fn until_free<T>(mut work: impl FnMut() -> Option<T>) -> T {
     loop {
         if let Some(done) = work() {
             return done;

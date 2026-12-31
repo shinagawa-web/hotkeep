@@ -755,11 +755,18 @@ impl Transaction {
         self.go_on(held, client, replies)
     }
 
-    fn resume(self, client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
-        let mut held = Locks::new(client.database);
+    async fn resume(self, client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
+        let held = migrate::until_free(|| self.lock_again(client.database)).await;
+        self.go_on(held, client, replies)
+    }
+
+    fn lock_again(&self, database: usize) -> Option<Locks> {
+        let mut held = Locks::new(database);
         held.in_multi = true;
         self.lock(&mut held)?;
-        self.go_on(held, client, replies)
+        let mut requests = self.requests.iter();
+        let is_held = requests.any(|(name, words)| migrate::holds(name, words, &held));
+        (!is_held).then_some(held)
     }
 
     fn go_on(mut self, mut held: Locks, client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
@@ -2606,7 +2613,10 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 send(&mut output, &mut replies).await?;
                 Box::pin(migration.run(&mut replies)).await;
                 let stopped = client.stopped.take();
-                answered = stopped.map_or(Some(()), |rest| rest.resume(client, &mut replies));
+                answered = match stopped {
+                    Some(rest) => Box::pin(rest.resume(client, &mut replies)).await,
+                    None => Some(()),
+                };
                 blocking::serve_ready();
             }
             drop(writing);
