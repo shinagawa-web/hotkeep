@@ -25,13 +25,14 @@ use crate::clients::Client;
 use crate::commands::{self, Command, Shards};
 use crate::lua_patterns::{Part, Search};
 use crate::measures::{self, SETTINGS};
+use crate::parts::write;
 use crate::script_libraries::read_raw_text;
 use crate::slots::find_slot;
 use crate::{
     ALL_KEYS, ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, NOT_AWAITED, OUT_OF_MEMORY,
     Outcome, POLICY, REDIS_VERSION, SHARDS, SPINS, STORED, TURN, bulk, cluster, database_count,
-    find_shard, functions, hash_key, is_full, keys, migrate, missing, parse_number, replicas,
-    script_keys, script_libraries, select, shorten, split_words, wait_for,
+    find_shard, functions, hash_key, is_full, keys, migrate, missing, parse_number, read_buffered,
+    replicas, script_keys, script_libraries, select, shorten, split_words, wait_for,
 };
 
 const BUSY: &str =
@@ -232,7 +233,7 @@ struct Long {
 
 struct Watch {
     start: Instant,
-    function: Option<Call>,
+    function: Option<Vec<u8>>,
     handovers: u32,
     end: Duration,
     stage: Arc<AtomicU8>,
@@ -900,8 +901,7 @@ pub fn run(
             named: NAMED.take(),
             answer: Ok(Ok(Vec::new())),
         };
-        let function =
-            is_function.then(|| (String::from_utf8_lossy(text).into(), request.to_vec()));
+        let function = is_function.then(|| write(&request[0], request));
         let reply =
             use_state(|state| start(state, &hash, &script, names, values, function, &mut run));
         let (strays, has_changed, tally) = (run.strays, run.has_changed, run.tally);
@@ -933,7 +933,7 @@ fn start(
     script: &Script,
     names: &[Key],
     values: &[Key],
-    function: Option<Call>,
+    function: Option<Vec<u8>>,
     run: &mut Run,
 ) -> Option<Vec<u8>> {
     let script = state.compile(hash, &script.text).ok()?;
@@ -975,7 +975,7 @@ fn run_script(
     Ok(reply)
 }
 
-fn watch(stage: Arc<AtomicU8>, function: Option<Call>, end: Duration) {
+fn watch(stage: Arc<AtomicU8>, function: Option<Vec<u8>>, end: Duration) {
     WATCH.set(Some(Watch {
         start: Instant::now(),
         function,
@@ -1010,6 +1010,12 @@ fn check_or_stop(lua: &Lua) -> mlua::Result<VmState> {
     Err(mlua::Error::runtime(error))
 }
 
+fn read_call(written: Vec<u8>) -> Option<Call> {
+    let mut words = Vec::new();
+    read_buffered(&written, &mut words)?;
+    Some((String::from_utf8_lossy(&words[1]).into(), words))
+}
+
 fn check_run() -> Outcome<()> {
     WATCH.with_borrow_mut(|watch| {
         let watch = watch.as_mut().ok_or(KILLED_REPLY)?;
@@ -1027,7 +1033,7 @@ fn check_run() -> Outcome<()> {
                 runs.push(Long {
                     start: watch.start,
                     stage: watch.stage.clone(),
-                    function: watch.function.take(),
+                    function: watch.function.take().and_then(read_call),
                 });
                 note_long(&runs);
             }
