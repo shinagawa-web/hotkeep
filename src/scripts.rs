@@ -29,6 +29,7 @@ use crate::measures::{self, SETTINGS};
 use crate::parts::write;
 use crate::script_libraries::read_raw_text;
 use crate::slots::find_slot;
+use crate::sorted_set::with_text;
 use crate::{
     ALL_KEYS, ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, NOT_AWAITED, OUT_OF_MEMORY,
     Outcome, POLICY, REDIS_VERSION, SHARDS, SPINS, STORED, TURN, bulk, cluster, database_count,
@@ -110,6 +111,7 @@ const REFUSED_COMMANDS: &[&[u8]] = &[
     b"ACL",
     b"ASKING",
     b"AUTH",
+    b"BGREWRITEAOF",
     b"BGSAVE",
     b"CLIENT",
     b"CONFIG",
@@ -1654,16 +1656,18 @@ unsafe fn push_fields(state: *mut lua_State, rest: &mut &[u8], count: usize, is_
     }
 }
 
+fn show_number(number: f64) -> Key {
+    if number.is_nan() {
+        let shown: [&[u8]; 2] = [b"nan", b"-nan"];
+        return shown[usize::from(number.is_sign_negative())].into();
+    }
+    with_text(number + 0.0, |text| text.as_bytes().into())
+}
+
 unsafe fn read_word(state: *mut lua_State, place: i32) -> Option<Key> {
     match unsafe { ffi::lua_type(state, place) } {
         ffi::LUA_TSTRING => Some(unsafe { read_raw_text(state, place) }.into()),
-        ffi::LUA_TNUMBER => {
-            let mut shown = [0; 32];
-            let start = shown.as_mut_ptr().cast();
-            let number = unsafe { ffi::lua_tonumber(state, place) };
-            let length = unsafe { libc::snprintf(start, shown.len(), c"%.17g".as_ptr(), number) };
-            Some(shown[..length as usize].into())
-        }
+        ffi::LUA_TNUMBER => Some(show_number(unsafe { ffi::lua_tonumber(state, place) })),
         _ => None,
     }
 }
