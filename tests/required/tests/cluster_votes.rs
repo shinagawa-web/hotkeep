@@ -118,6 +118,9 @@ fn create(primaries: usize, without_slots: usize) -> (Member, Vec<Member>) {
     for member in &mut members {
         member.wait_for("CLUSTER NODES", &line);
     }
+    for member in members.iter_mut().chain([&mut replica]) {
+        wait_until(|| !ask(&mut member.connection, "CLUSTER NODES").contains("disconnected"));
+    }
     (replica, members)
 }
 

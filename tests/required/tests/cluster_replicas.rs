@@ -637,8 +637,8 @@ fn the_last_of_three_primaries_serves_again_when_the_others_are_back() {
     let lines = members.iter().zip(THIRDS);
     let lines = lines.map(|(member, slots)| member.with_slots(slots));
     wait_until_agreed(&members.each_ref(), lines.collect());
-    third.check("GET foo", "value");
+    third.wait_for("GET foo", "value");
     third.check("SET foo other", "+OK");
     third.check("GET b", &first.moved("3300"));
-    first.check("SET b value", "+OK");
+    first.wait_for("SET b value", "+OK");
 }
