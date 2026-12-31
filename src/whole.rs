@@ -328,7 +328,7 @@ fn fitting_width(number: i64) -> usize {
     }
 }
 
-fn count_digits(number: i64) -> usize {
+pub fn count_digits(number: i64) -> usize {
     let positive = number.unsigned_abs().max(1);
     let digits = match u32::try_from(positive) {
         Ok(short) => short.ilog10(),
@@ -338,7 +338,7 @@ fn count_digits(number: i64) -> usize {
 }
 
 #[inline(never)]
-fn write_all(numbers: impl Iterator<Item = i64>, room: usize, replies: &mut Vec<u8>) {
+pub fn write_all(numbers: impl Iterator<Item = i64>, room: usize, replies: &mut Vec<u8>) {
     let mut end = replies.len();
     replies.resize(end + room + SHORT_ROOM, 0);
     for number in numbers {

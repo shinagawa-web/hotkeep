@@ -89,10 +89,10 @@ fn is_small_list(list: &List) -> bool {
         return true;
     };
     let end = large.len().saturating_sub(1);
-    let last = large.get(end).map_or(0, <[u8]>::len);
+    let last = large.get(end).map_or(0, |value| value.len());
     let mut before = large.values(0..end);
     let room = before.try_fold(LIST_START + last, |room, value| {
-        Some(room + list_room(value)).filter(|room| *room <= LIST_ROOM)
+        Some(room + list_room(&value)).filter(|room| *room <= LIST_ROOM)
     });
     room.is_some_and(|room| room <= LIST_ROOM)
 }

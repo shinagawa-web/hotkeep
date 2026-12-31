@@ -44,6 +44,7 @@ use field_expiry::ExpiringHash;
 use item::{Item, View};
 use large_list::LargeList;
 use measures::{Meter, has_password, hold};
+use numbers::{Entry, MOST, Numbers};
 use packed::{Packed, Spot};
 use path_hashes::PathHash;
 use reader::Reader;
@@ -94,6 +95,7 @@ mod long_float;
 mod lua_patterns;
 mod measures;
 mod migrate;
+mod numbers;
 mod operating;
 mod packed;
 mod parts;
@@ -357,6 +359,7 @@ struct LargeHash {
 #[derive(Clone)]
 enum List {
     Small(Packed),
+    Whole(Numbers),
     Large(Box<LargeList>),
 }
 
@@ -1207,6 +1210,7 @@ impl List {
     fn len(&self) -> usize {
         match self {
             List::Small(packed) => packed.len(),
+            List::Whole(numbers) => numbers.len(),
             List::Large(large) => large.len(),
         }
     }
@@ -1214,15 +1218,27 @@ impl List {
     fn memory(&self) -> usize {
         match self {
             List::Small(packed) => packed.memory(),
+            List::Whole(numbers) => numbers.memory(),
             List::Large(large) => large.memory(),
         }
     }
 
-    fn get(&self, position: usize) -> Option<&[u8]> {
+    fn get(&self, position: usize) -> Option<Entry<'_>> {
+        if position >= self.len() {
+            return None;
+        }
         match self {
-            List::Small(packed) if position < packed.len() => Some(packed.entry(position)),
-            List::Small(_) => None,
+            List::Small(packed) => Some(Entry::Text(packed.entry(position))),
+            List::Whole(numbers) => Some(Entry::Number(numbers.number(position).into())),
             List::Large(large) => large.get(position),
+        }
+    }
+
+    fn values(&self) -> Box<dyn Iterator<Item = Entry<'_>> + '_> {
+        match self {
+            List::Small(packed) => Box::new(packed.entries(0).map(Entry::Text)),
+            List::Whole(numbers) => Box::new(numbers.digits(0..numbers.len()).map(Entry::Number)),
+            List::Large(large) => Box::new(large.values(0..large.len())),
         }
     }
 
@@ -1233,6 +1249,11 @@ impl List {
                 let entries = packed.entries(range.start);
                 bulks('*', count, entries.take(count), replies)
             }
+            List::Whole(numbers) => {
+                write_integer(b'*', count as i64, replies);
+                numbers.write(range, replies);
+                Some(())
+            }
             List::Large(large) => {
                 write_integer(b'*', count as i64, replies);
                 large.write(range, replies)
@@ -1240,25 +1261,53 @@ impl List {
         }
     }
 
-    fn push(&mut self, values: &mut [Key], in_front: bool) {
-        if let List::Small(packed) = self {
-            if packed.has_room(values) {
-                if in_front {
-                    values.reverse();
-                    packed.insert(0, values);
-                } else {
-                    packed.insert(packed.len(), values);
-                }
-                return;
-            }
-            self.enlarge();
+    fn put_numbers(&mut self, range: Range<usize>, added: &[impl AsRef<[u8]>]) -> bool {
+        if self.len() == 0
+            && let Some(numbers) = Numbers::read(added, MOST)
+        {
+            *self = List::Whole(numbers);
+            return true;
         }
+        let List::Whole(numbers) = self else {
+            return false;
+        };
+        let count = numbers.len() - range.len() + added.len();
+        let is_put = numbers.replace(range, added, MOST);
+        if !is_put && count <= MOST {
+            *self = List::Small((&*numbers).into());
+        }
+        is_put
+    }
+
+    fn push(&mut self, values: &mut [Key], in_front: bool) {
+        if let List::Large(large) = self {
+            return large.push(values, in_front);
+        }
+        if in_front {
+            values.reverse();
+        }
+        let end = if in_front { 0 } else { self.len() };
+        if self.put_numbers(end..end, values) {
+            return;
+        }
+        if let List::Small(packed) = self
+            && packed.has_room(values)
+        {
+            return packed.insert(end, values);
+        }
+        if in_front {
+            values.reverse();
+        }
+        self.enlarge();
         if let List::Large(large) = self {
             large.push(values, in_front);
         }
     }
 
     fn from_values(values: &[&[u8]]) -> Self {
+        if let Some(numbers) = Numbers::read(values, MOST) {
+            return List::Whole(numbers);
+        }
         let mut packed = Packed::default();
         if !packed.has_room(values) {
             return List::Large(Box::new(values.into()));
@@ -1268,17 +1317,25 @@ impl List {
     }
 
     fn enlarge(&mut self) {
-        if let List::Small(packed) = self {
-            *self = List::Large(Box::new(mem::take(packed).into()));
-        }
+        let large = match self {
+            List::Small(packed) => mem::take(packed).into(),
+            List::Whole(numbers) => mem::take(numbers).into(),
+            List::Large(_) => return,
+        };
+        *self = List::Large(Box::new(large));
     }
 
     fn pop(&mut self, in_front: bool, replies: &mut Vec<u8>) -> Option<()> {
+        let position = if in_front { 0 } else { self.len() - 1 };
         match self {
             List::Small(packed) => {
-                let position = if in_front { 0 } else { packed.len() - 1 };
                 bulk(packed.entry(position), replies)?;
                 packed.remove(position, 1);
+                Some(())
+            }
+            List::Whole(numbers) => {
+                numbers.write(position..position + 1, replies);
+                numbers.remove(position..position + 1);
                 Some(())
             }
             List::Large(large) => large.pop(in_front, replies),
@@ -1292,6 +1349,12 @@ impl List {
                 let entries = packed.entries(range.start).take(count);
                 let taken = entries.map(Key::from).collect();
                 packed.remove(range.start, count);
+                taken
+            }
+            List::Whole(numbers) => {
+                let digits = numbers.digits(range.clone());
+                let taken = digits.map(|digits| Key::from(&*digits)).collect();
+                numbers.remove(range);
                 taken
             }
             List::Large(large) => large.take(range),
@@ -4577,6 +4640,11 @@ fn write_integer(kind: u8, number: i64, replies: &mut Vec<u8>) {
 }
 
 fn bulk(bytes: &[u8], replies: &mut Vec<u8>) -> Option<()> {
+    write_bulk(bytes, replies)
+}
+
+#[inline(always)]
+fn write_bulk(bytes: &[u8], replies: &mut Vec<u8>) -> Option<()> {
     replies.reserve(bytes.len() + BULK_EXTRA);
     write_integer(b'$', bytes.len() as i64, replies);
     replies.extend(bytes);
