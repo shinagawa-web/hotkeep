@@ -160,6 +160,7 @@ fn a_replica_of_the_source_asks_the_target_for_keys_that_were_sent() {
     let port = target.server.port();
     replica.check("READONLY", "+OK");
     let asked = format!("-ASK {SLOT} 127.0.0.1:{port}");
+    wait_until(|| ask(&mut replica.connection, "GET {l}kept") == "2");
     replica.wait_for("GET {l}sent", &asked);
     replica.check("GET {l}kept", "2");
     replica.check("MGET {l}kept {l}sent", TRY_AGAIN);
