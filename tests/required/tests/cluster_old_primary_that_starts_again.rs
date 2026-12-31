@@ -91,7 +91,7 @@ fn replace(pair: [&OwnServer; 2], others: &[OwnServer]) -> usize {
 }
 
 #[test]
-fn a_primary_that_was_replaced_while_it_was_down_loses_no_answered_write() {
+fn a_primary_that_was_replaced_while_it_was_down_answers_no_writes() {
     let servers = start_cluster_with_replicas(3, &[0]);
     let mut pair = [0, 3];
     for _ in 0..ROUNDS {
