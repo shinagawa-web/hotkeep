@@ -1217,7 +1217,11 @@ impl List {
 impl LargeList {
     fn push(&mut self, values: &mut [Key], in_front: bool) {
         self.memory += values_memory(values);
-        self.values.reserve(values.len());
+        let count = self.values.len() + values.len();
+        if count > self.values.capacity() {
+            let room = fitting::<Key>(count);
+            self.values.reserve(room - self.values.len());
+        }
         let values = values.iter_mut().map(mem::take);
         if in_front {
             values.for_each(|value| self.values.push_front(value));
