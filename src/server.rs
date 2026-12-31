@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 use std::env;
 use std::io::Write;
-use std::sync::LazyLock;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{LazyLock, OnceLock};
 use std::time::SystemTime;
 
 use crate::commands::{self, Command, KeyPlaces::*, NAMES};
@@ -47,6 +47,7 @@ const OBJECT_HELP: &str = "*15\r\n\
     +HELP\r\n\
     +    Print this help.\r\n";
 
+static DESCRIBED: [OnceLock<Vec<u8>>; 2] = [const { OnceLock::new() }; 2];
 static SETTING_NAMES: LazyLock<Vec<&str>> = LazyLock::new(|| {
     let measured = measures::SETTINGS.iter().map(|setting| setting.name);
     let mut names: Vec<_> = measured.chain(OTHER_SETTINGS).collect();
@@ -300,6 +301,17 @@ fn describe_commands(
     Some(())
 }
 
+fn describe_all(protocol: i64, replies: &mut Vec<u8>) {
+    let described = &DESCRIBED[usize::from(protocol == 3)];
+    let all = described.get_or_init(|| {
+        let mut all = Vec::new();
+        describe_commands(NAMES.iter(), protocol, &mut all);
+        all.shrink_to_fit();
+        all
+    });
+    replies.extend_from_slice(all);
+}
+
 pub fn run(
     name: &[u8],
     request: &[Key],
@@ -355,7 +367,7 @@ pub fn run(
         (b"COMMAND", _, [_, _, names @ ..]) if !names.is_empty() => {
             describe_commands(names.iter(), protocol, replies)?
         }
-        (b"COMMAND", ..) => describe_commands(NAMES.iter(), protocol, replies)?,
+        (b"COMMAND", ..) => describe_all(protocol, replies),
         _ => wrong_number(name, replies),
     }
     Some(())
