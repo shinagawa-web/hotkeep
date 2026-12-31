@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage="usage: bench/use-cases.sh full|short <hotkeep binary> <label> <base binary> <base label> [case ...]"
 
-all_cases="cache-64 cache-1k cache-16k session limits-counter limits-lock limits-script"
+all_cases="cache-64 cache-1k cache-16k session limits-counter limits-lock limits-script hits-64-tenth hits-64-half hits-1k-tenth hits-1k-half"
 servers=(hotkeep hotkeep-base valkey redis memcached)
 
 # Every case is defined here and in all_cases. Its name up to the first dash names its group.
@@ -16,8 +16,9 @@ servers=(hotkeep hotkeep-base valkey redis memcached)
 #   reply    the type of command in the results of memtier and the bytes of each of its replies
 #   grows    yes if the measured part adds keys
 #   memcached  yes if Memcached can run it
+# The cases of hits are measured in another way, see hits_case and measure_hits.
 define_case() {
-  prepare=() load_again=() checks=() reply="" grows=no memcached=no
+  prepare=() load_again=() checks=() reply="" grows=no memcached=no limit_mb=""
   case "$1" in
     cache-64) cache_case 64 1000000 71 ;;
     cache-1k) cache_case 1024 500000 1033 ;;
@@ -55,6 +56,10 @@ define_case() {
       load=(--command "EVALSHA $sha 1 held:__key__ 7200000" --command-key-pattern P)
       mix=(--command "EVALSHA $sha 1 __key__ 1000" --command-key-pattern Z)
       checks=("EVALSHA $sha 1 check 60000" ":1" "EVALSHA $sha 1 check 60000" ":2" "TTL check" ":(60|59)") ;;
+    hits-64-tenth) hits_case 64 1000000 50000 16 ;;
+    hits-64-half) hits_case 64 1000000 50000 80 ;;
+    hits-1k-tenth) hits_case 1024 300000 25000 32 ;;
+    hits-1k-half) hits_case 1024 300000 25000 160 ;;
     *) return 1 ;;
   esac
 }
@@ -67,18 +72,28 @@ cache_case() {
   checks=("GET key:1" "x{$1}" "TTL key:1" ":[78][0-9]{3}")
 }
 
+# The limits are about a tenth and a half of what all keys need.
+#   size      bytes of each value
+#   rate      GETs per second
+#   limit_mb  memory limit that each server is given
+# hits_seconds: how long loading, warming up and measuring take.
+hits_case() {
+  title="Cache with a memory limit of $4 MB: values of $1 B, Zipf keys, each miss is followed by a SET with an expiry"
+  size=$1 keys=$2 rate=$3 limit_mb=$4 memcached=yes
+}
+
 fail() { echo "$*" >&2; exit 2; }
 
 [ $# -ge 5 ] || fail "$usage"
 mode=$1 binary=$2 label=$3 base_binary=$4 base_label=$5
 shift 5
 case "$mode" in
-  full) rounds=3 seconds=5 smaller=1 ;;
-  short) rounds=1 seconds=2 smaller=10 ;;
+  full) rounds=3 seconds=5 smaller=1 hits_seconds=(20 20 20) ;;
+  short) rounds=1 seconds=2 smaller=10 hits_seconds=(20 2 2) ;;
   *) fail "$usage" ;;
 esac
 [ "$(uname -s)" = Linux ] || fail "this needs Linux"
-for tool in docker python3 lscpu; do
+for tool in docker python3 lscpu taskset; do
   command -v "$tool" > /dev/null || fail "this needs $tool"
 done
 for file in "$binary" "$base_binary"; do
@@ -111,14 +126,25 @@ for name in "$redis_image" "$valkey_image" "$memcached_image" "$memtier_image"; 
   docker image inspect "$name" > /dev/null 2>&1 || docker pull -q "$name" >&2
 done
 
-port=16399
+first_port=16399
+port=$first_port
 threads=2
 clients=25
 warmup=1
 started_at=$SECONDS
 prefix=hotkeep-use-cases-$$
-remove_containers() { docker rm -f -v "$prefix-server" "$prefix-load" > /dev/null 2>&1 || true; }
-trap remove_containers EXIT
+container=$prefix-server
+remove_containers() {
+  docker rm -f -v "$prefix-server" "$prefix-load" "${servers[@]/#/$prefix-server-}" > /dev/null 2>&1 || true
+}
+stop() {
+  local clients
+  clients=$(jobs -p)
+  # shellcheck disable=SC2086
+  [ -z "$clients" ] || kill $clients 2> /dev/null || true
+  remove_containers
+}
+trap stop EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -156,19 +182,23 @@ in_use() { (: < "/dev/tcp/127.0.0.1/$port") 2> /dev/null; }
 cpu_ticks() { awk '{ sub(/.*\) /, ""); print $12 + $13 }' "/proc/$1/stat" 2> /dev/null || echo 0; }
 allowed_cores() { awk '/^Cpus_allowed_list/ { print $2 }' "/proc/$1/status" 2> /dev/null || true; }
 # The biggest process, as the first one of a container may only start the server.
-server_pid_of() { docker top "$prefix-server" -eo pid,rss 2> /dev/null | awk 'NR > 1 && $2 > most { most = $2; pid = $1 } END { print pid + 0 }' || true; }
+server_pid_of() { docker top "$container" -eo pid,rss 2> /dev/null | awk 'NR > 1 && $2 > most { most = $2; pid = $1 } END { print pid + 0 }' || true; }
 pid_of() { docker inspect -f '{{.State.Pid}}' "$1" 2> /dev/null || echo 0; }
 ask() { python3 bench/use_cases.py ask "$protocol" "$port" "$@"; }
 
 start_server() {
-  local options=(-d --name "$prefix-server" --network host --cpuset-cpus "$server_core")
+  local options=(-d --name "$container" --network host --cpuset-cpus "$server_core")
   local listen=(--bind 127.0.0.1 --port "$port" --save '' --appendonly no)
+  if [ -n "$limit_mb" ]; then
+    options+=(-e "MAX_MEMORY=${limit_mb}mb")
+    listen+=(--maxmemory "${limit_mb}mb" --maxmemory-policy allkeys-lru)
+  fi
   case "$1" in
     hotkeep) docker run "${options[@]}" -v "$binary:/hotkeep:ro" --entrypoint /hotkeep "$redis_image" --port "$port" ;;
     hotkeep-base) docker run "${options[@]}" -v "$base_binary:/hotkeep:ro" --entrypoint /hotkeep "$redis_image" --port "$port" ;;
     valkey) docker run "${options[@]}" "$valkey_image" valkey-server "${listen[@]}" ;;
     redis) docker run "${options[@]}" "$redis_image" redis-server "${listen[@]}" ;;
-    memcached) docker run "${options[@]}" "$memcached_image" memcached -l 127.0.0.1 -p "$port" -m 4096 -c 200 -t 1 ;;
+    memcached) docker run "${options[@]}" "$memcached_image" memcached -l 127.0.0.1 -p "$port" -m "${limit_mb:-4096}" -c 200 -t 1 ;;
   esac > /dev/null
 }
 
@@ -188,6 +218,16 @@ run_load() {
   docker rm -v "$prefix-load" > /dev/null
 }
 
+# Sets server_pid.
+start_and_check() {
+  start_server "$1" || true
+  for _ in $(seq 100); do ! in_use || break; sleep 0.1; done
+  server_pid=$(server_pid_of)
+  case "$1" in
+    valkey | redis) note settings "$(ask "CONFIG GET save" "save *" "CONFIG GET appendonly" "appendonly no")" ;;
+  esac
+}
+
 measure() {
   local case=$1 name=$2 round=$3 protocol=redis server_pid before after
   run=$results/$case-$name-$round
@@ -196,12 +236,7 @@ measure() {
   [ "$name" != memcached ] || protocol=memcache_text
   echo "$(date -u +%H:%M:%S) $case, round $round, $name" >&2
   ! in_use || fail "port $port is in use"
-  start_server "$name" || true
-  for _ in $(seq 100); do ! in_use || break; sleep 0.1; done
-  server_pid=$(server_pid_of)
-  case "$name" in
-    valkey | redis) note settings "$(ask "CONFIG GET save" "save *" "CONFIG GET appendonly" "appendonly no")" ;;
-  esac
+  start_and_check "$name"
   note prepared "$(ask "${prepare[@]}")"
   # An older version may not know a command yet. This is no error, there is nothing to measure.
   if [ "$name" = hotkeep-base ] && grep -q '^prepared=.*unknown command' "$run.info"; then
@@ -227,10 +262,59 @@ measure() {
   python3 bench/use_cases.py run "$results" "$run" >&2
 }
 
-# One server runs at a time, each run with a new one. Each round starts with a different server.
+# All servers run at the same time, each with a client that sends the same requests at the same rate.
+# Redis and Valkey note the last use of a key in whole seconds. At full speed most keys would have the same time,
+# and they could not tell which one was not used for longest.
+measure_hits() {
+  local case=$1 round=$2 step name protocol run server_pid container port
+  local names=() runs=() ports=() pids=() clients=()
+  echo "$(date -u +%H:%M:%S) $case, round $round, all servers" >&2
+  for step in "${!servers[@]}"; do
+    name=${servers[$step]} port=$((first_port + step)) protocol=redis
+    container=$prefix-server-$name run=$results/$case-$name-$round
+    [ "$name" != memcached ] || protocol=memcache_text
+    printf '%s\n' "case=$case" "server=$name" "round=$round" "title=$title" "keys=$keys" "limit_mb=$limit_mb" \
+      > "$run.info"
+    ! in_use || fail "port $port is in use"
+    start_and_check "$name"
+    note limited "$(ask "CONFIG GET maxmemory" "maxmemory $((limit_mb * 1024 * 1024))")"
+    # An older version may have no memory limit. This is no error, there is nothing to measure.
+    if [ "$name" = hotkeep-base ] && ! grep -qx 'limited=ok' "$run.info"; then
+      note unsupported yes
+      docker rm -f -v "$container" > /dev/null
+      continue
+    fi
+    note server_allowed "$(allowed_cores "$server_pid")"
+    names+=("$name") runs+=("$run") ports+=("$port") pids+=("$server_pid")
+  done
+  for step in "${!names[@]}"; do
+    protocol=redis
+    [ "${names[$step]}" != memcached ] || protocol=memcache_text
+    taskset -c "$load_cores" python3 bench/use_cases.py hits "$protocol" "${ports[$step]}" "${runs[$step]}.hits.json" \
+      "$keys" "$size" "$rate" "$round" "${hits_seconds[@]}" > "${runs[$step]}.hits.txt" 2>&1 &
+    clients+=($!)
+  done
+  for step in "${!names[@]}"; do
+    name=${names[$step]} run=${runs[$step]} port=${ports[$step]} protocol=redis
+    [ "$name" != memcached ] || protocol=memcache_text
+    if wait "${clients[$step]}"; then note client_exit 0; else note client_exit "$?"; fi
+    note memory_kb "$(awk '/^VmRSS/ { print $2 }' "/proc/${pids[$step]}/status" 2> /dev/null || echo 0)"
+    note keys_after "$(ask count)"
+    note server_running "$(docker inspect -f '{{.State.Running}}' "$prefix-server-$name" 2> /dev/null || echo false)"
+    docker logs "$prefix-server-$name" > "$run.server.txt" 2>&1 || true
+    python3 bench/use_cases.py run "$results" "$run" >&2
+  done
+  remove_containers
+}
+
+# In the other cases one server runs at a time, each run with a new one. Each round starts with a different server.
 number=0
 for case in "${cases[@]}"; do
   define_case "$case" || fail "no such case: $case"
+  if [ -n "$limit_mb" ]; then
+    for round in $(seq "$rounds"); do measure_hits "$case" "$round"; done
+    continue
+  fi
   keys=$((keys / smaller))
   for round in $(seq "$rounds"); do
     for step in "${!servers[@]}"; do
