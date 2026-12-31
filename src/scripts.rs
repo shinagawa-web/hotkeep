@@ -674,11 +674,14 @@ fn is_stored(hash: &str) -> bool {
     found.is_some_and(|found| found.is_ok_and(|(known, _)| known == hash))
 }
 
-fn forget_removed() {
+fn forget_removed(always_collects: bool) {
     STATE.with_borrow_mut(|state| {
         if let Some(state) = state {
+            let before = state.compiled.len();
             state.compiled.retain(|hash, _| is_stored(hash));
-            collect(&state.lua);
+            if always_collects || state.compiled.len() < before {
+                collect(&state.lua);
+            }
         }
     });
 }
@@ -692,9 +695,9 @@ fn collect(lua: &Lua) {
 }
 
 pub fn give_memory_back() {
-    forget_removed();
+    forget_removed(true);
     for worker in WORKERS.get().into_iter().flatten() {
-        worker.spawn(async { forget_removed() });
+        worker.spawn(async { forget_removed(false) });
     }
 }
 
