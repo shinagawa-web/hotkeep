@@ -849,7 +849,7 @@ impl Cluster {
         taken.retain(|slot, (other, until)| {
             let open = message.open.get(slot);
             let from_me = open.is_some_and(|open| open.is_taken & (open.other == self.me));
-            let is_later = from_me & (*other != from);
+            let is_later = from_me & ((*other != from) | (message.epoch > me.epoch));
             let is_kept = !is_related & !is_later;
             is_kept & is_old & has(told, usize::from(*slot)) & (now < *until)
         });
