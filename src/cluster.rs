@@ -509,7 +509,7 @@ fn change_slots(slots: &[usize], held: &mut Locks) -> Option<()> {
 pub fn receive(words: &[Key], stream: &TcpStream) -> Option<()> {
     match words {
         [bytes] => {
-            let message = Message::read(&mut &**bytes)?;
+            let message = Message::read_letter(bytes)?;
             let (from, is_hold) = (message.from, message.kind == HOLD);
             let here = stream.local_addr().ok()?.ip().to_canonical();
             let there = stream.peer_addr().ok()?.ip().to_canonical();
@@ -705,12 +705,16 @@ fn set_slot(cluster: &mut Cluster, words: &[Key], count: usize) -> Result<(), St
 }
 
 fn forget(cluster: &mut Cluster, name: &[u8]) -> Result<(), String> {
+    let now = now() as u64;
+    if cluster.has_forgotten(name, now) {
+        return Ok(());
+    }
     let id = find_node(cluster, name, "Unknown node")?;
     (id != cluster.me).then_some(()).ok_or(FORGET_MYSELF)?;
     let me = cluster.nodes.get(&cluster.me);
     let followed = me.and_then(|me| me.primary);
     (followed != Some(id)).then_some(()).ok_or(FORGET_PRIMARY)?;
-    cluster.forget(id, now() as u64);
+    cluster.forget_everywhere(id, now);
     Ok(())
 }
 
