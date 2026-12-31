@@ -373,6 +373,7 @@ impl Feed {
             let next = timeout(POSITION_PAUSE, self.queue.recv()).await;
             if let Ok(Some(message)) = next {
                 self.add_message(&message, &mut bytes);
+                yield_now().await;
             }
             self.take(usize::MAX, &mut bytes);
         }
