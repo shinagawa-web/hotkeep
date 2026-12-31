@@ -1,9 +1,11 @@
+use std::io;
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{self, RecvTimeoutError::Disconnected, Sender};
 use std::sync::{PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, RwLockWriteGuard};
 use tokio::task::{spawn_blocking, yield_now};
 use tokio::time::{sleep, timeout};
@@ -93,6 +95,15 @@ async fn stop(running: Sender<()>) {
     }
     drop(running);
     drop(STOP.read());
+}
+
+pub async fn end_on_signal() -> io::Result<()> {
+    let mut asked = signal(SignalKind::terminate())?;
+    loop {
+        asked.recv().await;
+        let (saves, waits) = (false, true);
+        Ending { saves, waits }.run(&mut Vec::new()).await;
+    }
 }
 
 fn abort() -> Outcome<()> {
