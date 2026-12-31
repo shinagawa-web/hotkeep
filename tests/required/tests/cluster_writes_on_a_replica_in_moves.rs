@@ -36,6 +36,7 @@ fn a_replica_sends_writes_of_missing_keys_to_the_next_owner() {
     let again = b"-TRYAGAIN Multiple keys request during rehashing of slot\r\n";
     let id = ask(&mut target, "CLUSTER MYID");
     run(&mut source, "SET {aga}1 value", OK);
+    run(&mut source, "WAIT 1 0", b":1\r\n");
     let export = format!("CLUSTER SETSLOT 609 MIGRATING {id}");
     run(&mut source, &export, OK);
     wait_for_nodes(&mut replica, &format!("[609->-{id}]"));

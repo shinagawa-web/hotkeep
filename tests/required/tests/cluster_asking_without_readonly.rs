@@ -25,6 +25,23 @@ fn wait_for_nodes(connection: &mut Connection, shown: &str) {
     }
 }
 
+fn wait_for_import(connection: &mut Connection) {
+    let deadline = Instant::now() + LONGEST_WAIT;
+    loop {
+        run(connection, "ASKING", OK);
+        connection.send(&request(&[b"GET", b"{aga}1"]));
+        let mut reply = Vec::new();
+        while !reply.ends_with(b"\r\n") {
+            reply.extend(connection.receive_exactly(1));
+        }
+        if reply == b"$-1\r\n" {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the slot is not open");
+        sleep(PAUSE);
+    }
+}
+
 #[test]
 fn a_replica_answers_asked_commands_only_after_readonly() {
     let servers = start_cluster_with_replicas(2, &[1]);
@@ -35,6 +52,9 @@ fn a_replica_answers_asked_commands_only_after_readonly() {
     let import = format!("CLUSTER SETSLOT 609 IMPORTING {id}");
     run(&mut target, &import, OK);
     wait_for_nodes(&mut replica, &format!("[609-<-{id}]"));
+    run(&mut replica, "READONLY", OK);
+    wait_for_import(&mut replica);
+    run(&mut replica, "READWRITE", OK);
     for line in [
         "GET {aga}1",
         "MGET {aga}1 {aga}2",
