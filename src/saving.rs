@@ -301,7 +301,7 @@ fn load_key(rest: &mut &[u8]) -> Option<()> {
     let (database, after) = rest.split_first()?;
     if *database == FUNCTIONS {
         *rest = after;
-        return functions::restore(read_bytes(rest)?, None).ok();
+        return functions::restore(read_bytes(rest)?, None, false).ok();
     }
     let (expiry, after) = after.split_first_chunk()?;
     *rest = after;

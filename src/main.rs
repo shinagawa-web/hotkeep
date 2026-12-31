@@ -254,6 +254,7 @@ static MEMORY_LIMIT: AtomicUsize = AtomicUsize::new(0);
 static POLICY: AtomicU8 = AtomicU8::new(ALL_KEYS);
 static PASSWORD: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static STORED: Apart = Apart(AtomicUsize::new(0));
+static TEXTS: AtomicUsize = AtomicUsize::new(0);
 static CHANGES: [AtomicU64; SHARDS] = [const { AtomicU64::new(0) }; SHARDS];
 static MOVES: [AtomicU64; SHARDS] = [const { AtomicU64::new(0) }; SHARDS];
 static CLOCK: AtomicU32 = AtomicU32::new(CLOCK_START);
@@ -2394,15 +2395,32 @@ fn is_full(request: &[Key]) -> bool {
     let limit = MEMORY_LIMIT.load(Relaxed);
     let added = || request.iter().map(|part| part.len()).sum();
     let policy = POLICY.load(Relaxed);
-    policy != ALL_KEYS
-        && limit > 0
-        && !copies::holds_data()
-        && STORED.0.load(Relaxed).saturating_add(added()) > limit
+    limit > 0
         && !can_remove(policy)
+        && !copies::holds_data()
+        && counted().saturating_add(added()) > limit
+}
+
+fn counted() -> usize {
+    STORED.0.load(Relaxed).saturating_add(TEXTS.load(Relaxed))
+}
+
+fn change_texts(before: usize, after: usize, is_limited: bool) -> Outcome<()> {
+    let limit = MEMORY_LIMIT.load(Relaxed);
+    let is_limited = is_limited && after > before && limit > 0 && !copies::holds_data();
+    let most = [usize::MAX, limit][usize::from(is_limited)];
+    let change = |texts| {
+        let texts = texts - before + after;
+        let all = STORED.0.load(Relaxed).saturating_add(texts);
+        (all <= most).then_some(texts)
+    };
+    let changed = TEXTS.try_update(Relaxed, Relaxed, change);
+    changed.map(drop).or(Err(OUT_OF_MEMORY))
 }
 
 fn can_remove(policy: u8) -> bool {
     match policy {
+        _ if TEXTS.load(Relaxed) >= MEMORY_LIMIT.load(Relaxed) => false,
         ALL_KEYS => true,
         KEEPS_DATA => false,
         _ => ENDING_SHARDS.0.load(Relaxed) > 0,
@@ -2491,7 +2509,7 @@ fn remove_due(now: i64) -> bool {
 
 fn is_over_limit() -> bool {
     let limit = MEMORY_LIMIT.load(Relaxed);
-    limit > 0 && !copies::holds_data() && STORED.0.load(Relaxed) > limit
+    limit > 0 && !copies::holds_data() && counted() > limit
 }
 
 async fn make_room() {
