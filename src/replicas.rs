@@ -614,7 +614,15 @@ fn read_primary(host: &[u8], port: &[u8]) -> Outcome<Option<Address>> {
 }
 
 pub fn change_primary(address: Option<Address>, hands_over: bool) -> Option<()> {
+    replace_primary(address, hands_over, false)
+}
+
+fn replace_primary(address: Option<Address>, hands_over: bool, keeps_position: bool) -> Option<()> {
     let mut primary = PRIMARY.lock().ok()?;
+    let whole = primary.as_ref().filter(|primary| primary.is_whole);
+    let kept = whole.filter(|_| keeps_position);
+    let (is_whole, position) = (kept.is_some(), kept.map_or(0, |primary| primary.position));
+    POSITION.fetch_max(position, Relaxed);
     let round = address
         .as_ref()
         .map_or(0, |_| LAST_ROUND.fetch_add(1, Relaxed) + 1);
@@ -625,9 +633,9 @@ pub fn change_primary(address: Option<Address>, hands_over: bool) -> Option<()> 
         port,
         round,
         name: NAME.clone(),
-        position: 0,
+        position,
         is_linked: false,
-        is_whole: false,
+        is_whole,
     });
     if round > 0 {
         blocking::note_changed_role();
@@ -635,12 +643,12 @@ pub fn change_primary(address: Option<Address>, hands_over: bool) -> Option<()> 
     Some(())
 }
 
-pub fn follow_in_cluster(address: Option<(String, u16)>) -> Option<()> {
+pub fn follow_in_cluster(address: Option<Address>, is_same_shard: bool) -> Option<()> {
     let show = |primary: &Primary| (primary.host.clone(), primary.port);
     let followed = PRIMARY.lock().ok()?.as_ref().map(show);
     (followed == address)
         .then_some(())
-        .or_else(|| change_primary(address, false))
+        .or_else(|| replace_primary(address, false, is_same_shard))
 }
 
 pub fn find_offset() -> u64 {

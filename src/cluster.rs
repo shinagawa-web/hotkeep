@@ -106,6 +106,7 @@ struct Picture {
     mine: Vec<bool>,
     health: Option<(bool, bool)>,
     primary: Option<(String, u16)>,
+    shard: Option<Id>,
     version: u64,
 }
 
@@ -114,6 +115,7 @@ struct State {
     file: String,
     next: Picture,
     saved: Picture,
+    followed: Option<Id>,
     is_serving: bool,
     applied: u64,
     applying: usize,
@@ -151,6 +153,7 @@ impl State {
                 mine: self.find_mine(),
                 health,
                 primary,
+                shard: self.cluster.followed_shard(),
                 version: self.next.version + 1,
             };
         }
@@ -201,10 +204,13 @@ impl State {
         self.cluster.owners[slot].is_none_or(|owner| !served.contains(&Some(owner)))
     }
 
-    fn follow(&self) -> Option<()> {
+    fn follow(&mut self) -> Option<()> {
         let primary = self.saved.primary.clone();
         let is_due = primary.is_none() || !(0..SLOTS).any(is_here);
-        is_due.then(|| replicas::follow_in_cluster(primary));
+        is_due.then(|| {
+            let before = mem::replace(&mut self.followed, self.saved.shard);
+            replicas::follow_in_cluster(primary, before == self.saved.shard)
+        });
         Some(())
     }
 
@@ -317,6 +323,7 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
             bytes: saved,
             ..Picture::default()
         },
+        followed: None,
         is_serving: false,
         applied: 0,
         applying: 0,
