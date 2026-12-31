@@ -76,6 +76,12 @@ struct Taken {
     asked: u64,
 }
 
+struct Given {
+    until: u64,
+    epoch: u64,
+    asked: u64,
+}
+
 struct Meeting {
     id: Id,
     until: u64,
@@ -140,7 +146,7 @@ pub struct Cluster {
     unclaimed: Vec<u8>,
     taken: BTreeMap<u16, Taken>,
     dropped: BTreeMap<u16, Taken>,
-    given: BTreeMap<usize, (u64, u64)>,
+    given: BTreeMap<usize, Given>,
     epoch: u64,
     timeout: u64,
     needs_all_slots: bool,
@@ -715,7 +721,12 @@ impl Cluster {
         let open = self.open.remove(&(slot as u16));
         if was_mine & (id != self.me) {
             self.epoch = self.epoch.saturating_add(1);
-            self.given.insert(slot, (now + GIVEN_TIME, self.epoch));
+            let given = Given {
+                until: now + GIVEN_TIME,
+                epoch: self.epoch,
+                asked: u64::MAX,
+            };
+            self.given.insert(slot, given);
         }
         let source = open.map(|open| open.other).or(before);
         if let Some(source) = source.filter(|_| (id == self.me) & !was_mine) {
@@ -830,10 +841,23 @@ impl Cluster {
 
     fn comes_back(&self, slot: usize, message: &Message, now: u64) -> bool {
         let given = self.given.get(&slot);
-        given.is_some_and(|(until, epoch)| {
-            let is_answer = message.current_epoch >= *epoch;
-            is_answer & (message.kind != UPDATE) & (now < *until)
+        given.is_some_and(|given| {
+            let is_answer = message.current_epoch >= given.asked;
+            is_answer & (message.kind != UPDATE) & (now < given.until)
         })
+    }
+
+    fn ask_new_owner(&mut self, message: &Message) -> Option<(Place, u8)> {
+        let next = self.epoch.saturating_add(1);
+        let owners = &self.owners;
+        let given = self.given.iter_mut().filter(|(slot, given)| {
+            let is_missing = !has(&message.slots, **slot) & (owners[**slot] == Some(message.from));
+            let is_first = (given.asked == u64::MAX) & (message.kind != UPDATE);
+            is_missing & is_first & (message.current_epoch >= given.epoch)
+        });
+        let asked = given.map(|(_, given)| given.asked = next).count();
+        self.epoch = [self.epoch, next][usize::from(asked > 0)];
+        (asked > 0).then_some((message.place, PING))
     }
 
     fn ask_takers(&mut self, asking: &BTreeMap<u16, Taken>) {
@@ -1087,6 +1111,8 @@ impl Cluster {
         let mut letters: Vec<_> = updates.collect();
         let followed = self.my_primary().map(|primary| primary.id);
         self.learn(&message, now);
+        let question = self.ask_new_owner(&message);
+        letters.extend(self.letters(question.into_iter().collect()));
         is_followed.then(|| self.follow(from));
         self.note_open(&message);
         self.close_slots();
