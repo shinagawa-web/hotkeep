@@ -734,16 +734,17 @@ impl Transaction {
         let requests = self.requests.iter();
         let used = requests.filter_map(|(name, words)| commands::find_valid_keys(name, words));
         let compared: Vec<_> = conditions.iter().map(|condition| condition.key).collect();
-        let is_reading = client.is_reading || compared.is_empty() && self.only_names_channels();
+        let is_for_shard = compared.is_empty() && self.only_names_channels();
+        let name: &[u8] = if is_for_shard { b"SPUBLISH" } else { b"EXEC" };
         let used: Vec<_> = compared.iter().copied().chain(used.flatten()).collect();
         let mut requests = self.requests.iter();
         let has_channels = requests.any(|(name, _)| commands::is_for_channels(name));
         let mut check = |keys: &[&Key], ignores_missing| {
             let checked = cluster::check_keys(
-                b"EXEC",
+                name,
                 keys,
                 [self.is_asking, ignores_missing],
-                is_reading,
+                client.is_reading,
                 self.changes_data(),
                 held,
             );
