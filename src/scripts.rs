@@ -596,7 +596,7 @@ impl State {
             format!("Error compiling function: {shown}")
         })?;
         let stage = Arc::new(AtomicU8::new(RUNS));
-        watch(stage.clone(), None, LOAD_LIMIT);
+        watch(stage.clone(), None, Instant::now(), LOAD_LIMIT);
         let load = &self.load;
         let result = load.call::<(Option<Vec<Table>>, Option<mlua::LuaString>)>(library);
         let is_killed = stage.load(Relaxed) == KILLED;
@@ -943,7 +943,7 @@ fn start(
     TIME.set(SystemTime::UNIX_EPOCH.elapsed().ok());
     let long = LongRun(stage.clone());
     let killed = [KILLED_REPLY, KILLED_FUNCTION][usize::from(function.is_some())];
-    watch(stage.clone(), function, Duration::MAX);
+    watch(stage.clone(), function, run.tally.started, Duration::MAX);
     let protocol = run.client.protocol;
     RUN.set(ptr::from_mut(run).cast());
     let result = run_script(state, script, [names, values], protocol);
@@ -975,9 +975,9 @@ fn run_script(
     Ok(reply)
 }
 
-fn watch(stage: Arc<AtomicU8>, function: Option<Vec<u8>>, end: Duration) {
+fn watch(stage: Arc<AtomicU8>, function: Option<Vec<u8>>, start: Instant, end: Duration) {
     WATCH.set(Some(Watch {
-        start: Instant::now(),
+        start,
         function,
         handovers: 0,
         end,
