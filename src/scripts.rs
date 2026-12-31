@@ -1283,7 +1283,7 @@ impl Run<'_> {
         }
         let is_cluster_change = name == b"CLUSTER"
             && (request[1].eq_ignore_ascii_case(b"RESET")
-                || request.len() == 3 && request[1].eq_ignore_ascii_case(b"REPLICATE"));
+                || request.len() > 2 && request[1].eq_ignore_ascii_case(b"REPLICATE"));
         if is_cluster_change {
             return Err(NOT_ALLOWED.into());
         }
