@@ -3,8 +3,17 @@
 set -euo pipefail
 export valkey=$1 server=$2 output=$3 left_out=$(realpath "$(dirname "$0")/left-out.txt")
 
-# The suite wants to see a server here, but uses the one that already runs.
-ln -s "$server" "$valkey/src/valkey-server"
+# The suite wants to see a server here. Only the files that start servers of their own run it.
+ln -s "$(realpath "$(dirname "$0")/start-as-valkey.sh")" "$valkey/src/valkey-server"
+
+run_suite() {
+  local file=$1
+  shift
+  cd "$valkey"
+  timeout -k 5 200 tclsh tests/test_helper.tcl --single "unit/$file" "$@" \
+    --durable --ignore-encoding --dont-clean --dont-pre-clean --skipfile "$output/$file.skip" --portcount 90 \
+    >"$output/$file" 2>&1 || true
+}
 
 run_file() {
   local file=$1 port=$2 pid
@@ -13,6 +22,12 @@ run_file() {
   # The names of this file under the reasons that start with "Not run: ".
   awk -v file="$file: " '/^# / { skip = /^# Not run: / } skip && index($0, file) == 1 { print substr($0, length(file) + 1) }' \
     "$left_out" >"$output/$file.skip"
+  case $file in
+    cluster/* | pubsubshard)
+      run_suite "$file" --clients 1 --baseport "$port"
+      return
+      ;;
+  esac
   # The tests expect the policy that Valkey starts with.
   "$server" --port "$port" --enable-debug-command yes --maxmemory-policy noeviction >"$output/$file.server" 2>&1 &
   pid=$!
@@ -20,13 +35,10 @@ run_file() {
     (: <"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break
     sleep 0.1
   done
-  cd "$valkey"
-  timeout -k 5 200 tclsh tests/test_helper.tcl --host 127.0.0.1 --port "$port" --single "unit/$file" \
-    --durable --ignore-encoding --dont-clean --dont-pre-clean --skipfile "$output/$file.skip" --baseport "$((port + 5))" --portcount 90 \
-    >"$output/$file" 2>&1 || true
+  run_suite "$file" --host 127.0.0.1 --port "$port" --baseport "$((port + 5))"
   kill -9 "$pid"
 }
-export -f run_file
+export -f run_file run_suite
 
 # The slowest files come first in counts.txt, so that they do not run alone at the end.
 port=7000

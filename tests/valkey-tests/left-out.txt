@@ -342,6 +342,7 @@ introspection: CLIENT KILL with NOT-FLAGS filter
 introspection: CLIENT KILL maxAGE will kill old clients
 
 # Needs CLIENT REPLY
+pubsubshard: PubSubShard with CLIENT REPLY OFF
 introspection: CLIENT REPLY OFF/ON: disable all commands reply
 introspection: CLIENT REPLY SKIP: skip the next command reply
 introspection: CLIENT REPLY ON: unset SKIP flag
@@ -684,6 +685,9 @@ scripting: test RESP3/3 verbatim protocol parsing #4
 scripting: test RESP3/3 true protocol parsing #4
 scripting: test RESP3/3 false protocol parsing #4
 scripting: test resp3 attribute protocol parsing #4
+
+# Needs CLUSTER HELP
+cluster/base: Coverage: CLUSTER HELP
 
 # Not run: reads what is sent to a replica of a server that it starts inside of the test
 scripting: INCRBYFLOAT: We can call scripts expanding client->argv from Lua
