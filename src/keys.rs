@@ -25,7 +25,14 @@ const NOT_WITH_NX: &str =
     "-ERR NX and XX, GT or LT options at the same time are not compatible\r\n";
 const GT_AND_LT: &str = "-ERR GT and LT options at the same time are not compatible\r\n";
 const MOST_TRIES: usize = 64;
+const READ_TOGETHER: usize = 16;
 const EXPIRY_OPTIONS: [&[u8]; 4] = [b"NX", b"XX", b"GT", b"LT"];
+
+#[derive(Default)]
+struct Found {
+    count: usize,
+    bulks: Vec<u8>,
+}
 
 type Contents = (Rows<Item>, BTreeSet<(i64, u32)>, BTreeSet<(i64, u32)>);
 
@@ -89,19 +96,6 @@ impl Table {
         self.first_held(now).is_some() || first.is_some_and(|(expiry, _)| *expiry <= now)
     }
 
-    fn list_matching(&self, pattern: &[u8], now: i64, bulks: &mut Vec<u8>) -> Option<usize> {
-        let mut count = 0;
-        let takes_all = pattern == b"*";
-        for item in &self.rows.items {
-            let is_wanted = takes_all || scan::matches(pattern, &item.key);
-            if is_wanted && item.is_unexpired_at(now) && !item.value.has_ended() {
-                count += 1;
-                bulk(&item.key, bulks)?;
-            }
-        }
-        Some(count)
-    }
-
     fn remove_last(&mut self, count: usize) -> Vec<Item> {
         let items = self.rows.items.iter().enumerate().rev();
         let kept = items.filter(|(_, item)| !self.leaving.contains(&item.key));
@@ -125,6 +119,25 @@ impl Table {
             let kind = item.map(|position| self.rows.items[position].value.kind());
             self.note_ready(&key, kind.unwrap_or_default());
         }
+    }
+}
+
+impl Found {
+    fn add<'a>(
+        &mut self,
+        items: impl IntoIterator<Item = &'a Item>,
+        pattern: &[u8],
+        now: i64,
+    ) -> Option<()> {
+        let takes_all = pattern == b"*";
+        for item in items {
+            let is_wanted = takes_all || scan::matches(pattern, &item.key);
+            if is_wanted && item.is_unexpired_at(now) && !item.value.has_ended() {
+                self.count += 1;
+                bulk(&item.key, &mut self.bulks)?;
+            }
+        }
+        Some(())
     }
 }
 
@@ -567,17 +580,48 @@ fn lock_used(held: &mut Locks) -> Option<Vec<usize>> {
 }
 
 pub fn find(pattern: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
-    let mut count = 0;
-    let mut bulks = Vec::new();
     let now = now();
-    for shard in lock_used(held)? {
-        let table = lock_shard((shard as u64) << 32, held)?;
-        count += table.list_matching(pattern, now, &mut bulks)?;
+    let mut found = Found::default();
+    if scan::is_plain(pattern) {
+        let hash = hash_key(pattern);
+        let table = lock_shard(hash, held)?;
+        let place = table.find(hash, pattern);
+        let items = place.map(|place| &table.rows.items[place]);
+        found.add(items, pattern, now)?;
+    } else if !held.is_free() || !find_at_once(pattern, now, held, &mut found)? {
+        found = Found::default();
+        for shard in lock_used(held)? {
+            let table = lock_shard((shard as u64) << 32, held)?;
+            found.add(&table.rows.items, pattern, now)?;
+        }
     }
     held.let_go();
-    write!(replies, "*{count}\r\n").ok()?;
-    replies.extend(bulks);
+    write!(replies, "*{}\r\n", found.count).ok()?;
+    replies.extend(found.bulks);
     Some(())
+}
+
+fn find_at_once(pattern: &[u8], now: i64, held: &mut Locks, found: &mut Found) -> Option<bool> {
+    let first = held.database * SHARDS;
+    let used = list_used(held);
+    held.tables.reserve(used.len());
+    let mut holds_all = true;
+    for shards in used.chunks(READ_TOGETHER) {
+        let place = held.tables.len();
+        holds_all = holds_all && shards.iter().all(|shard| lock_soon(first + shard, held));
+        let tables = held.tables.values().skip(place);
+        tables.for_each(|table| table.rows.touch_first());
+        let firsts = held.tables.values().skip(place);
+        let firsts = firsts.filter_map(|table| table.rows.items.first());
+        firsts.for_each(Item::touch_key);
+        for table in held.tables.values().skip(place) {
+            found.add(&table.rows.items, pattern, now)?;
+        }
+    }
+    let mut used = list_used(held).into_iter();
+    let is_whole = holds_all && used.all(|shard| held.tables.has(first + shard));
+    held.tables.clear();
+    Some(is_whole)
 }
 
 pub fn count(held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {

@@ -443,7 +443,7 @@ fn is_special(byte: u8) -> bool {
     matches!(byte, b'*' | b'?' | b'[' | b'\\')
 }
 
-fn is_plain(pattern: &[u8]) -> bool {
+pub fn is_plain(pattern: &[u8]) -> bool {
     !pattern.iter().any(|byte| is_special(*byte))
 }
 
