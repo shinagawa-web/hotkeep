@@ -727,6 +727,7 @@ impl Cluster {
         let is_counted = (epoch > 0) & (message.last_vote == epoch) & !is_late;
         (is_counted & voters.contains(&message.from)).then_some(())?;
         self.election.votes.insert(message.from);
+        self.election.votes.retain(|id| voters.contains(id));
         let is_elected = self.election.votes.len() > voters.len() / 2;
         is_elected.then_some(())?;
         self.take_over(epoch, now)
@@ -815,6 +816,7 @@ impl Cluster {
         }
         let is_replica = me.primary.or(message.primary).is_some();
         let is_shared = (me.epoch, self.me < from, is_replica) == (message.epoch, true, false);
+        let is_shared = is_shared & self.held.is_empty();
         self.epoch = self.epoch.saturating_add(is_shared.into());
         me.epoch = [me.epoch, self.epoch][usize::from(is_shared)];
 
