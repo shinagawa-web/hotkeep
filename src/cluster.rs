@@ -619,7 +619,7 @@ pub fn lock_open(name: &[u8], request: &[Key], held: &mut Locks) -> Option<()> {
 pub fn check_keys(
     name: &[u8],
     keys: &[&Key],
-    is_asking: bool,
+    [is_asking, ignores_missing]: [bool; 2],
     is_reading: bool,
     changes_data: bool,
     held: &mut Locks,
@@ -646,7 +646,8 @@ pub fn check_keys(
     let is_missing = |key: &&&Key| table.get(hash_key(key), key).is_none();
     let missing = keys.iter().filter(is_missing);
     let missing = missing.filter(|key| !table.leaving.contains(**key)).count();
-    let missing = missing * usize::from(name != b"MIGRATE" && !TAKE_NO_KEYS.contains(&name));
+    let needs_keys = name != b"MIGRATE" && !TAKE_NO_KEYS.contains(&name);
+    let missing = missing * usize::from(needs_keys && !ignores_missing);
     if is_readable && (missing == 0 || !is_giving(slot)?) {
         return Some(Ok(()));
     }

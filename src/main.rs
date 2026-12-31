@@ -738,7 +738,7 @@ impl Transaction {
             let checked = cluster::check_keys(
                 b"EXEC",
                 keys,
-                self.is_asking,
+                [self.is_asking, false],
                 is_reading,
                 self.changes_data(),
                 held,
@@ -3147,7 +3147,7 @@ fn read_hexadecimal(text: &[u8]) -> Option<(u8, &[u8])> {
 fn check_request(
     name: &[u8],
     request: &[Key],
-    is_asking: bool,
+    [is_asking, is_queued]: [bool; 2],
     client: &Client,
     held: &mut Locks,
 ) -> Option<Option<String>> {
@@ -3160,7 +3160,7 @@ fn check_request(
     let checked = cluster::check_keys(
         name,
         &keys.collect::<Vec<_>>(),
-        is_asking,
+        [is_asking, is_queued],
         client.is_reading,
         commands::is_write(name) || scripts::is_write(name, request),
         held,
@@ -3335,7 +3335,8 @@ async fn answer(
         if transaction.is_none() {
             scripts::lock_ahead(name, request, &mut held)?;
         }
-        let error = check_request(name, request, is_asking, client, &mut held)?;
+        let how = [is_asking, transaction.is_some()];
+        let error = check_request(name, request, how, client, &mut held)?;
         is_held = transaction.is_none() && migrate::holds(name, request, &held);
         let is_late = is_held || cluster::is_holding(name) && may_change();
         if !is_late && error.as_deref() != Some(cluster::HELD_BACK) {

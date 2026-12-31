@@ -1293,8 +1293,14 @@ impl Run<'_> {
             let keys: Vec<_> = keys.collect();
             let changes_data = commands::is_write(name);
             let is_reading = self.client.is_reading;
-            let checked =
-                cluster::check_keys(name, &keys, true, is_reading, changes_data, self.held);
+            let checked = cluster::check_keys(
+                name,
+                &keys,
+                [true, false],
+                is_reading,
+                changes_data,
+                self.held,
+            );
             let checked = checked.ok_or(LOCK_MISSED)?;
             let is_early = cluster::is_unheld(self.first_slot);
             let error = checked.err();
