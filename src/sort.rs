@@ -290,7 +290,7 @@ pub fn run(
     let hash = hash_key(target);
     let mut table = lock_shard(hash, held)?;
     let replaced = if count == 0 {
-        table.remove(hash, target)
+        table.remove_replaced(hash, target)
     } else {
         let mut list = List::default();
         list.push(&mut values, false);

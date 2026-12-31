@@ -34,7 +34,7 @@ pub fn store(
     let hash = hash_key(target);
     let mut table = lock_shard(hash, held)?;
     let replaced = if length == 0 {
-        table.remove(hash, target)
+        table.remove_replaced(hash, target)
     } else {
         table.insert(hash, mem::take(target), Value::Text(bytes.into()), NEVER)
     };

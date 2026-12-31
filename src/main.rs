@@ -2038,13 +2038,23 @@ impl Table {
         Some(self.remove_and_check(hash, key)?.0)
     }
 
-    fn remove_and_check(&mut self, hash: u64, key: &[u8]) -> Option<(Item, bool)> {
+    fn remove_replaced(&mut self, hash: u64, key: &[u8]) -> Option<Item> {
         let position = self.find(hash, key)?;
-        let item = &self.rows.items[position];
-        let is_unexpired = item.is_unexpired();
-        if item.value.kind() == "stream" {
+        self.note_removed_stream(position, key);
+        let is_unexpired = self.rows.items[position].is_unexpired();
+        Some(self.take_out(position, is_unexpired))
+    }
+
+    fn note_removed_stream(&mut self, position: usize, key: &[u8]) {
+        if self.rows.items[position].value.kind() == "stream" {
             self.note_ready(key, "stream");
         }
+    }
+
+    fn remove_and_check(&mut self, hash: u64, key: &[u8]) -> Option<(Item, bool)> {
+        let position = self.find(hash, key)?;
+        let is_unexpired = self.rows.items[position].is_unexpired();
+        self.note_removed_stream(position, key);
         let item = self.remove_known(position, is_unexpired);
         let was_present = is_unexpired && !item.value.has_ended();
         Some((item, was_present))
@@ -2056,6 +2066,11 @@ impl Table {
     }
 
     fn remove_known(&mut self, position: usize, is_unexpired: bool) -> Item {
+        counts::add(EXPIRED, u64::from(!is_unexpired));
+        self.take_out(position, is_unexpired)
+    }
+
+    fn take_out(&mut self, position: usize, is_unexpired: bool) -> Item {
         self.note_move();
         let item = self.rows.remove_at(position);
         let room = self.rows.items.capacity();
@@ -2065,7 +2080,6 @@ impl Table {
             self.note_filled();
         }
         counts::add_to(self.number / SHARDS, counts::KEYS, -1);
-        counts::add(EXPIRED, u64::from(!is_unexpired));
         self.change_end(position, item.end, NEVER);
         self.change_field_end(position, item.value.first_expiry(), NEVER);
         self.move_ends(position);
@@ -2074,7 +2088,11 @@ impl Table {
             Value::Group(_) => item.memory(),
         };
         change_stored(memory, 0);
-        self.mark_changed(&item.key);
+        if is_unexpired {
+            self.mark_changed(&item.key);
+        } else {
+            self.mark_removed(&item.key, item.expiry());
+        }
         item
     }
 
