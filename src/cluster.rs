@@ -57,6 +57,7 @@ const SLOTS_OF_REPLICA: [&str; 2] = [
 ];
 const FLUSHED_BY_REPLICA: &str = "-ERR Please use FLUSHSLOTS only with primaries.\r\n";
 const SET_BY_REPLICA: &str = "-ERR Please use SETSLOT only with masters.\r\n";
+const TO_REPLICA: &str = "-ERR Target node is not a master\r\n";
 const NOT_A_REPLICA: &str = "-ERR You should send CLUSTER FAILOVER to a replica\r\n";
 const PRIMARY_IS_DOWN: &str =
     "-ERR Master is down or failed, please use CLUSTER FAILOVER FORCE\r\n";
@@ -712,6 +713,12 @@ fn find_node(cluster: &Cluster, name: &[u8], start: &str) -> Result<Id, String> 
     id.copied().ok_or(format!("-ERR {start} {name}\r\n"))
 }
 
+fn find_target(cluster: &Cluster, name: &[u8], start: &str) -> Result<Id, String> {
+    let id = find_node(cluster, name, start)?;
+    let is_primary = cluster.nodes[&id].primary.is_none();
+    Ok(is_primary.then_some(id).ok_or(TO_REPLICA)?)
+}
+
 fn set_slot(cluster: &mut Cluster, words: &[Key], count: usize) -> Result<(), String> {
     let is_primary = cluster.my_primary().is_none();
     is_primary.then_some(()).ok_or(SET_BY_REPLICA)?;
@@ -723,7 +730,7 @@ fn set_slot(cluster: &mut Cluster, words: &[Key], count: usize) -> Result<(), St
             cluster.open.remove(&(slot as u16));
         }
         (b"NODE", [name]) => {
-            let id = find_node(cluster, name, "Unknown node")?;
+            let id = find_target(cluster, name, "Unknown node")?;
             let error = format!(
                 "-ERR Can't assign hashslot {slot} to a different node \
                 while I still hold keys for this hash slot.\r\n"
@@ -737,7 +744,7 @@ fn set_slot(cluster: &mut Cluster, words: &[Key], count: usize) -> Result<(), St
             let state = ["not", "already"][usize::from(is_taken)];
             let error = format!("-ERR I'm {state} the owner of hash slot {slot}\r\n");
             (is_mine != is_taken).then_some(()).ok_or(error)?;
-            let other = find_node(cluster, name, "I don't know about node")?;
+            let other = find_target(cluster, name, "I don't know about node")?;
             (other != cluster.me).then_some(()).ok_or(TO_MYSELF)?;
             cluster.open.insert(slot as u16, Open { other, is_taken });
         }
