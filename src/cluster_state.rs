@@ -351,6 +351,18 @@ impl Cluster {
         Some(())
     }
 
+    fn note_open(&mut self, message: &Message) {
+        let primary = self.my_primary().map(|primary| primary.id);
+        if primary == Some(message.from) && message.kind != UPDATE {
+            self.open = message.open.clone();
+        }
+        let next = message.primary.filter(|next| *next != self.me);
+        let next = next.unwrap_or(message.from);
+        let open = self.open.values_mut();
+        open.filter(|open| open.other == message.from)
+            .for_each(|open| open.other = next);
+    }
+
     pub fn has_taker(&self) -> bool {
         self.taker.is_some()
     }
@@ -552,9 +564,10 @@ impl Cluster {
     }
 
     fn close_slots(&mut self) {
-        let (owners, me) = (&self.owners, self.me);
+        let owner = self.my_primary().map_or(self.me, |primary| primary.id);
+        let owners = &self.owners;
         self.open.retain(|slot, open| {
-            let is_mine = owners.get(usize::from(*slot)) == Some(&Some(me));
+            let is_mine = owners.get(usize::from(*slot)) == Some(&Some(owner));
             is_mine != open.is_taken
         });
     }
@@ -791,6 +804,7 @@ impl Cluster {
         let updates = updates.map(|bytes| Letter { place, bytes });
         let mut letters: Vec<_> = updates.collect();
         self.learn(&message, now);
+        self.note_open(&message);
         self.close_slots();
 
         let me = self.nodes.get_mut(&self.me)?;
