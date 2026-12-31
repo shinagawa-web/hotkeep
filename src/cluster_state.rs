@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::OnceLock;
 
 use crate::cluster::new_id;
+use crate::random;
 use crate::slots::SLOTS;
 
 const START: [u8; 4] = *b"HKC4";
@@ -21,7 +22,9 @@ const READY: u8 = 8;
 const LET_GO: u8 = 9;
 const LEAST_GOSSIP: usize = 3;
 const LONGEST_SILENCE: u64 = 1000;
+const MOST_SUSPECTED: usize = 100;
 const MEETING_TIME: u64 = 1000;
+const PROOF_TIME: u64 = 3000;
 const FORGET_TIME: u64 = 60_000;
 const TELL_TIME: u64 = 1000;
 const LEFT_TIME: u64 = 2000;
@@ -60,6 +63,7 @@ pub struct Node {
     seen: u64,
     pinged: u64,
     answered: u64,
+    unproven_until: Option<u64>,
     reports: BTreeMap<Id, u64>,
 }
 
@@ -634,10 +638,15 @@ impl Cluster {
         let shown = LEAST_GOSSIP.max(count / 10);
         let turn = self.turn % count;
         let nodes = self.nodes.values().enumerate();
-        let told = nodes.filter(|(at, node)| {
-            node.id != self.me && (node.suspected || (at + count - turn) % count < shown)
-        });
-        message.gossip = told
+        let nodes = nodes.filter(|(_, node)| node.id != self.me && node.unproven_until.is_none());
+        let (suspected, living): (Vec<_>, Vec<_>) = nodes.partition(|(_, node)| node.suspected);
+        let first = random() % suspected.len().max(1);
+        let most = suspected.len().min(MOST_SUSPECTED);
+        let suspected = suspected.iter().cycle().skip(first).take(most);
+        let living = living.iter();
+        let living = living.filter(|(at, _)| (at + count - turn) % count < shown);
+        message.gossip = suspected
+            .chain(living)
             .map(|(_, node)| Gossip {
                 id: node.id,
                 place: node.place,
@@ -804,10 +813,25 @@ impl Cluster {
     }
 
     fn forget(&mut self, id: Id, now: u64) {
+        self.remove(id);
+        self.forgotten.insert(id, now + FORGET_TIME);
+    }
+
+    fn remove(&mut self, id: Id) {
         self.delete_slots(self.slots_of(id).collect::<Vec<_>>().into_iter());
         self.nodes.remove(&id);
         self.open.retain(|_, open| open.other != id);
-        self.forgotten.insert(id, now + FORGET_TIME);
+    }
+
+    fn remove_unproven(&mut self, now: u64) {
+        let primary = self.my_primary().map(|primary| primary.id);
+        let nodes = self.nodes.values();
+        let late = nodes.filter(|node| node.unproven_until.is_some_and(|until| until < now));
+        let ids = late.map(|node| node.id);
+        let ids: Vec<_> = ids.filter(|id| Some(*id) != primary).collect();
+        for id in ids {
+            self.remove(id);
+        }
     }
 
     pub fn reset(&mut self, new: Option<Id>, shard: Id, now: u64) -> Option<()> {
@@ -875,6 +899,7 @@ impl Cluster {
     fn learn(&mut self, message: &Message, now: u64) -> Option<()> {
         let from = message.from;
         let is_direct = message.kind != UPDATE;
+        let unproven_until = now + self.timeout.max(PROOF_TIME);
         let node = self.nodes.entry(from).or_insert_with(|| Node {
             id: from,
             place: message.place,
@@ -888,6 +913,7 @@ impl Cluster {
             seen: 0,
             pinged: 0,
             answered: now * u64::from(is_direct),
+            unproven_until: Some(unproven_until),
             reports: BTreeMap::new(),
         });
         (is_direct | (message.epoch > node.epoch)).then_some(())?;
@@ -905,6 +931,7 @@ impl Cluster {
         }
         if message.kind == PONG {
             node.answered = node.answered.max(node.pinged);
+            node.unproven_until = None;
         }
         let me = self.nodes.get(&self.me)?;
         let followed = me.primary.unwrap_or(self.me);
@@ -1132,9 +1159,12 @@ impl Cluster {
         self.epoch = self.epoch.saturating_add(is_shared.into());
         me.epoch = [me.epoch, self.epoch][usize::from(is_shared)];
 
+        let sender = self.nodes.get(&from);
+        let is_proven = sender.is_some_and(|sender| sender.unproven_until.is_none());
         for told in &message.gossip {
             if let Some(node) = self.nodes.get_mut(&told.id) {
                 node.reports.insert(from, now * u64::from(told.down));
+                node.unproven_until = [node.unproven_until, None][usize::from(is_proven)];
             } else if !told.down && self.forgotten.get(&told.id) < Some(&now) {
                 self.meet(told.place, now);
             }
@@ -1188,8 +1218,10 @@ impl Cluster {
         let next = self.find_next_to_ping(now);
         let late = now.saturating_sub(self.ticked + self.timeout / 4);
         self.ticked = now;
+        self.remove_unproven(now.saturating_sub(late));
         for node in self.nodes.values_mut().filter(|node| node.id != self.me) {
             node.seen = (node.seen + late).min(now);
+            node.unproven_until = node.unproven_until.map(|until| until + late);
             node.suspected = now > node.seen + self.timeout;
             let own = usize::from(primaries.contains(&self.me));
             let reports = node.count_reports(&primaries, now, self.timeout);
