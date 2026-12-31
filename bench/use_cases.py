@@ -1,12 +1,15 @@
 """Helps bench/use-cases.sh: finds the cores, asks the servers, checks the runs and makes the tables."""
 
+import itertools
 import json
 import os
+import random
 import re
 import shlex
 import socket
 import statistics
 import sys
+import time
 from pathlib import Path
 
 LIMIT = 90
@@ -19,6 +22,14 @@ MEASURES = {
     "speed": ("Requests per second", "{:,.0f}"),
     "p99_ms": ("p99", "{:.3f} ms"),
 }
+HIT_MEASURES = {
+    "hits": ("Hit rate", "{:.2f} %"),
+    "memory_mb": ("Memory at the end", "{:,.1f} MB"),
+    "held": ("Keys held", "{:,.0f}"),
+    "best": ("Best hit rate with as many keys", "{:.2f} %"),
+}
+ZIPF = 0.99
+TOGETHER = 50
 
 
 def print_cores():
@@ -79,6 +90,97 @@ def ask(protocol, port, *questions):
             print("ok")
     except (OSError, ValueError) as error:
         print(f"no reply: {error}")
+
+
+def shares(keys):
+    """How often each key is asked for, the first one most."""
+    weights = [number**-ZIPF for number in range(1, keys + 1)]
+    total = sum(weights)
+    return [weight / total for weight in weights]
+
+
+class Cache:
+    """A client that asks for keys and stores those that are missing, as an application with a cache does."""
+
+    def __init__(self, protocol, stream, size):
+        self.redis, self.stream, self.size = protocol == "redis", stream, size
+        self.wrong = self.refused = 0
+
+    def store(self, keys):
+        for key in keys:
+            name, value = b"key:%d" % key, (b"%d:" % key).ljust(self.size, b"x")
+            if self.redis:
+                form = b"*5\r\n$3\r\nSET\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$2\r\nEX\r\n$4\r\n7200\r\n"
+                self.stream.write(form % (len(name), name, self.size, value))
+            else:
+                self.stream.write(b"set %s 0 7200 %d\r\n%s\r\n" % (name, self.size, value))
+        self.stream.flush()
+        for _ in keys:
+            self.refused += self.read_line() != (b"+OK\r\n" if self.redis else b"STORED\r\n")
+
+    def read_line(self):
+        line = self.stream.readline()
+        if not line:
+            raise OSError("the server closed the connection")
+        return line
+
+    def read_value(self, key):
+        """True if the key was there."""
+        line = self.read_line()
+        if line == (b"$-1\r\n" if self.redis else b"END\r\n"):
+            return False
+        head = b"$%d\r\n" % self.size if self.redis else b"VALUE key:%d 0 %d\r\n" % (key, self.size)
+        if line != head:
+            raise OSError(f"the reply to a GET was {line[:100]!r}")
+        value = self.stream.read(self.size + 2)
+        self.wrong += not value.startswith(b"%d:" % key)
+        if not self.redis and self.read_line() != b"END\r\n":
+            raise OSError("the reply to a get did not end")
+        return True
+
+    def fetch(self, keys):
+        """Returns the number of hits."""
+        for key in keys:
+            name = b"key:%d" % key
+            self.stream.write(b"*2\r\n$3\r\nGET\r\n$%d\r\n%s\r\n" % (len(name), name) if self.redis else b"get %s\r\n" % name)
+        self.stream.flush()
+        missing = [key for key in keys if not self.read_value(key)]
+        if missing:
+            self.store(dict.fromkeys(missing))
+        return len(keys) - len(missing)
+
+
+def in_time(send, keys, seconds):
+    """Sends the keys in small groups spread over the seconds. Returns the sum of the results and the seconds taken."""
+    start, total = time.monotonic(), 0
+    for first in range(0, len(keys), TOGETHER):
+        wait = start + seconds * first / len(keys) - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        total += send(keys[first:first + TOGETHER]) or 0
+    return total, time.monotonic() - start
+
+
+def measure_hits(protocol, port, result, *numbers):
+    """Loads all keys, then sends GETs without and with counting the hits."""
+    keys, size, rate, seed, load, warmup, measured = map(int, numbers)
+    chosen = random.Random(seed)
+    parts = shares(keys)
+    # Loaded in an order that a cache in use for long would have: the time since the last use of a key is random,
+    # and shorter for keys that are asked for more often.
+    ages = [chosen.expovariate(part) for part in parts]
+    order = sorted(range(1, keys + 1), key=lambda key: -ages[key - 1])
+    sums = list(itertools.accumulate(parts))
+    warm, counted = (chosen.choices(range(1, keys + 1), cum_weights=sums, k=rate * s) for s in (warmup, measured))
+    with socket.create_connection(("127.0.0.1", int(port)), 10) as connection, connection.makefile("rwb", 1 << 17) as stream:
+        cache = Cache(protocol, stream, size)
+        times = [in_time(cache.store, order, load)[1], in_time(cache.fetch, warm, warmup)[1]]
+        hits, seconds = in_time(cache.fetch, counted, measured)
+    Path(result).write_text(json.dumps({
+        "requests": len(counted), "hits": hits, "wrong": cache.wrong, "refused": cache.refused,
+        "seconds": [*times, seconds], "wanted_seconds": [load, warmup, measured],
+        "cores": ",".join(map(str, sorted(os.sched_getaffinity(0)))),
+    }) + "\n")
 
 
 def read_pairs(path):
@@ -147,10 +249,54 @@ def reasons(run, base, stats, environment):
     return found
 
 
+def reasons_of_hits(run, result, environment):
+    found = []
+    if run.get("server_running") != "true":
+        found.append("the server was not running at the end")
+    for name in ("settings", "limited"):
+        if run.get(name, "ok" if name == "settings" else "") != "ok":
+            found.append(f"wrong reply: {run.get(name)}")
+    if run.get("client_exit") != "0" or result is None:
+        return found + [f"the client ended with {run.get('client_exit')}"]
+    for name, text in (("wrong", "wrong values"), ("refused", "SETs that were refused")):
+        if result[name]:
+            found.append(f"{result[name]} {text}")
+    for part, took, wanted in zip(("load", "warmup", "measured"), result["seconds"], result["wanted_seconds"]):
+        if took > wanted * 1.1:
+            found.append(f"the part {part} took {took:.1f} seconds instead of {wanted}")
+    if not 0 < run["held"] < int(run["keys"]):
+        found.append(f"keys at the end: {run['keys_after'] or 'unknown'}, so the limit removed none of {run['keys']}")
+    for role, allowed, cores in (
+        ("server", run.get("server_allowed", ""), environment["server_core"]),
+        ("load", result["cores"], environment["load_cores"]),
+    ):
+        if expand(allowed) != expand(cores):
+            found.append(f"the {role} was not kept on core {cores}")
+    if run["memory_mb"] <= 0:
+        found.append("the memory of the server is unknown")
+    return found
+
+
+def read_run_of_hits(run, base, environment):
+    path = Path(f"{base}.hits.json")
+    result = json.loads(path.read_text()) if path.exists() else None
+    held = run.get("keys_after", "")
+    run["held"] = int(held) if held.isdigit() else 0
+    run["memory_mb"] = int(run.get("memory_kb") or 0) / 1024
+    run["best"] = 100 * sum(shares(int(run["keys"]))[:run["held"]])
+    if result:
+        run["hits"] = 100 * result["hits"] / result["requests"]
+        run["client"] = result
+    run["reasons"] = reasons_of_hits(run, result, environment)
+    return run
+
+
 def read_run(base, environment):
     run = read_pairs(Path(f"{base}.info"))
     if run.get("unsupported"):
         return run | {"reasons": []}
+    if "limit_mb" in run:
+        return read_run_of_hits(run, base, environment)
     stats = None
     try:
         stats = json.loads(Path(f"{base}.measured.json").read_text())["ALL STATS"]
@@ -167,30 +313,30 @@ def read_run(base, environment):
     return run
 
 
-def summarize(runs):
+def summarize(runs, measures):
     good = [r for r in runs if not r["reasons"] and not r.get("unsupported")]
     if not good:
         return {"runs": 0}
-    summary = {"runs": len(good), "load_at_limit": any(r["busiest"] >= LIMIT for r in good)}
-    for name in MEASURES:
+    summary = {"runs": len(good), "load_at_limit": any(r.get("busiest", 0) >= LIMIT for r in good)}
+    for name in measures:
         values = [r[name] for r in good]
         summary[name] = {"median": statistics.median(values), "least": min(values), "most": max(values)}
     return summary
 
 
-def print_case(case, title, summaries, rounds, notes):
+def print_case(case, title, summaries, rounds, notes, measures):
     print(f"\n### {case}\n\n{title}\n")
-    print("| Server | " + " | ".join(label for label, _ in MEASURES.values()) + " |")
-    print("| :- |" + " -: |" * len(MEASURES))
+    print("| Server | " + " | ".join(label for label, _ in measures.values()) + " |")
+    print("| :- |" + " -: |" * len(measures))
     for server, name in NAMES.items():
         summary = summaries.get(server, {"runs": 0})
         if not summary["runs"]:
-            print(f"| {name}{notes.get(server, '')} |" + " - |" * len(MEASURES))
+            print(f"| {name}{notes.get(server, '')} |" + " - |" * len(measures))
             continue
         if summary["runs"] < rounds:
             name += f" ({summary['runs']} of {rounds} runs)"
         cells = []
-        for key, (_, form) in MEASURES.items():
+        for key, (_, form) in measures.items():
             value = summary[key]
             cell = form.format(value["median"])
             if rounds > 1:
@@ -199,9 +345,16 @@ def print_case(case, title, summaries, rounds, notes):
             cells.append(cell + (" \\*" if key == "speed" and summary["load_at_limit"] else ""))
         print(f"| {name} | " + " | ".join(cells) + " |")
     others = list(NAMES)[1:]
+    if measures is HIT_MEASURES:
+        print("\n| hotkeep minus | " + " | ".join(NAMES[o] for o in others) + " |")
+        print("| :- |" + " -: |" * len(others))
+        pairs = [[summaries.get(s, {}).get("hits", {}).get("median") for s in ("hotkeep", o)] for o in others]
+        cells = ["-" if None in pair else f"{pair[0] - pair[1]:+.2f}" for pair in pairs]
+        print("| Hit rate, percentage points | " + " | ".join(cells) + " |")
+        return
     print("\n| hotkeep divided by | " + " | ".join(NAMES[o] for o in others) + " |")
     print("| :- |" + " -: |" * len(others))
-    for key, (label, _) in MEASURES.items():
+    for key, (label, _) in measures.items():
         cells = []
         for other in others:
             values = [summaries.get(s, {}).get(key, {}).get("median") for s in ("hotkeep", other)]
@@ -223,12 +376,16 @@ def print_tables(results):
         same = [r for r in runs if r["case"] == case]
         if not same:
             continue
-        summaries[case] = {s: summarize([r for r in same if r["server"] == s]) for s in NAMES}
-        notes = {r["server"]: " (does not know a command of this case)" for r in same if r.get("unsupported")}
+        measures = HIT_MEASURES if "limit_mb" in same[0] else MEASURES
+        summaries[case] = {s: summarize([r for r in same if r["server"] == s], measures) for s in NAMES}
+        missing = "has no memory limit" if measures is HIT_MEASURES else "does not know a command of this case"
+        notes = {r["server"]: f" ({missing})" for r in same if r.get("unsupported")}
         notes |= {r["server"]: " (no run counts)" for r in same if r["reasons"]}
-        print_case(case, same[0]["title"], summaries[case], rounds, notes)
+        print_case(case, same[0]["title"], summaries[case], rounds, notes, measures)
     print("\nWith more than one round: the median, then the least and the most.")
-    print("Lower is better for all but the requests per second.")
+    print("Lower is better for all but the requests per second, the hit rates and the keys held.")
+    print("\nHit rates: each server counts its memory in its own way, so the same limit gives different memory at the end.")
+    print("The best hit rate is the one of a cache that always holds the keys that are asked for most.")
     print("\nRequests per second and p99 vary more than processor time and memory on shared runners.")
     print(f"\n\\* The load generator was at its limit in at least one run: a thread of it used {LIMIT} % of a core or more.")
     print("The server may be faster than this.")
@@ -249,6 +406,8 @@ def main():
         print_cores()
     elif what == "ask":
         ask(*rest)
+    elif what == "hits":
+        measure_hits(*rest)
     elif what == "run":
         for reason in read_run(rest[1], read_pairs(Path(rest[0]) / "environment"))["reasons"]:
             print(f"  does not count: {reason}")
