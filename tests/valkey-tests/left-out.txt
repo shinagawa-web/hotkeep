@@ -78,10 +78,6 @@ type/path_hash: PHSCAN handles payload promotion between calls
 type/stream: XADD with ~ MAXLEN and LIMIT can propagate correctly
 type/stream: XADD with ~ MINID and LIMIT can propagate correctly
 type/stream: XTRIM with ~ MAXLEN can propagate correctly
-hyperloglog: HyperLogLogs are promote from sparse to dense
-hyperloglog: Change hll-sparse-max-bytes
-hyperloglog: Hyperloglog promote to dense well in different hll-sparse-max-bytes
-hyperloglog: PFMERGE into a short sparse HLL does not abort when deltalen is zero
 hashexpire: RESTORE rejects a hash payload that repeats an expired field
 hashexpire: Conversion carries an expired-but-unreaped field into the hashtable
 hashexpire: Conversion does not leave field TTLs globally ignored
@@ -180,7 +176,6 @@ type/string: SET IFEQ/IFNE with GET propagates a comparison value spelled GET
 type/string: SET EXAT / PXAT Expiration time is expired
 type/string: DELIFEQ propagate as DEL command to replica
 type/set: SPOP new implementation: code path #1 propagate as DEL or UNLINK
-hyperloglog: PFADD propagates elements applied before a corrupted sparse HLL error
 dump: RESTORE should not store key that are already expired, with REPLACE will propagate it as DEL or UNLINK
 expire: All TTL in commands are propagated as absolute timestamp in replication stream
 expire: GETEX propagate as to replica as PERSIST, UNLINK, or nothing
@@ -206,10 +201,7 @@ scripting: EXPIRE: We can call scripts rewriting client->argv from Lua
 type/string: MSETEX active expire with all expiration options
 
 # Needs a field of INFO that hotkeep does not have
-type/zset: ZRANGEBYLEX with LIMIT offset across leaves - listpack
-type/zset: ZRANGEBYLEX with LIMIT offset across leaves - btree
 type/stream-cgroups: Blocking XREADGROUP for stream key that has clients blocked on list
-type/path_hash: PHPREFIXES validates COUNT and MAXPATHLEN against the server long range
 type/path_hash: UNLINK asynchronously frees a large path hash object
 functions: FUNCTION - test function flush will re-create the lua engine
 dump: MIGRATE cached connections are released after some time
@@ -309,7 +301,6 @@ type/list: BLPOP unblock but the key is expired and then block again - reprocess
 functions: FUNCTION - lazy free of restored-over functions does not touch a recreated Lua state
 functions: FUNCTION RESTORE applies the load timeout
 dump: RESTORE key with future RDB version, relaxed version check
-commandlog: COMMANDLOG large-reply - byte tracking with copy avoidance
 expire: SET - use KEEPTTL option, TTL should not be removed after loadaof
 expire: GETEX use of PERSIST option should remove TTL after loadaof
 introspection: CONFIG sanity
@@ -319,7 +310,6 @@ introspection: CONFIG SET rollback on apply error
 introspection: CONFIG SET set immutable
 introspection: CONFIG GET hidden configs
 introspection: CONFIG GET multiple args
-latency-monitor: LATENCY of expire events are correctly collected
 
 # Needs the setting import-mode
 expire: import-source can be closed when import-mode is off
@@ -331,31 +321,12 @@ expire: RESET clears the import-source flag
 expire: RESET drops import-source expiration semantics
 hashexpire: Zero is a valid ttl in HFE
 
-# Needs the settings commandlog-execution-slower-than and commandlog-slow-execution-max-len
-commandlog: COMMANDLOG - only logs commands exceeding the threshold
-commandlog: COMMANDLOG - zero max length is correctly handled
-commandlog: COMMANDLOG - max entries is correctly handled
-commandlog: COMMANDLOG - GET optional argument to limit output len works
-commandlog: COMMANDLOG - RESET subcommand works
-commandlog: COMMANDLOG - logged entry sanity check
-commandlog: COMMANDLOG slow - Certain commands are omitted that contain sensitive information
-commandlog: COMMANDLOG slow - Some commands can redact sensitive fields
-commandlog: COMMANDLOG slow - Redaction does not leak to later commands in a MULTI
+# Other reply: hotkeep does not let a script call MIGRATE
 commandlog: COMMANDLOG slow - Redaction is applied to commands executed from scripts
-commandlog: COMMANDLOG slow - Rewritten commands are logged as their original command
-commandlog: COMMANDLOG slow - commands with too many arguments are trimmed
-commandlog: COMMANDLOG slow - too long arguments are trimmed
-commandlog: COMMANDLOG slow - EXEC is logged alongside slow inner commands
-commandlog: COMMANDLOG slow - EXEC records total transaction time when inner commands are individually fast
-commandlog: COMMANDLOG slow - EXEC is not logged when transaction is below threshold
-commandlog: COMMANDLOG slow - can clean older entries
-commandlog: COMMANDLOG slow - can be disabled
-commandlog: COMMANDLOG slow - get all slow logs
-commandlog: COMMANDLOG slow - blocking command is reported only after unblocked
-commandlog: COMMANDLOG slow - the commands in script are recorded normally - is_eval: 0
-commandlog: COMMANDLOG slow - the commands in script are recorded normally - is_eval: 1
 
 # Needs ACL SETUSER
+commandlog: COMMANDLOG slow - Certain commands are omitted that contain sensitive information
+commandlog: COMMANDLOG slow - Redaction does not leak to later commands in a MULTI
 acl: Deprecated ACL flags skip-sanitize-payload and sanitize-payload are accepted as no-ops
 other: RESET clears authenticated state
 scripting: Script ACL check
@@ -417,6 +388,9 @@ introspection-2: COMMAND LIST FILTERBY PATTERN - list all commands/subcommands
 introspection-2: COMMAND LIST FILTERBY MODULE against nonexistent module
 introspection-2: fuzzy traffic generator covers every data type
 
+# Needs the event expire-cycle of LATENCY, with the setting lazyfree-lazy-expire
+latency-monitor: LATENCY of expire events are correctly collected
+
 # Needs LATENCY GRAPH or LATENCY HELP
 latency-monitor: LATENCY GRAPH can output the event graph
 latency-monitor: LATENCY HELP should not have unexpected options
@@ -425,6 +399,9 @@ latency-monitor: LATENCY HELP should not have unexpected options
 hyperloglog: Corrupted dense HyperLogLogs are detected: Wrong length
 
 # Needs PFDEBUG or PFSELFTEST
+hyperloglog: HyperLogLogs are promote from sparse to dense
+hyperloglog: Change hll-sparse-max-bytes
+hyperloglog: Hyperloglog promote to dense well in different hll-sparse-max-bytes
 hyperloglog: HyperLogLog self test passes
 hyperloglog: HyperLogLog sparse encoding stress test
 hyperloglog: Corrupted sparse HyperLogLogs are detected: Truncated XZERO at tail
@@ -462,6 +439,8 @@ geo: GEOSEARCH BYPOLYGON across hemispheres
 geo: GEOSEARCH BYPOLYGON overlapping edges
 
 # Reads bytes of the format of Valkey for a HyperLogLog or for DUMP
+hyperloglog: PFMERGE into a short sparse HLL does not abort when deltalen is zero
+hyperloglog: PFADD propagates elements applied before a corrupted sparse HLL error
 hyperloglog: PFADD / PFCOUNT cache invalidation works
 dump: RESTORE rejects stream with shared NACK across consumers
 
