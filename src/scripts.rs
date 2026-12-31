@@ -51,13 +51,16 @@ const NO_CLUSTER: &str = "-ERR Can not run script on cluster, 'no-cluster' flag 
 const NOT_ALLOWED: &str = "ERR This Valkey command is not allowed from script";
 const NOT_LOCAL: &str = "ERR Attempted to access a non local key in a cluster node";
 const ONLY_READS: &str = "ERR Write commands are not allowed from read-only scripts.";
+const WRONG_NUMBER: &str = "ERR Wrong number of args calling command from script";
 const OTHER_SLOT: &str = "ERR Script attempted to access keys that do not hash to the same slot";
+const WRONG_NUMBER_START: &[u8] = b"-ERR wrong number of arguments for '";
 const TOO_DEEP: &str = "-ERR reached lua stack limit\r\n";
 const MEMORY: usize = 256 * 1024 * 1024;
 const DEPTH: usize = 100;
 const TABLES: usize = 1_000_000;
 const KEPT: usize = 1000;
 const HASHES: usize = 100;
+const HASH_LENGTH: usize = 40;
 const SHORT_TEXT: usize = 1000;
 const ROOM_STEPS: usize = 4;
 const SHORT_REPLY: usize = 1024 * 1024;
@@ -811,6 +814,15 @@ fn lock_before(habit: u8, held: &mut Locks) -> Option<()> {
     keys::lock_everything(database_count() * usize::from(locks_all), held)
 }
 
+fn find_missing(name: &[u8], text: &[u8]) -> Option<Option<&'static str>> {
+    if name.starts_with(b"FCALL") {
+        let is_missing = functions::find(text, false)?.is_err();
+        return Some(is_missing.then_some(functions::NOT_FOUND));
+    }
+    let is_no_hash = name.starts_with(b"EVALSHA") && text.len() != HASH_LENGTH;
+    Some(is_no_hash.then_some(NO_SCRIPT))
+}
+
 pub fn run(
     name: &[u8],
     request: &mut [Key],
@@ -826,6 +838,7 @@ pub fn run(
     let count = match read_count(count, words.len(), is_function) {
         Ok(count) => count,
         Err(error) => {
+            let error = find_missing(name, text)?.unwrap_or(error);
             replies.extend(error.as_bytes());
             return Some(());
         }
@@ -1116,6 +1129,11 @@ impl Named {
     }
 }
 
+fn refuse(named: &Named, request: &[Key]) -> &'static str {
+    let is_wrong = commands::is_known(request) && !commands::is_valid(&named.name, request);
+    [NOT_ALLOWED, WRONG_NUMBER][usize::from(is_wrong)]
+}
+
 fn explain(error: &str, name: &[u8]) -> String {
     let name = String::from_utf8_lossy(name).to_ascii_lowercase();
     let down = format!("ERR Can not execute a command '{name}' while the cluster is down");
@@ -1153,12 +1171,12 @@ impl Run<'_> {
         let error = "ERR Please specify at least one argument for this call";
         (!is_empty).then_some(()).ok_or(error)?;
         if named.is_refused {
-            return Err(NOT_ALLOWED.into());
+            return Err(refuse(named, request).into());
         }
         let command = named.command.as_ref();
         let command = command.ok_or("ERR Unknown command called from script")?;
         if !command.1.contains(&request.len()) {
-            return Err("ERR Wrong number of args calling command from script".into());
+            return Err(WRONG_NUMBER.into());
         }
         let is_cluster_change = name == b"CLUSTER"
             && (request[1].eq_ignore_ascii_case(b"RESET")
@@ -1212,6 +1230,9 @@ impl Run<'_> {
         if let Some(inner) = inner.filter(|_| answered.is_some()) {
             measures::show_line(self.client, self.held.database, "lua");
             inner.note(name, request, self.client, reply.len());
+        }
+        if named.place.is_none() && reply.starts_with(WRONG_NUMBER_START) {
+            return Err(WRONG_NUMBER.into());
         }
         answered.map(|()| reply).ok_or(LOCK_MISSED.into())
     }
