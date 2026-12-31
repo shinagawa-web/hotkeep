@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::runtime::{Builder, Handle, Runtime};
-use tokio::sync::mpsc::{Receiver, Sender, channel};
+use tokio::sync::Notify;
 use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 
@@ -87,7 +87,10 @@ const BUS_DISTANCE: u16 = 10_000;
 const LONGEST_BEAT: u64 = 100;
 const LINK_LIMIT: Duration = Duration::from_secs(1);
 const LINK_REST: Duration = Duration::from_secs(60);
-const LINK_QUEUE: usize = 10_000;
+const LINK_REST_WHEN_DOWN: Duration = Duration::from_secs(1);
+const LINK_BYTES: usize = 32 << 20;
+const WAITING_BYTES: usize = 64 << 20;
+const LETTER_COST: usize = 100;
 const SLOTS_AT_ONCE: usize = 64;
 const REMOVED_TOGETHER: usize = 256;
 const REMOVE_PAUSE: Duration = Duration::from_micros(50);
@@ -125,8 +128,56 @@ struct State {
     unowned: BTreeSet<usize>,
     is_removing: bool,
     waiting: VecDeque<(u64, Letter)>,
-    links: BTreeMap<(IpAddr, u16), Sender<Arc<Vec<u8>>>>,
+    links: BTreeMap<(IpAddr, u16), Arc<Link>>,
     runtime: Handle,
+}
+
+#[derive(Default)]
+struct Queue {
+    letters: VecDeque<Arc<Vec<u8>>>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct Link {
+    queue: Mutex<Queue>,
+    news: Notify,
+}
+
+impl Queue {
+    fn push(&mut self, letter: Arc<Vec<u8>>) {
+        self.bytes += letter.len() + LETTER_COST;
+        self.letters.push_back(letter);
+        while self.bytes > LINK_BYTES && self.letters.len() > 1 {
+            self.pop();
+        }
+    }
+
+    fn pop(&mut self) -> Option<Arc<Vec<u8>>> {
+        let letter = self.letters.pop_front()?;
+        self.bytes -= letter.len() + LETTER_COST;
+        Some(letter)
+    }
+}
+
+impl Link {
+    fn send(&self, letter: Arc<Vec<u8>>) {
+        hold(&self.queue).push(letter);
+        self.news.notify_one();
+    }
+
+    fn take(&self) -> Option<Arc<Vec<u8>>> {
+        hold(&self.queue).pop()
+    }
+
+    async fn next(&self) -> Arc<Vec<u8>> {
+        loop {
+            if let Some(letter) = self.take() {
+                return letter;
+            }
+            self.news.notified().await;
+        }
+    }
 }
 
 impl State {
@@ -137,10 +188,21 @@ impl State {
         let version = self.next.version;
         let letters = letters.into_iter().map(|letter| (version, letter));
         self.waiting.extend(letters);
+        self.drop_old();
         if self.mine == self.next.mine {
             CONTACT_UNTIL.store(self.cluster.contact_until(), Relaxed);
         }
         Some(())
+    }
+
+    fn drop_old(&mut self) {
+        let mut bytes = 0;
+        let newest = self.waiting.iter().rev().take_while(|(_, letter)| {
+            bytes += letter.bytes.len() + LETTER_COST;
+            bytes <= WAITING_BYTES
+        });
+        let old = self.waiting.len() - newest.count();
+        self.waiting.drain(..old);
     }
 
     fn renew(&mut self) {
@@ -236,14 +298,14 @@ impl State {
     }
 
     fn send(&mut self, place: Place, bytes: Arc<Vec<u8>>) {
-        self.links.retain(|_, link| !link.is_closed());
+        self.links.retain(|_, link| Arc::strong_count(link) > 1);
         let address = (place.address, place.port);
         let link = self.links.entry(address).or_insert_with(|| {
-            let (link, queue) = channel(LINK_QUEUE);
-            self.runtime.spawn(carry(address, queue));
+            let link = Arc::new(Link::default());
+            self.runtime.spawn(carry(address, link.clone()));
             link
         });
-        let _ = link.try_send(bytes);
+        link.send(bytes);
     }
 }
 
@@ -253,33 +315,38 @@ pub fn build(words: &[&[u8]]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-async fn carry(address: (IpAddr, u16), mut queue: Receiver<Arc<Vec<u8>>>) {
+fn find_rest(stream: &Option<TcpStream>) -> Duration {
+    [LINK_REST_WHEN_DOWN, LINK_REST][usize::from(stream.is_some())]
+}
+
+async fn carry(address: (IpAddr, u16), link: Arc<Link>) {
     let mut stream = None;
-    while let Ok(Some(bytes)) = timeout(LINK_REST, queue.recv()).await {
-        let sent = timeout(LINK_LIMIT, write(address, stream.take(), &bytes)).await;
+    while let Ok(letter) = timeout(find_rest(&stream), link.next()).await {
+        if stream.is_none() {
+            let opened = timeout(LINK_LIMIT, connect(address)).await;
+            stream = opened.ok().and_then(Result::ok);
+        }
+        let Some(open) = stream.take() else {
+            *hold(&link.queue) = Queue::default();
+            continue;
+        };
+        let sent = timeout(LINK_LIMIT, write(open, &letter)).await;
         stream = sent.ok().and_then(Result::ok);
     }
 }
 
-async fn write(
-    address: (IpAddr, u16),
-    stream: Option<TcpStream>,
-    bytes: &[u8],
-) -> io::Result<TcpStream> {
-    let mut stream = match stream {
-        Some(stream) => stream,
-        None => {
-            let mut stream = TcpStream::connect(address).await?;
-            stream.set_nodelay(true)?;
-            let password = hold(&PASSWORD).clone();
-            let login = build(&[b"AUTH", &password]);
-            let login = login.filter(|_| !password.is_empty());
-            let start = [&login.unwrap_or_default(), bytes].concat();
-            stream.write_all(&start).await?;
-            return Ok(stream);
-        }
-    };
-    stream.write_all(bytes).await?;
+async fn connect(address: (IpAddr, u16)) -> io::Result<TcpStream> {
+    let mut stream = TcpStream::connect(address).await?;
+    stream.set_nodelay(true)?;
+    let password = hold(&PASSWORD).clone();
+    let login = build(&[b"AUTH", &password]);
+    let login = login.filter(|_| !password.is_empty());
+    stream.write_all(&login.unwrap_or_default()).await?;
+    Ok(stream)
+}
+
+async fn write(mut stream: TcpStream, letter: &[u8]) -> io::Result<TcpStream> {
+    stream.write_all(letter).await?;
     Ok(stream)
 }
 
