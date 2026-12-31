@@ -797,7 +797,7 @@ impl Transaction {
     }
 
     fn start(self, held: Locks, client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
-        replies.extend(format!("*{}\r\n", self.requests.len()).into_bytes());
+        write_integer(b'*', self.requests.len() as i64, replies);
         self.go_on(held, client, replies)
     }
 
