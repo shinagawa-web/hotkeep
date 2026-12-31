@@ -1,6 +1,8 @@
 use std::thread::{Builder, scope, sleep};
 use std::time::Duration;
-use support::{MISSING, OK, bulk, exchange, get, on_connection, request, set, until_closed};
+use support::{
+    MISSING, OK, bulk, exchange, get, on_connection, request, set, then_disconnect, until_closed,
+};
 
 const MB: usize = 1024 * 1024;
 const PIECE: usize = 64 * 1024;
@@ -128,11 +130,13 @@ fn length_over_the_limit() {
 
 #[test]
 fn length_at_the_limit() {
-    on_connection(|connection| {
+    then_disconnect(|connection| {
         connection.send(b"*3\r\n$3\r\nSET\r\n$8\r\nat-limit\r\n$536870912\r\n");
+        connection.expect_nothing_more();
     });
-    on_connection(|connection| {
+    then_disconnect(|connection| {
         connection.send(b"*2\r\n$3\r\nGET\r\n$536870912\r\n");
+        connection.expect_nothing_more();
     });
     on_connection(|connection| {
         get(connection, b"at-limit", MISSING);
@@ -144,10 +148,10 @@ fn length_at_the_limit() {
 #[test]
 fn several_announced_lengths_at_the_limit() {
     let header = b"*3\r\n$3\r\nSET\r\n$9\r\nannounced\r\n$536870912\r\n";
-    on_connection(|first| {
-        on_connection(|second| {
-            on_connection(|third| {
-                on_connection(|fourth| {
+    then_disconnect(|first| {
+        then_disconnect(|second| {
+            then_disconnect(|third| {
+                then_disconnect(|fourth| {
                     for waiting in [first, second, third, fourth] {
                         waiting.send(header);
                         waiting.expect_nothing_more();
