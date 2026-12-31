@@ -146,6 +146,32 @@ const REFUSED_COMMANDS: &[&[u8]] = &[
     b"UNWATCH",
     b"WATCH",
 ];
+const MISSING_SUBCOMMANDS: [(&[u8], &[&[u8]]); 6] = [
+    (
+        b"ACL",
+        &[
+            b"CAT", b"DELUSER", b"DRYRUN", b"GENPASS", b"GETUSER", b"LIST", b"LOAD", b"LOG",
+            b"SAVE", b"SETUSER", b"USERS",
+        ],
+    ),
+    (
+        b"CLIENT",
+        &[
+            b"CACHING",
+            b"CAPA",
+            b"GETREDIR",
+            b"IMPORT-SOURCE",
+            b"PAUSE",
+            b"REPLY",
+            b"TRACKINGINFO",
+            b"UNBLOCK",
+        ],
+    ),
+    (b"CONFIG", &[b"REWRITE"]),
+    (b"LATENCY", &[b"GRAPH"]),
+    (b"MODULE", &[b"LOAD", b"LOADEX", b"UNLOAD"]),
+    (b"SCRIPT", &[b"DEBUG"]),
+];
 const SPREADING_COMMANDS: &[&[u8]] = &[b"PFCOUNT", b"PUBLISH", b"SPUBLISH"];
 const SHRINKING_COMMANDS: &[&[u8]] = &[
     b"BLPOP",
@@ -1140,9 +1166,21 @@ impl Named {
     }
 }
 
-fn refuse(named: &Named, request: &[Key]) -> &'static str {
-    let is_wrong = commands::is_known(request) && !commands::is_valid(&named.name, request);
-    [NOT_ALLOWED, WRONG_NUMBER][usize::from(is_wrong)]
+fn is_missing_here(name: &[u8], subcommand: &[u8]) -> bool {
+    let mut missing = MISSING_SUBCOMMANDS.iter();
+    missing.any(|(command, subcommands)| {
+        let mut names = subcommands.iter();
+        *command == name && names.any(|name| subcommand.eq_ignore_ascii_case(name))
+    })
+}
+
+fn refuse(named: &Named, request: &[Key]) -> Reply {
+    if let Some(error) = commands::find_unknown(&named.name, request) {
+        let is_missing = is_missing_here(&named.name, &request[1]);
+        return (!is_missing).then_some(error).ok_or(NOT_ALLOWED.into());
+    }
+    let is_wrong = named.command.is_some() && !commands::is_valid(&named.name, request);
+    Err([NOT_ALLOWED, WRONG_NUMBER][usize::from(is_wrong)].into())
 }
 
 fn explain(error: &str, name: &[u8]) -> String {
@@ -1188,7 +1226,7 @@ impl Run<'_> {
         let error = "ERR Please specify at least one argument for this call";
         (!is_empty).then_some(()).ok_or(error)?;
         if named.is_refused {
-            return Err(refuse(named, request).into());
+            return refuse(named, request);
         }
         let command = named.command.as_ref();
         let command = command.ok_or("ERR Unknown command called from script")?;

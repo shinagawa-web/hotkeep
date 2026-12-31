@@ -477,11 +477,15 @@ pub fn show_name(name: &[u8], request: &[Key]) -> Vec<u8> {
 
 pub fn is_known(request: &[Key]) -> bool {
     let name = request[0].to_ascii_uppercase();
-    find(&name).is_some_and(|(kind, lengths, _)| {
-        let is_unknown = |error: Vec<u8>| error.starts_with(b"-ERR unknown subcommand");
-        !lengths.contains(&request.len())
-            || !check_subcommand(&kind, &name, request).is_err_and(is_unknown)
-    })
+    find(&name).is_some() && find_unknown(&name, request).is_none()
+}
+
+pub fn find_unknown(name: &[u8], request: &[Key]) -> Option<Vec<u8>> {
+    let (kind, lengths, _) = find(name)?;
+    let has_room = lengths.contains(&request.len());
+    let error = has_room.then(|| check_subcommand(&kind, name, request).err())??;
+    let is_unknown = error.starts_with(b"-ERR unknown subcommand");
+    is_unknown.then_some(error)
 }
 
 pub fn is_valid(name: &[u8], request: &[Key]) -> bool {
