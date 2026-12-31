@@ -722,12 +722,21 @@ pub fn count(held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let count = if held.is_free() && !scripts::is_busy() {
         remove_all_due(held)?;
         room::keys(held.database) as usize
+    } else if let Some(kept) = held.kept_count {
+        kept as usize
     } else if held.in_multi && !held.in_script {
         count_held(held)
     } else {
         count_one_by_one(held)?
     };
     write!(replies, ":{count}\r\n").ok()
+}
+
+pub fn keep_count(database: usize, held: &mut Locks) -> bool {
+    let kept = room::keys(database);
+    let is_right = !counts::has_ends(database) && !scripts::is_busy();
+    held.kept_count = is_right.then_some(kept);
+    is_right
 }
 
 fn remove_all_due(held: &mut Locks) -> Option<()> {

@@ -292,6 +292,7 @@ struct Locks {
     in_multi: bool,
     in_script: bool,
     missed: bool,
+    kept_count: Option<isize>,
     idle: Option<Vec<(Key, u32)>>,
     is_noted_later: bool,
     turn: Option<MutexGuard<'static, ()>>,
@@ -697,10 +698,26 @@ impl Transaction {
             held.turn = Some(wait_for(&TURN, false)??);
         }
         keys::lock_everything(self.whole, held)?;
-        if self.databases.is_empty() {
-            return keys::lock_sorted(self.shards.iter().copied(), held);
+        let counted = self.find_counted();
+        if self.databases.is_empty() || counted.is_some() {
+            keys::lock_sorted(self.shards.iter().copied(), held)?;
+        }
+        let is_counted = counted.is_some_and(|database| keys::keep_count(database, held));
+        if self.databases.is_empty() || is_counted {
+            return Some(());
         }
         keys::lock_until_held(|_| self.list_shards(), held)
+    }
+
+    fn find_counted(&self) -> Option<usize> {
+        let (database, _) = *self.databases.first()?;
+        let mut databases = self.databases.iter();
+        let is_alone = databases.all(|counted| *counted == (database, false));
+        let has_scripts = || {
+            let mut requests = self.requests.iter();
+            requests.any(|(name, _)| commands::is_script(name))
+        };
+        (is_alone && !self.may_change() && !has_scripts()).then_some(database)
     }
 
     fn list_shards(&self) -> Vec<usize> {
