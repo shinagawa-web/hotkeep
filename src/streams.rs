@@ -171,6 +171,24 @@ pub fn find_new_id(words: &[Key]) -> Option<&[Key]> {
     read_new_id(rest.first()?).is_ok().then_some(rest)
 }
 
+pub fn find_keys(request: &[Key]) -> Option<&[Key]> {
+    let mut rest = &request[1..];
+    loop {
+        let (word, after) = rest.split_first()?;
+        let skipped = match &*word.to_ascii_uppercase() {
+            b"NOACK" => 0,
+            b"COUNT" | b"BLOCK" => 1,
+            b"GROUP" => 2,
+            b"STREAMS" => {
+                let (keys, ids) = after.split_at(after.len() / 2);
+                return (keys.len() == ids.len()).then_some(keys);
+            }
+            _ => return None,
+        };
+        rest = after.get(skipped..)?;
+    }
+}
+
 pub fn read_streams<'a>(name: &[u8], request: &'a [Key]) -> Outcome<Read<'a>> {
     let has_group = name == b"XREADGROUP";
     let mut read = Read {
