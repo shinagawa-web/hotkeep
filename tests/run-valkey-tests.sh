@@ -17,4 +17,5 @@ build_server
 run_offline --user "$(id -u):$(id -g)" --volume "$work:/work" --volume "$work/server:/server:ro" \
   --env CHANGES=/hotkeep/tests/valkey-tests/changes.tcl hotkeep-tests timeout -k 5 300 \
   tests/valkey-tests/run-files.sh /work/valkey /server/debug/hotkeep /work/output
+python3 "$root/tests/valkey-tests/test_compare.py"
 python3 "$root/tests/valkey-tests/compare.py" "$work/output" | report
