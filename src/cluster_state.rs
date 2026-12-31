@@ -21,6 +21,7 @@ const LET_GO: u8 = 9;
 const LEAST_GOSSIP: usize = 3;
 const MEETING_TIME: u64 = 10_000;
 const FORGET_TIME: u64 = 60_000;
+const TELL_TIME: u64 = 1000;
 const LEFT_TIME: u64 = 2000;
 const RELEASE_TIME: u64 = 1000;
 const TAKEN_TIME: u64 = 10_000;
@@ -85,6 +86,7 @@ pub struct Message {
     slots: Vec<u8>,
     open: BTreeMap<u16, Open>,
     gossip: Vec<Gossip>,
+    forgotten: Vec<Id>,
 }
 
 pub struct Letter {
@@ -131,6 +133,7 @@ pub struct Cluster {
     taker: Option<Id>,
     meeting: BTreeMap<Place, u64>,
     forgotten: BTreeMap<Id, u64>,
+    told_to_forget: BTreeMap<Id, u64>,
     left: BTreeMap<Id, u64>,
     turn: usize,
     ticked: u64,
@@ -197,6 +200,7 @@ impl Message {
             slots: vec![0; SLOTS / 8],
             open: BTreeMap::new(),
             gossip: Vec::new(),
+            forgotten: Vec::new(),
         }
     }
 
@@ -245,6 +249,7 @@ impl Message {
             slots: take::<{ SLOTS / 8 }>(rest)?.to_vec(),
             open: BTreeMap::new(),
             gossip: Vec::new(),
+            forgotten: Vec::new(),
         };
         for _ in 0..u16::from_be_bytes(take(rest)?) {
             let slot = u16::from_be_bytes(take(rest)?);
@@ -261,6 +266,12 @@ impl Message {
                 down: take::<1>(rest)? != [0],
             });
         }
+        Some(message)
+    }
+
+    pub fn read_letter(mut rest: &[u8]) -> Option<Message> {
+        let mut message = Message::read(&mut rest)?;
+        message.forgotten = iter::from_fn(|| take(&mut rest).map(Id)).collect();
         Some(message)
     }
 }
@@ -322,6 +333,7 @@ impl Cluster {
             taker: None,
             meeting: BTreeMap::new(),
             forgotten: BTreeMap::new(),
+            told_to_forget: BTreeMap::new(),
             left: BTreeMap::new(),
             turn: 0,
             ticked: now,
@@ -527,7 +539,8 @@ impl Cluster {
             })
             .collect();
         self.turn += 1;
-        let bytes = message.write();
+        let mut bytes = message.write();
+        bytes.extend(self.told_to_forget.keys().flat_map(|id| id.0));
         Some(Letter { place, bytes })
     }
 
@@ -614,7 +627,28 @@ impl Cluster {
         self.close_slots();
     }
 
-    pub fn forget(&mut self, id: Id, now: u64) {
+    pub fn has_forgotten(&self, name: &[u8], now: u64) -> bool {
+        let mut forgotten = self.forgotten.iter();
+        forgotten.any(|(id, until)| *until > now && id.to_string().as_bytes() == name)
+    }
+
+    pub fn forget_everywhere(&mut self, id: Id, now: u64) {
+        self.forget(id, now);
+        let until = now + TELL_TIME.max(self.timeout / 2);
+        self.told_to_forget.insert(id, until);
+    }
+
+    fn forget_told(&mut self, ids: &[Id], now: u64) {
+        let primary = self.my_primary().map(|primary| primary.id);
+        let kept = [Some(self.me), primary];
+        for id in ids.iter().filter(|id| !kept.contains(&Some(**id))) {
+            if self.nodes.contains_key(id) {
+                self.forget(*id, now);
+            }
+        }
+    }
+
+    fn forget(&mut self, id: Id, now: u64) {
         self.delete_slots(self.slots_of(id).collect::<Vec<_>>().into_iter());
         self.nodes.remove(&id);
         self.open.retain(|_, open| open.other != id);
@@ -645,6 +679,7 @@ impl Cluster {
         self.held.clear();
         self.meeting.clear();
         self.forgotten.clear();
+        self.told_to_forget.clear();
         Some(())
     }
 
@@ -850,6 +885,11 @@ impl Cluster {
         self.learn(&message, now);
         self.note_open(&message);
         self.close_slots();
+        if is_met {
+            self.forgotten.remove(&from);
+            self.told_to_forget.remove(&from);
+        }
+        self.forget_told(&message.forgotten, now);
 
         let me = self.nodes.get_mut(&self.me)?;
         if me.place.address.is_unspecified() {
@@ -902,6 +942,7 @@ impl Cluster {
     pub fn tick(&mut self, now: u64) -> Vec<Letter> {
         self.meeting.retain(|_, until| *until >= now);
         self.held.retain(|_, until| now < *until);
+        self.told_to_forget.retain(|_, until| now < *until);
         let meeting = self.meeting.keys().map(|place| (*place, MEET));
         let mut wanted = meeting.collect::<Vec<_>>();
         let primaries = self.primaries();
