@@ -397,6 +397,10 @@ impl Cluster {
         ids.find(|id| id.to_string().as_bytes() == name)
     }
 
+    pub fn followed_shard(&self) -> Option<Id> {
+        self.my_primary().map(|primary| primary.shard)
+    }
+
     pub fn replicas_of(&self, id: Id) -> impl Iterator<Item = &Node> {
         let nodes = self.nodes.values();
         nodes.filter(move |node| node.primary == Some(id))
