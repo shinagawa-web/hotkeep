@@ -758,8 +758,12 @@ pub fn is_write(name: &[u8], request: &[Key]) -> bool {
     find_known(name, text).is_some_and(|(_, script)| script.may_write)
 }
 
+pub fn may_write(name: &[u8]) -> bool {
+    commands::is_script(name) && !name.ends_with(b"_RO")
+}
+
 pub fn may_change(name: &[u8], request: &[Key]) -> bool {
-    if !commands::is_script(name) || name.ends_with(b"_RO") || request.len() < 3 {
+    if !may_write(name) || request.len() < 3 {
         return false;
     }
     !find_known(name, &request[1]).is_some_and(|(_, script)| script.reads_only)
@@ -996,6 +1000,7 @@ pub fn run(
         held.database = database;
         (held.in_multi, held.in_script, held.missed) = (in_multi, false, false);
         held.let_go();
+        held.delay = held.delay.filter(|_| in_multi);
         if habit != STRAYS {
             script
                 .habit

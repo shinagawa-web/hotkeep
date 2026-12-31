@@ -24,7 +24,7 @@ use crate::slots::{SLOTS, find_slot};
 use crate::{
     Key, Locks, NOT_A_NUMBER, Outcome, PASSWORD, SHARDS, SYNTAX_ERROR, blocking, bulk, bulks,
     channels, commands, hash_key, keys, lock_shard, migrate, now, parse_number, random, replicas,
-    show_text, write_integer,
+    scripts, show_text, write_integer,
 };
 
 pub const MESSAGE: &[u8] = b"HOTKEEPMESSAGE";
@@ -497,8 +497,12 @@ fn remove_part(slot: usize) -> Option<()> {
     Some(())
 }
 
-fn is_late(rest: u64) -> bool {
-    now() as u64 > CONTACT_UNTIL.load(Relaxed).saturating_add(rest)
+fn find_delay() -> u64 {
+    (now() as u64).saturating_sub(CONTACT_UNTIL.load(Relaxed))
+}
+
+fn is_late() -> bool {
+    find_delay() > 0
 }
 
 pub fn is_holding(name: &[u8]) -> bool {
@@ -636,7 +640,7 @@ pub fn lock_open(name: &[u8], request: &[Key], held: &mut Locks) -> Option<()> {
     let slot = find_slot(keys.next()?);
     let is_alone = keys.next().is_none();
     keys::lock_sorted([held.database * SHARDS + slot].into_iter(), held)?;
-    let is_open = is_alone && OWNERS[slot].load(Relaxed) == HERE && !is_late(0);
+    let is_open = is_alone && OWNERS[slot].load(Relaxed) == HERE && !is_late();
     (is_open && !is_holding(name) && !migrate::holds(name, request, held)).then_some(())
 }
 
@@ -668,8 +672,10 @@ pub fn check_keys(
     };
     let is_followed = is_reading && state == FOLLOWED;
     let is_readable = !changes_data && (is_followed || state == HELD);
-    let rest = TIMEOUT.load(Relaxed) * u64::from(!changes_data);
-    if is_late(rest) && state != NOBODY && !is_for_shard {
+    let delay = *held.delay.get_or_insert_with(find_delay);
+    let is_late = delay > 0 && (changes_data || scripts::may_write(name));
+    let is_late = is_late || delay > TIMEOUT.load(Relaxed);
+    if is_late && state != NOBODY && !is_for_shard {
         return Some(Err(DOWN.into()));
     }
     if state == HERE {
@@ -1009,7 +1015,7 @@ fn show(subcommand: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let cluster = &state.cluster;
     match subcommand {
         b"INFO" => show_text(
-            &cluster.show_information(state.is_serving && !is_late(0)),
+            &cluster.show_information(state.is_serving && !is_late()),
             protocol,
             replies,
         ),
