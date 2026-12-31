@@ -1,5 +1,14 @@
 # Loaded by the test suite of Valkey. Changes only what the suite needs to run on hotkeep.
 
+# How Valkey copies replies means nothing to hotkeep, the tests that set it also check other things.
+set ::ignored_settings {min-string-size-avoid-copy-reply}
+
+# hotkeep knows these two settings only by the older names, which Valkey takes too.
+set ::older_names {
+    commandlog-execution-slower-than slowlog-log-slower-than
+    commandlog-slow-execution-max-len slowlog-max-len
+}
+
 # A CONFIG SET or DEBUG outside of a test that the server refuses would stop the rest of the file.
 # Inside of a test it still fails the test.
 rename r original_r
@@ -8,6 +17,10 @@ proc r {args} {
     if {[string equal -nocase $args "debug set-disable-deny-scripts 1"]} {
         # A test before leaves 10 ms, after which Valkey lets the time in a script go on.
         set args {config set lua-time-limit 5000}
+    }
+    if {[llength $args] == 4 && [regexp -nocase {^config set } $args]} {
+        if {[lindex $args 2] in $::ignored_settings} {return OK}
+        lset args 2 [string map $::older_names [lindex $args 2]]
     }
     if {$::cur_test eq "" && [regexp -nocase {^(config set|debug) } $args]} {
         catch {uplevel 1 [list original_r {*}$args]} reply
@@ -46,6 +59,13 @@ proc without_debug_in_scripts {text} {
         regsub -all "(redis|server)\\.call\\('debug', 'protocol', '$kind'\\)" $text "(function() $::numbers $calls end)()" text
     }
     return $text
+}
+
+# A field of INFO that hotkeep does not have. It runs only on machines with 64 bits.
+rename s original_s
+proc s {args} {
+    if {$args eq "arch_bits"} {return 64}
+    uplevel 1 [list original_s {*}$args]
 }
 
 # The suite waits for a reply without an end. Here a reply that does not come in time is an error.
