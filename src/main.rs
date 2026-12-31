@@ -39,7 +39,7 @@ use commands::Shards;
 use conditions::Condition;
 use counts::{COMMANDS, CONNECTIONS, EVICTED, EXPIRED, SENT};
 use encodings::{LONGEST, MOST_FIELDS, MOST_MEMBERS};
-use ends::End;
+use ends::{Due, End, change_due, move_due};
 use field_expiry::ExpiringHash;
 use large_list::LargeList;
 use measures::{Meter, has_password, hold};
@@ -175,8 +175,8 @@ const REMOVE_PAUSE: Duration = Duration::from_millis(100);
 
 const LOOKS: usize = 16;
 const ENTRY_MEMORY: usize = 65;
-const EXPIRY_MEMORY: usize = 35;
-const FIELD_EXPIRY_MEMORY: usize = 35;
+const EXPIRY_MEMORY: usize = 29;
+const FIELD_EXPIRY_MEMORY: usize = 29;
 const GROUP_MEMORY: usize = 32;
 const HASH_MEMORY: usize = 64;
 const LIST_MEMORY: usize = 48;
@@ -282,8 +282,8 @@ struct Table {
     past: RefCell<BTreeSet<u32>>,
     dirty: BTreeSet<Key>,
     ended: Vec<(Key, Vec<Key>)>,
-    expiries: BTreeSet<(i64, u32)>,
-    field_expiries: BTreeSet<(i64, u32)>,
+    expiries: BTreeSet<Due>,
+    field_expiries: BTreeSet<Due>,
     watched: BTreeMap<Key, Vec<Mark>>,
     waiting: BTreeMap<Key, Vec<Arc<Waiter>>>,
     replaced: Vec<Item>,
@@ -2091,7 +2091,7 @@ impl Table {
                 .skip(random() % count.max(1))
                 .chain(before)
                 .take(count);
-            self.choose(places.map(|(_, place)| *place as usize), policy, &mut found)
+            self.choose(places.map(|due| due.position()), policy, &mut found)
         } else {
             let start = random() % all.max(1);
             let places = (start..all).chain(0..start).take(SAMPLES * LOOKS);
@@ -2129,9 +2129,9 @@ impl Table {
 
     fn find_soonest(&mut self) -> Option<usize> {
         loop {
-            let (held, position) = *self.expiries.first()?;
-            let position = position as usize;
-            if self.rows.items[position].end.time() == held {
+            let due = *self.expiries.first()?;
+            let position = due.position();
+            if self.rows.items[position].end.time() == due.expiry() {
                 return Some(position);
             }
             self.hold_whole_end(position);
@@ -2154,7 +2154,7 @@ impl Table {
 
     fn hold_end(&mut self, position: usize, before: End, after: i64) -> End {
         let was_empty = self.expiries.is_empty();
-        change_expiry(&mut self.expiries, position, before.held(), after);
+        change_due(&mut self.expiries, position, before.held(), after);
         if self.expiries.is_empty() != was_empty {
             self.note_ending();
         }
@@ -2170,9 +2170,9 @@ impl Table {
     fn move_ends(&mut self, position: usize) {
         if let Some(item) = self.rows.items.get(position) {
             let last = self.rows.items.len();
-            move_expiry(&mut self.expiries, item.end.held(), last, position);
+            move_due(&mut self.expiries, item.end.held(), last, position);
             let first = item.value.first_expiry();
-            move_expiry(&mut self.field_expiries, first, last, position);
+            move_due(&mut self.field_expiries, first, last, position);
         }
     }
 
@@ -2186,7 +2186,7 @@ impl Table {
 
     fn first_due(&self) -> i64 {
         let firsts = [self.expiries.first(), self.field_expiries.first()];
-        let firsts = firsts.into_iter().flatten().map(|(time, _)| *time);
+        let firsts = firsts.into_iter().flatten().map(|due| due.expiry());
         firsts.min().unwrap_or(i64::MAX)
     }
 
@@ -2211,7 +2211,7 @@ impl Table {
     }
 
     fn change_field_end(&mut self, position: usize, before: i64, after: i64) {
-        change_expiry(&mut self.field_expiries, position, before, after);
+        change_due(&mut self.field_expiries, position, before, after);
         self.note_due(after);
         counts::change_field_end(self.number / SHARDS, before, after);
     }
@@ -2250,8 +2250,8 @@ impl Table {
     }
 
     fn first_held(&self, now: i64) -> Option<usize> {
-        let first = self.expiries.first().filter(|(held, _)| *held <= now);
-        first.map(|(_, position)| *position as usize)
+        let first = self.expiries.first().filter(|due| due.expiry() <= now);
+        first.map(|due| due.position())
     }
 }
 
@@ -2570,23 +2570,6 @@ fn now() -> i64 {
     }
     let time = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default();
     time.as_millis() as i64
-}
-
-fn change_expiry(expiries: &mut BTreeSet<(i64, u32)>, position: usize, before: i64, after: i64) {
-    if before == after {
-        return;
-    }
-    if before != NEVER {
-        expiries.remove(&(before, position as u32));
-    }
-    if after != NEVER {
-        expiries.insert((after, position as u32));
-    }
-}
-
-fn move_expiry(expiries: &mut BTreeSet<(i64, u32)>, expiry: i64, from: usize, to: usize) {
-    change_expiry(expiries, from, expiry, NEVER);
-    change_expiry(expiries, to, NEVER, expiry);
 }
 
 fn lock_shard(hash: u64, held: &mut Locks) -> Option<Access<'_>> {

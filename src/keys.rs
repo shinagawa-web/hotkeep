@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::{mem, thread};
 
 use crate::clients::Client;
+use crate::ends::Due;
 use crate::watch::count_changes;
 use crate::{
     DATA, DATABASES, DUE, Item, Key, LOCK_PAUSE, LOCK_STARTS, Locked, Locks, MEMORY_LIMIT, NEVER,
@@ -35,7 +36,7 @@ struct Found {
     bulks: Vec<u8>,
 }
 
-type Contents = (Rows<Item>, BTreeSet<(i64, u32)>, BTreeSet<(i64, u32)>);
+type Contents = (Rows<Item>, BTreeSet<Due>, BTreeSet<Due>);
 
 impl Table {
     fn empty(&mut self) -> Contents {
@@ -98,7 +99,7 @@ impl Table {
 
     fn has_due(&self, now: i64) -> bool {
         let first = self.field_expiries.first();
-        self.first_held(now).is_some() || first.is_some_and(|(expiry, _)| *expiry <= now)
+        self.first_held(now).is_some() || first.is_some_and(|due| due.expiry() <= now)
     }
 
     fn remove_due(&mut self, now: i64) -> Vec<Item> {

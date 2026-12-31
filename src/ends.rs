@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::NEVER;
 
 const TIME_BITS: u32 = 42;
@@ -40,4 +42,46 @@ impl End {
         let delay = self.0 >> TIME_BITS & LONGEST_DELAY;
         self.time() - delay * i64::from(self.is_delayed())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Due {
+    high: i32,
+    low: u32,
+    position: u32,
+}
+
+impl Due {
+    pub fn new(expiry: i64, position: usize) -> Due {
+        Due {
+            high: (expiry >> 32) as i32,
+            low: expiry as u32,
+            position: position as u32,
+        }
+    }
+
+    pub fn expiry(self) -> i64 {
+        i64::from(self.high) << 32 | i64::from(self.low)
+    }
+
+    pub fn position(self) -> usize {
+        self.position as usize
+    }
+}
+
+pub fn change_due(order: &mut BTreeSet<Due>, position: usize, before: i64, after: i64) {
+    if before == after {
+        return;
+    }
+    if before != NEVER {
+        order.remove(&Due::new(before, position));
+    }
+    if after != NEVER {
+        order.insert(Due::new(after, position));
+    }
+}
+
+pub fn move_due(order: &mut BTreeSet<Due>, expiry: i64, from: usize, to: usize) {
+    change_due(order, from, expiry, NEVER);
+    change_due(order, to, NEVER, expiry);
 }
