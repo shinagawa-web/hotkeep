@@ -5,6 +5,7 @@ use std::{io, mem};
 
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
 use crate::counts;
@@ -265,22 +266,35 @@ impl Migration {
         let mut refused = Ok(());
         while !self.keys.is_empty() {
             let (requests, mut batch) = self.next_requests().await?;
-            target.write(&requests).await?;
-            for sent in &mut batch.sent {
-                if cluster::is_on() {
-                    let _ = target.read_reply().await?;
-                }
-                let reply = target.read_reply().await?;
-                if reply.is_err() {
-                    refused = refused.and(reply);
-                } else if !self.copies {
-                    sent.is_removed = until_free(|| remove(self.from, sent)).await;
-                    let again = (!sent.is_removed).then(|| (sent.key.clone(), sent.tries + 1));
-                    self.keys.extend(again);
-                }
-            }
+            let answered = self.finish(&mut target, &requests, &mut batch).await;
+            let _ = batch.release().await;
+            refused = refused.and(answered?);
         }
         refused
+    }
+
+    async fn finish(
+        &mut self,
+        target: &mut Target,
+        requests: &[u8],
+        batch: &mut Batch,
+    ) -> Outcome<Result<(), Vec<u8>>> {
+        let mut refused = Ok(());
+        target.write(requests).await?;
+        for sent in &mut batch.sent {
+            if cluster::is_on() {
+                let _ = target.read_reply().await?;
+            }
+            let reply = target.read_reply().await?;
+            if reply.is_err() {
+                refused = refused.and(reply);
+            } else if !self.copies {
+                sent.is_removed = until_free(|| remove(self.from, sent)).await;
+                let again = (!sent.is_removed).then(|| (sent.key.clone(), sent.tries + 1));
+                self.keys.extend(again);
+            }
+        }
+        Ok(refused)
     }
 
     async fn next_requests(&mut self) -> Outcome<(Vec<u8>, Batch)> {
@@ -324,14 +338,20 @@ impl Drop for Migration {
     }
 }
 
-impl Drop for Batch {
-    fn drop(&mut self) {
+impl Batch {
+    fn release(&mut self) -> JoinHandle<()> {
         let (from, sent) = (self.from, mem::take(&mut self.sent));
         tokio::spawn(async move {
             for sent in sent.iter().filter(|sent| !sent.is_removed) {
                 until_free(|| stay(from, &sent.key)).await;
             }
-        });
+        })
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
