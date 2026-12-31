@@ -117,10 +117,15 @@ impl Libraries {
         }
     }
 
-    fn check(&self, name: &str, library: &Library, replaces: bool, quote: &str) -> Loaded<()> {
+    fn check_name(&self, name: &str, replaces: bool, quote: &str) -> Loaded<()> {
         (replaces || !self.all.contains_key(name))
             .then_some(())
             .ok_or(format!("Library {quote}{name}{quote} already exists"))?;
+        Ok(())
+    }
+
+    fn check(&self, name: &str, library: &Library, replaces: bool, quote: &str) -> Loaded<()> {
+        self.check_name(name, replaces, quote)?;
         for (key, function) in &library.functions {
             let is_free = self.owners.get(key).is_none_or(|owner| owner == name);
             is_free
@@ -203,9 +208,12 @@ fn load(options: &[Key], text: &[u8], replies: &mut Vec<u8>) -> Loaded<()> {
             .then_some(())
             .ok_or(format!("Unknown option given: {shown}"))?;
     }
+    let (name, replaces) = (read_name(text)?, !options.is_empty());
+    let libraries = LIBRARIES.lock().ok().ok_or(NO_LIBRARIES)?;
+    libraries.check_name(&name, replaces, "'")?;
+    drop(libraries);
     let library = read_library(text)?;
-    let name = library.0.clone();
-    change(|libraries| libraries.add(library, !options.is_empty(), "'"))?;
+    change(|libraries| libraries.add(library, replaces, "'"))?;
     bulk(name.as_bytes(), replies);
     Ok(())
 }
