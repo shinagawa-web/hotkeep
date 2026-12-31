@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Write};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::task::Poll;
@@ -12,6 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::net::tcp::WriteHalf;
 use tokio::sync::Notify;
+use tokio::sync::futures::Notified;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::{AbortHandle, yield_now};
 use tokio::time::{sleep, timeout};
@@ -101,6 +102,7 @@ pub struct Wait {
     count: usize,
     limit: Duration,
     position: u64,
+    changed: Pin<Box<Notified<'static>>>,
 }
 
 #[derive(Default)]
@@ -539,6 +541,7 @@ pub async fn wait_until_same(target: &Option<Address>, position: u64) -> Address
 
 impl Wait {
     fn read(count: &[u8], time: &[u8], position: u64) -> Outcome<Wait> {
+        let changed = Box::pin(blocking::changed_role());
         (!is_following()).then_some(()).ok_or(NO_WAIT)?;
         let count = operating::read_wait_count(count)?;
         let time = operating::read_wait_time(time)?;
@@ -547,6 +550,7 @@ impl Wait {
             count,
             limit: limit.map_or(Duration::MAX, Duration::from_millis),
             position,
+            changed,
         })
     }
 
@@ -561,14 +565,20 @@ impl Wait {
             loop {
                 let confirmed = CONFIRMED.notified();
                 if count_confirmed(self.position) >= Some(self.count) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 confirmed.await;
             }
         };
         let closing = async { Err(blocking::notice_close(input.socket()).await) };
-        let done = timeout(self.limit, first_of(waiting, closing)).await;
-        done.unwrap_or(Ok(()))?;
+        let changing = async {
+            self.changed.await;
+            Ok(true)
+        };
+        let ends = first_of(first_of(waiting, closing), changing);
+        if timeout(self.limit, ends).await.unwrap_or(Ok(false))? {
+            return replies.write_all(blocking::ROLE_CHANGED.as_bytes());
+        }
         let count = count_confirmed(self.position).unwrap_or_default();
         write!(replies, ":{count}\r\n")
     }
