@@ -114,7 +114,7 @@ impl Table {
     }
 
     pub fn note_replaced(&mut self, found: Option<usize>, key: &[u8]) {
-        if found.is_some_and(|position| self.rows.items[position].value.has_ended()) {
+        if found.is_some_and(|position| self.rows.items[position].value().has_ended()) {
             self.note_ended(key, Vec::new());
         }
     }

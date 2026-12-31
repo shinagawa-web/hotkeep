@@ -1,11 +1,11 @@
+use std::array;
 use std::io::Write;
 use std::ops::Range;
-use std::{array, mem};
 
 use crate::counts;
 use crate::{
-    Key, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Value, WRONG_TYPE, change_stored,
-    find_range, from_start, hash_key, lock_shard, parse_number,
+    Item, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Value, View, WRONG_TYPE,
+    change_stored, find_range, from_start, hash_key, lock_shard, parse_number,
 };
 
 const LAST_OFFSET: i64 = 4294967295;
@@ -149,9 +149,9 @@ fn read(
 ) -> Option<()> {
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
-    let text = match counts::found(shard.get(hash, key)).map(|item| &item.value) {
-        Some(Value::Text(text)) => Some(&**text),
-        Some(Value::Group(_)) => {
+    let text = match counts::found(shard.get(hash, key)).map(Item::value) {
+        Some(View::Text(text)) => Some(text),
+        Some(View::Group(_)) => {
             replies.extend(WRONG_TYPE.as_bytes());
             return Some(());
         }
@@ -184,18 +184,19 @@ fn set(
     let found = shard.find(hash, key)?;
     let item = &mut shard.rows.items[found];
     let memory = item.memory();
-    let Value::Text(text) = &mut item.value else {
+    let Some(text) = item.text_mut() else {
         replies.extend(WRONG_TYPE.as_bytes());
         return Some(());
     };
     let place = offset / 8;
     let grows = place >= text.len();
     if grows {
-        let mut bytes = mem::take(text).into_vec();
-        bytes.reserve_exact(place + 1 - bytes.len());
-        bytes.resize(place + 1, 0);
-        *text = bytes.into();
+        item.change_text(|bytes| {
+            bytes.reserve_exact(place + 1 - bytes.len());
+            bytes.resize(place + 1, 0);
+        });
     }
+    let text = item.text_mut()?;
     let mask = 128 >> (offset % 8);
     let before = text[place] & mask != 0;
     if before != bit {

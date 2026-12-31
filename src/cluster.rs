@@ -1116,7 +1116,7 @@ pub fn run(
             Ok((slot, count)) => keys::read_present(slot, held, |table| {
                 let items = &table.rows.items;
                 let count = count.min(items.len());
-                let keys = items.iter().take(count).map(|item| &item.key);
+                let keys = items.iter().take(count).map(|item| item.key());
                 bulks('*', count, keys, replies)
             })??,
             Err(error) => replies.extend(error.as_bytes()),

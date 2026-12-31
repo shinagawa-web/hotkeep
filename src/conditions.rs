@@ -1,4 +1,4 @@
-use crate::{Key, Locks, Value, hash_key, lock_shard};
+use crate::{Item, Key, Locks, View, hash_key, lock_shard};
 
 const BAD_CONDITION: &str =
     "-EXECABORT Transaction discarded because of: invalid check condition syntax\r\n";
@@ -31,10 +31,10 @@ pub fn are_met(conditions: &[Condition], held: &mut Locks) -> Option<Result<bool
     for condition in conditions {
         let hash = hash_key(condition.key);
         let table = lock_shard(hash, held)?;
-        let found = table.get(hash, condition.key).map(|item| &item.value);
+        let found = table.get(hash, condition.key).map(Item::value);
         let is_met = match (condition.value, found) {
-            (Some(_), Some(Value::Group(_))) => return Some(Err(OTHER_TYPE)),
-            (Some(value), Some(Value::Text(text))) => text == value,
+            (Some(_), Some(View::Group(_))) => return Some(Err(OTHER_TYPE)),
+            (Some(value), Some(View::Text(text))) => *text == **value,
             (_, found) => found.is_some(),
         };
         if is_met != condition.wanted {

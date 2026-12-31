@@ -6,10 +6,10 @@ use crate::long_float::LongFloat;
 use crate::sorted_set::NOT_A_FLOAT;
 use crate::{
     Item, Key, LENGTH_LIMIT, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, SetOptions,
-    SetReply, Table, Value, WRONG_TYPE, add, bit_fields, bit_operations, bits, bulk, change_stored,
-    find_range, from_start, get_all, get_and_remove, hash_key, hyperloglog, lock_shard, missing,
-    now, parse_number, read_expiry, read_options, read_positions, set, set_all,
-    strings_with_options, wrong_number,
+    SetReply, Table, Value, View, WRONG_TYPE, add, bit_fields, bit_operations, bits, bulk,
+    change_stored, find_range, from_start, get_all, get_and_remove, hash_key, hyperloglog,
+    lock_shard, missing, now, parse_number, read_expiry, read_options, read_positions, set,
+    set_all, strings_with_options, wrong_number,
 };
 
 pub const NOT_FINITE: &str = "-ERR increment would produce NaN or Infinity\r\n";
@@ -24,9 +24,9 @@ pub fn read_text(
 ) -> Option<()> {
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
-    match counts::found(shard.get(hash, key)).map(|item| &item.value) {
-        Some(Value::Text(text)) => read(text, replies),
-        Some(Value::Group(_)) => {
+    match counts::found(shard.get(hash, key)).map(Item::value) {
+        Some(View::Text(text)) => read(text, replies),
+        Some(View::Group(_)) => {
             replies.extend(WRONG_TYPE.as_bytes());
             Some(())
         }
@@ -90,9 +90,9 @@ fn write(
 ) -> Option<()> {
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
-    let length = match shard.get(hash, key).map(|item| &item.value) {
-        Some(Value::Text(text)) => text.len(),
-        Some(Value::Group(_)) => {
+    let length = match shard.get(hash, key).map(Item::value) {
+        Some(View::Text(text)) => text.len(),
+        Some(View::Group(_)) => {
             replies.extend(WRONG_TYPE.as_bytes());
             return Some(());
         }
@@ -128,14 +128,12 @@ pub fn change_text(
     let found = table.find(hash, key)?;
     let item = &mut table.rows.items[found];
     let memory = item.memory();
-    if let Value::Text(text) = &mut item.value {
-        let mut bytes = mem::take(text).into_vec();
+    item.change_text(|bytes| {
         let length = bytes.len().max(least);
         bytes.reserve_exact(length - bytes.len());
         bytes.resize(length, 0);
-        change(&mut bytes);
-        *text = bytes.into();
-    }
+        change(bytes);
+    });
     change_stored(memory, item.memory());
     Some(replaced)
 }
@@ -150,10 +148,10 @@ pub fn add_float(
     let mut shard = lock_shard(hash, held)?;
     let (before, expiry) = match shard
         .get(hash, key)
-        .map(|item| (&item.value, item.expiry()))
+        .map(|item| (item.value(), item.expiry()))
     {
-        Some((Value::Text(text), expiry)) => (&**text, expiry),
-        Some((Value::Group(_), _)) => {
+        Some((View::Text(text), expiry)) => (text, expiry),
+        Some((View::Group(_), _)) => {
             replies.extend(WRONG_TYPE.as_bytes());
             return Some(());
         }
@@ -192,14 +190,14 @@ pub fn get_and_expire(
     let hash = hash_key(key);
     let mut removed = None;
     let mut shard = lock_shard(hash, held)?;
-    match counts::found(shard.get(hash, key)).map(|item| (&item.value, item.expiry())) {
-        Some((Value::Text(text), before)) => {
+    match counts::found(shard.get(hash, key)).map(|item| (item.value(), item.expiry())) {
+        Some((View::Text(text), before)) => {
             bulk(text, replies)?;
             if let Some(expiry) = expiry.filter(|expiry| before.max(*expiry) != NEVER) {
                 (_, removed) = shard.expire_unless_past(hash, key, expiry, now());
             }
         }
-        Some((Value::Group(_), _)) => replies.extend(WRONG_TYPE.as_bytes()),
+        Some((View::Group(_), _)) => replies.extend(WRONG_TYPE.as_bytes()),
         None => missing(protocol, replies),
     }
     drop(shard);
@@ -216,9 +214,9 @@ fn remove_if(
 ) -> Option<()> {
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
-    let removes = match shard.get(hash, key).map(|item| &item.value) {
-        Some(Value::Text(text)) => (**text == *value) == is_equal,
-        Some(Value::Group(_)) => {
+    let removes = match shard.get(hash, key).map(Item::value) {
+        Some(View::Text(text)) => (text == value) == is_equal,
+        Some(View::Group(_)) => {
             replies.extend(WRONG_TYPE.as_bytes());
             return Some(());
         }

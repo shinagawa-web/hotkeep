@@ -2,7 +2,7 @@ use crate::path_hashes::PathHash;
 use crate::sorted_set::SortedSet;
 use crate::stream::{Id, NewId, Stream};
 use crate::stream_groups::Readers;
-use crate::{Group, Hash, Key, List, NEVER, Set, Value};
+use crate::{Group, Hash, Key, List, NEVER, Set, Value, View};
 
 type Reader = fn(&mut &[u8]) -> Option<Value>;
 
@@ -26,14 +26,14 @@ const READERS: [Reader; 7] = [
 const SUM_START: u64 = 0xcbf29ce484222325;
 const SUM_FACTOR: u64 = 0x9e3779b97f4a7c15;
 
-pub fn to_bytes(value: &Value) -> Vec<u8> {
+pub fn to_bytes(value: View) -> Vec<u8> {
     let mut bytes = vec![VERSION];
     match value {
-        Value::Text(text) => {
+        View::Text(text) => {
             bytes.push(TEXT);
             write_bytes(text, &mut bytes);
         }
-        Value::Group(group) => write_group(group, &mut bytes),
+        View::Group(group) => write_group(group, &mut bytes),
     }
     let sum = add_up(&bytes);
     bytes.extend(sum.to_le_bytes());

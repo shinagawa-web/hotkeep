@@ -82,7 +82,7 @@ impl Table {
             return self.has_news_for_group(key, &waiter.request);
         }
         let item = self.get(hash_key(key), key);
-        item.is_some_and(|item| item.value.kind() == waiter.kind)
+        item.is_some_and(|item| item.value().kind() == waiter.kind)
             && (waiter.kind != "stream" || self.has_new_entries(key, &waiter.request))
     }
 

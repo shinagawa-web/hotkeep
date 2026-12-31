@@ -175,10 +175,10 @@ fn hold_data() -> Option<Locks> {
 pub fn copy_table(table: &Table) {
     let mut piece = Vec::new();
     for item in &table.rows.items {
-        let value = values::to_bytes(&item.value);
+        let value = values::to_bytes(item.value());
         piece.push((table.number / SHARDS) as u8);
         piece.extend(item.expiry().to_le_bytes());
-        for bytes in [&*item.key, &value] {
+        for bytes in [item.key(), &value] {
             write_bytes(bytes, &mut piece);
         }
     }

@@ -67,12 +67,12 @@ impl Options<'_> {
         let mut expired = Vec::new();
         let count = left.min(MOST_IN_LOCK);
         let (next, looked) = table.rows.walk(cursor as u32, count, |_, item| {
-            let is_wanted =
-                self.kind.is_none_or(|kind| kind == item.value.kind()) && self.matches(&item.key);
+            let is_wanted = self.kind.is_none_or(|kind| kind == item.value().kind())
+                && self.matches(item.key());
             if is_wanted && !item.is_unexpired_at(now) {
-                expired.push(item.key.clone());
-            } else if is_wanted && !item.value.has_ended() {
-                found.add(&item.key)?;
+                expired.push(Key::from(item.key()));
+            } else if is_wanted && !item.value().has_ended() {
+                found.add(item.key())?;
             }
             Some(())
         })?;
@@ -282,7 +282,7 @@ pub fn fields(
         b"SSCAN" => "set",
         _ => "zset",
     };
-    let group = match counts::found(shard.get(hash, key)).map(|item| item.value.group()) {
+    let group = match counts::found(shard.get(hash, key)).map(|item| item.value().group()) {
         Some(Ok(group)) if group.kind() == kind => group,
         Some(_) => {
             replies.extend(WRONG_TYPE.as_bytes());

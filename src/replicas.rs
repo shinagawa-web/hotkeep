@@ -24,7 +24,7 @@ use crate::parts::PART_OF_GROUP;
 use crate::reader::Reader;
 use crate::{
     BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
-    Transaction, Value, blocking, bulk, bulks, cluster, commands, database_count, failover,
+    Transaction, View, blocking, bulk, bulks, cluster, commands, database_count, failover,
     find_shard, functions, hash_key, hold, keys, now, operating, parse_number, random,
     read_buffered, read_line, read_request, send, shard_count, values, write_integer,
 };
@@ -177,15 +177,15 @@ impl Changes {
             NEVER => 0,
             expiry => expiry.max(1),
         };
-        match (&item.value, expiry) {
-            (Value::Text(text), 0) => self.add_text(&item.key, text),
-            (Value::Text(text), _) => {
+        match (item.value(), expiry) {
+            (View::Text(text), 0) => self.add_text(item.key(), text),
+            (View::Text(text), _) => {
                 let expiry = expiry.to_string();
-                self.add(&[b"SET", &item.key, text, b"PXAT", expiry.as_bytes()]);
+                self.add(&[b"SET", item.key(), text, b"PXAT", expiry.as_bytes()]);
             }
             (value, _) => {
                 let (expiry, value) = (expiry.to_string(), values::to_bytes(value));
-                let words = [b"RESTORE", &*item.key, expiry.as_bytes(), &value];
+                let words = [b"RESTORE", item.key(), expiry.as_bytes(), &value];
                 self.add(&[&words[..], &[b"ABSTTL", b"REPLACE"]].concat());
             }
         }

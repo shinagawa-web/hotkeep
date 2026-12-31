@@ -4,7 +4,7 @@ use std::mem;
 
 use crate::counts;
 use crate::{
-    Item, Key, Locks, NEVER, Outcome, Value, WRONG_TYPE, change_stored, find_shard, hash_key,
+    Item, Key, Locks, NEVER, Outcome, Value, View, WRONG_TYPE, change_stored, find_shard, hash_key,
     in_groups, lock_all, lock_shard,
 };
 
@@ -236,19 +236,17 @@ fn mark_counted(text: &mut [u8]) -> bool {
     is_first
 }
 
-fn keep_count(text: &mut Box<[u8]>, sums: Sums) {
-    let length = without_count(text).len();
-    let mut bytes = mem::take(text).into_vec();
+fn keep_count(bytes: &mut Vec<u8>, sums: Sums) {
+    let length = without_count(bytes).len();
     bytes.truncate(length);
     if sums.is_exact {
-        Kept::new(&bytes, sums).write(&mut bytes);
+        Kept::new(bytes, sums).write(bytes);
     } else {
         bytes.reserve_exact(COUNT_LENGTH);
         bytes[..MARK.len()].copy_from_slice(COUNTED);
         bytes.extend((!sums.estimate()).to_be_bytes());
-        bytes.extend(sum_up(&bytes).to_le_bytes());
+        bytes.extend(sum_up(bytes).to_le_bytes());
     }
-    *text = bytes.into();
 }
 
 fn check(text: &[u8]) -> Outcome<&[u8]> {
@@ -617,7 +615,7 @@ fn add(key: &mut Key, elements: &[Key], held: &mut Locks) -> Option<Outcome<bool
     let found = shard.find(hash, key)?;
     let item = &mut shard.rows.items[found];
     let memory = item.memory();
-    let Value::Text(text) = &mut item.value else {
+    let Some(text) = item.text_mut() else {
         return Some(Err(WRONG_TYPE));
     };
     let length = match check(text) {
@@ -625,17 +623,18 @@ fn add(key: &mut Key, elements: &[Key], held: &mut Locks) -> Option<Outcome<bool
         Err(error) => return Some(Err(error)),
     };
     let mut kept = Kept::read(text);
-    let mut bytes = mem::take(text).into_vec();
-    let tail = bytes.split_off(length);
-    let raised = raise_each(&mut bytes, elements, &mut kept);
-    if raised == 0 {
-        bytes.extend(tail);
-    } else if let Some(kept) = kept.filter(|kept| kept.sums.is_exact) {
-        kept.write(&mut bytes);
-    } else {
-        bytes[..MARK.len()].copy_from_slice(MARK);
-    }
-    *text = bytes.into();
+    let mut raised = 0;
+    item.change_text(|bytes| {
+        let tail = bytes.split_off(length);
+        raised = raise_each(bytes, elements, &mut kept);
+        if raised == 0 {
+            bytes.extend(tail);
+        } else if let Some(kept) = kept.filter(|kept| kept.sums.is_exact) {
+            kept.write(bytes);
+        } else {
+            bytes[..MARK.len()].copy_from_slice(MARK);
+        }
+    });
     change_stored(memory, item.memory());
     if raised > 0 {
         shard.mark_changes(key, raised);
@@ -652,9 +651,9 @@ fn check_all<'a>(hashes: &[u64], keys: &[Key], held: &'a Locks) -> Outcome<Vec<&
         items.iter().flatten().for_each(|item| item.touch_value());
         for (hash, key) in hashes.iter().zip(keys) {
             let item = counts::found(held[&find_shard(*hash)].get(*hash, key));
-            match item.map(|item| &item.value) {
-                Some(Value::Text(text)) => texts.push(check(text)?),
-                Some(Value::Group(_)) => return Err(WRONG_TYPE),
+            match item.map(Item::value) {
+                Some(View::Text(text)) => texts.push(check(text)?),
+                Some(View::Group(_)) => return Err(WRONG_TYPE),
                 None => {}
             }
         }
@@ -667,7 +666,7 @@ fn store(key: &mut Key, merged: &[u8], held: &mut Locks) -> Option<Option<Item>>
     let mut shard = lock_shard(hash, held)?;
     let expiry = shard.get(hash, key).map(|item| item.expiry());
     if let Some(found) = expiry.and_then(|_| shard.find(hash, key))
-        && let Value::Text(text) = &mut shard.rows.items[found].value
+        && let Some(text) = shard.rows.items[found].text_mut()
         && text.len() == merged.len()
     {
         text.copy_from_slice(merged);
@@ -678,23 +677,24 @@ fn store(key: &mut Key, merged: &[u8], held: &mut Locks) -> Option<Option<Item>>
     Some(shard.insert(hash, mem::take(key), text, expiry.unwrap_or(NEVER)))
 }
 
-fn take_large(hash: u64, key: &[u8], held: &mut Locks) -> Option<Box<[u8]>> {
+fn take_large(hash: u64, key: &[u8], held: &mut Locks) -> Option<Vec<u8>> {
     let mut shard = lock_shard(hash, held)?;
     shard.get(hash, key)?;
     let found = shard.find(hash, key)?;
-    match &mut shard.rows.items[found].value {
-        Value::Text(text) if text.len() == LARGE_LENGTH && has_many_filled(text) => {
-            Some(mem::take(text))
-        }
-        _ => None,
-    }
+    let item = &mut shard.rows.items[found];
+    let text = item.text_mut()?;
+    let is_large = text.len() == LARGE_LENGTH && has_many_filled(text);
+    is_large.then_some(())?;
+    let mut taken = Vec::new();
+    item.change_text(|text| taken = mem::take(text));
+    Some(taken)
 }
 
 fn find_texts<'a>(hashes: &[u64], keys: &[Key], held: &'a Locks) -> Vec<&'a [u8]> {
     let mut texts = Vec::with_capacity(keys.len());
     for (hash, key) in hashes.iter().zip(keys) {
         let item = held[&find_shard(*hash)].get(*hash, key);
-        if let Some(Value::Text(text)) = item.map(|item| &item.value) {
+        if let Some(View::Text(text)) = item.map(Item::value) {
             texts.push(without_count(text));
         }
     }
@@ -709,7 +709,7 @@ fn merge_in_place(hashes: &[u64], keys: &[Key], held: &mut Locks) -> Option<()> 
     merge_into(&mut target, &texts);
     let mut shard = lock_shard(hash, held)?;
     let found = shard.find(hash, key)?;
-    shard.rows.items[found].value = Value::Text(target);
+    shard.rows.items[found].change_text(|text| *text = target);
     shard.mark_changed(key);
     Some(())
 }
@@ -735,7 +735,7 @@ fn count(key: &[u8], held: &mut Locks) -> Option<Outcome<i64>> {
     let found = shard.find(hash, key)?;
     let item = &mut shard.rows.items[found];
     let memory = item.memory();
-    let Value::Text(text) = &mut item.value else {
+    let Some(text) = item.text_mut() else {
         return Some(Err(WRONG_TYPE));
     };
     if let Some(count) = kept_count(text) {
@@ -749,7 +749,7 @@ fn count(key: &[u8], held: &mut Locks) -> Option<Outcome<i64>> {
         Err(error) => return Some(Err(error)),
     };
     let count = sums.estimate();
-    keep_count(text, sums);
+    item.change_text(|bytes| keep_count(bytes, sums));
     change_stored(memory, item.memory());
     shard.mark_changed(key);
     Some(Ok(count))

@@ -41,6 +41,7 @@ use counts::{COMMANDS, CONNECTIONS, EVICTED, EXPIRED, SENT};
 use encodings::{LONGEST, MOST_FIELDS, MOST_MEMBERS};
 use ends::{Due, End, change_due, move_due};
 use field_expiry::ExpiringHash;
+use item::{Item, View};
 use large_list::LargeList;
 use measures::{Meter, has_password, hold};
 use packed::{Packed, Spot};
@@ -82,6 +83,7 @@ mod hashes;
 mod held;
 mod hyperloglog;
 mod info;
+mod item;
 mod keys;
 mod large_list;
 mod large_whole;
@@ -406,14 +408,6 @@ enum Group {
 enum Value {
     Text(Box<[u8]>),
     Group(Box<Group>),
-}
-
-struct Item {
-    key: Key,
-    value: Value,
-    end: End,
-    used: AtomicU32,
-    hash: u32,
 }
 
 #[derive(Default)]
@@ -1507,32 +1501,19 @@ impl Group {
     }
 }
 
-impl Value {
-    fn group(&self) -> Outcome<&Group> {
-        match self {
-            Value::Text(_) => Err(WRONG_TYPE),
-            Value::Group(group) => Ok(group),
-        }
-    }
-
-    fn kind(&self) -> &'static str {
-        self.group().map_or("string", Group::kind)
-    }
-}
-
 impl Item {
     fn expiry(&self) -> i64 {
         self.end.time()
     }
 
     fn memory(&self) -> usize {
-        let key = allocated(self.key.len());
+        let key = allocated(self.key().len());
         let expiry = usize::from(self.expiry() != NEVER) * EXPIRY_MEMORY;
-        let has_ending_fields = self.value.first_expiry() != NEVER;
+        let has_ending_fields = self.value().first_expiry() != NEVER;
         let field_expiry = usize::from(has_ending_fields) * FIELD_EXPIRY_MEMORY;
-        let value = match &self.value {
-            Value::Text(text) => allocated(text.len()),
-            Value::Group(group) => group.memory(),
+        let value = match self.value() {
+            View::Text(text) => allocated(text.len()),
+            View::Group(group) => group.memory(),
         };
         ENTRY_MEMORY + key + value + expiry + field_expiry
     }
@@ -1546,7 +1527,7 @@ impl Item {
     }
 
     fn is_present(&self) -> bool {
-        self.is_unexpired() && !self.value.has_ended()
+        self.is_unexpired() && !self.value().has_ended()
     }
 
     fn is_unexpired(&self) -> bool {
@@ -1560,28 +1541,17 @@ impl Item {
     }
 
     fn touch(&self) {
-        black_box((self.key.len(), self.hash));
+        black_box((self.key().len(), self.hash));
     }
 
     fn touch_key(&self) {
-        black_box(self.key.first().copied());
+        black_box(self.key().first().copied());
     }
 
     fn touch_value(&self) {
-        black_box(self.value.kind());
-        if let Value::Text(text) = &self.value {
+        black_box(self.value().kind());
+        if let View::Text(text) = self.value() {
             black_box(text.first().copied());
-        }
-    }
-
-    fn keep_blocks(&mut self, before: &mut Item) {
-        mem::swap(&mut self.key, &mut before.key);
-        if let (Value::Text(text), Value::Text(other)) = (&mut self.value, &mut before.value)
-            && text.len() == other.len()
-            && text.len() <= KEPT_BLOCK
-        {
-            text.swap_with_slice(other);
-            mem::swap(text, other);
         }
     }
 
@@ -1593,7 +1563,7 @@ impl Item {
 
 impl Row for Item {
     fn key(&self) -> &[u8] {
-        &self.key
+        self.key()
     }
 
     fn hash(&self) -> u32 {
@@ -1912,27 +1882,22 @@ impl Table {
         let found = self.find(hash, &key);
         let before = found.map(|position| &self.rows.items[position]);
         let before = before.filter(|item| item.is_present());
-        let before = before.map(|item| item.value.kind());
+        let before = before.map(|item| item.value().kind());
         if before.is_none() {
             self.note_move();
             self.note_replaced(found, &key);
         }
         if before.is_none_or(|kind| kind == "stream") {
-            self.note_ready(&key, before.unwrap_or(value.kind()));
+            self.note_ready(&key, before.unwrap_or(value.view().kind()));
         }
         let before = found.map_or(End::new(NEVER), |position| self.rows.items[position].end);
         let position = found.unwrap_or(self.rows.items.len());
-        let item = Item {
-            key,
-            value,
-            end: self.change_end(position, before, expiry),
-            used: AtomicU32::new(CLOCK.load(Relaxed)),
-            hash: hash as u32,
-        };
+        let end = self.change_end(position, before, expiry);
+        let item = Item::new(key, value, end, hash as u32);
         let before = found.map_or(NEVER, |position| {
-            self.rows.items[position].value.first_expiry()
+            self.rows.items[position].value().first_expiry()
         });
-        let after = item.value.first_expiry();
+        let after = item.value().first_expiry();
         self.change_field_end(position, before, after);
         let is_limited = MEMORY_LIMIT.load(Relaxed) > 0;
         if let Some(position) = found {
@@ -2046,7 +2011,7 @@ impl Table {
     }
 
     fn note_removed_stream(&mut self, position: usize, key: &[u8]) {
-        if self.rows.items[position].value.kind() == "stream" {
+        if self.rows.items[position].value().kind() == "stream" {
             self.note_ready(key, "stream");
         }
     }
@@ -2056,7 +2021,7 @@ impl Table {
         let is_unexpired = self.rows.items[position].is_unexpired();
         self.note_removed_stream(position, key);
         let item = self.remove_known(position, is_unexpired);
-        let was_present = is_unexpired && !item.value.has_ended();
+        let was_present = is_unexpired && !item.value().has_ended();
         Some((item, was_present))
     }
 
@@ -2081,17 +2046,17 @@ impl Table {
         }
         counts::add_to(self.number / SHARDS, counts::KEYS, -1);
         self.change_end(position, item.end, NEVER);
-        self.change_field_end(position, item.value.first_expiry(), NEVER);
+        self.change_field_end(position, item.value().first_expiry(), NEVER);
         self.move_ends(position);
-        let memory = match item.value {
-            Value::Text(_) => item.limited_memory(),
-            Value::Group(_) => item.memory(),
+        let memory = match item.value() {
+            View::Text(_) => item.limited_memory(),
+            View::Group(_) => item.memory(),
         };
         change_stored(memory, 0);
         if is_unexpired {
-            self.mark_changed(&item.key);
+            self.mark_changed(item.key());
         } else {
-            self.mark_removed(&item.key, item.expiry());
+            self.mark_removed(item.key(), item.expiry());
         }
         item
     }
@@ -2190,7 +2155,7 @@ impl Table {
         if let Some(item) = self.rows.items.get(position) {
             let last = self.rows.items.len();
             move_due(&mut self.expiries, item.end.held(), last, position);
-            let first = item.value.first_expiry();
+            let first = item.value().first_expiry();
             move_due(&mut self.field_expiries, first, last, position);
         }
     }
@@ -3651,7 +3616,7 @@ fn run_command(
         }
         (b"TYPE", [_, key]) => {
             let shard = lock_shard(hash_key(key), held)?;
-            let kind = counts::found(shard.look_at(key)).map_or("none", |item| item.value.kind());
+            let kind = counts::found(shard.look_at(key)).map_or("none", |item| item.value().kind());
             write!(replies, "+{kind}\r\n").ok()?;
         }
         (b"PERSIST", [_, key]) => {
@@ -3833,9 +3798,9 @@ fn get_hashed(
     replies: &mut Vec<u8>,
 ) -> Option<()> {
     let shard = lock_shard(hash, held)?;
-    match counts::found(shard.get(hash, key)).map(|item| &item.value) {
-        Some(Value::Text(text)) => bulk(text, replies)?,
-        Some(Value::Group(_)) if name == b"GET" => replies.extend(WRONG_TYPE.as_bytes()),
+    match counts::found(shard.get(hash, key)).map(Item::value) {
+        Some(View::Text(text)) => bulk(text, replies)?,
+        Some(View::Group(_)) if name == b"GET" => replies.extend(WRONG_TYPE.as_bytes()),
         _ => missing(protocol, replies),
     }
     Some(())
@@ -3890,7 +3855,7 @@ fn read_hash(
     let hash = hash_key(&request[1]);
     let shard = lock_shard(hash, held)?;
     let item = counts::found(shard.get_with_ended(hash, &request[1]));
-    let fields = match item.map(|item| item.value.group()) {
+    let fields = match item.map(|item| item.value().group()) {
         Some(Ok(Group::Hash(hash))) => Some(hash),
         Some(_) => {
             replies.extend(WRONG_TYPE.as_bytes());
@@ -3967,7 +3932,7 @@ fn read_list(
 ) -> Option<()> {
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
-    match counts::found(shard.get(hash, key)).map(|item| item.value.group()) {
+    match counts::found(shard.get(hash, key)).map(|item| item.value().group()) {
         Some(Ok(Group::List(list))) => read(list, replies),
         Some(_) => {
             replies.extend(WRONG_TYPE.as_bytes());
@@ -3985,7 +3950,7 @@ fn read_set(
 ) -> Option<()> {
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
-    match counts::found(shard.get(hash, key)).map(|item| item.value.group()) {
+    match counts::found(shard.get(hash, key)).map(|item| item.value().group()) {
         Some(Ok(Group::Set(set))) => read(set, replies),
         Some(_) => {
             replies.extend(WRONG_TYPE.as_bytes());
@@ -4025,8 +3990,8 @@ fn change_group_at<T>(
     }
     let position = current.or_else(|| shard.find(hash, key))?;
     let item = &mut shard.rows.items[position];
-    let (memory, first) = (item.limited_memory(), item.value.first_expiry());
-    let Value::Group(group) = &mut item.value else {
+    let (memory, first) = (item.limited_memory(), item.value().first_expiry());
+    let Some(group) = item.group_mut() else {
         return Some(Err(WRONG_TYPE));
     };
     let before = group.len();
@@ -4035,7 +4000,7 @@ fn change_group_at<T>(
     let counted = changed.as_ref().map_or(0, |(_, count)| *count);
     let changes = counted.max(before.abs_diff(after));
     change_stored(memory, item.limited_memory());
-    let new_first = item.value.first_expiry();
+    let new_first = item.value().first_expiry();
     shard.change_field_end(position, first, new_first);
     if after == 0 {
         removed = Some(shard.remove_at(position));
@@ -4191,9 +4156,9 @@ fn set(
                 counts::found(before);
             }
             if needs_text {
-                match before.map(|item| &item.value) {
-                    Some(Value::Text(text)) if shows_before => bulk(text, replies)?,
-                    Some(Value::Group(_)) => {
+                match before.map(Item::value) {
+                    Some(View::Text(text)) if shows_before => bulk(text, replies)?,
+                    Some(View::Group(_)) => {
                         replies.extend(WRONG_TYPE.as_bytes());
                         return Some(());
                     }
@@ -4202,8 +4167,9 @@ fn set(
                 }
             }
             let is_present = before.is_some();
-            let found = before.map(|item| &item.value);
-            let is_equal = |other: &Key| matches!(found, Some(Value::Text(text)) if text == other);
+            let found = before.map(Item::value);
+            let is_equal =
+                |other: &Key| matches!(found, Some(View::Text(text)) if *text == **other);
             let agrees = |(other, wanted)| is_equal(other) == wanted;
             let is_set = options.condition.is_none_or(|wanted| wanted == is_present)
                 && options.compared.is_none_or(agrees);
@@ -4248,7 +4214,7 @@ fn delete_one(hash: u64, key: &[u8], held: &mut Locks) -> Option<usize> {
     let removed = lock_shard(hash, held)?.remove_and_check(hash, key);
     let was_present = removed.as_ref().is_some_and(|(_, present)| *present);
     let is_long =
-        |(item, _): &(Item, bool)| item.value.group().map_or(0, Group::len) > FREED_AT_ONCE;
+        |(item, _): &(Item, bool)| item.value().group().map_or(0, Group::len) > FREED_AT_ONCE;
     if removed.as_ref().is_some_and(is_long) {
         let_others_run(|| drop(removed));
     }
@@ -4291,15 +4257,15 @@ fn get_and_remove(
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
     let found = shard.find(hash, key);
-    let found = found.and_then(|position| Some((position, &shard.item_at(position)?.value)));
+    let found = found.and_then(|position| Some((position, shard.item_at(position)?.value())));
     match counts::found(found) {
-        Some((position, Value::Text(text))) => {
+        Some((position, View::Text(text))) => {
             bulk(text, replies)?;
             let removed = shard.remove_known(position, true);
             drop(shard);
             drop(removed);
         }
-        Some((_, Value::Group(_))) => replies.extend(WRONG_TYPE.as_bytes()),
+        Some((_, View::Group(_))) => replies.extend(WRONG_TYPE.as_bytes()),
         None => missing(protocol, replies),
     }
     Some(())
@@ -4395,16 +4361,16 @@ fn add(key: &mut Key, step: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Opt
     let mut shard = lock_shard(hash, held)?;
     let (before, expiry) = match shard
         .get(hash, key)
-        .map(|item| (&item.value, item.expiry()))
+        .map(|item| (item.value(), item.expiry()))
     {
-        Some((Value::Text(text), expiry)) => (Some(text), expiry),
-        Some((Value::Group(_), _)) => {
+        Some((View::Text(text), expiry)) => (Some(text), expiry),
+        Some((View::Group(_), _)) => {
             replies.extend(WRONG_TYPE.as_bytes());
             return Some(());
         }
         None => (None, NEVER),
     };
-    match add_step(before.map(Deref::deref), step, NOT_A_NUMBER) {
+    match add_step(before, step, NOT_A_NUMBER) {
         Ok(sum) => {
             let text = sum.to_string().into_bytes();
             replies.push(b':');

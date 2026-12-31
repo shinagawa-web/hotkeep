@@ -1,7 +1,7 @@
 use crate::packed::Packed;
 use crate::sorted_set::SortedSet;
 use crate::whole::read_whole;
-use crate::{Group, Hash, Item, Key, List, NEVER, Set, Value};
+use crate::{Group, Hash, Item, List, NEVER, Set, View};
 
 pub const LONGEST: usize = 64;
 pub const MOST_FIELDS: usize = 512;
@@ -17,15 +17,15 @@ const SCORE_ROOM: usize = 10;
 
 impl Item {
     pub fn encoding(&self) -> &'static str {
-        match &self.value {
-            Value::Text(text) if read_whole(text).is_some() => "int",
-            Value::Text(text) => ["raw", "embstr"][usize::from(self.is_embedded(text))],
-            Value::Group(group) => group.encoding(),
+        match self.value() {
+            View::Text(text) if read_whole(text).is_some() => "int",
+            View::Text(text) => ["raw", "embstr"][usize::from(self.is_embedded(text))],
+            View::Group(group) => group.encoding(),
         }
     }
 
-    fn is_embedded(&self, text: &Key) -> bool {
-        let key = self.key.len() + if self.key.len() < SHORT_KEY { 3 } else { 5 };
+    fn is_embedded(&self, text: &[u8]) -> bool {
+        let key = self.key().len() + if self.key().len() < SHORT_KEY { 3 } else { 5 };
         let expiry = EXPIRY_ROOM * usize::from(self.end.time() != NEVER);
         OBJECT_ROOM + key + expiry + text.len() <= EMBEDDED_ROOM
     }

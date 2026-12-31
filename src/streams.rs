@@ -241,7 +241,7 @@ pub fn read_streams<'a>(name: &[u8], request: &'a [Key]) -> Outcome<Read<'a>> {
 impl Table {
     pub fn stream(&self, key: &[u8]) -> Outcome<Option<&Stream>> {
         let item = self.get(hash_key(key), key);
-        match item.map(|item| item.value.group()) {
+        match item.map(|item| item.value().group()) {
             Some(Ok(Group::Stream(stream))) => Ok(Some(stream)),
             Some(_) => Err(WRONG_TYPE),
             None => Ok(None),

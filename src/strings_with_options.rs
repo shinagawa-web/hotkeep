@@ -6,7 +6,7 @@ use crate::long_float::LongFloat;
 use crate::sorted_set::{NOT_A_FLOAT, write_score};
 use crate::strings::read_end;
 use crate::{
-    Key, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, SetOptions, Value, WRONG_TYPE,
+    Key, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, SetOptions, Value, View, WRONG_TYPE,
     hash_key, lock_all, lock_shard, parse_number,
 };
 
@@ -200,9 +200,9 @@ pub fn add(
     let item = shard.get(hash, key);
     let wanted = options.condition;
     let allowed = wanted.is_none_or(|wanted| wanted == item.is_some());
-    let (before, expiry) = match item.map(|item| (&item.value, item.expiry())) {
-        Some((Value::Text(text), expiry)) => (&**text, expiry),
-        Some((Value::Group(_), _)) => {
+    let (before, expiry) = match item.map(|item| (item.value(), item.expiry())) {
+        Some((View::Text(text), expiry)) => (text, expiry),
+        Some((View::Group(_), _)) => {
             replies.extend(WRONG_TYPE.as_bytes());
             return Some(());
         }

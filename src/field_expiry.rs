@@ -7,8 +7,8 @@ use crate::hashes::{WRONG_COUNT, read_fields};
 use crate::replicas::field_time;
 use crate::{
     Group, Hash, Item, Key, Locks, NEVER, Outcome, REMOVED_TOGETHER, SYNTAX_ERROR, Table, Value,
-    WRONG_TYPE, allocated, change_group_at, change_stored, fitting, keys, lists, now, read_expiry,
-    replicas, write_integer,
+    View, WRONG_TYPE, allocated, change_group_at, change_stored, fitting, keys, lists, now,
+    read_expiry, replicas, write_integer,
 };
 
 type Show<'a> = dyn FnMut(&[u8], &[u8]) -> Option<()> + 'a;
@@ -265,27 +265,31 @@ impl Hash {
     }
 }
 
-impl Value {
-    pub fn hash(&self) -> Option<&Hash> {
+impl<'a> View<'a> {
+    pub fn hash(self) -> Option<&'a Hash> {
+        self.group().ok()?.hash()
+    }
+
+    pub fn first_expiry(self) -> i64 {
+        self.hash().map_or(NEVER, Hash::first)
+    }
+
+    pub fn has_ended(self) -> bool {
+        self.hash().is_some_and(|hash| hash.has_ended(field_time))
+    }
+}
+
+impl Group {
+    fn hash(&self) -> Option<&Hash> {
         match self {
-            Value::Group(group) if let Group::Hash(hash) = &**group => Some(hash),
+            Group::Hash(hash) => Some(hash),
             _ => None,
         }
     }
 
-    pub fn first_expiry(&self) -> i64 {
-        self.hash().map_or(NEVER, Hash::first)
-    }
-
-    pub fn has_ended(&self) -> bool {
-        self.hash().is_some_and(|hash| hash.has_ended(field_time))
-    }
-
     fn remove_named(&mut self, names: &[Key]) -> Vec<Value> {
         let mut removed = Vec::new();
-        if let Value::Group(group) = self
-            && let Group::Hash(hash) = &mut **group
-        {
+        if let Group::Hash(hash) = self {
             let texts = names.iter().filter_map(|name| hash.remove(name, NEVER));
             removed.extend(texts.map(Value::Text));
         }
@@ -294,15 +298,12 @@ impl Value {
 
     fn remove_expired(&mut self, now: i64, most: usize) -> Vec<Value> {
         let mut removed = Vec::new();
-        if let Value::Group(group) = self
-            && let Group::Hash(hash) = &mut **group
-        {
+        if let Group::Hash(hash) = self {
             removed.resize_with(hash.remove_past(now), || Value::Text(Key::default()));
         }
         while removed.len() < most
             && let Some(position) = self.hash().and_then(|hash| hash.first_expired(now))
-            && let Value::Group(group) = self
-            && let Group::Hash(hash) = &mut **group
+            && let Group::Hash(hash) = self
         {
             removed.push(Value::Text(hash.remove_at(position)));
         }
@@ -334,7 +335,7 @@ impl Table {
     ) -> Option<(usize, i64)> {
         let position = self.find(hash, key)?;
         let item = &self.rows.items[position];
-        let first = item.value.first_expiry();
+        let first = item.value().first_expiry();
         let mut time_read = NEVER;
         if first != NEVER {
             let now = time.unwrap_or_else(field_time);
@@ -353,21 +354,23 @@ impl Table {
 
     fn remove_fields(&mut self, position: usize, now: i64, most: usize) -> Vec<Value> {
         let item = &mut self.rows.items[position];
-        let (memory, before) = (item.memory(), item.value.first_expiry());
-        let hash = item.value.hash();
+        let (memory, before) = (item.memory(), item.value().first_expiry());
+        let hash = item.value().hash();
         let last = hash.and_then(|hash| hash.last_expired(now));
-        let is_told = replicas::are_there() && !self.dirty.contains(&item.key);
+        let is_told = replicas::are_there() && !self.dirty.contains(item.key());
         let names = hash.filter(|_| is_told);
         let names = names.map_or(Vec::new(), |hash| hash.name_expired(now, most));
-        let removed = if is_told {
-            item.value.remove_named(&names)
-        } else {
-            item.value.remove_expired(now, most)
-        };
+        let removed = item.group_mut().map_or(Vec::new(), |group| {
+            if is_told {
+                group.remove_named(&names)
+            } else {
+                group.remove_expired(now, most)
+            }
+        });
         if let Some(last) = last {
-            let key = item.key.clone();
+            let key = Key::from(item.key());
             change_stored(memory, item.memory());
-            let after = item.value.first_expiry();
+            let after = item.value().first_expiry();
             self.change_field_end(position, before, after);
             self.mark_expired(&key, last);
             if is_told {
@@ -388,7 +391,7 @@ impl Table {
                 let most = REMOVED_TOGETHER - removed.len();
                 removed.extend(self.remove_fields(position, now, most));
             } else {
-                removed.push(self.remove_at(position).value);
+                removed.push(self.remove_at(position).into_value());
             }
         }
         removed
