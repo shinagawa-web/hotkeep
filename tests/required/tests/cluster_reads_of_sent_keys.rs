@@ -22,7 +22,8 @@ fn receive(connection: &mut Connection) -> String {
     }
     let line = String::from_utf8(line).unwrap();
     let line = line.trim_end();
-    let Some(length) = line.strip_prefix('$') else {
+    let length = line.strip_prefix('$');
+    let Some(length) = length.filter(|length| *length != "-1") else {
         return line.into();
     };
     let text = connection.receive_exactly(length.parse::<usize>().unwrap() + 2);
