@@ -611,6 +611,11 @@ fn point_to(slot: usize, state: u8) -> Option<String> {
     Some(format!("-{word} {slot} {address}:{}\r\n", place.port))
 }
 
+fn find_server(slot: usize) -> Option<u8> {
+    let is_other = STATE.get()?.lock().ok()?.ends_channels(slot);
+    Some([HERE, ELSEWHERE][usize::from(is_other)])
+}
+
 fn is_giving(slot: usize) -> Option<bool> {
     let state = STATE.get()?.lock().ok()?;
     Some(state.cluster.open.contains_key(&(slot as u16)))
@@ -650,10 +655,17 @@ pub fn check_keys(
     }
     keys::lock([slot].into_iter(), held)?;
     let state = OWNERS[slot].load(Relaxed);
+    let is_for_shard = commands::names_channels(name);
+    let is_stopped = is_for_shard && state == STOPPED;
+    let state = if is_stopped {
+        find_server(slot)?
+    } else {
+        state
+    };
     let is_followed = is_reading && state == FOLLOWED;
     let is_readable = !changes_data && (is_followed || state == HELD);
     let rest = TIMEOUT.load(Relaxed) * u64::from(!changes_data);
-    if is_late(rest) && state != NOBODY {
+    if is_late(rest) && state != NOBODY && !is_for_shard {
         return Some(Err(DOWN.into()));
     }
     if state == HERE {
