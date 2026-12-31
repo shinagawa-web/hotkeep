@@ -24,6 +24,7 @@ const FORGET_TIME: u64 = 60_000;
 const LEFT_TIME: u64 = 2000;
 const RELEASE_TIME: u64 = 1000;
 const TAKEN_TIME: u64 = 10_000;
+const GIVEN_TIME: u64 = 10_000;
 const BY_HAND_TIME: u64 = 5000;
 const ASK_AGAIN_PAUSE: u64 = 100;
 const ELECTION_PAUSE: u64 = 500;
@@ -120,7 +121,9 @@ pub struct Cluster {
     slots: BTreeMap<Id, Slots>,
     pub open: BTreeMap<u16, Open>,
     claimed: Vec<u64>,
-    taken: BTreeMap<usize, (Id, u64)>,
+    unclaimed: BTreeSet<usize>,
+    taken: BTreeMap<u16, (Id, u64)>,
+    given: BTreeMap<usize, (Id, u64)>,
     epoch: u64,
     timeout: u64,
     needs_all_slots: bool,
@@ -309,7 +312,9 @@ impl Cluster {
             slots: BTreeMap::new(),
             open: own.open,
             claimed: vec![0; SLOTS],
+            unclaimed: BTreeSet::new(),
             taken: BTreeMap::new(),
+            given: BTreeMap::new(),
             epoch: 0,
             timeout,
             needs_all_slots,
@@ -324,6 +329,7 @@ impl Cluster {
         while !bytes.is_empty() {
             cluster.learn(&Message::read(&mut bytes)?, now);
         }
+        cluster.close_slots();
         for node in cluster.nodes.values_mut().filter(|node| node.id != me) {
             node.seen = 0;
             node.answered = 0;
@@ -442,8 +448,17 @@ impl Cluster {
         self.slots.get(&id).map_or(&NO_SLOTS, |slots| &slots.bits)
     }
 
+    fn claims_of(&self, id: Id) -> Vec<u8> {
+        let mut claims = self.bits(id).to_vec();
+        for slot in &self.unclaimed {
+            claims[slot / 8] &= !(1 << (slot % 8));
+        }
+        claims
+    }
+
     fn set_owner(&mut self, slot: usize, owner: Option<Id>) {
         self.ranges.take();
+        self.unclaimed.remove(&slot);
         let before = mem::replace(&mut self.owners[slot], owner);
         let bit = 1 << (slot % 8);
         if let Some(slots) = before.and_then(|id| self.slots.get_mut(&id)) {
@@ -468,6 +483,16 @@ impl Cluster {
         self.slots.keys().copied().collect()
     }
 
+    fn show_open(&self) -> BTreeMap<u16, Open> {
+        let is_mine = |slot: &u16| self.owners[usize::from(*slot)] == Some(self.me);
+        let taken = self.taken.iter().filter(|(slot, _)| is_mine(slot));
+        let taken = taken.map(|(slot, (other, _))| {
+            let (other, is_taken) = (*other, true);
+            (*slot, Open { other, is_taken })
+        });
+        taken.chain(self.open.clone()).collect()
+    }
+
     fn message(&self, node: &Node, kind: u8) -> Message {
         let source = node.primary.and_then(|id| self.nodes.get(&id));
         let source = source.unwrap_or(node);
@@ -477,8 +502,8 @@ impl Cluster {
             last_vote: self.last_vote,
             epoch: source.epoch,
             current_epoch: self.epoch,
-            slots: self.bits(source.id).to_vec(),
-            open: [BTreeMap::new(), self.open.clone()][usize::from(node.id == self.me)].clone(),
+            slots: self.claims_of(source.id),
+            open: [BTreeMap::new(), self.show_open()][usize::from(node.id == self.me)].clone(),
             ..Message::new(node.id, node.shard, node.place)
         }
     }
@@ -557,13 +582,21 @@ impl Cluster {
 
     pub fn give(&mut self, slot: usize, id: Id, now: u64) {
         self.claimed[slot] = now;
-        let was_mine = self.owners[slot] == Some(self.me);
+        let owner = self.owners[slot];
+        let was_mine = owner == Some(self.me);
         self.set_owner(slot, Some(id));
+        self.given.remove(&slot);
+        let is_given = was_mine & (id != self.me);
+        let given = is_given.then_some((slot, (id, now + GIVEN_TIME)));
+        self.given.extend(given);
         let is_last = was_mine & self.joins_takers & !self.has_slots(self.me);
         self.taker = [self.taker, Some(id)][usize::from(is_last)];
         let open = self.open.remove(&(slot as u16));
-        if let Some(open) = open.filter(|open| id == self.me && open.is_taken) {
-            self.taken.insert(slot, (open.other, now + TAKEN_TIME));
+        let other = open.filter(|open| open.is_taken).map(|open| open.other);
+        let before = self.taken.get(&(slot as u16)).filter(|_| was_mine);
+        let other = other.or(before.map(|(other, _)| *other)).or(owner);
+        if let Some(other) = other.filter(|_| id == self.me) {
+            self.taken.insert(slot as u16, (other, now + TAKEN_TIME));
             self.raise_epoch();
         }
     }
@@ -606,8 +639,10 @@ impl Cluster {
         self.owners = vec![None; SLOTS];
         self.ranges.take();
         self.slots.clear();
+        self.unclaimed.clear();
         self.open.clear();
         self.taken.clear();
+        self.given.clear();
         self.taker = None;
         self.by_hand_until = 0;
         self.held.clear();
@@ -652,7 +687,8 @@ impl Cluster {
         let followed = me.primary.unwrap_or(self.me);
         let next = message.primary.filter(|next| *next != self.me);
         let next = next.filter(|_| followed == from);
-        let (mut claimed, mut lost) = (0, 0);
+        let (mut claimed, mut lost, mut back) = (0, 0, 0);
+        let followed_is_me = followed == self.me;
         self.epoch = self.epoch.max(message.current_epoch).max(message.epoch);
         let told = [&message.slots, &NO_SLOTS[..]][usize::from(message.primary.is_some())];
         let is_same = self.bits(from) == told;
@@ -660,30 +696,42 @@ impl Cluster {
         let is_related = me.shard == message.shard;
         let mut taken = self.taken.clone();
         taken.retain(|slot, (other, until)| {
-            let is_mine = self.owners[*slot] == Some(self.me);
-            let is_kept = is_mine & !self.open.contains_key(&(*slot as u16));
-            is_kept & is_old & has(told, *slot) & (*other == from) & (now < *until)
+            let is_mine = self.owners[usize::from(*slot)] == Some(self.me);
+            let is_kept = is_mine & !self.open.contains_key(slot) & !is_related;
+            let from_me = message
+                .open
+                .get(slot)
+                .is_some_and(|open| open.other == self.me);
+            let is_later = from_me & (*other != from);
+            let is_told = has(told, usize::from(*slot));
+            is_kept & is_old & is_told & !is_later & (now < *until)
         });
         let confirmed = self.slots.get_mut(&from).map_or(0, |slots| {
             slots.confirmed = [slots.confirmed, now][usize::from(is_same)];
             slots.confirmed
         });
         for slot in 0..SLOTS * usize::from(!is_same) {
-            let has = has(told, slot) && !taken.contains_key(&slot);
+            let has = has(told, slot) && !taken.contains_key(&(slot as u16));
             claimed += usize::from(has);
             let owner = self.owners[slot];
             let before = || self.nodes.get(&owner?);
             let is_newer = || before().is_none_or(|node| node.epoch < message.epoch);
             let is_kept = owner == Some(from);
-            if has && (is_kept || is_newer()) {
+            let is_free = self.unclaimed.contains(&slot);
+            if has && (is_kept || is_free || is_newer()) {
                 lost += usize::from(owner == Some(followed));
                 self.set_owner(slot, Some(from));
                 self.claimed[slot] = now;
             } else if is_kept && now > self.claimed[slot].max(confirmed) + RELEASE_TIME {
-                self.set_owner(slot, None);
+                let given = self.given.remove(&slot);
+                let is_back = given.is_some_and(|(_, until)| now < until) & followed_is_me;
+                back += usize::from(is_back);
+                self.set_owner(slot, is_back.then_some(self.me));
+            } else if is_kept {
+                self.unclaimed.insert(slot);
             }
         }
-        let is_raised = usize::from(!taken.is_empty());
+        let is_raised = usize::from((!taken.is_empty() & is_direct) | (back > 0));
         self.epoch = self.epoch.saturating_add(is_raised as u64);
         let me = self.nodes.get_mut(&self.me)?;
         me.epoch = [me.epoch, self.epoch][is_raised];
@@ -701,7 +749,7 @@ impl Cluster {
         let nodes = self.nodes.values();
         let newer = nodes.filter(|node| node.epoch > message.epoch);
         let ids = newer.map(|node| node.id);
-        ids.filter(|id| share_slots(self.bits(*id), &message.slots))
+        ids.filter(|id| share_slots(&self.claims_of(*id), &message.slots))
             .collect()
     }
 
@@ -802,7 +850,8 @@ impl Cluster {
         let is_met = self.meeting.len() < count || message.kind == MEET && !has_left;
         (is_met || self.nodes.contains_key(&from)).then_some(())?;
         let newer = self.find_newer(&message);
-        let newer = newer.iter().filter_map(|id| self.nodes.get(id));
+        let newer = newer.iter().filter(|_| message.kind != UPDATE);
+        let newer = newer.filter_map(|id| self.nodes.get(id));
         let updates = newer.map(|node| self.message(node, UPDATE).write());
         let updates = updates.map(|bytes| Letter { place, bytes });
         let mut letters: Vec<_> = updates.collect();
@@ -859,6 +908,7 @@ impl Cluster {
     pub fn tick(&mut self, now: u64) -> Vec<Letter> {
         self.meeting.retain(|_, until| *until >= now);
         self.held.retain(|_, until| now < *until);
+        self.taken.retain(|_, (_, until)| now < *until);
         let meeting = self.meeting.keys().map(|place| (*place, MEET));
         let mut wanted = meeting.collect::<Vec<_>>();
         let primaries = self.primaries();
