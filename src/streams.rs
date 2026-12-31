@@ -110,9 +110,18 @@ pub fn count_or_all(count: i64) -> usize {
     }
 }
 
+fn check_next(rest: &[Key], adds: bool) -> Outcome<()> {
+    match rest {
+        [] => Ok(()),
+        [id, ..] if adds => read_new_id(id).map(drop),
+        _ => Err(SYNTAX_ERROR),
+    }
+}
+
 fn read_trim<'a>(words: &'a [Key], creates: &mut bool) -> Outcome<(Trim, &'a [Key])> {
     let mut trim = Trim::default();
     let mut limit = None;
+    let adds = *creates;
     let mut rest = words;
     while let [word, after @ ..] = rest
         && word.first().is_some_and(u8::is_ascii_alphabetic)
@@ -147,6 +156,7 @@ fn read_trim<'a>(words: &'a [Key], creates: &mut bool) -> Outcome<(Trim, &'a [Ke
         };
     }
     if limit.is_some() && !trim.whole_blocks {
+        check_next(rest, adds)?;
         return Err(match trim.rule {
             Rule::KeepAll => LIMIT_ALONE,
             _ => LIMIT_WITHOUT_ABOUT,
