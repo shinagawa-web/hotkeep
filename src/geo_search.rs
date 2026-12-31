@@ -157,6 +157,7 @@ impl<'a> Search<'a> {
                 }
                 (b"BYPOLYGON", [count, after @ ..])
                     if is_search
+                        && !after.is_empty()
                         && is_free(&mut self.from, b"BYPOLYGON")
                         && is_free(&mut self.by, b"BYPOLYGON") =>
                 {
@@ -184,7 +185,7 @@ impl<'a> Search<'a> {
     }
 
     fn read_polygon(&mut self, count: &[u8], words: &'a [Key]) -> Outcome<&'a [Key]> {
-        let count = parse_number(count, i64::MIN..=i64::MAX).ok_or(NOT_CORNERS)?;
+        let count = parse_number(count, i32::MIN.into()..=i32::MAX.into()).ok_or(NOT_CORNERS)?;
         let count = usize::try_from(count).ok().filter(|count| *count > 2);
         let split = count.and_then(|count| words.split_at_checked(count.saturating_mul(2)));
         let (corners, rest) = split.ok_or(FEW_CORNERS)?;

@@ -332,7 +332,10 @@ pub fn read_cursor(cursor: &[u8]) -> Outcome<u64> {
     let cursor = str::from_utf8(cursor).ok().and_then(|cursor| {
         let number = cursor.split('\0').next()?;
         let number = number.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
-        u64::try_from(number.parse::<i128>().ok()?).ok()
+        let number = number.parse::<i128>().ok()?;
+        let is_near = (i64::MIN.into()..0).contains(&number);
+        let is_known = !is_near && number.unsigned_abs() <= u64::MAX.into();
+        is_known.then_some(number as u64)
     });
     cursor.ok_or(BAD_CURSOR)
 }
