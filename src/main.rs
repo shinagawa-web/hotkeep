@@ -203,6 +203,8 @@ const NO_PASSWORD: &str = "-ERR AUTH <password> called without any password conf
 
 const OUT_OF_MEMORY: &str = "-OOM command not allowed when used memory > 'maxmemory'.\r\n";
 const DISCARDED: &str = "-EXECABORT Transaction discarded because of previous errors.\r\n";
+const EXEC_READ_ONLY: &str = "-EXECABORT Transaction discarded because of: \
+    READONLY You can't write against a read only replica.\r\n";
 const EXEC_OUT_OF_MEMORY: &str = "-EXECABORT Transaction discarded because of: \
     OOM command not allowed when used memory > 'maxmemory'.\r\n";
 const POLICIES: [&str; 4] = [
@@ -846,12 +848,11 @@ impl Transaction {
         client.listed.note_open(Some(self.requests.len()), 0);
         let [compared, used] = errors;
         let full = self.is_refused().then(|| EXEC_OUT_OF_MEMORY.into());
-        client.is_refused = !is_changed && full.is_some();
         let reads_only = replicas::is_following() && self.changes_data();
-        client.is_refused |= reads_only;
-        let refused = match (reads_only, is_changed) {
-            (true, _) => used.or(Some(DISCARDED.into())),
-            (_, true) => compared,
+        client.is_refused = !is_changed && (full.is_some() || reads_only);
+        let refused = match (is_changed, reads_only) {
+            (true, _) => compared,
+            (_, true) => used.or(Some(EXEC_READ_ONLY.into())),
             _ => used.or(full),
         };
         let error = match (refused, read) {
