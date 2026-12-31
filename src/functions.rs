@@ -12,7 +12,8 @@ use crate::watch::count_changes;
 use crate::{ERROR_LIMIT, Key, bulk, bulks, missing, set_kind, shorten, values};
 
 pub const NOT_FOUND: &str = "-ERR Function not found\r\n";
-const NOT_READ_ONLY: &str = "-ERR Can not execute a script with write flag using *_ro command.\r\n";
+pub const NOT_READ_ONLY: &str =
+    "-ERR Can not execute a script with write flag using *_ro command.\r\n";
 const BAD_FIRST_LINE: &str = "Invalid library metadata";
 const BAD_NAME: &str = "Library names can only contain letters, numbers, or underscores(_) \
     and must be at least one character long";
