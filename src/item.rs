@@ -5,11 +5,50 @@ use crate::ends::End;
 use crate::{CLOCK, Group, KEPT_BLOCK, Key, Outcome, Value, WRONG_TYPE};
 
 pub struct Item {
-    key: Key,
-    value: Value,
+    place: Place,
     pub end: End,
     pub used: AtomicU32,
     pub hash: u32,
+}
+
+const SHORT: usize = 22;
+const _: () = assert!(size_of::<Item>() == 48);
+
+enum Place {
+    Short {
+        key: u8,
+        text: u8,
+        bytes: [u8; SHORT],
+    },
+    Long {
+        key: Key,
+        value: Value,
+    },
+}
+
+impl Place {
+    fn short(key: &[u8], text: &[u8]) -> Option<Place> {
+        let length = key.len() + text.len();
+        if length > SHORT {
+            return None;
+        }
+        let mut bytes = [0; SHORT];
+        bytes[..key.len()].copy_from_slice(key);
+        bytes[key.len()..length].copy_from_slice(text);
+        Some(Place::Short {
+            key: key.len() as u8,
+            text: text.len() as u8,
+            bytes,
+        })
+    }
+
+    fn new(key: Key, value: Value) -> Place {
+        let short = match &value {
+            Value::Text(text) => Place::short(&key, text),
+            Value::Group(_) => None,
+        };
+        short.unwrap_or(Place::Long { key, value })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -50,51 +89,106 @@ impl Value {
 impl Item {
     pub fn new(key: Key, value: Value, end: End, hash: u32) -> Item {
         Item {
-            key,
-            value,
+            place: Place::new(key, value),
             end,
             used: AtomicU32::new(CLOCK.load(Relaxed)),
             hash,
         }
     }
 
+    pub fn is_short(&self) -> bool {
+        matches!(self.place, Place::Short { .. })
+    }
+
     pub fn key(&self) -> &[u8] {
-        &self.key
+        match &self.place {
+            Place::Short { key, bytes, .. } => &bytes[..usize::from(*key)],
+            Place::Long { key, .. } => key,
+        }
     }
 
     pub fn value(&self) -> View<'_> {
-        self.value.view()
+        match &self.place {
+            Place::Short { key, text, bytes } => {
+                View::Text(&bytes[usize::from(*key)..][..usize::from(*text)])
+            }
+            Place::Long { value, .. } => value.view(),
+        }
     }
 
     pub fn into_value(self) -> Value {
-        self.value
+        match self.place {
+            Place::Long { value, .. } => value,
+            Place::Short { .. } => self.value().to_value(),
+        }
     }
 
     pub fn group_mut(&mut self) -> Option<&mut Group> {
-        match &mut self.value {
-            Value::Text(_) => None,
-            Value::Group(group) => Some(group),
+        match &mut self.place {
+            Place::Long {
+                value: Value::Group(group),
+                ..
+            } => Some(group),
+            _ => None,
         }
     }
 
     pub fn text_mut(&mut self) -> Option<&mut [u8]> {
-        match &mut self.value {
-            Value::Text(text) => Some(text),
-            Value::Group(_) => None,
+        match &mut self.place {
+            Place::Short { key, text, bytes } => {
+                Some(&mut bytes[usize::from(*key)..][..usize::from(*text)])
+            }
+            Place::Long {
+                value: Value::Text(text),
+                ..
+            } => Some(text),
+            _ => None,
         }
     }
 
     pub fn change_text(&mut self, change: impl FnOnce(&mut Vec<u8>)) {
-        if let Value::Text(text) = &mut self.value {
-            let mut bytes = mem::take(text).into_vec();
-            change(&mut bytes);
-            *text = bytes.into();
+        let mut text = self.take_text();
+        change(&mut text);
+        self.put_text(text);
+    }
+
+    fn take_text(&mut self) -> Vec<u8> {
+        if let Place::Long {
+            value: Value::Text(text),
+            ..
+        } = &mut self.place
+        {
+            return mem::take(text).into_vec();
+        }
+        self.text_mut().map_or(Vec::new(), |text| text.to_vec())
+    }
+
+    fn put_text(&mut self, text: Vec<u8>) {
+        if let Some(place) = Place::short(self.key(), &text) {
+            self.place = place;
+            return;
+        }
+        let text = Value::Text(text.into());
+        if let Place::Long { value, .. } = &mut self.place {
+            *value = text;
+        } else {
+            self.place = Place::new(self.key().into(), text);
         }
     }
 
     pub fn keep_blocks(&mut self, before: &mut Item) {
-        mem::swap(&mut self.key, &mut before.key);
-        if let (Value::Text(text), Value::Text(other)) = (&mut self.value, &mut before.value)
+        let (
+            Place::Long { key, value },
+            Place::Long {
+                key: old,
+                value: before,
+            },
+        ) = (&mut self.place, &mut before.place)
+        else {
+            return;
+        };
+        mem::swap(key, old);
+        if let (Value::Text(text), Value::Text(other)) = (value, before)
             && text.len() == other.len()
             && text.len() <= KEPT_BLOCK
         {
