@@ -1567,6 +1567,10 @@ impl<T: Row> Rows<T> {
         black_box(self.index.get(self.first_slot(hash)).copied());
     }
 
+    fn touch_first(&self) {
+        black_box(self.items.first().map(Row::hash));
+    }
+
     fn is_at(&self, position: usize, hash: u32, key: &[u8]) -> bool {
         let item = &self.items[position];
         item.hash() == hash && item.key() == key
