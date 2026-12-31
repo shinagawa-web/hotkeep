@@ -33,6 +33,7 @@ pub const READ_ONLY: &str = "-READONLY You can't write against a read only repli
 const NOT_IN_CLUSTER: &str = "-ERR REPLICAOF not allowed in cluster mode.\r\n";
 const FAILING_OVER: &str = "-ERR REPLICAOF not allowed while failing over.\r\n";
 const NO_LINK: &str = "-NOMASTERLINK This replica has no whole copy yet.\r\n";
+const SAME_PRIMARY: &str = "+OK Already connected to specified master\r\n";
 const BAD_PORT: &str = "-ERR Invalid master port\r\n";
 const NO_WAIT: &str = "-ERR WAIT cannot be used with replica instances. \
     Writes to a replica are refused, so that there is nothing to wait for.\r\n";
@@ -675,9 +676,23 @@ pub fn follow_from_start(host: &str, port: &str) -> Outcome<()> {
     change_primary(primary, false).ok_or(BAD_PORT)
 }
 
+fn is_followed(address: &Option<Address>) -> bool {
+    let primary = hold(&PRIMARY);
+    let both = primary.as_ref().zip(address.as_ref());
+    both.is_some_and(|(primary, (host, port))| {
+        primary.host.eq_ignore_ascii_case(host) && primary.port == *port
+    })
+}
+
 pub fn follow(host: &[u8], port: &[u8], replies: &mut Vec<u8>) {
-    let changed = read_primary(host, port).map(|address| change_primary(address, false));
-    replies.extend(changed.map_or_else(|error| error, |_| "+OK\r\n").as_bytes());
+    let changed = read_primary(host, port).map(|address| {
+        let is_same = is_followed(&address);
+        if !is_same {
+            change_primary(address, false);
+        }
+        ["+OK\r\n", SAME_PRIMARY][usize::from(is_same)]
+    });
+    replies.extend(changed.unwrap_or_else(|error| error).as_bytes());
 }
 
 fn update_primary(round: u64, update: impl FnOnce(&mut Primary)) -> Option<()> {
