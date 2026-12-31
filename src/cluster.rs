@@ -49,7 +49,10 @@ const FOLLOW_REPLICA: &str = "-ERR I can only replicate a master, not a replica.
 const FOLLOW_WITH_DATA: &str =
     "-ERR To set a master the node must be empty and without assigned slots.\r\n";
 const NOT_A_PRIMARY: &str = "-ERR The specified node is not a master\r\n";
-const SLOTS_OF_REPLICA: &str = "-ERR Please use ADDSLOTS/DELSLOTS only with primaries.\r\n";
+const SLOTS_OF_REPLICA: [&str; 2] = [
+    "-ERR Please use ADDSLOTS/DELSLOTS only with primaries.\r\n",
+    "-ERR Please use ADDSLOTSRANGE/DELSLOTSRANGE only with primaries.\r\n",
+];
 const SET_BY_REPLICA: &str = "-ERR Please use SETSLOT only with masters.\r\n";
 const NOT_A_REPLICA: &str = "-ERR You should send CLUSTER FAILOVER to a replica\r\n";
 const PRIMARY_IS_DOWN: &str =
@@ -650,12 +653,13 @@ pub fn check_keys(
 }
 
 fn change_owners(cluster: &mut Cluster, subcommand: &[u8], words: &[Key]) -> Result<(), String> {
-    let is_primary = cluster.my_primary().is_none();
-    is_primary.then_some(()).ok_or(SLOTS_OF_REPLICA)?;
     let step = 1 + usize::from(subcommand.ends_with(b"RANGE"));
     let half = [HALF_ADDED, HALF_DELETED][usize::from(subcommand.starts_with(b"DEL"))];
     let is_whole = words.len().is_multiple_of(step);
     is_whole.then_some(()).ok_or(half)?;
+    let is_primary = cluster.my_primary().is_none();
+    let refused = SLOTS_OF_REPLICA[step - 1];
+    is_primary.then_some(()).ok_or(refused)?;
     let is_added = subcommand.starts_with(b"ADD");
     let mut changed = BTreeSet::new();
     for range in words.chunks(step) {
