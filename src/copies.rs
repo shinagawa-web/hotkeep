@@ -80,7 +80,7 @@ impl Copy {
             keys::exchange(database, BESIDE + database, &mut held)?;
         }
         drop(held);
-        blocking::forget_ready();
+        blocking::serve_ready();
         Some(())
     }
 }
