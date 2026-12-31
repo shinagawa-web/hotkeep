@@ -272,6 +272,11 @@ hashexpire: HSETEX HEXPIRE 0/past time works correctly with 1 field
 hashexpire: HSETEX HPEXPIRE 0/past time works correctly with 1 field
 hashexpire: HSETEX HEXPIREAT 0/past time works correctly with 1 field
 hashexpire: HSETEX HPEXPIREAT 0/past time works correctly with 1 field
+hashexpire: HGETEX PERSIST generates hpersist keyspace notification
+hashexpire: Field TTL expires before key TTL: only the specific field should expire: s,
+hashexpire: Key and field TTL expire simultaneously: entire hash should be deleted: s,
+hashexpire: Field TTL expires before key TTL: only the specific field should expire: ms
+hashexpire: Key and field TTL expire simultaneously: entire hash should be deleted: ms
 
 # Needs CLIENT UNBLOCK or CLIENT PAUSE
 type/list: client unblock tests
@@ -293,7 +298,7 @@ other: EXPIRES after AOF reload (without rewrite)
 type/stream-cgroups: Loading from legacy (Redis <= v6.2.x, rdb_ver < 10) persistence
 type/stream-cgroups: Loading from legacy (Redis <= v7.0.x, rdb_ver < 11) persistence
 
-# Uses the value of a test that is left out
+# Uses the value or the setting of a test that is left out
 type/hash: Hash ziplist of various encodings - sanitize dump
 cluster/cluster-shards: Verify information about the shards
 
@@ -346,13 +351,12 @@ scripting: Script ACL check
 scripting: Script ACL check #2
 scripting: Script ACL check #3
 scripting: Script ACL check #4
+introspection: CLIENT KILL maxAGE will kill old clients
 
-# Needs CLIENT KILL
+# Needs an address of IPv6 in start-as-valkey.sh, or CLIENT CAPA
 introspection: CLIENT KILL with IPv6 filter
 introspection: CLIENT KILL with CAPA filter
 introspection: CLIENT KILL with NOT-CAPA filter
-introspection: CLIENT KILL with NOT-FLAGS filter
-introspection: CLIENT KILL maxAGE will kill old clients
 
 # Needs CLIENT REPLY
 pubsubshard: PubSubShard with CLIENT REPLY OFF
@@ -367,7 +371,7 @@ tracking: Coverage: Basic CLIENT REPLY
 # Needs CLIENT TRACKING and CLIENT CACHING
 introspection: CLIENT command unhappy path coverage
 
-# Needs CLIENT LIST with filters, all fields of CLIENT LIST and CLIENT INFO, or CLIENT CAPA
+# Needs an address of IPv6 in start-as-valkey.sh, the sizes of buffers in CLIENT LIST and CLIENT INFO, or CLIENT CAPA
 introspection: CLIENT LIST with IPv6 filter
 introspection: CLIENT LIST with IPv6 negative filter
 introspection: CLIENT LIST
@@ -377,7 +381,6 @@ introspection: CLIENT INFO tot-mem includes pubsub channel/pattern memory - subs
 introspection: CLIENT INFO tot-mem includes pubsub channel/pattern memory - psubscribe punsubscribe
 introspection: CLIENT INFO tot-mem includes pubsub channel/pattern memory - ssubscribe sunsubscribe
 introspection: CLIENT LIST with CAPA filter
-introspection: CLIENT LIST with NOT-FLAGS filter
 introspection: CLIENT LIST with NOT-CAPA filter
 introspection: client input output and command process statistics
 cluster/replica-redirect: keyless commands are redirected with redirect capa
@@ -416,9 +419,6 @@ latency-monitor: LATENCY of expire events are correctly collected
 latency-monitor: LATENCY GRAPH can output the event graph
 latency-monitor: LATENCY HELP should not have unexpected options
 
-# Other reply: PFCOUNT for a damaged HyperLogLog
-hyperloglog: Corrupted dense HyperLogLogs are detected: Wrong length
-
 # Needs PFDEBUG or PFSELFTEST
 hyperloglog: HyperLogLogs are promote from sparse to dense
 hyperloglog: Change hll-sparse-max-bytes
@@ -432,18 +432,7 @@ hyperloglog: PFDEBUG GETREG returns the HyperLogLog raw registers
 # Needs CONFIG SET maxmemory-policy
 dump: RESTORE can set LFU
 
-# Compares used_memory, which hotkeep does not lower as soon as a function is gone
-
-# Needs the section Keyspace of INFO
-hashexpire: HGETEX PERSIST generates hpersist keyspace notification
-hashexpire: Field TTL expires before key TTL: only the specific field should expire: s,
-hashexpire: Key and field TTL expire simultaneously: entire hash should be deleted: s,
-hashexpire: Field TTL expires before key TTL: only the specific field should expire: ms
-hashexpire: Key and field TTL expire simultaneously: entire hash should be deleted: ms
-hashexpire: Volatile-count header cleared when active expiry reaps last field
-
-# Other reply: HLEN and DBSIZE do not count what has expired but is not removed yet
-expire: Server should lazy expire keys
+# Other reply: HLEN does not count fields that have expired but are not removed yet
 hashexpire: HRANDFIELD - CASE 4: does not loop forever when valid fields fewer than count
 hashexpire: MEMORY USAGE counts expired but unreaped hash fields
 hashexpire: HSET - overwrite expired field without TTL clears expiration
@@ -452,24 +441,22 @@ hashexpire: HINCRBYFLOAT - on expired field
 hashexpire: HDEL - expired field is removed without triggering expiry logic
 hashexpire: RESTORE loads expired hash fields
 
-# Other reply: the order of GEOSEARCH BYPOLYGON without ASC or DESC
-geo: GEOSEARCH BYPOLYGON standard operations
-geo: GEOSEARCH BYPOLYGON across hemispheres
-geo: GEOSEARCH BYPOLYGON overlapping edges
+# Runs without active expiry, which the tests about HLEN before it leave off when they fail
+hashexpire: Volatile-count header cleared when active expiry reaps last field
 
 # Reads bytes of the format of Valkey for a HyperLogLog or for DUMP
 hyperloglog: PFMERGE into a short sparse HLL does not abort when deltalen is zero
 hyperloglog: PFADD propagates elements applied before a corrupted sparse HLL error
 hyperloglog: PFADD / PFCOUNT cache invalidation works
 dump: RESTORE rejects stream with shared NACK across consumers
+hyperloglog: Corrupted dense HyperLogLogs are detected: Wrong length
 
-# Other reply: DEBUG OBJECT still finds an expired key after it was read, with DEBUG SET-ACTIVE-EXPIRE 0
+# Other reply: an ended key that was read stays until the sweep, with DEBUG SET-ACTIVE-EXPIRE 0
+expire: Server should lazy expire keys
 type/string: MSETEX with expired keys using XX
-
-# Other reply: DBSIZE still counts an expired key after it was read, with DEBUG SET-ACTIVE-EXPIRE 0
 multi: EXEC NX lazy-deletes expired condition key on primary
 
-# Needs more fields in CLIENT INFO and CLIENT LIST, such as watch and qbuf
+# Needs the field qbuf of CLIENT LIST
 querybuf: query buffer resized correctly
 querybuf: query buffer resized correctly with fat argv
 
@@ -486,7 +473,7 @@ slowlog: SLOWLOG - Certain commands are omitted that contain sensitive informati
 socket-prioritization: Verify replication connection upgrade (io-threads=1)
 socket-prioritization: Verify replication connection upgrade (io-threads=4)
 
-# Other reply: the text of OBJECT HELP
+# Needs HELP of MEMORY and other commands, only OBJECT HELP is there
 other: Coverage: HELP commands
 
 # Needs CONFIG INFO
@@ -603,7 +590,7 @@ pause: Test the randomkey command will not cause the server to get into an infin
 pause: CLIENT UNBLOCK is not allow to unblock client blocked by CLIENT PAUSE
 cluster/slot-ownership: Primary lost a slot during the client pause command
 
-# Needs CLIENT LIST with ID or another filter
+# Needs the fields qbuf and obl of CLIENT LIST
 protocol: Partial command after blocking command is completed on unblock
 protocol: Stale argc with DONT_PARSE should not crash
 
@@ -709,11 +696,8 @@ scripting: test resp3 attribute protocol parsing #4
 cluster/cluster-shards: CLUSTER MYSHARDID reports same shard id after shard restart
 cluster/cluster-shards: CLUSTER MYSHARDID reports same shard id after cluster restart
 
-# Other reply: SHUTDOWN does not wait for the replicas
+# Other reply: SIGTERM ends hotkeep without waiting for the replicas, only SHUTDOWN waits
 cluster/slot-ownership: Primary lost a slot during the shutdown waiting
-
-# Other reply: a node that follows one it is still meeting keeps the name of its primary
-cluster/replica-detach: Replica whose primary was deleted survives a primary claiming an unassigned slot
 
 # Needs CLUSTER HELP
 cluster/base: Coverage: CLUSTER HELP
