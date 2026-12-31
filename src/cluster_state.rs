@@ -69,6 +69,13 @@ pub struct Open {
     pub is_taken: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Taken {
+    source: Id,
+    until: u64,
+    asked: u64,
+}
+
 struct Meeting {
     id: Id,
     until: u64,
@@ -131,8 +138,8 @@ pub struct Cluster {
     pub open: BTreeMap<u16, Open>,
     claimed: Vec<u64>,
     unclaimed: Vec<u8>,
-    taken: BTreeMap<u16, (Id, u64)>,
-    dropped: BTreeMap<u16, (Id, u64)>,
+    taken: BTreeMap<u16, Taken>,
+    dropped: BTreeMap<u16, Taken>,
     given: BTreeMap<usize, (u64, u64)>,
     epoch: u64,
     timeout: u64,
@@ -362,6 +369,7 @@ impl Cluster {
             let message = Message::read(&mut bytes)?;
             cluster.learn(&message, now);
         }
+        cluster.keep_taken(&own.open, now);
         cluster.open = own.open;
         cluster.close_slots();
         for node in cluster.nodes.values_mut().filter(|node| node.id != me) {
@@ -591,8 +599,8 @@ impl Cluster {
     }
 
     fn show_open(&self) -> BTreeMap<u16, Open> {
-        let taken = self.taken.iter().map(|(slot, (other, _))| {
-            let (other, is_taken) = (*other, true);
+        let taken = self.taken.iter().map(|(slot, taken)| {
+            let (other, is_taken) = (taken.source, true);
             (*slot, Open { other, is_taken })
         });
         taken.chain(self.open.clone()).collect()
@@ -711,8 +719,26 @@ impl Cluster {
         }
         let source = open.map(|open| open.other).or(before);
         if let Some(source) = source.filter(|_| (id == self.me) & !was_mine) {
-            self.taken.insert(slot as u16, (source, now + TAKEN_TIME));
+            self.note_taken(slot as u16, source, now);
             self.raise_epoch();
+        }
+    }
+
+    fn note_taken(&mut self, slot: u16, source: Id, now: u64) {
+        let (until, asked) = (now + TAKEN_TIME, u64::MAX);
+        let taken = Taken {
+            source,
+            until,
+            asked,
+        };
+        self.taken.insert(slot, taken);
+    }
+
+    fn keep_taken(&mut self, open: &BTreeMap<u16, Open>, now: u64) {
+        for (slot, open) in open {
+            if open.is_taken & (self.owners.get(usize::from(*slot)) == Some(&Some(self.me))) {
+                self.note_taken(*slot, open.other, now);
+            }
         }
     }
 
@@ -810,6 +836,18 @@ impl Cluster {
         })
     }
 
+    fn ask_takers(&mut self, asking: &BTreeMap<u16, Taken>) {
+        let next = self.epoch.saturating_add(1);
+        for slot in asking.keys() {
+            let taken = self.taken.get_mut(slot);
+            let asked = taken.map_or(0, |taken| {
+                taken.asked = taken.asked.min(next);
+                taken.asked
+            });
+            self.epoch = self.epoch.max(asked);
+        }
+    }
+
     fn learn(&mut self, message: &Message, now: u64) -> Option<()> {
         let from = message.from;
         let is_direct = message.kind != UPDATE;
@@ -854,26 +892,35 @@ impl Cluster {
         let is_same = !self.waits_for_a_claim() && self.claims_of(from) == told;
         let is_old = me.epoch <= message.epoch;
         let is_related = me.shard == message.shard;
-        let mut taken = self.taken.clone();
-        taken.retain(|slot, (other, until)| {
+        let is_newer = message.epoch > me.epoch;
+        let is_later = |slot: &u16, taken: &Taken| {
             let open = message.open.get(slot);
             let from_me = open.is_some_and(|open| open.is_taken & (open.other == self.me));
-            let is_later = from_me & ((*other != from) | (message.epoch > me.epoch));
-            let is_kept = !is_related & !is_later;
-            is_kept & is_old & has(told, usize::from(*slot)) & (now < *until)
+            from_me & ((taken.source != from) | is_newer)
+        };
+        let mut taken = self.taken.clone();
+        taken.retain(|slot, taken| {
+            let is_answer = is_later(slot, taken) & (message.current_epoch >= taken.asked);
+            let is_kept = !is_related & !is_answer;
+            is_kept & is_old & has(told, usize::from(*slot)) & (now < taken.until)
         });
+        let asking = taken.clone().into_iter();
+        let asking: BTreeMap<_, _> = asking
+            .filter(|(slot, taken)| is_later(slot, taken))
+            .collect();
         let is_older = message.epoch < me.epoch;
-        self.dropped.retain(|slot, (source, until)| {
-            let is_kept = is_older & has(told, usize::from(*slot)) & (now < *until);
-            (*source != from) | is_kept
+        self.dropped.retain(|slot, dropped| {
+            let is_kept = is_older & has(told, usize::from(*slot)) & (now < dropped.until);
+            (dropped.source != from) | is_kept
         });
+        self.ask_takers(&asking);
         let confirmed = self.slots.get_mut(&from).map_or(0, |slots| {
             slots.confirmed = [slots.confirmed, now][usize::from(is_same)];
             slots.confirmed
         });
         for slot in 0..SLOTS * usize::from(!is_same) {
             let dropped = self.dropped.get(&(slot as u16));
-            let is_refused = dropped.is_some_and(|(source, _)| *source == from);
+            let is_refused = dropped.is_some_and(|dropped| dropped.source == from);
             let is_free = has(&self.unclaimed, slot);
             let has = has(told, slot) && !taken.contains_key(&(slot as u16)) && !is_refused;
             let owner = self.owners[slot];
@@ -895,7 +942,7 @@ impl Cluster {
                 self.unclaimed[slot / 8] |= 1 << (slot % 8);
             }
         }
-        let is_raised = usize::from(!taken.is_empty() | (back > 0));
+        let is_raised = usize::from((taken.len() > asking.len()) | (back > 0));
         self.epoch = self.epoch.saturating_add(is_raised as u64);
         let me = self.nodes.get_mut(&self.me)?;
         me.epoch = [me.epoch, self.epoch][is_raised];
