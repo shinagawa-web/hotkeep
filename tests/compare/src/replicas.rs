@@ -20,10 +20,12 @@ const DATABASES: usize = 16;
 const LOAD_TIME: Duration = Duration::from_secs(4);
 const DISTURBED_TIME: Duration = Duration::from_millis(2500);
 const PATIENCE: Duration = Duration::from_secs(20);
+const SHORT_PATIENCE: Duration = Duration::from_secs(2);
 const KEPT_COMMANDS: usize = 20_000;
 const SHOWN_KEYS: usize = 3;
 const SHOWN_COMMANDS: usize = 12;
 const SHOWN_LENGTH: usize = 240;
+const LEAST_ARGUMENT: i64 = -1000;
 const LIMIT: &str = "8mb";
 const SCRIPT: &str = "redis.call('INCR', KEYS[1]) return redis.call('RPUSH', KEYS[2], ARGV[1])";
 
@@ -50,10 +52,30 @@ fn words(line: &str) -> Words {
     line.split(' ').map(|word| word.into()).collect()
 }
 
+fn shown_words(words: &[Vec<u8>]) -> String {
+    let words = words.iter().map(|word| {
+        let start = &word[..word.len().min(SHOWN_LENGTH)];
+        start.escape_ascii().to_string()
+    });
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// Says which server and which question an error is about.
+fn explain(connection: &Connection, words: &[Vec<u8>], error: io::Error) -> io::Error {
+    let address = connection.get_ref().peer_addr();
+    let port = address.map_or(0, |address| address.port());
+    let words = shown_words(words);
+    io::Error::new(
+        error.kind(),
+        format!("port {port}, question \"{words}\": {error}"),
+    )
+}
+
 fn ask(connection: &mut Connection, words: &[Vec<u8>]) -> io::Result<Vec<u8>> {
-    connection.get_mut().write_all(&request(words))?;
     let mut reply = Vec::new();
-    read_reply(connection, &mut reply)?;
+    let written = connection.get_mut().write_all(&request(words));
+    let answered = written.and_then(|()| read_reply(connection, &mut reply));
+    answered.map_err(|error| explain(connection, words, error))?;
     Ok(reply)
 }
 
@@ -131,6 +153,39 @@ impl Server {
     fn follow(&self, port: u16) -> io::Result<()> {
         ask_line(&mut self.connect()?, &format!("REPLICAOF 127.0.0.1 {port}")).map(drop)
     }
+
+    /// Shows what the server does: its clients if it answers, and the threads and their stacks.
+    fn show_state(&self) {
+        let number = self.child.id();
+        println!(
+            "{}, port {}, process {number}:",
+            self.dir.display(),
+            self.port
+        );
+        for line in ["CLIENT LIST", "INFO"] {
+            match self.ask_soon(line) {
+                Ok(reply) => println!("{line}: {}", String::from_utf8_lossy(&reply)),
+                Err(error) => println!("{line}: {error}"),
+            }
+        }
+        let threads = format!(
+            "for task in /proc/{number}/task/*; do \
+            echo \"$task $(cat $task/comm) $(grep State $task/status) $(cat $task/wchan)\"; done; \
+            ! command -v gdb || timeout 20 gdb -p {number} -batch -ex 'thread apply all bt'"
+        );
+        match Command::new("sh").args(["-c", &threads]).output() {
+            Ok(output) => println!("{}", String::from_utf8_lossy(&output.stdout)),
+            Err(error) => println!("no threads: {error}"),
+        }
+    }
+
+    fn ask_soon(&self, line: &str) -> io::Result<Vec<u8>> {
+        let mut connection = self.connect()?;
+        connection
+            .get_ref()
+            .set_read_timeout(Some(SHORT_PATIENCE))?;
+        ask_line(&mut connection, line)
+    }
 }
 
 impl Drop for Server {
@@ -171,6 +226,25 @@ fn any_load(random: &mut Random) -> Words {
     }
 }
 
+/// A script gets the arguments that another writer has made for another script of the same name,
+/// so each of them can become the count of HRANDFIELD, SRANDMEMBER or ZRANDMEMBER. Valkey
+/// answers nobody else while it writes 9223372036854775807 fields.
+fn may_never_end(words: &Words) -> bool {
+    let names = [
+        "EVAL",
+        "EVAL_RO",
+        "EVALSHA",
+        "EVALSHA_RO",
+        "FCALL",
+        "FCALL_RO",
+    ];
+    let is_far_below = |word: &Vec<u8>| {
+        let number = str::from_utf8(word).ok().and_then(|text| text.parse().ok());
+        number.is_some_and(|number: i64| number < LEAST_ARGUMENT)
+    };
+    is_one_of(words, &names) && words.iter().any(is_far_below)
+}
+
 fn any_writes(random: &mut Random) -> Vec<Words> {
     if random.below(2) == 0 {
         return vec![any_load(random)];
@@ -186,7 +260,7 @@ fn any_writes(random: &mut Random) -> Vec<Words> {
     let mut commands = Vec::from(any_commands(random));
     commands.retain(|words| {
         let is_rare = is_one_of(words, &["FLUSHALL", "FLUSHDB", "SWAPDB"]);
-        !changes_connection(words) && (!is_rare || random.below(20) == 0)
+        !changes_connection(words) && !may_never_end(words) && (!is_rare || random.below(20) == 0)
     });
     commands
 }
@@ -203,7 +277,8 @@ fn write(server: &Server, seed: u64, start: Instant, stop: &AtomicBool) -> io::R
         let requests: Vec<u8> = commands.iter().flat_map(|words| request(words)).collect();
         connection.get_mut().write_all(&requests)?;
         for mut words in commands {
-            read_reply(&mut connection, &mut Vec::new())?;
+            read_reply(&mut connection, &mut Vec::new())
+                .map_err(|error| explain(&connection, &words, error))?;
             words.iter_mut().for_each(|word| word.truncate(40));
             written.push_back((start.elapsed(), words));
         }
@@ -463,17 +538,33 @@ fn play(binary: &PathBuf, seed: u64) -> io::Result<bool> {
             primary.port
         },
     ];
+    let result = play_on(&primary, &mut replicas, followed, &round, seed);
+    if let Err(error) = &result {
+        println!("seed {seed}: {error}");
+        primary.show_state();
+        replicas.iter().for_each(Server::show_state);
+    }
+    result
+}
+
+fn play_on(
+    primary: &Server,
+    replicas: &mut [Server; 2],
+    followed: [u16; 2],
+    round: &Round,
+    seed: u64,
+) -> io::Result<bool> {
     for (replica, port) in replicas.iter().zip(followed) {
         replica.follow(port)?;
     }
     let (start, stop) = (Instant::now(), AtomicBool::new(false));
     let (written, events) = scope(|scope| {
-        let (primary, stop) = (&primary, &stop);
+        let stop = &stop;
         let writers: Vec<_> = (0..WRITERS)
             .map(|writer| scope.spawn(move || write(primary, seed * WRITERS + writer, start, stop)))
             .collect();
         let events = if round.is_disturbed {
-            disturb(&mut replicas, followed, &mut Random::new(seed), start)
+            disturb(replicas, followed, &mut Random::new(seed), start)
         } else {
             Ok(Vec::new())
         };
@@ -490,7 +581,7 @@ fn play(binary: &PathBuf, seed: u64) -> io::Result<bool> {
     let mut is_same = true;
     for (number, replica) in replicas.iter().enumerate() {
         loop {
-            let [ours, theirs] = [read_all(&primary)?, read_all(replica)?];
+            let [ours, theirs] = [read_all(primary)?, read_all(replica)?];
             if ours == theirs {
                 break;
             }
@@ -511,7 +602,7 @@ fn play(binary: &PathBuf, seed: u64) -> io::Result<bool> {
         }
     }
     let count: usize = written.iter().map(VecDeque::len).sum();
-    let keys = read_all(&primary)?.len();
+    let keys = read_all(primary)?.len();
     let result = if is_same { "same" } else { "DIFFERENT" };
     println!(
         "seed {seed}: {result}, {count} commands kept, {keys} keys left, {} disturbances, {:.1} s",
