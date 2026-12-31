@@ -735,7 +735,7 @@ impl Cluster {
     pub fn reset(&mut self, new: Option<Id>, shard: Id, now: u64) -> Option<()> {
         let mut me = self.nodes.remove(&self.me)?;
         let others = self.nodes.keys();
-        self.left = others.map(|id| (*id, now + LEFT_TIME)).collect();
+        self.left.extend(others.map(|id| (*id, now + LEFT_TIME)));
         let keeps = u64::from(new.is_none());
         me.id = new.unwrap_or(self.me);
         me.primary = None;
@@ -945,6 +945,11 @@ impl Cluster {
         Some(self.others().into_iter().zip(iter::repeat(kind)).collect())
     }
 
+    fn answer_left(&mut self, message: &Message) -> Option<Vec<Letter>> {
+        let is_answered = message.kind == PING && self.left.contains_key(&message.from);
+        is_answered.then(|| self.letters(vec![(message.place, PONG)]))
+    }
+
     pub fn receive(
         &mut self,
         mut message: Message,
@@ -962,7 +967,9 @@ impl Cluster {
             .retain(|met, _| (met.address, met.port) != (place.address, place.port));
         let has_left = self.left.get(&from) > Some(&now);
         let is_met = self.meeting.len() < count || message.kind == MEET && !has_left;
-        (is_met || self.nodes.contains_key(&from)).then_some(())?;
+        if !is_met && !self.nodes.contains_key(&from) {
+            return self.answer_left(&message);
+        }
         let newer = self.find_newer(&message);
         let newer = newer.iter().filter(|_| message.kind != UPDATE);
         let newer = newer.filter_map(|id| self.nodes.get(id));
