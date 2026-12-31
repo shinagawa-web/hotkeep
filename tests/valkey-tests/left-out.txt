@@ -451,11 +451,6 @@ hyperloglog: PFADD / PFCOUNT cache invalidation works
 dump: RESTORE rejects stream with shared NACK across consumers
 hyperloglog: Corrupted dense HyperLogLogs are detected: Wrong length
 
-# Other reply: an ended key that was read stays until the sweep, with DEBUG SET-ACTIVE-EXPIRE 0
-expire: Server should lazy expire keys
-type/string: MSETEX with expired keys using XX
-multi: EXEC NX lazy-deletes expired condition key on primary
-
 # Needs the field qbuf of CLIENT LIST
 querybuf: query buffer resized correctly
 querybuf: query buffer resized correctly with fat argv
