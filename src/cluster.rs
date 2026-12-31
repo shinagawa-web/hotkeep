@@ -159,8 +159,9 @@ impl State {
         let primary = self.cluster.my_primary().map(|primary| primary.id);
         let states = owners.map(|(slot, owner)| {
             let is_here = usize::from(*owner == Some(self.cluster.me));
-            let is_open = self.cluster.open.contains_key(&(slot as u16));
-            let is_open = usize::from(is_open & primary.is_none());
+            let open = self.cluster.open.get(&(slot as u16));
+            let is_open = open.is_some_and(|open| open.is_taken | primary.is_none());
+            let is_open = usize::from(is_open);
             let state = [[ELSEWHERE, TAKING], [HERE, GIVING]][is_here][is_open];
             let state = [state, HELD][usize::from(is_holding) & is_here];
             let state = [state, FOLLOWED][usize::from(primary.is_some() && *owner == primary)];
