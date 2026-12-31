@@ -1476,6 +1476,12 @@ fn read_number(text: &[u8]) -> f64 {
     number.unwrap_or_default()
 }
 
+fn take_text<'a>(rest: &mut &'a [u8], length: usize) -> &'a [u8] {
+    let (text, after) = rest.split_at_checked(length).unwrap_or_default();
+    *rest = after.get(2..).unwrap_or_default();
+    text
+}
+
 unsafe fn push_reply(state: *mut lua_State, rest: &mut &[u8]) {
     let (kind, text, count) = read_line(rest);
     unsafe {
@@ -1492,11 +1498,8 @@ unsafe fn push_reply(state: *mut lua_State, rest: &mut &[u8]) {
                 }
             }
             b'$' | b'*' if count < 0.0 => ffi::lua_pushboolean(state, 0),
-            b'$' => {
-                let (text, after) = rest.split_at_checked(count as usize).unwrap_or_default();
-                *rest = after.get(2..).unwrap_or_default();
-                push_text(state, text);
-            }
+            b'$' => push_text(state, take_text(rest, count as usize)),
+            b'=' => push_verbatim(state, rest, count as usize),
             b'*' => push_list(state, rest, count as usize),
             b'%' | b'~' => {
                 push_fields(state, rest, count as usize, kind == b'%');
@@ -1504,6 +1507,18 @@ unsafe fn push_reply(state: *mut lua_State, rest: &mut &[u8]) {
             }
             _ => ffi::lua_pushnil(state),
         }
+    }
+}
+
+unsafe fn push_verbatim(state: *mut lua_State, rest: &mut &[u8], length: usize) {
+    let whole = take_text(rest, length);
+    let (format, text) = whole.split_at_checked(4).unwrap_or_default();
+    unsafe {
+        push_text(state, text);
+        wrap_last(state, c"string");
+        push_text(state, &format[..format.len().min(3)]);
+        ffi::lua_setfield(state, -2, c"format".as_ptr());
+        wrap_last(state, c"verbatim_string");
     }
 }
 
@@ -1659,9 +1674,10 @@ fn write_table(
         }
         return Ok(());
     }
-    if let Value::Table(parts) = table.raw_get(verbatim)? {
-        let format = parts.raw_get::<mlua::LuaString>("format")?;
-        let text = parts.raw_get::<mlua::LuaString>("string")?;
+    if let Value::Table(parts) = table.raw_get(verbatim)?
+        && let Value::String(format) = parts.raw_get("format")?
+        && let Value::String(text) = parts.raw_get("string")?
+    {
         if protocol == 3 {
             let format = [&*format.as_bytes(), b"   "].concat();
             let whole = [&format[..3], b":", &*text.as_bytes()].concat();
