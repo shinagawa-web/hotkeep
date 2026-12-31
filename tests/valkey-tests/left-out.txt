@@ -473,6 +473,9 @@ functions: FUNCTION - verify allow-oom allows running any command
 hyperloglog: PFADD / PFCOUNT cache invalidation works
 dump: RESTORE rejects stream with shared NACK across consumers
 
+# Other reply: DEBUG OBJECT still finds an expired key after it was read, with DEBUG SET-ACTIVE-EXPIRE 0
+type/string: MSETEX with expired keys using XX
+
 # Other reply: DBSIZE still counts an expired key after it was read, with DEBUG SET-ACTIVE-EXPIRE 0
 multi: EXEC NX lazy-deletes expired condition key on primary
 
