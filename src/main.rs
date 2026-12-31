@@ -3443,8 +3443,8 @@ async fn answer(
         replies.extend(error.as_bytes());
         return Some(());
     }
-    let is_write = commands::is_valid_write(name, request) || scripts::is_write(name, request);
-    if replicas::is_following() && is_write {
+    let is_write = || commands::is_valid_write(name, request) || scripts::is_write(name, request);
+    if replicas::is_following() && is_write() {
         if let Some(open) = transaction {
             open.failed = true;
         }
