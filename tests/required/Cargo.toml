@@ -3,6 +3,7 @@ name = "required"
 version = "0.0.0"
 edition = "2024"
 publish = false
+autotests = false
 
 [lib]
 test = false
@@ -10,3 +11,19 @@ doctest = false
 
 [dev-dependencies]
 support = { path = "../support" }
+
+[[test]]
+name = "group_1"
+path = "groups/1.rs"
+
+[[test]]
+name = "group_2"
+path = "groups/2.rs"
+
+[[test]]
+name = "group_3"
+path = "groups/3.rs"
+
+[[test]]
+name = "group_4"
+path = "groups/4.rs"

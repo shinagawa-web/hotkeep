@@ -5,8 +5,20 @@ cargo test --locked "$@" --tests --no-run >/tmp/built 2>&1 || {
   cat /tmp/built
   exit 1
 }
-sed -n 's/^ *Executable tests\/\(.*\)\.rs (\(.*\))$/\1 \2/p' /tmp/built |
-  xargs -P 8 -n 2 sh -c 'timeout -k 5 60 "$1" >"/tmp/$0.output" 2>&1 || echo "$0" >>/tmp/failed'
+# The files of the required tests are built into a few programs, which saves most of
+# the linking. Each file still runs in a process of its own, with a server of its own.
+sed -n 's/^ *Executable \(tests\|groups\)\/\(.*\)\.rs (\(.*\))$/\1 \2 \3/p' /tmp/built |
+  while read -r kind name program; do
+    if [ "$kind" = tests ]; then
+      echo "$name $program"
+    else
+      "$program" --list --format terse | sed -n "s|::.*: test\$| $program|p" | uniq
+    fi
+  done | sort >/tmp/files
+xargs -P 8 -n 2 sh -c '
+  tests=$("$1" --list --format terse | sed -n "s/^\($0::.*\): test\$/\1/p")
+  timeout -k 5 60 "$1" --exact $tests >"/tmp/$0.output" 2>&1 || echo "$0" >>/tmp/failed
+' </tmp/files
 for output in /tmp/*.output; do
   echo "     Running tests/$(basename "$output" .output).rs"
   cat "$output"

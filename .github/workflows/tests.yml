@@ -85,6 +85,8 @@ jobs:
           key: lint-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'tests/common.sh', '.github/workflows/tests.yml') }}
       - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
       - run: cargo +1.100.1 fmt --all --check
+      # cargo fmt does not find the files that build.rs puts into the test programs.
+      - run: rustfmt +1.100.1 --check --edition 2024 tests/required/tests/*.rs
       - run: cargo +1.100.1 clippy --locked --workspace --all-targets -- -D warnings
 
   fuzz:
