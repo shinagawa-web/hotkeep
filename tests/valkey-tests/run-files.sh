@@ -13,7 +13,8 @@ run_file() {
   # The names of this file under the reasons that start with "Not run: ".
   awk -v file="$file: " '/^# / { skip = /^# Not run: / } skip && index($0, file) == 1 { print substr($0, length(file) + 1) }' \
     "$left_out" >"$output/$file.skip"
-  "$server" --port "$port" --enable-debug-command yes >"$output/$file.server" 2>&1 &
+  # The tests expect the policy that Valkey starts with.
+  "$server" --port "$port" --enable-debug-command yes --maxmemory-policy noeviction >"$output/$file.server" 2>&1 &
   pid=$!
   for _ in {1..100}; do
     (: <"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break

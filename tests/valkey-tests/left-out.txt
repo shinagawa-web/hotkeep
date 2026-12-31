@@ -163,7 +163,7 @@ protocol: test verbatim str parsing
 querybuf: query buffer resized correctly when not idle
 replybufsize: verify reply buffer limits
 
-# Reads what is sent to a replica, with settings hotkeep does not have
+# Reads what is sent to a replica, with the command SYNC and settings that hotkeep does not have
 type/zset: ZMPOP propagate as pop with count command to replica
 type/zset: BZMPOP propagate as pop with count command to replica
 type/list: SWAPDB wants to wake blocked client, but the key already expired
@@ -203,23 +203,7 @@ multi: MULTI propagation of XREADGROUP
 scripting: SPOP: We can call scripts rewriting client->argv from Lua
 scripting: MGET: mget shouldn't be propagated in Lua
 scripting: EXPIRE: We can call scripts rewriting client->argv from Lua
-
-# Needs CONFIG RESETSTAT
-type/list: Blocking command accounted only once in commandstats after timeout
 type/string: MSETEX active expire with all expiration options
-hashexpire: HGETEX EX 0/past time works correctly with 1 field
-hashexpire: HGETEX PX 0/past time works correctly with 1 field
-hashexpire: HGETEX EXAT 0/past time works correctly with 1 field
-hashexpire: HGETEX PXAT 0/past time works correctly with 1 field
-hashexpire: HSETEX EX 0/past time works correctly with 2 fields
-hashexpire: HSETEX PX 0/past time works correctly with 2 fields
-hashexpire: HSETEX EXAT 0/past time works correctly with 2 fields
-hashexpire: HSETEX PXAT 0/past time works correctly with 2 fields
-hashexpire: HSETEX HEXPIRE 0/past time works correctly with 1 field
-hashexpire: HSETEX HPEXPIRE 0/past time works correctly with 1 field
-hashexpire: HSETEX HEXPIREAT 0/past time works correctly with 1 field
-hashexpire: HSETEX HPEXPIREAT 0/past time works correctly with 1 field
-lazyfree: lazy free a stream with deleted cgroup
 
 # Needs a field of INFO that hotkeep does not have
 type/zset: ZRANGEBYLEX with LIMIT offset across leaves - listpack
@@ -237,6 +221,7 @@ lazyfree: FLUSHDB ASYNC can reclaim memory in background
 lazyfree: lazy free a stream with all types of metadata
 scripting: SCRIPTING FLUSH ASYNC
 tls: INFO tls reports empty values when TLS disabled
+lazyfree: lazy free a stream with deleted cgroup
 
 # Needs keyspace notifications
 type/string: MSETEX keyspace notifications
@@ -278,11 +263,24 @@ pubsub: Keyspace notification: expired event (Expiration time is already expired
 pubsub: Keyspace notifications: evicted events
 pubsub: Keyspace notifications: test CONFIG GET/SET of event flags
 pubsub: Keyspace notifications: new key test
+hashexpire: HGETEX EX 0/past time works correctly with 1 field
+hashexpire: HGETEX PX 0/past time works correctly with 1 field
+hashexpire: HGETEX EXAT 0/past time works correctly with 1 field
+hashexpire: HGETEX PXAT 0/past time works correctly with 1 field
+hashexpire: HSETEX EX 0/past time works correctly with 2 fields
+hashexpire: HSETEX PX 0/past time works correctly with 2 fields
+hashexpire: HSETEX EXAT 0/past time works correctly with 2 fields
+hashexpire: HSETEX PXAT 0/past time works correctly with 2 fields
+hashexpire: HSETEX HEXPIRE 0/past time works correctly with 1 field
+hashexpire: HSETEX HPEXPIRE 0/past time works correctly with 1 field
+hashexpire: HSETEX HEXPIREAT 0/past time works correctly with 1 field
+hashexpire: HSETEX HPEXPIREAT 0/past time works correctly with 1 field
 
 # Needs CLIENT UNBLOCK or CLIENT PAUSE
 type/list: client unblock tests
 type/list: client unblock tests #2
 type/list: Blocking timeout following PAUSE should honor the timeout
+type/list: Blocking command accounted only once in commandstats after timeout
 
 # Needs COMMAND LIST, COMMAND DOCS or ACL DELUSER
 type/path_hash: Path Hash commands are registered with the PH prefix
@@ -322,9 +320,6 @@ introspection: CONFIG SET set immutable
 introspection: CONFIG GET hidden configs
 introspection: CONFIG GET multiple args
 latency-monitor: LATENCY of expire events are correctly collected
-
-# Other reply: FUNCTION LOAD and FUNCTION RESTORE work above maxmemory, Valkey refuses them
-functions: FUNCTION - verify OOM on function load and function restore
 
 # Needs the setting import-mode
 expire: import-source can be closed when import-mode is off
@@ -466,9 +461,6 @@ geo: GEOSEARCH BYPOLYGON standard operations
 geo: GEOSEARCH BYPOLYGON across hemispheres
 geo: GEOSEARCH BYPOLYGON overlapping edges
 
-# Fails only because the test before it, which is left out, does not delete its function
-functions: FUNCTION - verify allow-oom allows running any command
-
 # Reads bytes of the format of Valkey for a HyperLogLog or for DUMP
 hyperloglog: PFADD / PFCOUNT cache invalidation works
 dump: RESTORE rejects stream with shared NACK across consumers
@@ -478,15 +470,6 @@ type/string: MSETEX with expired keys using XX
 
 # Other reply: DBSIZE still counts an expired key after it was read, with DEBUG SET-ACTIVE-EXPIRE 0
 multi: EXEC NX lazy-deletes expired condition key on primary
-
-# Needs the policy noeviction of maxmemory: hotkeep removes keys and does not refuse the command with OOM
-multi: EXEC fails if there are errors while queueing commands #2
-multi: DISCARD should not fail during OOM
-multi: EXEC with only read commands should not be rejected when OOM
-multi: EXEC with at least one use-memory command should fail
-scripting: allow-oom shebang flag
-scripting: reject script do not cause a Lua stack leak
-scripting: Don't stop the dirty scripts when an OOM occurs midway through execution
 
 # Needs more fields in CLIENT INFO and CLIENT LIST, such as watch and qbuf
 querybuf: query buffer resized correctly
@@ -641,7 +624,7 @@ qos: Normal client rejected when total reaches maxclients even if normal quota h
 qos: Dynamic reconfiguration of maxclients-reserved and priority-subnets
 qos: Zero maxclients-reserved or empty priority-subnets disables reservation
 
-# Needs cjson.encode_max_depth in Lua
+# Needs cjson.encode_max_depth and other settings of cjson in Lua
 scripting: EVAL - JSON smoke test
 scripting: EVAL - JSON smoke test #2
 scripting: EVAL - JSON smoke test #3
@@ -653,155 +636,75 @@ scripting: Binary code loading failed #2
 scripting: Binary code loading failed #3
 scripting: Binary code loading failed #4
 
-# Needs DEBUG SET-DISABLE-DENY-SCRIPTS
+# Needs DEBUG SET-DISABLE-DENY-SCRIPTS: no other command gives a script such a reply
 scripting: test RESP2/2 big number protocol parsing
-scripting: test RESP2/2 map protocol parsing
-scripting: test RESP2/2 set protocol parsing
-scripting: test RESP2/2 double protocol parsing
-scripting: test RESP2/2 null protocol parsing
 scripting: test RESP2/2 verbatim protocol parsing
 scripting: test RESP2/2 true protocol parsing
 scripting: test RESP2/2 false protocol parsing
 scripting: test RESP2/3 big number protocol parsing
-scripting: test RESP2/3 map protocol parsing
-scripting: test RESP2/3 set protocol parsing
-scripting: test RESP2/3 double protocol parsing
-scripting: test RESP2/3 null protocol parsing
 scripting: test RESP2/3 verbatim protocol parsing
 scripting: test RESP2/3 true protocol parsing
 scripting: test RESP2/3 false protocol parsing
 scripting: test RESP3/2 big number protocol parsing
-scripting: test RESP3/2 map protocol parsing
-scripting: test RESP3/2 set protocol parsing
-scripting: test RESP3/2 double protocol parsing
-scripting: test RESP3/2 null protocol parsing
 scripting: test RESP3/2 verbatim protocol parsing
 scripting: test RESP3/2 true protocol parsing
 scripting: test RESP3/2 false protocol parsing
 scripting: test RESP3/3 big number protocol parsing
-scripting: test RESP3/3 map protocol parsing
-scripting: test RESP3/3 set protocol parsing
-scripting: test RESP3/3 double protocol parsing
-scripting: test RESP3/3 null protocol parsing
 scripting: test RESP3/3 verbatim protocol parsing
 scripting: test RESP3/3 true protocol parsing
 scripting: test RESP3/3 false protocol parsing
 scripting: test resp3 attribute protocol parsing
-scripting: Script block the time during execution
-scripting: TIME command using cached time
-scripting: Script block the time in some expiration related commands
-scripting: RESTORE expired keys with expiration time
 scripting: test RESP2/2 big number protocol parsing #2
-scripting: test RESP2/2 map protocol parsing #2
-scripting: test RESP2/2 set protocol parsing #2
-scripting: test RESP2/2 double protocol parsing #2
-scripting: test RESP2/2 null protocol parsing #2
 scripting: test RESP2/2 verbatim protocol parsing #2
 scripting: test RESP2/2 true protocol parsing #2
 scripting: test RESP2/2 false protocol parsing #2
 scripting: test RESP2/3 big number protocol parsing #2
-scripting: test RESP2/3 map protocol parsing #2
-scripting: test RESP2/3 set protocol parsing #2
-scripting: test RESP2/3 double protocol parsing #2
-scripting: test RESP2/3 null protocol parsing #2
 scripting: test RESP2/3 verbatim protocol parsing #2
 scripting: test RESP2/3 true protocol parsing #2
 scripting: test RESP2/3 false protocol parsing #2
 scripting: test RESP3/2 big number protocol parsing #2
-scripting: test RESP3/2 map protocol parsing #2
-scripting: test RESP3/2 set protocol parsing #2
-scripting: test RESP3/2 double protocol parsing #2
-scripting: test RESP3/2 null protocol parsing #2
 scripting: test RESP3/2 verbatim protocol parsing #2
 scripting: test RESP3/2 true protocol parsing #2
 scripting: test RESP3/2 false protocol parsing #2
 scripting: test RESP3/3 big number protocol parsing #2
-scripting: test RESP3/3 map protocol parsing #2
-scripting: test RESP3/3 set protocol parsing #2
-scripting: test RESP3/3 double protocol parsing #2
-scripting: test RESP3/3 null protocol parsing #2
 scripting: test RESP3/3 verbatim protocol parsing #2
 scripting: test RESP3/3 true protocol parsing #2
 scripting: test RESP3/3 false protocol parsing #2
 scripting: test resp3 attribute protocol parsing #2
-scripting: Script block the time during execution #2
-scripting: TIME command using cached time #2
-scripting: Script block the time in some expiration related commands #2
-scripting: RESTORE expired keys with expiration time #2
 scripting: test RESP2/2 big number protocol parsing #3
-scripting: test RESP2/2 map protocol parsing #3
-scripting: test RESP2/2 set protocol parsing #3
-scripting: test RESP2/2 double protocol parsing #3
-scripting: test RESP2/2 null protocol parsing #3
 scripting: test RESP2/2 verbatim protocol parsing #3
 scripting: test RESP2/2 true protocol parsing #3
 scripting: test RESP2/2 false protocol parsing #3
 scripting: test RESP2/3 big number protocol parsing #3
-scripting: test RESP2/3 map protocol parsing #3
-scripting: test RESP2/3 set protocol parsing #3
-scripting: test RESP2/3 double protocol parsing #3
-scripting: test RESP2/3 null protocol parsing #3
 scripting: test RESP2/3 verbatim protocol parsing #3
 scripting: test RESP2/3 true protocol parsing #3
 scripting: test RESP2/3 false protocol parsing #3
 scripting: test RESP3/2 big number protocol parsing #3
-scripting: test RESP3/2 map protocol parsing #3
-scripting: test RESP3/2 set protocol parsing #3
-scripting: test RESP3/2 double protocol parsing #3
-scripting: test RESP3/2 null protocol parsing #3
 scripting: test RESP3/2 verbatim protocol parsing #3
 scripting: test RESP3/2 true protocol parsing #3
 scripting: test RESP3/2 false protocol parsing #3
 scripting: test RESP3/3 big number protocol parsing #3
-scripting: test RESP3/3 map protocol parsing #3
-scripting: test RESP3/3 set protocol parsing #3
-scripting: test RESP3/3 double protocol parsing #3
-scripting: test RESP3/3 null protocol parsing #3
 scripting: test RESP3/3 verbatim protocol parsing #3
 scripting: test RESP3/3 true protocol parsing #3
 scripting: test RESP3/3 false protocol parsing #3
 scripting: test resp3 attribute protocol parsing #3
-scripting: Script block the time during execution #3
-scripting: TIME command using cached time #3
-scripting: Script block the time in some expiration related commands #3
-scripting: RESTORE expired keys with expiration time #3
 scripting: test RESP2/2 big number protocol parsing #4
-scripting: test RESP2/2 map protocol parsing #4
-scripting: test RESP2/2 set protocol parsing #4
-scripting: test RESP2/2 double protocol parsing #4
-scripting: test RESP2/2 null protocol parsing #4
 scripting: test RESP2/2 verbatim protocol parsing #4
 scripting: test RESP2/2 true protocol parsing #4
 scripting: test RESP2/2 false protocol parsing #4
 scripting: test RESP2/3 big number protocol parsing #4
-scripting: test RESP2/3 map protocol parsing #4
-scripting: test RESP2/3 set protocol parsing #4
-scripting: test RESP2/3 double protocol parsing #4
-scripting: test RESP2/3 null protocol parsing #4
 scripting: test RESP2/3 verbatim protocol parsing #4
 scripting: test RESP2/3 true protocol parsing #4
 scripting: test RESP2/3 false protocol parsing #4
 scripting: test RESP3/2 big number protocol parsing #4
-scripting: test RESP3/2 map protocol parsing #4
-scripting: test RESP3/2 set protocol parsing #4
-scripting: test RESP3/2 double protocol parsing #4
-scripting: test RESP3/2 null protocol parsing #4
 scripting: test RESP3/2 verbatim protocol parsing #4
 scripting: test RESP3/2 true protocol parsing #4
 scripting: test RESP3/2 false protocol parsing #4
 scripting: test RESP3/3 big number protocol parsing #4
-scripting: test RESP3/3 map protocol parsing #4
-scripting: test RESP3/3 set protocol parsing #4
-scripting: test RESP3/3 double protocol parsing #4
-scripting: test RESP3/3 null protocol parsing #4
 scripting: test RESP3/3 verbatim protocol parsing #4
 scripting: test RESP3/3 true protocol parsing #4
 scripting: test RESP3/3 false protocol parsing #4
 scripting: test resp3 attribute protocol parsing #4
-scripting: Script block the time during execution #4
-scripting: TIME command using cached time #4
-scripting: Script block the time in some expiration related commands #4
-scripting: RESTORE expired keys with expiration time #4
 
 # Not run: reads what is sent to a replica of a server that it starts inside of the test
 scripting: INCRBYFLOAT: We can call scripts expanding client->argv from Lua

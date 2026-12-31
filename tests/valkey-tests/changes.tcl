@@ -4,6 +4,11 @@
 # Inside of a test it still fails the test.
 rename r original_r
 proc r {args} {
+    set args [lmap word $args {without_debug_in_scripts $word}]
+    if {[string equal -nocase $args "debug set-disable-deny-scripts 1"]} {
+        # A test before leaves 10 ms, after which Valkey lets the time in a script go on.
+        set args {config set lua-time-limit 5000}
+    }
     if {$::cur_test eq "" && [regexp -nocase {^(config set|debug) } $args]} {
         catch {uplevel 1 [list original_r {*}$args]} reply
         return $reply
@@ -12,6 +17,35 @@ proc r {args} {
         set ::suite_hello $args
     }
     uplevel 1 [list original_r {*}$args]
+}
+
+# Scripts may not call DEBUG. Here they wait with a loop instead of DEBUG SLEEP, and get a reply of
+# the same kind as that of DEBUG PROTOCOL from other commands. No command replies with the other kinds.
+# The tests expect one line for each element of a set or map, so these become numbers.
+set ::other_calls {
+    null {local reply = \1.call('get', 'kind')}
+    double {\1.call('zadd', 'kind', 3.141, 'a') local reply = \1.call('zscore', 'kind', 'a')}
+    set {\1.call('sadd', 'kind', 0, 1, 2) local reply = numbers(\1.call('smembers', 'kind'))}
+    map {\1.call('hset', 'kind', 0, 0, 1, 1, 2, 0) local reply = numbers(\1.call('hgetall', 'kind'))}
+}
+set ::numbers {
+    local function numbers(reply)
+        local result = {}
+        for name, value in pairs(reply) do
+            value = type(value) == 'table' and numbers(value) or tonumber(value) or value
+            result[tonumber(name) or name] = value
+        end
+        return result
+    end
+}
+proc without_debug_in_scripts {text} {
+    regsub -all {(?:redis|server)\.call\("DEBUG", "SLEEP", ([0-9.]+)\)} $text \
+        {do local start = os.clock() repeat until os.clock() - start > \1 end} text
+    foreach {kind calls} $::other_calls {
+        append calls { \1.call('del', 'kind') return reply}
+        regsub -all "(redis|server)\\.call\\('debug', 'protocol', '$kind'\\)" $text "(function() $::numbers $calls end)()" text
+    }
+    return $text
 }
 
 # The suite waits for a reply without an end. Here a reply that does not come in time is an error.
