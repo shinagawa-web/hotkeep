@@ -155,10 +155,11 @@ pub fn move_member(
 }
 
 fn can_move(from: &[u8], to: &[u8], name: &[u8], held: &Locks) -> Outcome<bool> {
+    let target = find_set(to, held);
     let Some(source) = find_set(from, held)? else {
         return Ok(false);
     };
-    find_set(to, held)?;
+    target?;
     Ok(source.contains(name))
 }
 
