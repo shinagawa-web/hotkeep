@@ -64,6 +64,7 @@ const SMALL_GAIN: usize = 64 * 1024;
 const DEPTH: usize = 100;
 const TABLES: usize = 1_000_000;
 const KEPT: usize = 1000;
+const KEPT_OF_EVAL: usize = 500;
 const HASHES: usize = 100;
 const HASH_LENGTH: usize = 40;
 const SHORT_TEXT: usize = 1000;
@@ -228,7 +229,7 @@ pub static WORKERS: OnceLock<Vec<Handle>> = OnceLock::new();
 static LONG: AtomicUsize = AtomicUsize::new(0);
 static LONG_FUNCTION: AtomicBool = AtomicBool::new(false);
 static LONG_RUNS: Mutex<Vec<Long>> = Mutex::new(Vec::new());
-static SCRIPTS: LazyLock<Mutex<BTreeMap<String, Arc<Script>>>> = LazyLock::new(Mutex::default);
+static SCRIPTS: LazyLock<Mutex<Scripts>> = LazyLock::new(Mutex::default);
 
 thread_local! {
     pub static REFUSED: Cell<bool> = const { Cell::new(false) };
@@ -251,6 +252,18 @@ pub struct Script {
     adds_data: bool,
     names_all_keys: bool,
     habit: AtomicU8,
+}
+
+struct Known {
+    script: Arc<Script>,
+    used: Option<u64>,
+}
+
+#[derive(Default)]
+struct Scripts {
+    known: BTreeMap<String, Known>,
+    of_eval: BTreeMap<u64, String>,
+    uses: u64,
 }
 
 type Call = (String, Vec<Key>);
@@ -352,6 +365,56 @@ impl Script {
         match self.habit.load(Relaxed) {
             UNKNOWN if self.names_all_keys => KEEPS,
             habit => habit,
+        }
+    }
+}
+
+impl Scripts {
+    fn get(&self, hash: &str) -> Option<Arc<Script>> {
+        self.known.get(hash).map(|known| known.script.clone())
+    }
+
+    fn note_use(&mut self, hash: &str) {
+        let used = self
+            .known
+            .get_mut(hash)
+            .and_then(|known| known.used.as_mut());
+        if let Some(used) = used.filter(|used| **used != self.uses)
+            && let Some(hash) = self.of_eval.remove(used)
+        {
+            self.uses += 1;
+            *used = self.uses;
+            self.of_eval.insert(self.uses, hash);
+        }
+    }
+
+    fn keep(&mut self, hash: &str) {
+        let used = self.known.get_mut(hash).and_then(|known| known.used.take());
+        used.and_then(|used| self.of_eval.remove(&used));
+    }
+
+    fn find_used(&mut self, hash: &str, stays: bool) -> Option<Arc<Script>> {
+        if stays {
+            self.keep(hash);
+        } else {
+            self.note_use(hash);
+        }
+        self.get(hash)
+    }
+
+    fn add(&mut self, hash: &str, script: Arc<Script>, stays: bool) {
+        if !self.known.contains_key(hash) {
+            self.uses += 1;
+            let used = Some(self.uses);
+            self.known.insert(hash.into(), Known { script, used });
+            self.of_eval.insert(self.uses, hash.into());
+        }
+        if stays {
+            self.keep(hash);
+        }
+        if self.of_eval.len() > KEPT_OF_EVAL {
+            let oldest = self.of_eval.pop_first();
+            oldest.and_then(|(_, hash)| self.known.remove(&hash));
         }
     }
 }
@@ -668,7 +731,9 @@ pub fn use_state<T>(action: impl FnOnce(&mut State) -> T) -> Option<T> {
 
 fn is_stored(hash: &str) -> bool {
     let Some((_, name)) = hash.split_once(':') else {
-        return SCRIPTS.lock().is_ok_and(|known| known.contains_key(hash));
+        return SCRIPTS
+            .lock()
+            .is_ok_and(|known| known.known.contains_key(hash));
     };
     let found = functions::find(name.as_bytes(), false);
     found.is_some_and(|found| found.is_ok_and(|(known, _)| known == hash))
@@ -784,10 +849,11 @@ fn read_script(text: &[u8]) -> Result<Script, String> {
     }))
 }
 
-fn load(text: &[u8]) -> Option<Result<Found, Vec<u8>>> {
+fn load(text: &[u8], stays: bool) -> Option<Result<Found, Vec<u8>>> {
     let hash = find_hash(text);
-    if let Some(script) = SCRIPTS.lock().ok()?.get(&hash) {
-        return Some(Ok((hash, script.clone())));
+    let known = SCRIPTS.lock().ok()?.find_used(&hash, stays);
+    if let Some(script) = known {
+        return Some(Ok((hash, script)));
     }
     let script = match read_script(text) {
         Ok(script) => Arc::new(script),
@@ -797,15 +863,23 @@ fn load(text: &[u8]) -> Option<Result<Found, Vec<u8>>> {
         return Some(Err(error));
     }
     let mut scripts = SCRIPTS.lock().ok()?;
-    scripts.insert(hash.clone(), script.clone());
+    scripts.add(&hash, script.clone(), stays);
     Some(Ok((hash, script)))
 }
 
 fn find(hash: &[u8]) -> Option<Option<Found>> {
     let hash = str::from_utf8(hash).unwrap_or_default();
     let hash = hash.to_ascii_lowercase();
-    let script = SCRIPTS.lock().ok()?.get(&hash).cloned();
+    let script = SCRIPTS.lock().ok()?.get(&hash);
     Some(script.map(|script| (hash, script)))
+}
+
+fn find_used(hash: &[u8]) -> Option<Option<Found>> {
+    let found = find(hash)?;
+    if let Some((hash, _)) = &found {
+        SCRIPTS.lock().ok()?.note_use(hash);
+    }
+    Some(found)
 }
 
 fn is_flush_mode(modes: &[Key]) -> bool {
@@ -818,7 +892,7 @@ fn is_flush_mode(modes: &[Key]) -> bool {
 
 pub fn manage(subcommand: &[u8], words: &[Key], replies: &mut Vec<u8>) -> Option<()> {
     match (subcommand, words) {
-        (b"LOAD", [text]) => match load(text)? {
+        (b"LOAD", [text]) => match load(text, true)? {
             Ok((hash, _)) => bulk(hash.as_bytes(), replies)?,
             Err(error) => replies.extend(error),
         },
@@ -836,7 +910,7 @@ pub fn manage(subcommand: &[u8], words: &[Key], replies: &mut Vec<u8>) -> Option
             replies.extend(b"-ERR SCRIPT FLUSH only support SYNC|ASYNC option\r\n")
         }
         (b"FLUSH", _) => {
-            SCRIPTS.lock().ok()?.clear();
+            *SCRIPTS.lock().ok()? = Scripts::default();
             give_memory_back();
             replies.extend(b"+OK\r\n");
         }
@@ -926,9 +1000,9 @@ pub fn run(
     let found = if is_function {
         functions::find(text, name.ends_with(b"_RO"))?
     } else if name.starts_with(b"EVALSHA") {
-        find(text)?.ok_or_else(|| NO_SCRIPT.into())
+        find_used(text)?.ok_or_else(|| NO_SCRIPT.into())
     } else {
-        load(text)?
+        load(text, false)?
     };
     let (hash, script) = match found {
         Ok(found) => found,
