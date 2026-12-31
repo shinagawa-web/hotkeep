@@ -258,14 +258,23 @@ impl<'a> Search<'a> {
         let (west, east) = (west - MARGIN, east + MARGIN);
         let south = (south - MARGIN).max(-LATITUDE_LIMIT);
         let north = (north + MARGIN).min(LATITUDE_LIMIT);
-        let reach = match self.by {
-            b"BYBOX" => self.reach.0.hypot(self.reach.1),
-            _ => self.reach.0,
+        let (reach, least) = match self.by {
+            b"BYBOX" => (self.reach.0.hypot(self.reach.1), 3.0),
+            b"BYPOLYGON" => {
+                let edges = [(west, south), (west, north), (east, south), (east, north)];
+                let reaches = edges.map(|edge| distance(self.center, edge));
+                (reaches.into_iter().fold(0.0, f64::max), 1.0)
+            }
+            _ => (self.reach.0, 3.0),
         };
         let widened = COLD_LATITUDES.map(|latitude| self.center.1.abs() > latitude);
         let widened = widened.map(u32::from).iter().sum::<u32>();
-        let halves = (HALF_TURN / reach).log2().floor().clamp(3.0, 25.0) as u32 - widened;
-        let middle = ((west + east) / 2.0, (south + north) / 2.0);
+        let halves = (HALF_TURN / reach).log2().floor().clamp(least, 25.0) as u32;
+        let halves = halves.saturating_sub(widened);
+        let middle = match self.by {
+            b"BYPOLYGON" => self.center,
+            _ => ((west + east) / 2.0, (south + north) / 2.0),
+        };
         let is_near = |low: f64, middle: f64, high: f64, turn: f64, halves: u32| {
             let numbers = [low, middle, high];
             let numbers = numbers.map(|at| ((at / turn + 0.5) * f64::from(1 << halves)).floor());
