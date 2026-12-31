@@ -37,7 +37,9 @@ pub const OF_COMMAND: usize = 4;
 const COMMAND_NAMES: usize = 512;
 
 const COMMANDS_START: usize = TOTALS + DATABASES * OF_DATABASE;
-const PLACES: usize = COMMANDS_START + COMMAND_NAMES * OF_COMMAND;
+const IN_HAND: usize = COMMANDS_START + COMMAND_NAMES * OF_COMMAND;
+const PLACES: usize = IN_HAND + 1;
+const MOVING: [usize; 4] = [CONNECTIONS, RECEIVED, SENT, IN_HAND];
 const RATE_SAMPLES: usize = 16;
 const ENDS_START: i64 = 1_767_225_600_000;
 const FARTHEST: i64 = 1 << 40;
@@ -55,7 +57,10 @@ struct Rate {
     next: usize,
 }
 
-pub struct Input<'a>(pub ReadHalf<'a>);
+pub struct Input<'a> {
+    half: ReadHalf<'a>,
+    in_hand: u64,
+}
 
 pub struct Memory {
     pub used: usize,
@@ -79,11 +84,28 @@ thread_local! {
     static OWN: &'static Counts = register();
 }
 
+impl<'a> Input<'a> {
+    pub fn new(half: ReadHalf<'a>) -> Self {
+        Input { half, in_hand: 0 }
+    }
+
+    fn note_in_hand(&mut self, in_hand: u64) {
+        add(IN_HAND, in_hand.wrapping_sub(self.in_hand));
+        self.in_hand = in_hand;
+    }
+}
+
+impl Drop for Input<'_> {
+    fn drop(&mut self) {
+        self.note_in_hand(0);
+    }
+}
+
 impl<'a> Deref for Input<'a> {
     type Target = ReadHalf<'a>;
 
     fn deref(&self) -> &ReadHalf<'a> {
-        &self.0
+        &self.half
     }
 }
 
@@ -94,8 +116,10 @@ impl AsyncRead for Input<'_> {
         buffer: &mut ReadBuf,
     ) -> Poll<io::Result<()>> {
         let before = buffer.filled().len();
-        let read = Pin::new(&mut self.0).poll_read(context, buffer);
-        add(RECEIVED, (buffer.filled().len() - before) as u64);
+        let read = Pin::new(&mut self.half).poll_read(context, buffer);
+        let received = buffer.filled().len() - before;
+        add(RECEIVED, received as u64);
+        self.note_in_hand(u64::from(received > 0));
         read
     }
 }
@@ -241,6 +265,15 @@ pub fn sample_rate() {
 
 pub fn rate() -> u64 {
     hold(&RATE).samples.iter().sum::<u64>() / RATE_SAMPLES as u64
+}
+
+pub fn note_peak(seen: &mut Option<[u64; MOVING.len()]>) {
+    let moved = Some(MOVING.map(sum));
+    let is_working = sum(IN_HAND) != 0;
+    if is_working || *seen != moved {
+        measure_memory();
+        *seen = moved;
+    }
 }
 
 pub fn measure_memory() -> Option<Memory> {

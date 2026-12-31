@@ -655,7 +655,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     client.listed.set(FROM_PRIMARY, true);
     let (input, mut output) = stream.split();
     send(&mut output, &mut greeting).await?;
-    let mut input = BufReader::with_capacity(PIECE, Input(input));
+    let mut input = BufReader::with_capacity(PIECE, Input::new(input));
     for _ in 0..1 + usize::from(password.is_some()) + usize::from(*hands_over) {
         let line = timeout(LINK_LIMIT, read_line(&mut input, "")).await??;
         line.starts_with(b"+").then_some(()).ok_or("refused")?;

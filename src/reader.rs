@@ -26,7 +26,7 @@ pub struct Reader<'a> {
 impl<'a> Reader<'a> {
     pub fn new(input: ReadHalf<'a>) -> Reader<'a> {
         Reader {
-            input: Input(input),
+            input: Input::new(input),
             room: None,
             start: 0,
             end: 0,
