@@ -390,6 +390,13 @@ pub fn are_there() -> bool {
     ARE_THERE.load(Relaxed)
 }
 
+pub fn are_copied() -> bool {
+    let replicas = hold(&REPLICAS);
+    replicas
+        .values()
+        .all(|replica| replica.is_copied.load(Relaxed))
+}
+
 pub fn were_there() -> bool {
     WERE_THERE.load(Relaxed)
 }

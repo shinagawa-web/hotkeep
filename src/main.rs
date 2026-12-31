@@ -43,6 +43,7 @@ use measures::{Meter, has_password, hold};
 use packed::{Packed, Spot};
 use path_hashes::PathHash;
 use reader::Reader;
+use repeated::Repeated;
 use replicas::Changes;
 use slots::{SLOTS, find_slot};
 use sorted_set::SortedSet;
@@ -92,6 +93,7 @@ mod parts;
 mod path_hashes;
 mod places;
 mod reader;
+mod repeated;
 mod replicas;
 mod room;
 mod saving;
@@ -3236,8 +3238,10 @@ fn run_noted(
 ) -> Option<()> {
     let start = replies.len();
     let command = parts::Command::read(name, request, held);
+    let repeated = Repeated::read(name, request, held);
     let done = run_command(name, request, client, held, replies);
     command.and_then(|command| command.note(held, &replies[start..]));
+    repeated.and_then(|repeated| repeated.note(held));
     done
 }
 
