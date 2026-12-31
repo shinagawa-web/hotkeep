@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Write};
+use std::os::fd::AsFd;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -42,6 +43,7 @@ const QUEUE_LIMIT: usize = 256 * 1024 * 1024;
 const POSITION_PAUSE: Duration = Duration::from_secs(1);
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 const LINK_LIMIT: Duration = Duration::from_secs(60);
+const CATCH_UP_LIMIT: Duration = Duration::from_secs(1);
 
 pub static PORT: AtomicU16 = AtomicU16::new(0);
 static NAME: LazyLock<String> =
@@ -55,6 +57,9 @@ static ROUND: AtomicU64 = AtomicU64::new(0);
 static LAST_ROUND: AtomicU64 = AtomicU64::new(0);
 static PRIMARY: Mutex<Option<Primary>> = Mutex::new(None);
 static PASSWORD: Mutex<Option<Key>> = Mutex::new(None);
+static ASKED: Notify = Notify::const_new();
+static CAUGHT_UP: Notify = Notify::const_new();
+static IS_ASKED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static IS_APPLYING: Cell<bool> = const { Cell::new(false) };
@@ -259,6 +264,7 @@ impl Primary {
 impl Drop for Primary {
     fn drop(&mut self) {
         self.task.abort();
+        CAUGHT_UP.notify_waiters();
     }
 }
 
@@ -703,10 +709,59 @@ fn update_primary(round: u64, update: impl FnOnce(&mut Primary)) -> Option<()> {
         .map(update)
 }
 
+fn leaves_primary(request: &[Key]) -> bool {
+    let words: Vec<_> = request
+        .iter()
+        .map(|word| word.to_ascii_uppercase())
+        .collect();
+    let words: Vec<_> = words.iter().map(|word| &**word).collect();
+    matches!(
+        &*words,
+        [b"CLUSTER", b"FAILOVER", b"FORCE" | b"TAKEOVER"]
+            | [b"REPLICAOF" | b"SLAVEOF", b"NO", b"ONE"]
+            | [b"CLUSTER", b"REPLICATE", b"NO", b"ONE"]
+    )
+}
+
+pub async fn catch_up(request: &[Key]) {
+    if !is_following() || !leaves_primary(request) {
+        return;
+    }
+    let caught_up = CAUGHT_UP.notified();
+    IS_ASKED.store(true, Relaxed);
+    ASKED.notify_waiters();
+    let is_linked = hold(&PRIMARY).as_ref().is_some_and(Primary::is_linked);
+    if is_linked {
+        let _ = timeout(CATCH_UP_LIMIT, caught_up).await;
+    }
+}
+
+fn is_empty(socket: &std::net::TcpStream) -> bool {
+    !socket.peek(&mut [0]).is_ok_and(|length| length > 0)
+}
+
+async fn tell_when_empty<T>(
+    socket: &std::net::TcpStream,
+    arrived: &mut Arrived,
+    round: u64,
+    client: &mut Client,
+) -> T {
+    loop {
+        let asked = ASKED.notified();
+        if IS_ASKED.load(Relaxed) && is_empty(socket) {
+            IS_ASKED.store(false, Relaxed);
+            arrived.apply_whole(round, client);
+            CAUGHT_UP.notify_waiters();
+        }
+        asked.await;
+    }
+}
+
 async fn keep_following(address: Address, round: u64, mut hands_over: bool) {
     loop {
         let _ = follow_once(&address, round, &mut hands_over).await;
         update_primary(round, |primary| primary.is_linked = false);
+        CAUGHT_UP.notify_waiters();
         sleep(RETRY_PAUSE).await;
     }
 }
@@ -753,6 +808,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     let password = password.or(own.as_deref().map(Key::from));
     let mut client = Client::new(&stream, address, usize::MAX).ok_or("refused")?;
     client.listed.set(FROM_PRIMARY, true);
+    let socket = std::net::TcpStream::from(stream.as_fd().try_clone_to_owned()?);
     let (input, mut output) = stream.split();
     let mut input = BufReader::with_capacity(PIECE, Input::new(input));
     if let Some(password) = &password {
@@ -777,7 +833,12 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
             input.consume(length);
         } else {
             let next = read_request((&mut input).take(REQUEST_LIMIT), true);
-            request = timeout(LINK_LIMIT, next).await??;
+            let telling = tell_when_empty(&socket, &mut arrived, round, &mut client);
+            let next = timeout(LINK_LIMIT, first_of(next, telling)).await;
+            if !matches!(next, Ok(Ok(_))) {
+                arrived.apply_whole(round, &mut client);
+            }
+            request = next??;
             yield_now().await;
         }
         match &*request {
@@ -795,7 +856,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
                     primary.name = String::from_utf8_lossy(primary_name).into();
                 });
                 let mut confirmed = format!("{position}\r\n").into_bytes();
-                send(&mut output, &mut confirmed).await?;
+                let _ = send(&mut output, &mut confirmed).await;
             }
             _ if let Some(copy) = &mut copy => {
                 copy.add(request, round, &mut client).ok_or("not applied")?;
@@ -859,6 +920,10 @@ impl Arrived {
         self.shards
             .extend(keys.map(|key| first + find_shard(hash_key(key))));
         self.changes.queue(&name, request)
+    }
+
+    fn apply_whole(&mut self, round: u64, client: &mut Client) -> Option<()> {
+        (!self.in_multi).then(|| self.apply(round, client))?
     }
 
     pub fn apply(&mut self, round: u64, client: &mut Client) -> Option<()> {

@@ -157,6 +157,7 @@ pub struct Cluster {
     told_to_forget: BTreeMap<Id, u64>,
     left: BTreeMap<Id, u64>,
     turn: usize,
+    started: u64,
     ticked: u64,
 }
 
@@ -369,6 +370,7 @@ impl Cluster {
             told_to_forget: BTreeMap::new(),
             left: BTreeMap::new(),
             turn: 0,
+            started: now,
             ticked: now,
         };
         while !bytes.is_empty() {
@@ -496,6 +498,10 @@ impl Cluster {
         });
         (is_free & !keeps_keys).then_some(())?;
         self.follow(next)
+    }
+
+    pub fn is_silent(&self, node: &Node, now: u64) -> bool {
+        node.suspected && now > node.seen.max(self.started) + self.timeout
     }
 
     pub fn ask_by_hand(&mut self, goes_alone: bool, now: u64) {

@@ -835,7 +835,7 @@ fn fail_over(cluster: &mut Cluster, words: &[Key]) -> Result<(), String> {
     let option = words.first().map(|word| word.to_ascii_uppercase());
     let now = now() as u64;
     let primary = cluster.my_primary().ok_or(NOT_A_REPLICA);
-    let is_down = primary.map(|primary| primary.suspected);
+    let is_down = primary.map(|primary| cluster.is_silent(primary, now));
     match (option.as_deref(), words.len()) {
         (None, _) => {
             (!is_down?).then_some(()).ok_or(PRIMARY_IS_DOWN)?;
