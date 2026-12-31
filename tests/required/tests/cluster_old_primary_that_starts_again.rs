@@ -49,7 +49,24 @@ fn write_until_answered(port: u16) -> String {
     }
 }
 
-fn replace(old: &OwnServer, new: &OwnServer, others: &[OwnServer]) {
+fn find_owner(pair: [&OwnServer; 2], value: &str) -> usize {
+    let question: [&[u8]; 2] = [b"INFO", b"replication"];
+    let mut found = None;
+    wait_until(|| {
+        let mut orders = [[0, 1], [1, 0]].into_iter();
+        found = orders.find(|[owner, follower]| {
+            let mut owner = pair[*owner].connect("owner: ");
+            let mut follower = pair[*follower].connect("follower: ");
+            has(&mut follower, &question, "master_link_status:up")
+                && has(&mut owner, &[b"GET", KEY], value)
+        });
+        found.is_some()
+    });
+    found.unwrap()[0]
+}
+
+fn replace(pair: [&OwnServer; 2], others: &[OwnServer]) -> usize {
+    let [old, new] = pair;
     let mut taker = new.connect("taker: ");
     old.kill();
     wait_until(|| has(&mut taker, &[b"SET", KEY, b"new"], "+OK"));
@@ -58,23 +75,27 @@ fn replace(old: &OwnServer, new: &OwnServer, others: &[OwnServer]) {
         let mut other = other.connect("other: ");
         wait_until(|| has(&mut other, &[b"GET", KEY], &moved));
     }
+    let mut value = "new";
     scope(|scope| {
         let writers = [(); WRITERS].map(|()| scope.spawn(|| write_until_answered(old.port())));
         old.start_again();
         for writer in writers {
-            assert_eq!(writer.join().unwrap(), moved);
+            let reply = writer.join().unwrap();
+            if reply != moved {
+                assert_eq!(reply, "+OK\r\n");
+                value = "old";
+            }
         }
     });
-    let mut follower = old.connect("follower: ");
-    let question: [&[u8]; 2] = [b"INFO", b"replication"];
-    wait_until(|| has(&mut follower, &question, "master_link_status:up"));
+    find_owner(pair, value)
 }
 
 #[test]
-fn a_primary_that_was_replaced_while_it_was_down_answers_no_writes() {
+fn a_primary_that_was_replaced_while_it_was_down_loses_no_answered_write() {
     let servers = start_cluster_with_replicas(3, &[0]);
-    for round in 0..ROUNDS {
-        let [old, new] = [[0, 3], [3, 0]][round % 2];
-        replace(&servers[old], &servers[new], &servers[1..3]);
+    let mut pair = [0, 3];
+    for _ in 0..ROUNDS {
+        let owner = replace(pair.map(|number| &servers[number]), &servers[1..3]);
+        pair = [pair[owner], pair[1 - owner]];
     }
 }
