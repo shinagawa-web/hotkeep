@@ -1310,7 +1310,9 @@ impl Run<'_> {
             (!is_held).then_some(()).ok_or(TRY_LATER)?;
             let slot = keys.first().map(|key| find_slot(key)).or(self.slot);
             let is_other = self.in_one_slot && self.slot.is_some() && slot != self.slot;
-            (!is_other).then_some(()).ok_or(OTHER_SLOT)?;
+            let is_refused = self.reads_only && named.is_write;
+            let refused = [OTHER_SLOT, ONLY_READS][usize::from(is_refused)];
+            (!is_other).then_some(()).ok_or(refused)?;
             self.first_slot = self.first_slot.or(slot);
             self.slot = slot;
         }
