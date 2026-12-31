@@ -576,6 +576,31 @@ impl Locks {
         items.iter().flatten().for_each(|item| item.touch_key());
         items
     }
+
+    fn fetch_last(&self, hashes: &[u64]) {
+        if !has_many(self.database) {
+            return;
+        }
+        let step = usize::from(cluster::is_on());
+        let numbers = hashes
+            .iter()
+            .map(|hash| self.database * SHARDS + find_shard(*hash));
+        let tables = numbers.enumerate().map(|(count, number)| {
+            let rows = &self.tables.get(number)?.rows;
+            let place = rows.items.len().checked_sub(1 + count * step)?;
+            Some((rows, &rows.items[place]))
+        });
+        let mut last = [None; FETCH_TOGETHER];
+        for ((place, found), hash) in last.iter_mut().zip(tables).zip(hashes) {
+            *place = found.inspect(|(rows, item)| {
+                rows.touch_after(*hash as u32);
+                item.touch();
+            });
+        }
+        for (rows, item) in last.iter().flatten() {
+            rows.touch_slot(item.hash);
+        }
+    }
 }
 
 impl Drop for Locks {
@@ -713,7 +738,7 @@ impl Transaction {
             let checked = cluster::check_keys(
                 b"EXEC",
                 keys,
-                self.is_asking,
+                [self.is_asking, false],
                 is_reading,
                 self.changes_data(),
                 held,
@@ -1645,6 +1670,14 @@ impl<T: Row> Rows<T> {
 
     fn touch_first(&self) {
         black_box(self.items.first().map(Row::hash));
+    }
+
+    fn touch_after(&self, hash: u32) {
+        let slots = self.index.iter().skip(self.first_slot(hash));
+        for content in slots.take_while(|content| **content != FREE) {
+            let position = content & self.position_bits();
+            black_box(self.items[position as usize].hash());
+        }
     }
 
     fn is_at(&self, position: usize, hash: u32, key: &[u8]) -> bool {
@@ -3114,7 +3147,7 @@ fn read_hexadecimal(text: &[u8]) -> Option<(u8, &[u8])> {
 fn check_request(
     name: &[u8],
     request: &[Key],
-    is_asking: bool,
+    [is_asking, is_queued]: [bool; 2],
     client: &Client,
     held: &mut Locks,
 ) -> Option<Option<String>> {
@@ -3127,7 +3160,7 @@ fn check_request(
     let checked = cluster::check_keys(
         name,
         &keys.collect::<Vec<_>>(),
-        is_asking,
+        [is_asking, is_queued],
         client.is_reading,
         commands::is_write(name) || scripts::is_write(name, request),
         held,
@@ -3287,7 +3320,8 @@ async fn answer(
         return Some(());
     }
     let is_asking = transaction.as_ref().is_some_and(|open| open.is_asking);
-    let is_asking = mem::replace(&mut client.is_asking, name == b"ASKING") || is_asking;
+    let asks_next = name == b"ASKING" && transaction.is_none();
+    let is_asking = mem::replace(&mut client.is_asking, asks_next) || is_asking;
     let is_asking = is_asking || name == b"RESTORE-ASKING";
     let mut is_held = false;
     let (error, mut held) = loop {
@@ -3301,7 +3335,8 @@ async fn answer(
         if transaction.is_none() {
             scripts::lock_ahead(name, request, &mut held)?;
         }
-        let error = check_request(name, request, is_asking, client, &mut held)?;
+        let how = [is_asking, transaction.is_some()];
+        let error = check_request(name, request, how, client, &mut held)?;
         is_held = transaction.is_none() && migrate::holds(name, request, &held);
         let is_late = is_held || cluster::is_holding(name) && may_change();
         if !is_late && error.as_deref() != Some(cluster::HELD_BACK) {
@@ -4108,6 +4143,7 @@ fn delete(keys: &[Key], held: &mut Locks) -> Option<usize> {
     let mut deleted = 0;
     for (hashes, keys) in in_groups(&hashes, keys) {
         held.fetch(hashes);
+        held.fetch_last(hashes);
         for (hash, key) in hashes.iter().zip(keys) {
             deleted += delete_one(*hash, key, held)?;
         }

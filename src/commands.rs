@@ -716,7 +716,7 @@ fn find_keys<'a>(
         EverySecond => (&[][..], &request[1..], 2),
         Counted => (find_counted(&request[1..])?, &[][..], 1),
         TimeoutAndCounted => (find_counted(&request[2..])?, &[][..], 1),
-        AfterStreams => (streams::read_streams(name, request).ok()?.keys, &[][..], 1),
+        AfterStreams => (streams::find_keys(request)?, &[][..], 1),
         CountedPairs => (&[][..], find_paired(&request[1..])?, 2),
         TargetAndCounted => (&request[1..2], find_counted(&request[2..])?, 1),
         Migrated => (migrate::read(request).ok()?.keys, &[][..], 1),

@@ -125,6 +125,7 @@ pub struct Cluster {
     claimed: Vec<u64>,
     unclaimed: BTreeSet<usize>,
     taken: BTreeMap<u16, (Id, u64)>,
+    dropped: BTreeMap<u16, (Id, u64)>,
     given: BTreeMap<usize, u64>,
     epoch: u64,
     timeout: u64,
@@ -332,6 +333,7 @@ impl Cluster {
             claimed: vec![0; SLOTS],
             unclaimed: BTreeSet::new(),
             taken: BTreeMap::new(),
+            dropped: BTreeMap::new(),
             given: BTreeMap::new(),
             epoch: 0,
             timeout,
@@ -388,6 +390,7 @@ impl Cluster {
         (me.primary, me.shard) = (Some(id), shard);
         self.open.clear();
         self.given.clear();
+        self.dropped.clear();
         self.held.clear();
         self.taker = None;
         self.by_hand_until = 0;
@@ -492,6 +495,7 @@ impl Cluster {
         self.ranges.take();
         self.unclaimed.remove(&slot);
         self.taken.remove(&(slot as u16));
+        self.dropped.remove(&(slot as u16));
         self.given.remove(&slot);
         let before = mem::replace(&mut self.owners[slot], owner);
         let bit = 1 << (slot % 8);
@@ -660,7 +664,9 @@ impl Cluster {
 
     pub fn delete_slots(&mut self, slots: impl Iterator<Item = usize>) {
         for slot in slots {
+            let taken = self.taken.remove_entry(&(slot as u16));
             self.set_owner(slot, None);
+            self.dropped.extend(taken);
         }
         self.close_slots();
     }
@@ -711,6 +717,7 @@ impl Cluster {
         self.unclaimed.clear();
         self.open.clear();
         self.taken.clear();
+        self.dropped.clear();
         self.given.clear();
         self.taker = None;
         self.by_hand_until = 0;
@@ -773,12 +780,19 @@ impl Cluster {
             let is_kept = !is_related & !is_later;
             is_kept & is_old & has(told, usize::from(*slot)) & (now < *until)
         });
+        let is_older = message.epoch < me.epoch;
+        self.dropped.retain(|slot, (source, until)| {
+            let is_kept = is_older & has(told, usize::from(*slot)) & (now < *until);
+            (*source != from) | is_kept
+        });
         let confirmed = self.slots.get_mut(&from).map_or(0, |slots| {
             slots.confirmed = [slots.confirmed, now][usize::from(is_same)];
             slots.confirmed
         });
         for slot in 0..SLOTS * usize::from(!is_same) {
-            let has = has(told, slot) && !taken.contains_key(&(slot as u16));
+            let dropped = self.dropped.get(&(slot as u16));
+            let is_refused = dropped.is_some_and(|(source, _)| *source == from);
+            let has = has(told, slot) && !taken.contains_key(&(slot as u16)) && !is_refused;
             let owner = self.owners[slot];
             let before = || self.nodes.get(&owner?);
             let is_newer = || before().is_none_or(|node| message.is_after(node, slot));
