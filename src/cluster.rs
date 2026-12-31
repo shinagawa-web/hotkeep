@@ -529,6 +529,7 @@ pub fn receive(words: &[Key], stream: &TcpStream) -> Option<()> {
                 });
             }
         }
+        [channel, text, _] => channels::publish_sharded(channel, text, &mut Vec::new())?,
         words => {
             let (channel, text) = (words.first()?, words.get(1)?);
             channels::publish(channel, text, &mut Vec::new())?;
@@ -537,10 +538,16 @@ pub fn receive(words: &[Key], stream: &TcpStream) -> Option<()> {
     Some(())
 }
 
-pub fn publish(channel: &[u8], text: &[u8]) -> Option<()> {
+pub fn publish(name: &[u8], channel: &[u8], text: &[u8]) -> Option<()> {
     let mut state = STATE.get()?.lock().ok()?;
-    let bytes = Arc::new(build(&[MESSAGE, channel, text])?);
-    for place in state.cluster.others() {
+    let words = [MESSAGE, channel, text, name];
+    let (places, count) = if commands::names_channels(name) {
+        (state.cluster.others_of_shard(), 4)
+    } else {
+        (state.cluster.others(), 3)
+    };
+    let bytes = Arc::new(build(&words[..count])?);
+    for place in places {
         state.send(place, bytes.clone());
     }
     Some(())
@@ -605,6 +612,7 @@ pub fn check_keys(
     changes_data: bool,
     held: &mut Locks,
 ) -> Option<Result<(), String>> {
+    let is_reading = is_reading || commands::names_channels(name);
     let mut slots = keys.iter().map(|key| find_slot(key));
     let Some(slot) = slots.next() else {
         return Some(Ok(()));

@@ -650,6 +650,10 @@ pub fn needs_room(name: &[u8], request: &[Key]) -> bool {
     find_valid(name, request).is_some() && adds_data(name, request)
 }
 
+pub fn names_channels(name: &[u8]) -> bool {
+    matches!(name, b"SPUBLISH" | b"SSUBSCRIBE" | b"SUNSUBSCRIBE")
+}
+
 pub fn is_script(name: &[u8]) -> bool {
     name.starts_with(b"EVAL") || name.starts_with(b"FCALL")
 }
