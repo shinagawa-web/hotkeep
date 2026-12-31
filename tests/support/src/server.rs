@@ -162,8 +162,13 @@ pub fn launch_server(port: u16, arguments: &[&str], variables: &[(&str, &str)]) 
 }
 
 pub fn start_cluster(count: usize) -> Vec<OwnServer> {
+    start_cluster_with_replicas(count, &[])
+}
+
+pub fn start_cluster_with_replicas(primaries: usize, followed: &[usize]) -> Vec<OwnServer> {
     const SLOTS: usize = 16_384;
     let deadline = Instant::now() + 3 * TIMEOUT;
+    let count = primaries + followed.len();
     let bus_ports: Vec<_> = (0..count).map(|_| free_port().unwrap()).collect();
     let servers: Vec<_> = bus_ports
         .iter()
@@ -184,14 +189,16 @@ pub fn start_cluster(count: usize) -> Vec<OwnServer> {
         .map(|server| server.connect(&format!("server on port {}: ", server.port())))
         .collect();
     for (number, connection) in connections.iter_mut().enumerate() {
-        let first = number * SLOTS / count;
-        let last = (number + 1) * SLOTS / count - 1;
+        let first = number * SLOTS / primaries;
+        let last = (number + 1) * SLOTS / primaries - 1;
         let epoch = number + 1;
-        commands::run(
-            connection,
-            &format!("CLUSTER ADDSLOTSRANGE {first} {last}"),
-            OK,
-        );
+        if number < primaries {
+            commands::run(
+                connection,
+                &format!("CLUSTER ADDSLOTSRANGE {first} {last}"),
+                OK,
+            );
+        }
         commands::run(connection, &format!("CLUSTER SET-CONFIG-EPOCH {epoch}"), OK);
     }
     for (server, bus_port) in servers.iter().zip(&bus_ports).skip(1) {
@@ -222,6 +229,24 @@ pub fn start_cluster(count: usize) -> Vec<OwnServer> {
         assert!(Instant::now() < deadline, "the cluster is not ready");
         sleep(Duration::from_millis(20));
     }
+    let (first, replicas) = connections.split_at_mut(primaries);
+    for (replica, number) in replicas.iter_mut().zip(followed) {
+        let id = ask_text(&mut first[*number], "CLUSTER MYID");
+        commands::run(replica, &format!("CLUSTER REPLICATE {}", id.trim()), OK);
+    }
+    let is_linked = |connection: &mut Connection| {
+        ask_text(connection, "INFO replication").contains("master_link_status:up")
+    };
+    let knows_all = |connection: &mut Connection| {
+        let nodes = ask_text(connection, "CLUSTER NODES");
+        nodes.matches("slave").count() == followed.len()
+    };
+    while !connections[primaries..].iter_mut().all(is_linked)
+        || !connections.iter_mut().all(knows_all)
+    {
+        assert!(Instant::now() < deadline, "the replicas are not ready");
+        sleep(Duration::from_millis(20));
+    }
 
     let mut subscribers: Vec<_> = servers
         .iter()
@@ -250,6 +275,18 @@ pub fn start_cluster(count: usize) -> Vec<OwnServer> {
             "messages do not reach all servers"
         );
     }
+}
+
+fn ask_text(connection: &mut Connection, line: &str) -> String {
+    let words: Vec<_> = line.split(' ').map(str::as_bytes).collect();
+    connection.send(&request(&words));
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n") {
+        head.extend(connection.receive_exactly(1));
+    }
+    let head = String::from_utf8(head).unwrap();
+    let length: usize = head[1..].trim_end().parse().unwrap();
+    String::from_utf8(connection.receive_exactly(length + 2)).unwrap()
 }
 
 fn spawn_own(arguments: &[String], variables: &[(String, String)], port: u16, dir: &Path) -> Child {
