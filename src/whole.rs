@@ -1,8 +1,7 @@
 use std::cell::OnceCell;
-use std::cmp::Ordering;
 use std::fmt::NumBuffer;
 use std::mem;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 
 use crate::packed::Packed;
 use crate::{allocated, parse_number, write_integer};
@@ -14,9 +13,16 @@ const WIDTH: u16 = 15;
 const LARGE: u16 = 16;
 const SIZE: u32 = 5;
 const SHORT_ROOM: usize = size_of::<u128>();
+const INSIDE: usize = 30;
 
 #[derive(Clone)]
-pub struct Whole(Box<[u8]>);
+pub struct Whole(Block);
+
+#[derive(Clone)]
+enum Block {
+    Inside { length: u8, bytes: [u8; INSIDE] },
+    Apart(Box<[u8]>),
+}
 
 #[derive(Clone)]
 pub struct Digits {
@@ -25,6 +31,73 @@ pub struct Digits {
 }
 
 pub type Shown = OnceCell<Vec<Digits>>;
+
+impl Deref for Block {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Block::Inside { length, bytes } => &bytes[..usize::from(*length)],
+            Block::Apart(bytes) => bytes,
+        }
+    }
+}
+
+impl DerefMut for Block {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match self {
+            Block::Inside { length, bytes } => &mut bytes[..usize::from(*length)],
+            Block::Apart(bytes) => bytes,
+        }
+    }
+}
+
+impl Block {
+    fn new(length: usize) -> Self {
+        if length > INSIDE {
+            return Block::Apart(vec![0; length].into());
+        }
+        Block::Inside {
+            length: length as u8,
+            bytes: [0; INSIDE],
+        }
+    }
+
+    fn grow(&mut self, size: usize) {
+        let before = self.len();
+        match self {
+            Block::Inside { length, .. } if before + size <= INSIDE => *length += size as u8,
+            Block::Inside { .. } => {
+                let mut block = Block::new(before + size);
+                block[..before].copy_from_slice(self);
+                *self = block;
+            }
+            Block::Apart(bytes) => {
+                let mut longer = mem::take(bytes).into_vec();
+                longer.reserve_exact(size);
+                longer.resize(before + size, 0);
+                *bytes = longer.into();
+            }
+        }
+    }
+
+    fn cut(&mut self, size: usize) {
+        let after = self.len() - size;
+        match self {
+            Block::Inside { length, .. } => *length = after as u8,
+            Block::Apart(bytes) if after > INSIDE => {
+                let mut shorter = mem::take(bytes).into_vec();
+                shorter.truncate(after);
+                *bytes = shorter.into();
+            }
+            Block::Apart(_) => {
+                let mut block = Block::new(after);
+                block.copy_from_slice(&self[..after]);
+                *self = block;
+            }
+        }
+    }
+}
 
 impl Deref for Digits {
     type Target = [u8];
@@ -83,7 +156,7 @@ impl Whole {
     }
 
     pub fn memory(&self) -> usize {
-        allocated(self.0.len())
+        room(self.0.len())
     }
 
     pub fn was_large(&self) -> bool {
@@ -91,21 +164,12 @@ impl Whole {
     }
 
     pub fn find(&self, wanted: i64) -> Result<usize, usize> {
-        if self.width() == 2 {
-            let numbers = self.0[..self.numbers_end()].as_chunks().0;
-            return numbers
-                .binary_search_by_key(&wanted, |number| i16::from_le_bytes(*number).into());
+        let bytes = &self.0[..self.numbers_end()];
+        match self.width() {
+            2 => search(bytes, wanted, i16::from_le_bytes),
+            4 => search(bytes, wanted, i32::from_le_bytes),
+            _ => search(bytes, wanted, i64::from_le_bytes),
         }
-        let (mut start, mut end) = (0, self.len());
-        while start < end {
-            let middle = (start + end) / 2;
-            match self.number(middle).cmp(&wanted) {
-                Ordering::Less => start = middle + 1,
-                Ordering::Equal => return Ok(middle),
-                Ordering::Greater => end = middle,
-            }
-        }
-        Err(start)
     }
 
     pub fn digits(&self, position: usize) -> Digits {
@@ -151,13 +215,10 @@ impl Whole {
             self.0 = pack(&numbers, width, end);
             return Some(());
         }
-        let mut bytes = mem::take(&mut self.0).into_vec();
-        let (start, before) = (position * width, bytes.len());
-        bytes.reserve_exact(width);
-        bytes.resize(before + width, 0);
-        bytes.copy_within(start..before, start + width);
-        bytes[start..][..width].copy_from_slice(&number.to_le_bytes()[..width]);
-        self.0 = bytes.into_boxed_slice();
+        let (start, before) = (position * width, self.0.len());
+        self.0.grow(width);
+        self.0.copy_within(start..before, start + width);
+        self.0[start..][..width].copy_from_slice(&number.to_le_bytes()[..width]);
         self.set_end(end);
         Some(())
     }
@@ -166,10 +227,9 @@ impl Whole {
         let digits = self.digits(position);
         let (width, end) = (self.width(), self.end());
         let less = u16::from(end & LARGE == 0) * digits.len() as u16;
-        let mut bytes = mem::take(&mut self.0).into_vec();
-        bytes.copy_within((position + 1) * width.., position * width);
-        bytes.truncate(bytes.len() - width);
-        self.0 = bytes.into_boxed_slice();
+        self.0
+            .copy_within((position + 1) * width.., position * width);
+        self.0.cut(width);
         self.set_end(end - (less << SIZE));
         digits
     }
@@ -219,6 +279,15 @@ pub fn read_whole(name: &[u8]) -> Option<i64> {
     parse_number(name, i64::MIN..=i64::MAX)
 }
 
+fn search<const WIDTH: usize, T: Into<i64>>(
+    bytes: &[u8],
+    wanted: i64,
+    read: fn([u8; WIDTH]) -> T,
+) -> Result<usize, usize> {
+    let numbers = bytes.as_chunks().0;
+    numbers.binary_search_by_key(&wanted, |number| read(*number).into())
+}
+
 fn read_all<const WIDTH: usize, T: Into<i64>>(
     bytes: &[u8],
     read: fn([u8; WIDTH]) -> T,
@@ -231,17 +300,22 @@ fn find_end(count: usize, width: usize, size: usize, was_large: bool) -> Option<
     if was_large || !Packed::can_hold(count, size) {
         return Some(LARGE | width as u16);
     }
-    let is_smaller = allocated(count * width + END) <= allocated(size + count + 1);
+    let is_smaller = room(count * width + END) <= allocated(size + count + 1);
     is_smaller.then_some((size as u16) << SIZE | width as u16)
 }
 
-fn pack(numbers: &[i64], width: usize, end: u16) -> Box<[u8]> {
-    let mut bytes = Vec::with_capacity(numbers.len() * width + END);
-    for number in numbers {
-        bytes.extend_from_slice(&number.to_le_bytes()[..width]);
+fn room(length: usize) -> usize {
+    allocated(length) * usize::from(length > INSIDE)
+}
+
+fn pack(numbers: &[i64], width: usize, end: u16) -> Block {
+    let mut block = Block::new(numbers.len() * width + END);
+    for (place, number) in block.chunks_exact_mut(width).zip(numbers) {
+        place.copy_from_slice(&number.to_le_bytes()[..width]);
     }
-    bytes.extend(end.to_le_bytes());
-    bytes.into_boxed_slice()
+    let start = numbers.len() * width;
+    block[start..].copy_from_slice(&end.to_le_bytes());
+    block
 }
 
 fn fitting_width(number: i64) -> usize {
@@ -263,6 +337,7 @@ fn count_digits(number: i64) -> usize {
     digits as usize + 1 + usize::from(number < 0)
 }
 
+#[inline(never)]
 fn write_all(numbers: impl Iterator<Item = i64>, room: usize, replies: &mut Vec<u8>) {
     let mut end = replies.len();
     replies.resize(end + room + SHORT_ROOM, 0);

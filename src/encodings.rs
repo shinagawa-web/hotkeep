@@ -52,7 +52,8 @@ fn has_long(packed: &Packed) -> bool {
 
 fn is_small_hash(hash: &Hash) -> bool {
     match hash {
-        Hash::Small(packed) | Hash::Timed(packed) => !has_long(packed),
+        Hash::Small(packed) => !has_long(packed),
+        Hash::Timed(packed) => !has_long(packed),
         _ => matches!(hash, Hash::Large(large) if !large.was_large),
     }
 }

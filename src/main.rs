@@ -178,6 +178,7 @@ const FIELD_EXPIRY_MEMORY: usize = 35;
 const GROUP_MEMORY: usize = 32;
 const HASH_MEMORY: usize = 64;
 const LIST_MEMORY: usize = 48;
+const TIMED_MEMORY: usize = 32;
 const SET_MEMORY: usize = 64;
 const _: () = assert!(size_of::<Group>() <= GROUP_MEMORY);
 
@@ -323,7 +324,7 @@ struct Transaction {
 #[derive(Clone)]
 enum Hash {
     Small(Packed),
-    Timed(Packed),
+    Timed(Box<Packed>),
     Large(Box<LargeHash>),
     Expiring(Box<ExpiringHash>),
 }
@@ -921,7 +922,8 @@ impl Hash {
 
     fn memory(&self) -> usize {
         match self {
-            Hash::Small(packed) | Hash::Timed(packed) => packed.memory(),
+            Hash::Small(packed) => packed.memory(),
+            Hash::Timed(packed) => TIMED_MEMORY + packed.memory(),
             Hash::Large(large) => HASH_MEMORY + large.fields.room() + large.memory,
             Hash::Expiring(expiring) => expiring.memory(),
         }
@@ -959,7 +961,8 @@ impl Hash {
 
     fn value(&self, position: usize) -> &[u8] {
         match self {
-            Hash::Small(packed) | Hash::Timed(packed) => packed.entry(position * 2 + 1),
+            Hash::Small(packed) => packed.entry(position * 2 + 1),
+            Hash::Timed(packed) => packed.entry(position * 2 + 1),
             Hash::Large(large) => large.fields.items[position].pair().1,
             Hash::Expiring(expiring) => expiring.fields.value(position),
         }
@@ -1036,19 +1039,15 @@ impl Hash {
             }
             _ => {}
         }
-        let (count, is_timed) = (self.len(), matches!(self, Hash::Timed(_)));
+        let count = self.len();
         match self {
-            Hash::Small(packed) | Hash::Timed(packed) => {
-                let place = packed.find::<2>(&pair[0]);
-                let Some(place) = place.filter(|place| *place < count * 2) else {
-                    packed.insert(count * 2, pair);
-                    if is_timed {
-                        packed.add_times(1);
-                    }
-                    return (count, None);
-                };
-                packed.put(place + 1, &pair[1]);
-                (place / 2, Some(Key::default()))
+            Hash::Small(packed) => packed.put_pair(count, pair),
+            Hash::Timed(packed) => {
+                let put = packed.put_pair(count, pair);
+                if put.1.is_none() {
+                    packed.add_times(1);
+                }
+                put
             }
             Hash::Large(large) => large.insert(&pair[0], &pair[1]),
             Hash::Expiring(expiring) => expiring.insert(pair),
@@ -1063,12 +1062,14 @@ impl Hash {
     }
 
     fn remove_at(&mut self, position: usize) -> Key {
-        let (count, is_timed) = (self.len(), matches!(self, Hash::Timed(_)));
+        let count = self.len();
         let removed = match self {
-            Hash::Small(packed) | Hash::Timed(packed) => {
-                if is_timed {
-                    packed.remove(count * 2 + position, 1);
-                }
+            Hash::Small(packed) => {
+                packed.remove(position * 2, 2);
+                Key::default()
+            }
+            Hash::Timed(packed) => {
+                packed.remove(count * 2 + position, 1);
                 packed.remove(position * 2, 2);
                 Key::default()
             }

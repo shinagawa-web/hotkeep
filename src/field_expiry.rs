@@ -194,7 +194,7 @@ impl Hash {
         match self {
             Hash::Small(packed) if packed.is_short() => {
                 packed.add_times(packed.len() / 2);
-                *self = Hash::Timed(mem::take(packed));
+                *self = Hash::Timed(Box::new(mem::take(packed)));
             }
             Hash::Small(_) => {
                 self.enlarge();
@@ -219,7 +219,7 @@ impl Hash {
             Hash::Timed(packed) if packed.times().all(|time| time == NEVER) => {
                 let count = packed.len() / 3;
                 packed.remove(count * 2, count);
-                *self = Hash::Small(mem::take(packed));
+                *self = Hash::Small(mem::take(&mut **packed));
             }
             Hash::Expiring(expiring) if expiring.order.is_empty() => {
                 *self = mem::take(&mut expiring.fields);
@@ -286,7 +286,7 @@ impl Hash {
         };
         let kept = packed.without_past(now);
         let removed = (packed.len() - kept.len()) / 3;
-        *packed = kept;
+        **packed = kept;
         self.leave_times();
         removed
     }

@@ -357,6 +357,20 @@ impl Packed {
         }
     }
 
+    pub fn put_pair(&mut self, count: usize, pair: &[Key; 2]) -> (usize, Option<Key>) {
+        let place = self.find::<2>(&pair[0]);
+        let Some(place) = place.filter(|place| *place < count * 2) else {
+            self.insert(count * 2, pair);
+            return (count, None);
+        };
+        self.put(place + 1, &pair[1]);
+        (place / 2, Some(Key::default()))
+    }
+
+    pub fn pair_at(&self, position: usize) -> (&[u8], &[u8]) {
+        (self.entry(position * 2), self.entry(position * 2 + 1))
+    }
+
     pub fn put_if_fits(&mut self, position: usize, entry: &Key) -> bool {
         let bytes = self.bytes(position..position + 1);
         let size = self.0.len() - bytes.len() + entry.len();
