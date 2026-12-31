@@ -209,8 +209,9 @@ measure() {
     remove_containers
     return
   fi
-  run_load load -n allkeys --pipeline 50 "${load[@]}"
-  [ "${#load_again[@]}" = 0 ] || run_load load_again -n allkeys --pipeline 50 "${load_again[@]}"
+  # Each connection has its own part of the keys. With allkeys and --command it would go through that part many times.
+  run_load load -n "$((keys / (threads * clients)))" --pipeline 50 "${load[@]}"
+  [ "${#load_again[@]}" = 0 ] || run_load load_again -n "$((keys / (threads * clients)))" --pipeline 50 "${load_again[@]}"
   note memory_kb "$(awk '/^VmRSS/ { print $2 }' "/proc/$server_pid/status" 2> /dev/null || echo 0)"
   note keys_before "$(ask count)"
   run_load warmup --test-time "$warmup" "${mix[@]}"
