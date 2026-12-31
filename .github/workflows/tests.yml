@@ -34,7 +34,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: server-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'tests/common.sh', '.github/workflows/tests.yml') }}
+          key: server-${{ hashFiles('.cargo/config.toml', 'Cargo.toml', 'Cargo.lock', 'tests/common.sh', '.github/workflows/tests.yml') }}
       - run: tests/run-on-hotkeep.sh
         env:
           SERVER_DIR: ${{ github.workspace }}/target
@@ -50,7 +50,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: server-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'tests/common.sh', '.github/workflows/tests.yml') }}
+          key: server-${{ hashFiles('.cargo/config.toml', 'Cargo.toml', 'Cargo.lock', 'tests/common.sh', '.github/workflows/tests.yml') }}
       - run: tests/compare-with-valkey.sh
         env:
           SERVER_DIR: ${{ github.workspace }}/target
@@ -66,7 +66,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: coverage-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'tests/common.sh', 'tests/find-code-no-test-runs.sh', '.github/workflows/tests.yml') }}
+          key: coverage-${{ hashFiles('.cargo/config.toml', 'Cargo.toml', 'Cargo.lock', 'tests/common.sh', 'tests/find-code-no-test-runs.sh', '.github/workflows/tests.yml') }}
       - run: tests/find-code-no-test-runs.sh
         env:
           SERVER_DIR: ${{ github.workspace }}/target
@@ -82,7 +82,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: lint-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'tests/common.sh', '.github/workflows/tests.yml') }}
+          key: lint-${{ hashFiles('.cargo/config.toml', 'Cargo.toml', 'Cargo.lock', 'tests/common.sh', '.github/workflows/tests.yml') }}
       - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
       - run: cargo +1.100.1 fmt --all --check
       # cargo fmt does not find the files that build.rs puts into the test programs.
@@ -100,7 +100,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: fuzz-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'tests/common.sh', '.github/workflows/tests.yml') }}
+          key: fuzz-${{ hashFiles('.cargo/config.toml', 'Cargo.toml', 'Cargo.lock', 'tests/common.sh', '.github/workflows/tests.yml') }}
       - run: rustup toolchain install 1.100.1 --profile minimal
       - run: cargo +1.100.1 build --locked --package hotkeep --package fuzz
       - run: target/debug/fuzz
