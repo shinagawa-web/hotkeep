@@ -433,17 +433,18 @@ fn writes_during_bgsave_are_answered_and_not_saved() {
     fill(&mut connection, "old");
     let lines = [
         "BGSAVE",
+        "INFO persistence",
         "SET key:0 new",
         "DEL key:1",
         "SET added new",
         "APPEND key:99999 new",
-        "INFO persistence",
         "MGET key:0 key:1 added key:99999",
     ];
     connection.send(&lines.map(words).concat());
-    connection.expect_reply(&[STARTED, OK, b":1\r\n", OK, b":6\r\n"].concat());
+    connection.expect_reply(STARTED);
     let information = String::from_utf8(receive(&mut connection)).unwrap();
     assert!(information.contains("rdb_bgsave_in_progress:1\r\n"));
+    connection.expect_reply(&[OK, b":1\r\n", OK, b":6\r\n"].concat());
     let expected = b"*4\r\n$3\r\nnew\r\n$-1\r\n$3\r\nnew\r\n$6\r\noldnew\r\n";
     connection.expect_reply(expected);
     wait_until_saved(&mut connection);
