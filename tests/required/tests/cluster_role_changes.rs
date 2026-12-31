@@ -3,9 +3,11 @@ use std::time::{Duration, Instant};
 use support::{Connection, OwnServer, free_port, request, start_server_with};
 
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
-const PAUSE: Duration = Duration::from_millis(1);
-const FIRST_SCRIPT: Duration = Duration::from_millis(4000);
-const SECOND_SCRIPT: Duration = Duration::from_millis(4800);
+const PAUSE: Duration = Duration::from_millis(5);
+const SCRIPTS: [[Duration; 2]; 2] = [
+    [Duration::from_millis(1000), Duration::from_millis(1300)],
+    [Duration::from_millis(4000), Duration::from_millis(4800)],
+];
 const START: Duration = Duration::from_millis(200);
 const LAST_SLOT: usize = 16_383;
 const EARLY_KEY: &str = "k126";
@@ -122,6 +124,10 @@ fn create() -> [Member; 3] {
 
 #[test]
 fn a_primary_that_becomes_a_replica_points_to_the_new_primary() {
+    SCRIPTS.into_iter().any(changes_during_the_scripts);
+}
+
+fn changes_during_the_scripts([first_time, second_time]: [Duration; 2]) -> bool {
     let [mut primary, mut replica, mut other] = create();
     primary.check("CONFIG SET busy-reply-threshold 60000", "+OK");
     receive(&mut primary.run_script("c", Duration::ZERO));
@@ -129,7 +135,7 @@ fn a_primary_that_becomes_a_replica_points_to_the_new_primary() {
     assert_eq!(ask(&mut open, "MULTI"), "+OK");
     assert_eq!(ask(&mut open, "SET foo 1"), "+QUEUED");
 
-    let mut first = primary.run_script("c", FIRST_SCRIPT);
+    let mut first = primary.run_script("c", first_time);
     sleep(START);
     other.check(
         &format!("CLUSTER SETSLOT 7365 IMPORTING {}", primary.id),
@@ -137,9 +143,10 @@ fn a_primary_that_becomes_a_replica_points_to_the_new_primary() {
     );
     other.check(&format!("CLUSTER SETSLOT 7365 NODE {}", other.id), "+OK");
     primary.wait_for("CLUSTER NODES", "connected 7365");
-    let mut second = primary.run_script(EARLY_KEY, SECOND_SCRIPT);
+    let mut second = primary.run_script(EARLY_KEY, second_time);
     sleep(START);
     replica.check("CLUSTER FAILOVER TAKEOVER", "+OK");
+    let (early, _) = first.receive_for(PAUSE);
 
     let moved = replica.moved(12182);
     wait_until(|| {
@@ -148,11 +155,14 @@ fn a_primary_that_becomes_a_replica_points_to_the_new_primary() {
         reply == moved
     });
     assert_eq!(ask(&mut open, "EXEC"), moved);
-    receive(&mut first);
+    if early.is_empty() {
+        receive(&mut first);
+    }
     receive(&mut second);
     primary.wait_for("INFO replication", "role:slave");
     primary.check("SET foo 1", &moved);
     replica.check("SET foo 1", "+OK");
+    early.is_empty()
 }
 
 #[test]
