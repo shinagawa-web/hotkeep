@@ -304,10 +304,12 @@ struct Locks {
     changes: Changes,
 }
 
+struct Name([u8; NAME_LIMIT], usize);
+
 struct Transaction {
     database: usize,
-    requests: VecDeque<(Key, Vec<Key>)>,
-    shards: BTreeSet<usize>,
+    requests: VecDeque<(Name, Vec<Key>)>,
+    shards: Vec<usize>,
     databases: Vec<(usize, bool)>,
     whole: usize,
     may_stray: bool,
@@ -595,12 +597,27 @@ fn find_whole(name: &[u8], request: &[Key]) -> usize {
     DATABASES * usize::from(operating::changes_limit(name, request))
 }
 
+impl Name {
+    fn new(name: &[u8]) -> Name {
+        let (name, length) = read_name(name);
+        Name(name, length)
+    }
+}
+
+impl Deref for Name {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0[..self.1]
+    }
+}
+
 impl Transaction {
     fn new(database: usize) -> Transaction {
         Transaction {
             database,
             requests: VecDeque::new(),
-            shards: BTreeSet::new(),
+            shards: Vec::new(),
             databases: Vec::new(),
             whole: 0,
             may_stray: false,
@@ -628,17 +645,21 @@ impl Transaction {
         let shards = shards.certain();
         for database in &databases {
             let numbers = shards.iter().map(|shard| database * SHARDS + shard);
-            if self.shards.is_empty() {
-                self.shards = numbers.collect();
-            } else {
-                self.shards.extend(numbers);
-            }
+            self.hold_shards(numbers);
         }
         if name == b"SELECT" {
             self.database = *databases.last()?;
         }
         request.shrink_to_fit();
         self.queue(name, mem::take(request))
+    }
+
+    fn hold_shards(&mut self, numbers: impl Iterator<Item = usize>) {
+        for number in numbers {
+            if let Err(place) = self.shards.binary_search(&number) {
+                self.shards.insert(place, number);
+            }
+        }
     }
 
     fn changes_data(&self) -> bool {
@@ -662,7 +683,7 @@ impl Transaction {
             .map(|part| part.len() as u64 + ARGUMENT_MEMORY)
             .sum::<u64>();
         self.memory_left = self.memory_left.checked_sub(memory + ARGUMENT_MEMORY)?;
-        self.requests.push_back((name.into(), request));
+        self.requests.push_back((Name::new(name), request));
         Some(())
     }
 
@@ -743,9 +764,8 @@ impl Transaction {
         let read = conditions::read(conditions);
         let conditions = read.as_deref().unwrap_or_default();
         let keys = conditions.iter().map(|condition| condition.key);
-        self.shards
-            .extend(keys.map(|key| client.database * SHARDS + find_shard(hash_key(key))));
-        self.shards.extend(watching.shards());
+        self.hold_shards(keys.map(|key| client.database * SHARDS + find_shard(hash_key(key))));
+        self.hold_shards(watching.shards());
         let mut is_held = false;
         let may_change = self.may_change();
         let (errors, mut held) = loop {
@@ -793,7 +813,7 @@ impl Transaction {
     }
 
     fn start(self, held: Locks, client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
-        replies.extend(format!("*{}\r\n", self.requests.len()).into_bytes());
+        write_integer(b'*', self.requests.len() as i64, replies);
         self.go_on(held, client, replies)
     }
 
@@ -2819,7 +2839,7 @@ fn read_buffered(buffer: &[u8], request: &mut Vec<Key>) -> Option<usize> {
     let mut rest = buffer;
     let count = buffered_number(&mut rest, b'*', i64::MIN..=COUNT_LIMIT)?;
     let most = rest.len() / LEAST_PART;
-    request.reserve(usize::try_from(count).map_or(0, |count| count.min(most)));
+    request.reserve_exact(usize::try_from(count).map_or(0, |count| count.min(most)));
     for _ in 0..count {
         request.push(buffered_part(&mut rest)?.into());
     }
