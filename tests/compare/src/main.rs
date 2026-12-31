@@ -30,6 +30,13 @@ const SHOWN: usize = 20;
 const MOST_IN_WALK: usize = 10_000;
 const FAR: u64 = 10_000_000_000;
 const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+const LEFT: [&[&str]; 4] = [
+    &["CLIENT", "LIST"],
+    &["PUBSUB", "NUMPAT"],
+    &["PUBSUB", "CHANNELS"],
+    &["PUBSUB", "SHARDCHANNELS"],
+];
+const NO_CHANNELS: &[u8] = b":0\r\n*0\r\n*0\r\n";
 const LAST_PING: &[u8] = b"*2\r\n$4\r\nPING\r\n$9\r\nlast ping\r\n";
 const LAST_PONGS: [&[u8]; 2] = [
     b"$9\r\nlast ping\r\n",
@@ -2404,6 +2411,29 @@ impl Server {
         connection.get_mut().write_all(PING)?;
         read_reply(&mut connection, &mut Vec::new())
     }
+
+    fn connect_alone(&self) -> io::Result<BufReader<TcpStream>> {
+        let mut connection = self.connect()?;
+        let requests =
+            LEFT.map(|words| request(&words.iter().map(|&word| word.into()).collect::<Vec<_>>()));
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            connection.get_mut().write_all(&requests.concat())?;
+            let mut replies = Vec::new();
+            for _ in LEFT {
+                read_reply(&mut connection, &mut replies)?;
+            }
+            if is_alone(&replies) {
+                return Ok(connection);
+            }
+            if Instant::now() > deadline {
+                let replies = replies.escape_ascii();
+                let text = format!("clients of the sequence before are left: {replies}");
+                return Err(io::Error::other(text));
+            }
+            sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 impl Drop for Server {
@@ -2412,6 +2442,11 @@ impl Drop for Server {
         let _ = self.child.wait();
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+fn is_alone(replies: &[u8]) -> bool {
+    let clients = replies.windows(6).filter(|bytes| bytes == b" addr=");
+    clients.count() == 1 && replies.ends_with(NO_CHANNELS)
 }
 
 fn read_reply(input: &mut impl BufRead, reply: &mut Vec<u8>) -> io::Result<()> {
@@ -3858,7 +3893,7 @@ fn wake(
 fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Difference>> {
     let mut connections = Vec::new();
     for server in servers {
-        let mut connection = server.connect()?;
+        let mut connection = server.connect_alone()?;
         connection
             .get_mut()
             .write_all(&request(&[b"FLUSHALL".to_vec()]))?;
