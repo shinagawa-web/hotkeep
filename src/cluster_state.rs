@@ -279,6 +279,12 @@ fn has(slots: &[u8], slot: usize) -> bool {
     slots[slot / 8] >> (slot % 8) & 1 == 1
 }
 
+fn share_slots(first: &[u8], second: &[u8]) -> bool {
+    let (first, second) = (first.as_chunks().0, second.as_chunks().0);
+    let mut pairs = first.iter().zip(second);
+    pairs.any(|(one, other)| u128::from_ne_bytes(*one) & u128::from_ne_bytes(*other) != 0)
+}
+
 impl Cluster {
     pub fn load(
         mut bytes: &[u8],
@@ -695,11 +701,8 @@ impl Cluster {
         let nodes = self.nodes.values();
         let newer = nodes.filter(|node| node.epoch > message.epoch);
         let ids = newer.map(|node| node.id);
-        let shares_slots = |id: &Id| {
-            let mut pairs = self.bits(*id).iter().zip(&message.slots);
-            pairs.any(|(own, told)| own & told != 0)
-        };
-        ids.filter(shares_slots).collect()
+        ids.filter(|id| share_slots(self.bits(*id), &message.slots))
+            .collect()
     }
 
     fn vote(&mut self, message: &Message, now: u64) -> Option<()> {
