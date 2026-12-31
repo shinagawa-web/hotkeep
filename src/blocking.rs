@@ -20,7 +20,7 @@ use crate::clients::Client;
 use crate::commands::find_shards;
 use crate::measures::hold;
 use crate::parts::Command;
-use crate::replicas::first_of;
+use crate::replicas::{first_of, is_following};
 use crate::sorted_set::read_float;
 use crate::{
     Key, Locks, OUT_OF_MEMORY, Outcome, Table, hash_key, is_refused, keys, lists, lock_shard, now,
@@ -95,7 +95,7 @@ impl Table {
 
     fn first_waiter(&self, key: &[u8]) -> Option<Arc<Waiter>> {
         let mut waiters = self.waiting.get(key)?.iter();
-        let first = waiters.find(|waiter| self.is_ready(key, waiter))?;
+        let first = waiters.find(|waiter| waiter.is_allowed() && self.is_ready(key, waiter))?;
         Some(first.clone())
     }
 }
@@ -103,6 +103,10 @@ impl Table {
 impl Waiter {
     pub fn cut(&self) {
         hold(&self.sender).take();
+    }
+
+    fn is_allowed(&self) -> bool {
+        self.kind == "stream" || !is_following()
     }
 
     fn leave(self: &Arc<Waiter>, held: &mut Locks) -> Option<Sender<Vec<u8>>> {
@@ -192,10 +196,6 @@ pub fn nothing(protocol: i64) -> &'static str {
     if protocol == 3 { "_\r\n" } else { "*-1\r\n" }
 }
 
-pub fn forget_ready() {
-    READY.take();
-}
-
 pub fn serve_ready() {
     while READY.with_borrow(|list| !list.is_empty()) {
         for (database, key) in READY.take() {
@@ -251,7 +251,7 @@ fn meet_waiters(database: usize, key: &[u8]) -> Option<()> {
         .waiting
         .get(key)?
         .clone();
-    for waiter in &waiters {
+    for waiter in waiters.iter().filter(|waiter| waiter.is_allowed()) {
         let shards = find_shards(&waiter.name, &waiter.request)?;
         let mut held = Locks::new(database);
         keys::lock(shards.list().into_iter(), &mut held)?;

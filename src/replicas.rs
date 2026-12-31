@@ -811,7 +811,7 @@ impl Arrived {
         IS_APPLYING.set(true);
         let applied = changes.go_on(held, client, &mut Vec::new());
         IS_APPLYING.set(false);
-        blocking::forget_ready();
+        blocking::serve_ready();
         applied
     }
 }
