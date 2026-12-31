@@ -200,9 +200,10 @@ fn memory(
         replies.extend(error.as_bytes());
         return Some(());
     }
-    let table = lock_shard(hash_key(key), held)?;
-    match table.look_at(key) {
-        Some(item) => write!(replies, ":{}\r\n", item.memory()).ok()?,
+    let hash = hash_key(key);
+    let table = lock_shard(hash, held)?;
+    match table.find(hash, key) {
+        Some(position) => write!(replies, ":{}\r\n", table.rows.items[position].memory()).ok()?,
         None => missing(protocol, replies),
     }
     Some(())
