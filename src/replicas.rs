@@ -22,9 +22,9 @@ use crate::counts::Input;
 use crate::parts::PART_OF_GROUP;
 use crate::reader::Reader;
 use crate::{
-    BULK_EXTRA, Item, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REQUEST_LIMIT, Result,
-    SHARDS, Table, Transaction, Value, blocking, bulk, bulks, cluster, commands, database_count,
-    failover, find_shard, functions, hash_key, hold, keys, now, operating, parse_number, random,
+    BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
+    Transaction, Value, blocking, bulk, bulks, cluster, commands, database_count, failover,
+    find_shard, functions, hash_key, hold, keys, now, operating, parse_number, random,
     read_buffered, read_line, read_request, send, shard_count, values, write_integer,
 };
 
@@ -496,11 +496,11 @@ pub async fn wait_until_same(target: &Option<Address>, position: u64) -> Address
 impl Wait {
     fn read(count: &[u8], time: &[u8]) -> Outcome<Wait> {
         (!is_following()).then_some(()).ok_or(NO_WAIT)?;
-        let count = parse_number(count, 0..=i64::MAX).ok_or(NOT_A_NUMBER)?;
+        let count = operating::read_wait_count(count)?;
         let time = operating::read_wait_time(time)?;
         let limit = Some(time as u64).filter(|time| *time > 0);
         Ok(Wait {
-            count: count as usize,
+            count,
             limit: limit.map_or(Duration::MAX, Duration::from_millis),
             position: POSITION.load(Relaxed),
         })

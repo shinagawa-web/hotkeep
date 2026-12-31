@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
+use crate::blocking::TOO_LONG;
 use crate::clients::Client;
 use crate::measures::{self, SETTINGS, SPIKED, hold};
 use crate::saving::{self, After, Saving};
@@ -29,6 +30,7 @@ const NO_SHUTDOWN: &str = "-ERR No shutdown in progress.\r\n";
 const NO_FILE: &str =
     "-ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.\r\n";
 const BAD_LOCAL: &str = "-ERR value is out of range, value must between 0 and 1\r\n";
+const BAD_REPLICAS: &str = "-ERR value is out of range, value must between 0 and 2147483647\r\n";
 const BAD_TIMEOUT: &str = "-ERR timeout is not an integer or out of range\r\n";
 const NEGATIVE_TIMEOUT: &str = "-ERR timeout is negative\r\n";
 const NO_KEY: &str = "-ERR no such key\r\n";
@@ -396,12 +398,24 @@ fn show_version(words: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Outcome<
 
 pub fn read_wait_time(text: &[u8]) -> Outcome<i64> {
     let time = parse_number(text, i64::MIN..=i64::MAX).ok_or(BAD_TIMEOUT)?;
-    (time >= 0).then_some(time).ok_or(NEGATIVE_TIMEOUT)
+    (time >= 0).then_some(()).ok_or(NEGATIVE_TIMEOUT)?;
+    let is_reached = time <= i64::MAX - now();
+    is_reached.then_some(time).ok_or(TOO_LONG)
+}
+
+fn read_up_to(text: &[u8], most: i32, error: &'static str) -> Outcome<usize> {
+    let number = parse_number(text, i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER)?;
+    let is_allowed = (0..=i64::from(most)).contains(&number);
+    is_allowed.then_some(number as usize).ok_or(error)
+}
+
+pub fn read_wait_count(text: &[u8]) -> Outcome<usize> {
+    read_up_to(text, i32::MAX, BAD_REPLICAS)
 }
 
 fn wait_for_file(words: &[Key], replies: &mut Vec<u8>) -> Outcome<()> {
-    let local = parse_number(&words[0], 0..=1).ok_or(BAD_LOCAL)?;
-    parse_number(&words[1], i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER)?;
+    let local = read_up_to(&words[0], 1, BAD_LOCAL)?;
+    read_wait_count(&words[1])?;
     read_wait_time(&words[2])?;
     (local == 0).then_some(()).ok_or(NO_FILE)?;
     replies.extend(b"*2\r\n:0\r\n:0\r\n");

@@ -29,7 +29,7 @@ use crate::{
 
 const NOT_A_TIMEOUT: &str = "-ERR timeout is not a float or out of range\r\n";
 const NOT_MILLISECONDS: &str = "-ERR timeout is not an integer or out of range\r\n";
-const TOO_LONG: &str = "-ERR timeout is out of range\r\n";
+pub const TOO_LONG: &str = "-ERR timeout is out of range\r\n";
 const NEGATIVE: &str = "-ERR timeout is negative\r\n";
 const NOTHING: [&[u8]; 3] = [b"$-1\r\n", b"*-1\r\n", b"_\r\n"];
 const ROLE_CHANGED: &str = "-UNBLOCKED force unblock from blocking operation, \
