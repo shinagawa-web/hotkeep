@@ -133,7 +133,7 @@ pub struct Cluster {
     unclaimed: Vec<u8>,
     taken: BTreeMap<u16, (Id, u64)>,
     dropped: BTreeMap<u16, (Id, u64)>,
-    given: BTreeMap<usize, u64>,
+    given: BTreeMap<usize, (u64, u64)>,
     epoch: u64,
     timeout: u64,
     needs_all_slots: bool,
@@ -706,7 +706,8 @@ impl Cluster {
         self.taker = [self.taker, Some(id)][usize::from(is_last)];
         let open = self.open.remove(&(slot as u16));
         if was_mine & (id != self.me) {
-            self.given.insert(slot, now + GIVEN_TIME);
+            self.epoch = self.epoch.saturating_add(1);
+            self.given.insert(slot, (now + GIVEN_TIME, self.epoch));
         }
         let source = open.map(|open| open.other).or(before);
         if let Some(source) = source.filter(|_| (id == self.me) & !was_mine) {
@@ -801,6 +802,14 @@ impl Cluster {
         Some(())
     }
 
+    fn comes_back(&self, slot: usize, message: &Message, now: u64) -> bool {
+        let given = self.given.get(&slot);
+        given.is_some_and(|(until, epoch)| {
+            let is_answer = message.current_epoch >= *epoch;
+            is_answer & (message.kind != UPDATE) & (now < *until)
+        })
+    }
+
     fn learn(&mut self, message: &Message, now: u64) -> Option<()> {
         let from = message.from;
         let is_direct = message.kind != UPDATE;
@@ -873,7 +882,7 @@ impl Cluster {
             let is_kept = owner == Some(from);
             let is_released = now > self.claimed[slot].max(confirmed) + RELEASE_TIME;
             let is_gone = is_released & !self::has(&message.slots, slot);
-            let is_back = is_gone & (self.given.get(&slot) > Some(&now));
+            let is_back = is_gone & self.comes_back(slot, message, now);
             if has && (is_kept || is_free || is_newer()) {
                 lost += usize::from(owner == Some(followed));
                 self.set_owner(slot, Some(from));
