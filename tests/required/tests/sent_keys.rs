@@ -8,8 +8,9 @@ use support::{Connection, OwnServer, free_port, request, start_server_with};
 
 const LONGEST_WAIT: Duration = Duration::from_secs(12);
 const PAUSE: Duration = Duration::from_millis(5);
-const SCRIPT_TIME: &str = "1500";
+const SCRIPT_TIME: &str = "400";
 const TIME_TO_ANSWER: Duration = Duration::from_millis(300);
+const TIME_TO_REFUSE: Duration = Duration::from_millis(50);
 const SLOT: &str = "11562";
 const PUSH: &str = "return redis.call('RPUSH', KEYS[1], ARGV[1])";
 const PUSH_UNNAMED: &str = "return redis.call('RPUSH', 'l', ARGV[1])";
@@ -357,7 +358,7 @@ fn a_key_moves_while_a_long_script_runs() {
     let mut script = source.send(&["EVAL", LONG_SCRIPT, "1", "{l}x", SCRIPT_TIME]);
     let deadline = Instant::now() + 2 * TIME_TO_ANSWER;
     while Instant::now() < deadline {
-        let reply = source.send(&["PING"]).receive_for(TIME_TO_ANSWER).0;
+        let reply = source.send(&["PING"]).receive_for(TIME_TO_REFUSE).0;
         if reply.starts_with(b"-BUSY") {
             break;
         }
