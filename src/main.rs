@@ -734,11 +734,13 @@ impl Transaction {
         let compared: Vec<_> = conditions.iter().map(|condition| condition.key).collect();
         let is_reading = client.is_reading || compared.is_empty() && self.only_names_channels();
         let used: Vec<_> = compared.iter().copied().chain(used.flatten()).collect();
+        let mut requests = self.requests.iter();
+        let has_channels = requests.any(|(name, _)| commands::is_for_channels(name));
         let mut check = |keys: &[&Key]| {
             let checked = cluster::check_keys(
                 b"EXEC",
                 keys,
-                [self.is_asking, false],
+                [self.is_asking, has_channels],
                 is_reading,
                 self.changes_data(),
                 held,

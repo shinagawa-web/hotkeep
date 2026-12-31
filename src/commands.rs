@@ -654,6 +654,11 @@ pub fn names_channels(name: &[u8]) -> bool {
     matches!(name, b"SPUBLISH" | b"SSUBSCRIBE" | b"SUNSUBSCRIBE")
 }
 
+pub fn is_for_channels(name: &[u8]) -> bool {
+    let names = [&b"PUBLISH"[..], b"SPUBLISH", b"PUBSUB"];
+    names.contains(&name) || name.ends_with(b"SUBSCRIBE")
+}
+
 pub fn is_script(name: &[u8]) -> bool {
     name.starts_with(b"EVAL") || name.starts_with(b"FCALL")
 }
