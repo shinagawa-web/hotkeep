@@ -400,6 +400,16 @@ impl Cluster {
         Some(())
     }
 
+    pub fn leave_primary(&mut self, shard: Id) -> Option<()> {
+        let me = self.nodes.get_mut(&self.me)?;
+        me.primary.take()?;
+        me.shard = shard;
+        self.open.clear();
+        self.by_hand_until = 0;
+        self.election = Election::default();
+        Some(())
+    }
+
     fn note_open(&mut self, message: &Message) {
         let primary = self.my_primary().map(|primary| primary.id);
         if primary == Some(message.from) && message.kind != UPDATE {

@@ -44,6 +44,8 @@ pub const HELD_BACK: &str = "";
 const TO_MYSELF: &str = "-ERR Target node is myself\r\n";
 const FORGET_MYSELF: &str = "-ERR I tried hard but I can't forget myself...\r\n";
 const FORGET_PRIMARY: &str = "-ERR Can't forget my master!\r\n";
+const NOT_ONE_NODE: &str = "-ERR unknown subcommand or wrong number of arguments for 'REPLICATE'. \
+    Try CLUSTER HELP.\r\n";
 const FOLLOW_MYSELF: &str = "-ERR Can't replicate myself\r\n";
 const FOLLOW_REPLICA: &str = "-ERR I can only replicate a master, not a replica.\r\n";
 const FOLLOW_WITH_DATA: &str =
@@ -53,6 +55,7 @@ const SLOTS_OF_REPLICA: [&str; 2] = [
     "-ERR Please use ADDSLOTS/DELSLOTS only with primaries.\r\n",
     "-ERR Please use ADDSLOTSRANGE/DELSLOTSRANGE only with primaries.\r\n",
 ];
+const FLUSHED_BY_REPLICA: &str = "-ERR Please use FLUSHSLOTS only with primaries.\r\n";
 const SET_BY_REPLICA: &str = "-ERR Please use SETSLOT only with masters.\r\n";
 const NOT_A_REPLICA: &str = "-ERR You should send CLUSTER FAILOVER to a replica\r\n";
 const PRIMARY_IS_DOWN: &str =
@@ -753,7 +756,18 @@ fn forget(cluster: &mut Cluster, name: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn replicate(cluster: &mut Cluster, name: &[u8], count: usize) -> Result<(), String> {
+fn leaves_primary(words: &[Key]) -> bool {
+    matches!(words, [no, one] if no.eq_ignore_ascii_case(b"NO") && one.eq_ignore_ascii_case(b"ONE"))
+}
+
+fn replicate(cluster: &mut Cluster, words: &[Key], count: usize) -> Result<(), String> {
+    if leaves_primary(words) {
+        cluster.leave_primary(new_id());
+        return Ok(());
+    }
+    let [name] = words else {
+        return Err(NOT_ONE_NODE.into());
+    };
     let id = find_node(cluster, name, "Unknown node")?;
     (id != cluster.me).then_some(()).ok_or(FOLLOW_MYSELF)?;
     let is_primary = cluster.nodes[&id].primary.is_none();
@@ -836,6 +850,8 @@ fn reset(cluster: &mut Cluster, words: &[Key], count: usize) -> Result<(), Strin
 }
 
 fn delete_all(cluster: &mut Cluster, count: usize) -> Result<(), String> {
+    let is_primary = cluster.my_primary().is_none();
+    is_primary.then_some(()).ok_or(FLUSHED_BY_REPLICA)?;
     (count == 0).then_some(()).ok_or(NOT_EMPTY)?;
     let slots: Vec<_> = cluster.slots_of(cluster.me).collect();
     cluster.delete_slots(slots.into_iter());
@@ -1000,7 +1016,11 @@ pub fn run(
             };
             let count = lock_and_count(slots, held)?.iter().sum();
             let mut reply = "+OK\r\n".to_string();
+            let mut is_emptied = subcommand == b"RESET";
             change(held, |cluster| {
+                is_emptied |= subcommand == b"REPLICATE"
+                    && leaves_primary(words)
+                    && cluster.my_primary().is_some();
                 let done = match subcommand {
                     b"BUMPEPOCH" => {
                         let (is_raised, epoch) = cluster.raise_epoch()?;
@@ -1009,7 +1029,7 @@ pub fn run(
                         Ok(())
                     }
                     b"FAILOVER" => fail_over(cluster, words),
-                    b"REPLICATE" => replicate(cluster, &words[0], count),
+                    b"REPLICATE" => replicate(cluster, words, count),
                     b"FLUSHSLOTS" => delete_all(cluster, count),
                     b"FORGET" => forget(cluster, &words[0]),
                     b"MEET" => meet(cluster, words),
@@ -1023,7 +1043,7 @@ pub fn run(
                 letters.extend(cluster.ask(now() as u64));
                 Some(letters)
             })?;
-            if subcommand == b"RESET" && reply == "+OK\r\n" {
+            if is_emptied && reply == "+OK\r\n" {
                 keys::remove_all(b"FLUSHALL", &[], held, &mut Vec::new())?;
             }
             replies.extend(reply.into_bytes());
