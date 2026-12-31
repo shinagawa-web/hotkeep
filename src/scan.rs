@@ -396,21 +396,31 @@ fn read_options<'a>(words: &'a [Key], name: &[u8]) -> Result<Options<'a>, Vec<u8
 
 const MOST_STARS: usize = 1000;
 
-pub fn matches(mut pattern: &[u8], mut text: &[u8]) -> bool {
+pub fn matches(pattern: &[u8], text: &[u8]) -> bool {
     if text.is_empty() && pattern.starts_with(b"**") {
         return false;
     }
+    let special = pattern.iter().position(|byte| is_special(*byte));
+    let (start, mut pattern) = pattern.split_at(special.unwrap_or(pattern.len()));
+    let Some(mut text) = text.strip_prefix(start) else {
+        return false;
+    };
     let mut retry = None;
     let mut stars = 0;
     loop {
-        if let Some(rest) = pattern.strip_prefix(b"*") {
-            if !rest.is_empty() && !rest.starts_with(b"*") {
-                stars += 1;
+        if let [b'*', rest @ ..] = pattern {
+            pattern = rest;
+            if rest.starts_with(b"*") {
+                continue;
             }
+            stars += usize::from(!rest.is_empty());
             if stars > MOST_STARS {
                 return false;
             }
-            pattern = rest;
+            if is_plain(rest) {
+                return text.ends_with(rest);
+            }
+            text = skip_to_first(rest, text);
             retry = Some((rest, text));
             continue;
         }
@@ -421,12 +431,27 @@ pub fn matches(mut pattern: &[u8], mut text: &[u8]) -> bool {
         if is_match {
             (pattern, text) = (rest, after);
         } else if let Some((rest, start)) = retry {
-            (pattern, text) = (rest, &start[1..]);
+            (pattern, text) = (rest, skip_to_first(rest, &start[1..]));
             retry = Some((pattern, text));
         } else {
             return false;
         }
     }
+}
+
+fn is_special(byte: u8) -> bool {
+    matches!(byte, b'*' | b'?' | b'[' | b'\\')
+}
+
+fn is_plain(pattern: &[u8]) -> bool {
+    !pattern.iter().any(|byte| is_special(*byte))
+}
+
+fn skip_to_first<'a>(pattern: &[u8], text: &'a [u8]) -> &'a [u8] {
+    let first = pattern[0];
+    let is_wanted = |byte: &u8| *byte == first || is_special(first);
+    let place = text.iter().position(is_wanted);
+    &text[place.unwrap_or(text.len())..]
 }
 
 fn match_byte(pattern: &[u8], byte: u8) -> (bool, &[u8]) {
