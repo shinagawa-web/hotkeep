@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering::Relaxed};
 
-use crate::{DATABASES, Filled, SHARDS, choose_filled};
+use crate::{DATABASES, Filled, SHARDS, choose_filled, shard_count};
 
 const SIZES: usize = 33;
 
@@ -64,7 +64,7 @@ pub fn note_unused(number: usize) {
 
 pub fn next_used(database: usize, from: usize) -> usize {
     let mut wanted = u64::MAX << (from % 64);
-    let words = ROOM[database].used.iter().enumerate();
+    let words = ROOM[database].used[..shard_count() / 64].iter().enumerate();
     for (place, word) in words.skip(from / 64) {
         let used = word.load(Relaxed) & wanted;
         if used != 0 {
