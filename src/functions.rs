@@ -201,13 +201,17 @@ fn from_bytes(bytes: &[u8]) -> Option<Vec<Key>> {
     Some(texts)
 }
 
+fn refuse(parts: &[&[u8]], replies: &mut Vec<u8>) {
+    let shown = shorten(&parts.concat(), ERROR_LIMIT * 8);
+    replies.extend([b"-ERR ", &*shown, b"\r\n"].concat());
+}
+
 fn load(options: &[Key], text: &[u8], replies: &mut Vec<u8>) -> Loaded<()> {
     for option in options {
-        let shown = String::from_utf8_lossy(option);
-        option
-            .eq_ignore_ascii_case(b"REPLACE")
-            .then_some(())
-            .ok_or(format!("Unknown option given: {shown}"))?;
+        if !option.eq_ignore_ascii_case(b"REPLACE") {
+            refuse(&[b"Unknown option given: ", option], replies);
+            return Ok(());
+        }
     }
     let (name, replaces) = (read_name(text)?, !options.is_empty());
     let libraries = LIBRARIES.lock().ok().ok_or(NO_LIBRARIES)?;
@@ -272,8 +276,8 @@ fn list(mut options: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Loaded<()>
                 rest
             }
             _ => {
-                let shown = String::from_utf8_lossy(option);
-                return Err(format!("Unknown argument {shown}").into());
+                refuse(&[b"Unknown argument ", option], replies);
+                return Ok(());
             }
         };
     }
@@ -378,8 +382,7 @@ fn answer(name: &[u8], request: &[Key], protocol: i64, replies: &mut Vec<u8>) ->
 
 pub fn manage(name: &[u8], request: &[Key], protocol: i64, replies: &mut Vec<u8>) {
     if let Err(error) = answer(name, request, protocol, replies) {
-        let shown = shorten(error.to_string().as_bytes(), ERROR_LIMIT * 8);
-        replies.extend([b"-ERR ", &*shown, b"\r\n"].concat());
+        refuse(&[error.to_string().as_bytes()], replies);
     }
 }
 
