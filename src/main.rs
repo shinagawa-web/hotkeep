@@ -576,6 +576,31 @@ impl Locks {
         items.iter().flatten().for_each(|item| item.touch_key());
         items
     }
+
+    fn fetch_last(&self, hashes: &[u64]) {
+        if !has_many(self.database) {
+            return;
+        }
+        let step = usize::from(cluster::is_on());
+        let numbers = hashes
+            .iter()
+            .map(|hash| self.database * SHARDS + find_shard(*hash));
+        let tables = numbers.enumerate().map(|(count, number)| {
+            let rows = &self.tables.get(number)?.rows;
+            let place = rows.items.len().checked_sub(1 + count * step)?;
+            Some((rows, &rows.items[place]))
+        });
+        let mut last = [None; FETCH_TOGETHER];
+        for ((place, found), hash) in last.iter_mut().zip(tables).zip(hashes) {
+            *place = found.inspect(|(rows, item)| {
+                rows.touch_after(*hash as u32);
+                item.touch();
+            });
+        }
+        for (rows, item) in last.iter().flatten() {
+            rows.touch_slot(item.hash);
+        }
+    }
 }
 
 impl Drop for Locks {
@@ -1645,6 +1670,14 @@ impl<T: Row> Rows<T> {
 
     fn touch_first(&self) {
         black_box(self.items.first().map(Row::hash));
+    }
+
+    fn touch_after(&self, hash: u32) {
+        let slots = self.index.iter().skip(self.first_slot(hash));
+        for content in slots.take_while(|content| **content != FREE) {
+            let position = content & self.position_bits();
+            black_box(self.items[position as usize].hash());
+        }
     }
 
     fn is_at(&self, position: usize, hash: u32, key: &[u8]) -> bool {
@@ -4096,6 +4129,7 @@ fn delete(keys: &[Key], held: &mut Locks) -> Option<usize> {
     let mut deleted = 0;
     for (hashes, keys) in in_groups(&hashes, keys) {
         held.fetch(hashes);
+        held.fetch_last(hashes);
         for (hash, key) in hashes.iter().zip(keys) {
             deleted += delete_one(*hash, key, held)?;
         }
