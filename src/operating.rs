@@ -344,7 +344,7 @@ fn hot_keys(words: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()> 
     match &*words[0].to_ascii_uppercase() {
         b"HELP" => replies.extend(HOT_KEYS_HELP.as_bytes()),
         b"RESET" => {
-            measures::forget_hot_keys();
+            measures::forget_hot_keys(&(0..usize::MAX));
             replies.extend(b"+OK\r\n");
         }
         _ => {
