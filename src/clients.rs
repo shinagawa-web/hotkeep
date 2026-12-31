@@ -88,6 +88,7 @@ pub struct Client {
     pub protocol: i64,
     pub database: usize,
     pub is_asking: bool,
+    pub has_asked: bool,
     pub is_reading: bool,
     pub leaves_idle_time: bool,
     pub waiting: Option<Waiting>,
@@ -121,6 +122,7 @@ impl Client {
             protocol: 2,
             database: 0,
             is_asking: false,
+            has_asked: false,
             is_reading: false,
             leaves_idle_time: false,
             waiting: None,
@@ -161,7 +163,7 @@ impl Client {
     }
 
     pub fn is_usual(&self) -> bool {
-        self.subscriptions.is_none() && !self.is_asking && !self.leaves_idle_time
+        self.subscriptions.is_none() && !self.is_asking && !self.has_asked && !self.leaves_idle_time
     }
 
     pub fn leave(&self) {

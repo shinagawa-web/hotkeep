@@ -804,6 +804,7 @@ impl Transaction {
         self.hold_shards(watching.shards());
         let mut is_held = false;
         let may_change = self.may_change();
+        client.has_asked = self.is_asking;
         let (errors, mut held) = loop {
             if is_held {
                 sleep(cluster::HOLD_PAUSE).await;
@@ -3218,6 +3219,8 @@ async fn answer(
 ) -> Option<()> {
     let (name, length) = read_name(request.first()?);
     let name = &name[..length];
+    let asks_next = name == b"ASKING" && transaction.is_none();
+    client.has_asked = mem::replace(&mut client.is_asking, asks_next);
     if !*logged_in {
         if let Err(error) = check_before_login(name, request) {
             client.is_refused = !matches!(name, b"AUTH" | b"HELLO");
@@ -3327,9 +3330,7 @@ async fn answer(
         return Some(());
     }
     let is_asking = transaction.as_ref().is_some_and(|open| open.is_asking);
-    let asks_next = name == b"ASKING" && transaction.is_none();
-    let is_asking = mem::replace(&mut client.is_asking, asks_next) || is_asking;
-    let is_asking = is_asking || name == b"RESTORE-ASKING";
+    let is_asking = is_asking || client.has_asked || name == b"RESTORE-ASKING";
     let mut is_held = false;
     let (error, mut held) = loop {
         if is_held {
