@@ -1375,6 +1375,25 @@ const PATH_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
             CountedFields,
         ],
     ),
+    (
+        12,
+        b"PHSCAN",
+        &[PATHS, One(&PATH_NAMES), Cursor, ScanOptions],
+    ),
+    (8, b"PHPATHSCAN", &[PATHS, Cursor, ScanOptions]),
+    (
+        8,
+        b"PHPATHSCAN",
+        &[
+            PATHS,
+            Cursor,
+            One(&[b"PREFIX"]),
+            One(&PATH_NAMES),
+            ScanOptions,
+        ],
+    ),
+    (2, b"PHSCAN", &[Key, One(&PATH_NAMES), Cursor, ScanOptions]),
+    (2, b"PHPATHSCAN", &[Key, Cursor, ScanOptions]),
     (2, b"HGETALL", &[PATHS]),
     (2, b"TYPE", &[PATHS]),
     (2, b"COPY", &[PATHS, Key, CopyOptions]),
@@ -1401,7 +1420,7 @@ const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 16] = [
     (1, b"RESET", &[]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 72] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 74] = [
     KnownDifference {
         command: "DUMP",
         reason: "each server has its own form, it must restore the same value",
@@ -1580,6 +1599,8 @@ const KNOWN_DIFFERENCES: [KnownDifference; 72] = [
     },
     other_order("SCAN"),
     other_order("HSCAN"),
+    other_order("PHSCAN"),
+    other_order("PHPATHSCAN"),
     KnownDifference {
         command: "PHGETALL",
         reason: "the order of the fields is not fixed, everything else must be the same",
@@ -2636,6 +2657,7 @@ fn is_one_of(words: &[Vec<u8>], names: &[&str]) -> bool {
 
 fn is_scan(words: &[Vec<u8>]) -> bool {
     is_one_of(words, &["SCAN", "HSCAN", "SSCAN", "ZSCAN"])
+        || is_one_of(words, &["PHSCAN", "PHPATHSCAN"])
 }
 
 fn is_choice(words: &[Vec<u8>]) -> bool {
@@ -2854,7 +2876,10 @@ fn read_sum(reply: &[u8]) -> Option<i128> {
 
 fn parts_of_item(words: &[Vec<u8>]) -> usize {
     let no_scores = is_one_of(words, &["ZSCAN"]) && has_word(words, b"NOSCORES");
-    if is_one_of(words, &["SCAN", "SSCAN"]) || has_word(words, b"NOVALUES") || no_scores {
+    if is_one_of(words, &["SCAN", "SSCAN", "PHPATHSCAN"])
+        || has_word(words, b"NOVALUES")
+        || no_scores
+    {
         1
     } else {
         2
@@ -2878,7 +2903,11 @@ const fn other_order(command: &'static str) -> KnownDifference {
 }
 
 fn cursor_place(words: &[Vec<u8>]) -> usize {
-    if words[0].len() == 4 { 1 } else { 2 }
+    match words[0].len() {
+        4 => 1,
+        6 => 3,
+        _ => 2,
+    }
 }
 
 fn is_same_items(words: &[Vec<u8>], valkey: &[Vec<u8>], hotkeep: &[Vec<u8>]) -> bool {
