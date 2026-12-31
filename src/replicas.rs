@@ -768,7 +768,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     let port = PORT.load(Relaxed).to_string();
     let words = [b"HOTKEEP.FOLLOW", port.as_bytes()];
     ask(&words, b"+", &mut input, &mut output).await?;
-    update_primary(round, |primary| primary.is_whole = false);
+    update_primary(round, |primary| primary.position = 0);
     let mut copy = Some(Copy::start(&mut client).await);
     let mut arrived = Arrived::new(client.database);
     loop {
