@@ -766,15 +766,16 @@ impl Cluster {
             let is_newer = || before().is_none_or(|node| message.is_after(node, slot));
             let is_kept = owner == Some(from);
             let is_free = self.unclaimed.contains(&slot);
+            let is_released = now > self.claimed[slot].max(confirmed) + RELEASE_TIME;
+            let is_back = is_released & (self.given.get(&slot) > Some(&now));
             if has && (is_kept || is_free || is_newer()) {
                 lost += usize::from(owner == Some(followed));
                 self.set_owner(slot, Some(from));
                 self.end_import(slot, message);
                 self.claimed[slot] = now;
-            } else if is_kept && now > self.claimed[slot].max(confirmed) + RELEASE_TIME {
-                let is_back = self.given.get(&slot) > Some(&now);
-                back += usize::from(is_back);
-                self.set_owner(slot, is_back.then_some(self.me));
+            } else if is_kept && is_back {
+                back += 1;
+                self.set_owner(slot, Some(self.me));
             } else if is_kept {
                 self.unclaimed.insert(slot);
             }
