@@ -24,11 +24,12 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, Take, copy, sink,
 };
 use tokio::net::TcpStream;
+use tokio::net::tcp::WriteHalf;
 use tokio::runtime::{Builder, Handle, RuntimeFlavor};
 use tokio::task::block_in_place;
 use tokio::time::{sleep, timeout};
 
-use blocking::Waiter;
+use blocking::{ROLE_CHANGED, Waiter};
 use clients::{BLOCKED, Client, MONITOR, READING};
 use commands::Kind::{
     Blocking, Hashes, Lists, Nearby, Operating, Places, Scripts, Server, Sets, SortedSets, Streams,
@@ -2865,6 +2866,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             if let Some(wait) = client.wait.take() {
                 client.listed.set(BLOCKED, true);
                 Box::pin(wait.run(&mut input, &mut output, &mut replies)).await?;
+                answered = answered.filter(|()| replies != ROLE_CHANGED.as_bytes());
                 client.listed.set(BLOCKED, false);
             }
             if let Some(ending) = client.ending.take() {
@@ -2889,12 +2891,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             make_room().await;
         }
         if answered.is_none() {
-            client.leave();
-            client.subscriptions = None;
-            send(&mut output, &mut replies).await?;
-            output.shutdown().await?;
-            let _ = timeout(CLOSE_LIMIT, copy(&mut input, &mut sink())).await;
-            return Ok(());
+            return close(client, &mut input, &mut output, &mut replies).await;
         }
         if is_plain && replies.len() < REPLIES_LIMIT {
             continue;
@@ -2912,8 +2909,25 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             client.listed.set(BLOCKED, false);
             calls::note_late(meter.command(), &replies);
             meter.note(&request, client, replies.len(), false);
+            if replies == ROLE_CHANGED.as_bytes() {
+                return close(client, &mut input, &mut output, &mut replies).await;
+            }
         }
     }
+}
+
+async fn close(
+    client: &mut Client,
+    input: &mut Reader<'_>,
+    output: &mut WriteHalf<'_>,
+    replies: &mut Vec<u8>,
+) -> Result<()> {
+    client.leave();
+    client.subscriptions = None;
+    send(output, replies).await?;
+    output.shutdown().await?;
+    let _ = timeout(CLOSE_LIMIT, copy(input, &mut sink())).await;
+    Ok(())
 }
 
 async fn send(output: &mut (impl AsyncWrite + Unpin), replies: &mut Vec<u8>) -> io::Result<()> {
