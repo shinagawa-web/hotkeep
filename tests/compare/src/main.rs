@@ -1,3 +1,4 @@
+mod clusters;
 mod replicas;
 
 use std::collections::VecDeque;
@@ -1421,7 +1422,7 @@ const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 16] = [
     (1, b"RESET", &[]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 81] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 83] = [
     KnownDifference {
         command: "DUMP",
         reason: "each server has its own form, it must restore the same value",
@@ -1579,6 +1580,7 @@ const KNOWN_DIFFERENCES: [KnownDifference; 81] = [
     any_order("SUNION"),
     any_order("SDIFF"),
     any_order("KEYS"),
+    any_order("CLUSTER"),
     other_digits("ZRANK"),
     other_digits("ZREVRANK"),
     other_digits("ZUNION"),
@@ -1656,6 +1658,17 @@ const KNOWN_DIFFERENCES: [KnownDifference; 81] = [
             }
             let sorted = sort_all(valkey);
             has_word(words, b"LIST") && sorted.is_some() && sorted == sort_all(hotkeep)
+        },
+    },
+    KnownDifference {
+        command: "CLUSTER",
+        reason: "as for DBSIZE, for the keys of a slot",
+        is_expected: |words, valkey, hotkeep| {
+            if has_word(words, b"GETKEYSINSLOT") {
+                let [(_, valkey), (_, hotkeep)] = [valkey, hotkeep].map(split_texts);
+                return hotkeep.iter().all(|key| valkey.contains(key));
+            }
+            time_between(valkey, hotkeep).is_some() && read_time(valkey) > read_time(hotkeep)
         },
     },
     largest_number("EVAL"),
@@ -2511,6 +2524,7 @@ struct Server {
     child: Child,
     port: u16,
     dir: PathBuf,
+    hidden_port: Option<u16>,
 }
 
 struct Script {
@@ -2544,21 +2558,31 @@ impl Random {
 
 impl Server {
     fn start(variable: &str) -> io::Result<Server> {
+        Server::start_with(variable, "alone", &[])
+    }
+
+    fn start_with(variable: &str, name: &str, options: &[&str]) -> io::Result<Server> {
         let binary = env::var_os(variable)
             .ok_or_else(|| io::Error::other(format!("{variable} is not set")))?;
-        let dir = env::temp_dir().join(format!("compare-{}-{variable}", process::id()));
+        let dir = env::temp_dir().join(format!("compare-{}-{variable}-{name}", process::id()));
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         drop(listener);
         fs::create_dir(&dir)?;
         let child = Command::new(absolute(binary)?)
             .args(["--port", &port.to_string()])
+            .args(options)
             .current_dir(&dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()
             .inspect_err(|_| drop(fs::remove_dir(&dir)))?;
-        let server = Server { child, port, dir };
+        let server = Server {
+            child,
+            port,
+            dir,
+            hidden_port: None,
+        };
         let deadline = Instant::now() + TIMEOUT;
         while let Err(error) = server.ping() {
             if Instant::now() > deadline {
@@ -2579,6 +2603,15 @@ impl Server {
         Ok(BufReader::new(stream))
     }
 
+    fn hide_port(&self, reply: &mut Vec<u8>) {
+        if let Some(port) = self.hidden_port {
+            let port = format!("127.0.0.1:{port}").into_bytes();
+            while let Some(place) = reply.windows(port.len()).position(|part| part == port) {
+                reply.splice(place..place + port.len(), *b"the other port ");
+            }
+        }
+    }
+
     fn ping(&self) -> io::Result<()> {
         let mut connection = self.connect()?;
         connection.get_mut().write_all(PING)?;
@@ -2596,7 +2629,7 @@ impl Server {
             for _ in LEFT {
                 read_reply(&mut connection, &mut replies)?;
             }
-            if is_alone(&replies) {
+            if is_alone(&replies, self.hidden_port.is_some()) {
                 return Ok(connection);
             }
             if Instant::now() > deadline {
@@ -2617,9 +2650,16 @@ impl Drop for Server {
     }
 }
 
-fn is_alone(replies: &[u8]) -> bool {
-    let clients = replies.windows(6).filter(|bytes| bytes == b" addr=");
-    clients.count() == 1 && replies.ends_with(NO_CHANNELS)
+fn is_alone(replies: &[u8], is_in_cluster: bool) -> bool {
+    let count = |part: &[u8]| {
+        replies
+            .windows(part.len())
+            .filter(|bytes| *bytes == part)
+            .count()
+    };
+    // A server of a cluster can be a client of hotkeep that has sent no command.
+    let clients = count(b" addr=") - count(b" cmd=NULL ") * usize::from(is_in_cluster);
+    clients == 1 && replies.ends_with(NO_CHANNELS)
 }
 
 fn read_reply(input: &mut impl BufRead, reply: &mut Vec<u8>) -> io::Result<()> {
@@ -4276,7 +4316,11 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
         if [READER, WAITER].contains(&group[0].connection)
             && let Some(step) = waiting.take()
         {
-            let [valkey, hotkeep] = wake(&mut connections, &step.words)?;
+            let mut replies = wake(&mut connections, &step.words)?;
+            for (server, reply) in servers.iter().zip(&mut replies) {
+                server.hide_port(reply);
+            }
+            let [valkey, hotkeep] = replies;
             if !is_same(&step.words, &valkey, &hotkeep) {
                 return Ok(Err(Difference {
                     position,
@@ -4320,6 +4364,7 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
                 if result.is_ok() && is_choice(&step.words) {
                     result = check_choice(input, &step.words, &reply);
                 }
+                servers[server].hide_port(&mut reply);
                 (result, reply)
             });
             if other_sum {
@@ -4426,7 +4471,21 @@ fn main() -> io::Result<ExitCode> {
         return replicas::main();
     }
     let start = Instant::now();
-    let servers = [Server::start("VALKEY_BIN")?, Server::start("HOTKEEP_BIN")?];
+    let names = ["VALKEY_BIN", "HOTKEEP_BIN"];
+    if env::args().nth(1).as_deref() == Some("clusters") {
+        let [[valkey, _other_valkey], [hotkeep, _other_hotkeep]] =
+            [clusters::start(names[0])?, clusters::start(names[1])?];
+        return compare_all(&[valkey, hotkeep], clusters::any_steps, start);
+    }
+    let servers = [Server::start(names[0])?, Server::start(names[1])?];
+    compare_all(&servers, any_steps, start)
+}
+
+fn compare_all(
+    servers: &[Server; 2],
+    any_steps: fn(&mut Random) -> Vec<Step>,
+    start: Instant,
+) -> io::Result<ExitCode> {
     let mut commands = 0;
     let first = number("FIRST_SEED", 0)?;
     let sequences = number("SEQUENCES", SEQUENCES)?;
@@ -4434,10 +4493,10 @@ fn main() -> io::Result<ExitCode> {
     let mut differences = 0;
     for seed in first..first + sequences {
         let mut steps = any_steps(&mut Random::new(seed));
-        match compare(&servers, &steps)? {
+        match compare(servers, &steps)? {
             Ok(compared) => commands += compared,
             Err(difference) => {
-                let difference = shorten(&servers, &mut steps, difference)?;
+                let difference = shorten(servers, &mut steps, difference)?;
                 report(seed, &steps, &difference);
                 differences += 1;
                 if differences == most_differences {
