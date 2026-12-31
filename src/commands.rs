@@ -735,8 +735,8 @@ pub fn find_valid_keys<'a>(
     request: &'a [Key],
 ) -> Option<impl Iterator<Item = &'a Key> + use<'a>> {
     let places = find_valid(name, request)?;
-    let is_whole = !matches!(places, CountedPairs)
-        || count_pair_words(&request[1], &request[2..]).is_ok();
+    let is_whole =
+        !matches!(places, CountedPairs) || count_pair_words(&request[1], &request[2..]).is_ok();
     find_keys(name, request, &places).filter(|_| is_whole)
 }
 
