@@ -77,6 +77,18 @@ fn wait_until_expired(connection: &mut Connection, key: &str) {
     }
 }
 
+fn wait_for_length(connection: &mut Connection, key: &str, length: usize) {
+    let start = Instant::now();
+    loop {
+        send(connection, &format!("HLEN {key}"));
+        if read_line(connection) == format!(":{length}") {
+            return;
+        }
+        assert!(start.elapsed() < LIMIT, "HLEN {key} never ends");
+        sleep(Duration::from_millis(5));
+    }
+}
+
 fn expired(connection: &mut Connection, key: &str, expiring: usize) {
     fill(connection, key, expiring, 50);
     wait_until_expired(connection, key);
@@ -137,15 +149,7 @@ fn hkeys_and_hvals_show_only_what_stays() {
 #[test]
 fn hlen_after_the_expired_fields_are_gone() {
     on_both("length", |connection, key| {
-        let start = Instant::now();
-        loop {
-            send(connection, &format!("HLEN {key}"));
-            if read_line(connection) == format!(":{STAYING}") {
-                return;
-            }
-            assert!(start.elapsed() < LIMIT, "HLEN {key} never ends");
-            sleep(Duration::from_millis(5));
-        }
+        wait_for_length(connection, key, STAYING);
     });
 }
 
@@ -200,7 +204,7 @@ fn exec_does_not_run_when_a_field_expires_after_watch() {
         send(connection, &format!("WATCH {key}"));
         connection.expect_reply(b"*1\r\n:1\r\n");
         connection.expect_reply(OK);
-        sleep(Duration::from_millis(1000));
+        wait_for_length(connection, key, STAYING - 1);
         run(connection, "MULTI", OK);
         run(connection, "PING", b"+QUEUED\r\n");
         run(connection, "EXEC", b"*-1\r\n");
