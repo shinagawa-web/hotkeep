@@ -2734,6 +2734,9 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                     logged_in && transaction.is_none() && client.is_usual() && is_usual();
                 let mut position = 0;
                 if !is_usual {
+                    if transaction.is_none() {
+                        replicas::catch_up(&request).await;
+                    }
                     writing = failover::start_write(&request, transaction.as_ref()).await;
                     position = replicas::position();
                 }
