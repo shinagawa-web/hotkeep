@@ -416,9 +416,11 @@ pub fn move_value(
             Ok(())
         })?
     } else {
-        let taken = match (kind(source, held)?, kind(target, held)?) {
-            ("none", _) => Ok(None),
-            ("list", "list" | "none") => take(source, 1, from_front, held)?,
+        let taken = match kind(source, held)? {
+            "none" => Ok(None),
+            "list" if ["list", "none"].contains(&kind(target, held)?) => {
+                take(source, 1, from_front, held)?
+            }
             _ => Err(WRONG_TYPE),
         };
         match taken {

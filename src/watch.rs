@@ -39,9 +39,10 @@ impl Watching {
             let mut table = table?;
             let start = now();
             table.end_fields(hash, key);
-            let expired = table.find_expired(hash, key);
-            let expired = expired.filter(|_| !replicas::is_following());
-            let removed = expired.map(|position| table.remove_at(position));
+            let ended = table.find_expired(hash, key);
+            let ended = ended.filter(|position| table.rows.items[*position].is_unexpired());
+            let ended = ended.filter(|_| !replicas::is_following());
+            let removed = ended.map(|position| table.remove_at(position));
             let marks = table.watched.entry(key.clone()).or_default();
             marks.push((self.changed.clone(), start));
             drop(table);
@@ -134,6 +135,12 @@ impl Table {
                 mark.store(true, Relaxed);
             }
         }
+    }
+
+    pub fn mark_removed(&mut self, key: &[u8], expiry: i64) {
+        self.count_changes(1);
+        self.note_dirty(key);
+        self.mark_expired(key, expiry);
     }
 
     pub fn mark_expired(&self, key: &[u8], last: i64) {

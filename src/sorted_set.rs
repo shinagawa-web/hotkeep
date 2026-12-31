@@ -1104,7 +1104,7 @@ pub fn put(target: Key, set: SortedSet, held: &mut Locks, replies: &mut Vec<u8>)
     let hash = hash_key(&target);
     let mut table = lock_shard(hash, held)?;
     let replaced = if count == 0 {
-        table.remove(hash, &target)
+        table.remove_replaced(hash, &target)
     } else {
         let value = Value::Group(Box::new(Group::SortedSet(set)));
         table.insert(hash, target, value, NEVER)

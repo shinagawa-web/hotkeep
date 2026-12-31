@@ -594,7 +594,9 @@ fn put(
     let source = held.database * SHARDS + find_shard(old);
     let target = database * SHARDS + find_shard(new);
     lock_tables([source, target].into(), held)?;
-    let is_taken = lock_table(target, held)?.look_at(to).is_some();
+    let table = lock_table(target, held)?;
+    let is_taken = table.find(new, to).is_some() && table.find_expired(new, to).is_none();
+    drop(table);
     let mut shard = lock_table(source, held)?;
     let item = shard.get(old, from);
     if !moves {
