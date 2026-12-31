@@ -2052,6 +2052,7 @@ fn main() -> Result<()> {
             .thread_stack_size(STACK)
             .enable_all()
             .event_interval(128)
+            .max_io_events_per_tick(64)
             .build()?;
         for listener in &listeners {
             let listener = listener.try_clone()?;
