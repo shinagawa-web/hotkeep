@@ -516,7 +516,8 @@ fn change_slots(slots: &[usize], held: &mut Locks) -> Option<()> {
     for slot in slots {
         let state = OWNERS[*slot].load(Relaxed);
         if [ELSEWHERE, NOBODY, FOLLOWED].contains(&state) {
-            blocking::send_away(*slot, || refuse(*slot, state), held)?;
+            let keeps_readers = state == FOLLOWED;
+            blocking::send_away(*slot, keeps_readers, || refuse(*slot, state), held)?;
         }
     }
     Some(())

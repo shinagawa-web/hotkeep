@@ -52,6 +52,7 @@ pub struct Waiter {
     kind: &'static str,
     protocol: i64,
     database: usize,
+    is_reader: bool,
     sender: Mutex<Option<Sender<Vec<u8>>>>,
 }
 
@@ -138,10 +139,11 @@ impl Waiting {
 
     async fn receive(&mut self) -> Vec<u8> {
         let receiver = async { Some((&mut self.receiver).await) };
-        let changed = async {
-            self.changed.as_mut().await;
-            None
-        };
+        let is_reader = self.waiter.is_reader;
+        let changed = poll_fn(|context| match is_reader {
+            true => Poll::Pending,
+            false => self.changed.as_mut().poll(context).map(|()| None),
+        });
         let served = match timeout(self.timeout, first_of(receiver, changed)).await {
             Ok(None) => return ROLE_CHANGED.into(),
             Ok(Some(served)) => served,
@@ -205,9 +207,16 @@ pub fn serve_ready() {
     }
 }
 
-pub fn send_away(slot: usize, reply: impl Fn() -> String, held: &mut Locks) -> Option<()> {
+pub fn send_away(
+    slot: usize,
+    keeps_readers: bool,
+    reply: impl Fn() -> String,
+    held: &mut Locks,
+) -> Option<()> {
     let table = lock_shard((slot as u64) << 32, held)?;
-    let waiters: Vec<_> = table.waiting.values().flatten().cloned().collect();
+    let waiters = table.waiting.values().flatten();
+    let waiters = waiters.filter(|waiter| !(keeps_readers && waiter.is_reader));
+    let waiters: Vec<_> = waiters.cloned().collect();
     drop(table);
     for waiter in waiters {
         let _ = waiter.leave(held).map(|sender| sender.send(reply().into()));
@@ -383,6 +392,7 @@ pub fn run(
         kind,
         protocol: client.protocol,
         database: held.database,
+        is_reader: client.is_reading && kind == "stream",
         sender: Mutex::new(Some(sender)),
     });
     client.listed.note_waiter(&waiter);
