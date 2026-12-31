@@ -649,7 +649,8 @@ pub fn check_keys(
     }
     keys::lock([slot].into_iter(), held)?;
     let state = OWNERS[slot].load(Relaxed);
-    let is_readable = !changes_data && (is_reading && state == FOLLOWED || state == HELD);
+    let is_followed = is_reading && state == FOLLOWED;
+    let is_readable = !changes_data && (is_followed || state == HELD);
     let rest = TIMEOUT.load(Relaxed) * u64::from(!changes_data);
     if is_late(rest) && state != NOBODY {
         return Some(Err(DOWN.into()));
@@ -663,10 +664,11 @@ pub fn check_keys(
     let missing = missing.filter(|key| !table.leaving.contains(**key)).count();
     let needs_keys = name != b"MIGRATE" && !TAKE_NO_KEYS.contains(&name);
     let missing = missing * usize::from(needs_keys && !ignores_missing);
-    if is_readable && (missing == 0 || !is_giving(slot)?) {
+    let is_sent = (is_readable || is_followed) && missing > 0 && is_giving(slot)?;
+    if is_readable && !is_sent {
         return Some(Ok(()));
     }
-    let state = [state, GIVING][usize::from(is_readable)];
+    let state = [state, GIVING][usize::from(is_sent)];
     let is_open = state == GIVING || state == TAKING && (is_asking || name == b"MIGRATE");
     let is_alone = keys.iter().all(|key| *key == keys[0]);
     let is_answered = missing == 0 || state == TAKING && is_alone;
