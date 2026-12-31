@@ -1,5 +1,5 @@
 use crate::stream::{Id, Stream};
-use crate::streams::{find_new_id, read_streams};
+use crate::streams::{find_new_id, read_id, read_streams};
 use crate::{
     Group, Hash, Item, Key, Locks, NEVER, SHARDS, Table, Value, commands, find_shard, hash_key,
     keys, lists, parse_number, read_buffered,
@@ -7,7 +7,8 @@ use crate::{
 };
 
 pub const PART_OF_GROUP: &[u8] = b"HOTKEEP.GROUP";
-const REPEATED: [&[u8]; 35] = [
+const REPEATED: [&[u8]; 36] = [
+    PART_OF_GROUP,
     b"APPEND",
     b"BITFIELD",
     b"GEOADD",
@@ -44,7 +45,7 @@ const REPEATED: [&[u8]; 35] = [
     b"ZREMRANGEBYRANK",
     b"ZREMRANGEBYSCORE",
 ];
-const REWRITTEN: [&[u8]; 24] = [
+const REWRITTEN: [&[u8]; 26] = [
     b"BLMOVE",
     b"BLMPOP",
     b"BLPOP",
@@ -65,6 +66,8 @@ const REWRITTEN: [&[u8]; 24] = [
     b"SMOVE",
     b"SPOP",
     b"XADD",
+    b"XAUTOCLAIM",
+    b"XCLAIM",
     b"XREADGROUP",
     b"ZINCRBY",
     b"ZMPOP",
@@ -133,9 +136,42 @@ fn find_new(value: &Value, words: &[Key], in_front: bool) -> Option<Key> {
 
 fn last_read(value: &Value, request: &[Key]) -> Option<Id> {
     let read = read_streams(b"XREADGROUP", request).ok()?;
-    let is_new = read.ids.iter().all(|id| **id == *b">");
-    let group = stream(value)?.groups.get(&**read.group?[0])?;
-    is_new.then(|| group.last())
+    Some(stream(value)?.groups.get(&**read.group?[0])?.last())
+}
+
+fn read_ids(words: &[Key]) -> Vec<Id> {
+    let ids = words.iter().map_while(|word| read_id(word, 0).ok());
+    ids.collect()
+}
+
+fn take_line(rest: &mut &[u8]) -> Option<(u8, usize)> {
+    let end = rest.iter().position(|byte| *byte == b'\n')?;
+    let (line, after) = rest.split_at(end + 1);
+    *rest = after;
+    let length = parse_number(&line[1..end - 1], 0..=i64::MAX)?;
+    Some((line[0], length as usize))
+}
+
+fn take_first<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (kind, length) = take_line(rest)?;
+    if kind == b'$' {
+        let (text, after) = rest.split_at(length + 2);
+        *rest = after;
+        return Some(&text[..length]);
+    }
+    let parts: Vec<_> = (0..length).map(|_| take_first(rest)).collect();
+    *parts.first()?
+}
+
+fn read_claimed(mut reply: &[u8]) -> Option<Vec<Id>> {
+    take_line(&mut reply)?;
+    take_first(&mut reply)?;
+    let mut ids = Vec::new();
+    for _ in [b"claimed", b"deleted"] {
+        let (_, count) = take_line(&mut reply)?;
+        ids.extend((0..count).filter_map(|_| read_id(take_first(&mut reply)?, 0).ok()));
+    }
+    Some(ids)
 }
 
 impl Before {
@@ -202,7 +238,10 @@ impl Command {
         if !replicas::are_there() || !is_short(name, request) {
             return None;
         }
-        let keys: Vec<_> = commands::find_valid_keys(name, request)?.collect();
+        let keys: Vec<_> = match name {
+            PART_OF_GROUP => vec![&request[1]],
+            _ => commands::find_valid_keys(name, request)?.collect(),
+        };
         let first = held.database * SHARDS;
         let number = |key: &Key| first + find_shard(hash_key(key));
         lock(keys.iter().map(|key| number(key)), held)?;
@@ -280,7 +319,19 @@ impl Command {
                 let length = stream(value)?.length.to_string();
                 join(b"XTRIM", &[key, b"MAXLEN", b"=", length.as_bytes()])
             }
-            b"XREADGROUP" => self.read_group(before, value),
+            b"XREADGROUP" => self.read_group(before, stream(value)?),
+            b"XCLAIM" => write_part(
+                key,
+                stream(value)?,
+                [&words[2], &words[3]],
+                &read_ids(&words[5..]),
+            ),
+            b"XAUTOCLAIM" => write_part(
+                key,
+                stream(value)?,
+                [&words[2], &words[3]],
+                &read_claimed(reply)?,
+            ),
             b"SPOP" => {
                 let members = read_members(reply)?;
                 let members = members.iter().map(|member| &**member);
@@ -346,11 +397,22 @@ impl Command {
         write_fields(&start, pairs.iter())
     }
 
-    fn read_group(&self, before: &Before, value: &Value) -> Option<Vec<u8>> {
-        let [name, consumer] = read_streams(b"XREADGROUP", &self.words).ok()?.group?;
-        let group = stream(value)?.groups.get(&**name)?;
-        let part = group.part(consumer, before.last)?;
-        join(PART_OF_GROUP, &[&before.key, name, &part])
+    fn read_group(&self, before: &Before, stream: &Stream) -> Option<Vec<u8>> {
+        let read = read_streams(b"XREADGROUP", &self.words).ok()?;
+        let [name, consumer] = read.group?;
+        let group = stream.groups.get(&**name)?;
+        let is_new = |id: &Key| **id == *b">";
+        let count = [read.count, usize::MAX][usize::from(read.ids.iter().any(is_new))];
+        let mut ids = Vec::new();
+        for (key, id) in read.keys.iter().zip(read.ids) {
+            if *key == before.key {
+                ids.extend(match read_id(id, 0) {
+                    Ok(after) => group.find_own(consumer, after, Id::LAST, count),
+                    Err(_) => group.find_own(consumer, before.last, group.last(), usize::MAX),
+                });
+            }
+        }
+        write_part(&before.key, stream, [name, consumer], &ids)
     }
 
     fn move_value(&self, key: &Key, value: &Value) -> Option<Vec<u8>> {
@@ -371,6 +433,20 @@ impl Command {
             join(push, &[key, &find_new(value, words, to_front)?])
         }
     }
+}
+
+fn write_part(
+    key: &[u8],
+    stream: &Stream,
+    [name, consumer]: [&Key; 2],
+    ids: &[Id],
+) -> Option<Vec<u8>> {
+    let group = stream.groups.get(&**name)?;
+    let part = group.part(consumer, ids)?;
+    let taken = ids.iter().filter(|id| !group.is_pending(id));
+    let taken: Vec<_> = taken.map(|id| id.text()).collect();
+    let taken: Vec<_> = taken.iter().map(|id| &**id).collect();
+    join(PART_OF_GROUP, &[&[key, name, &part], &taken[..]].concat())
 }
 
 fn write_end(key: &[u8], expiry: i64) -> Option<Vec<u8>> {

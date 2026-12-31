@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::ops::Bound::{Excluded, Unbounded};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::Arc;
 
 use crate::blocking::nothing;
@@ -217,9 +217,19 @@ impl Readers {
         self.last
     }
 
-    pub fn part(&self, consumer: &[u8], after: Id) -> Option<Vec<u8>> {
+    pub fn is_pending(&self, id: &Id) -> bool {
+        self.pending.contains_key(id)
+    }
+
+    pub fn find_own(&self, consumer: &[u8], after: Id, last: Id, count: usize) -> Vec<Id> {
+        let pending = self.pending.range((Excluded(after), Included(last)));
+        let own = pending.filter(|(_, pending)| *pending.consumer == *consumer);
+        own.map(|(id, _)| *id).take(count).collect()
+    }
+
+    pub fn part(&self, consumer: &[u8], ids: &[Id]) -> Option<Vec<u8>> {
         let (name, known) = self.consumers.get_key_value(consumer)?;
-        let pending = self.pending.range((Excluded(after), Unbounded));
+        let pending = ids.iter().filter_map(|id| self.pending.get_key_value(id));
         let own = pending.filter(|(_, pending)| pending.consumer == *name);
         let part = Readers {
             last: self.last,
@@ -233,7 +243,10 @@ impl Readers {
         Some(bytes)
     }
 
-    fn add_part(&mut self, part: Readers) {
+    fn add_part(&mut self, part: Readers, taken: &[Id]) {
+        for id in taken {
+            self.take_pending(id);
+        }
         self.last = part.last;
         self.read = part.read;
         for (name, consumer) in part.consumers {
@@ -453,9 +466,10 @@ fn change_readers<T>(
     Ok(changed.map(Option::flatten))
 }
 
-pub fn add_part(key: &[u8], name: &[u8], part: &[u8], held: &mut Locks) -> Option<()> {
+pub fn add_part([key, name, part]: [&Key; 3], taken: &[Key], held: &mut Locks) -> Option<()> {
     let part = Readers::load(&mut &part[..])?;
-    let add = |group: &mut Readers, _: &mut Stream| Ok((group.add_part(part), 1));
+    let taken = read_ids(taken).ok()?;
+    let add = |group: &mut Readers, _: &mut Stream| Ok((group.add_part(part, &taken), 1));
     change_readers(key, name, held, add).ok()?.map(drop)
 }
 

@@ -1,6 +1,7 @@
 use crate::parts::{join, lock, write};
 use crate::{
-    Group, Key, Locks, NEVER, SHARDS, Value, commands, find_shard, hash_key, now, replicas, sort,
+    Group, Key, Locks, NEVER, SHARDS, Value, commands, find_shard, hash_key, keys, now, replicas,
+    sort,
 };
 
 const FROM_OTHER_KEYS: [&[u8]; 12] = [
@@ -26,19 +27,40 @@ pub struct Repeated {
 
 fn can_repeat(name: &[u8], request: &[Key]) -> bool {
     match name {
-        b"RENAME" | b"RENAMENX" => true,
-        b"COPY" => request.len() < 5,
+        b"RENAME" | b"RENAMENX" | b"COPY" | b"MOVE" => true,
         b"SORT" => request.len() > 3 && !sort::reads_other_keys(name, &request[2..]),
         _ => FROM_OTHER_KEYS.contains(&name),
     }
 }
 
-fn rewrite(name: &[u8], request: &[Key]) -> Option<Vec<u8>> {
+fn rewrite(name: &[u8], request: &[Key], database: usize) -> Option<Vec<u8>> {
     match name {
         b"RENAME" | b"RENAMENX" => join(b"RENAME", &[&request[1], &request[2]]),
-        b"COPY" => join(b"COPY", &[&request[1], &request[2], b"REPLACE"]),
+        b"COPY" => {
+            let number = database.to_string();
+            let options = [&b"DB"[..], number.as_bytes(), b"REPLACE"];
+            join(
+                b"COPY",
+                &[&[&*request[1], &request[2]], &options[..]].concat(),
+            )
+        }
+        b"MOVE" => join(b"MOVE", &[&request[1], &request[2], b"REPLACE"]),
         _ => Some(write(name, request)),
     }
+}
+
+fn place_keys(name: &[u8], request: &[Key], database: usize) -> Option<Vec<(usize, Key)>> {
+    let mut keys: Vec<_> = commands::find_valid_keys(name, request)?.collect();
+    let target = *keys::find_databases(name, request, database).last()?;
+    if name == b"MOVE" {
+        keys.push(keys[0]);
+    }
+    let last = keys.len() - 1;
+    let place = |(position, key): (usize, &Key)| {
+        let database = [database, target][usize::from(position == last)];
+        (database * SHARDS + find_shard(hash_key(key)), key.clone())
+    };
+    Some(keys.into_iter().enumerate().map(place).collect())
 }
 
 fn has_order(value: &Value) -> bool {
@@ -50,10 +72,8 @@ impl Repeated {
         if !replicas::are_there() || !can_repeat(name, request) {
             return None;
         }
-        let first = held.database * SHARDS;
-        let keys = commands::find_valid_keys(name, request)?;
-        let keys = keys.map(|key| (first + find_shard(hash_key(key)), key.clone()));
-        let keys: Vec<_> = keys.collect();
+        let keys = place_keys(name, request, held.database)?;
+        let target = keys.last()?.0 / SHARDS;
         lock(keys.iter().map(|(number, _)| *number), held)?;
         let items = keys.iter().filter_map(|(number, key)| {
             let table = held.tables.get(*number)?;
@@ -67,7 +87,7 @@ impl Repeated {
         held.collect();
         held.is_noted_later = true;
         Some(Repeated {
-            written: rewrite(name, request)?,
+            written: rewrite(name, request, target)?,
             keys,
             first_end: first_end.unwrap_or(i64::MAX),
         })
