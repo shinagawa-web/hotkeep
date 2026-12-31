@@ -168,11 +168,12 @@ pub fn describe_commands() -> Option<String> {
     Some(format!("# Commandstats\r\n{}", lines.collect::<String>()))
 }
 
-pub fn list_times() -> Vec<(Vec<u8>, Histogram)> {
+pub fn list_times(is_wanted: impl Fn(&[u8]) -> bool) -> Vec<(Vec<u8>, Histogram)> {
     let names = hold(&NAMES).clone();
     let places = names.into_iter().enumerate();
+    let wanted = places.filter(|(_, name)| is_wanted(name));
     let called =
-        places.filter(|(place, _)| counts::of_command(*place)[..REJECTED] != [0; REJECTED]);
+        wanted.filter(|(place, _)| counts::of_command(*place)[..REJECTED] != [0; REJECTED]);
     let timed = called.map(|(place, name)| (name, measures::histogram(place)));
     timed
         .filter(|(_, times)| times.iter().any(|count| *count > 0))
@@ -200,7 +201,7 @@ fn describe_percentiles((name, times): (Vec<u8>, Histogram)) -> String {
 }
 
 pub fn describe_times() -> Option<String> {
-    let lines = list_times().into_iter().map(describe_percentiles);
+    let lines = list_times(|_| true).into_iter().map(describe_percentiles);
     Some(format!("# Latencystats\r\n{}", lines.collect::<String>()))
 }
 

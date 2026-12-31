@@ -144,10 +144,25 @@ pub fn found<T>(item: Option<T>) -> Option<T> {
     item
 }
 
+fn sums<const COUNT: usize>(start: usize) -> [u64; COUNT] {
+    let mut sums = [0_u64; COUNT];
+    for counts in hold(&ALL).iter() {
+        for (sum, count) in sums.iter_mut().zip(&counts.0[start..]) {
+            *sum = sum.wrapping_add(count.load(Relaxed));
+        }
+    }
+    sums
+}
+
 fn sum(place: usize) -> u64 {
-    let all = hold(&ALL);
-    let counts = all.iter().map(|counts| counts.0[place].load(Relaxed));
-    counts.fold(0, u64::wrapping_add)
+    let [sum] = sums(place);
+    sum
+}
+
+fn sums_since_reset<const COUNT: usize>(start: usize) -> [u64; COUNT] {
+    let before = hold(&BEFORE);
+    let sums = sums::<COUNT>(start);
+    array::from_fn(|place| sums[place].wrapping_sub(before[start + place]))
 }
 
 fn place(database: usize, count: usize) -> usize {
@@ -182,7 +197,7 @@ pub fn change_field_end(database: usize, before: i64, after: i64) {
 }
 
 fn of_database(database: usize) -> [i64; OF_DATABASE] {
-    array::from_fn(|count| sum(place(database, count)) as i64)
+    sums(place(database, 0)).map(|sum| sum as i64)
 }
 
 pub fn has_ends(database: usize) -> bool {
@@ -224,8 +239,7 @@ pub fn note_lookups(name: &[u8], request: &[Key], held: &mut Locks) -> Option<()
 }
 
 pub fn totals() -> [u64; TOTALS] {
-    let before = hold(&BEFORE);
-    array::from_fn(|place| sum(place).wrapping_sub(before[place]))
+    sums_since_reset(0)
 }
 
 #[inline(always)]
@@ -234,17 +248,13 @@ pub fn add_to_command(command: usize, kind: usize, added: u64) {
 }
 
 pub fn of_command(command: usize) -> [u64; OF_COMMAND] {
-    let before = hold(&BEFORE);
-    array::from_fn(|kind| {
-        let place = COMMANDS_START + command * OF_COMMAND + kind;
-        sum(place).wrapping_sub(before[place])
-    })
+    sums_since_reset(COMMANDS_START + command * OF_COMMAND)
 }
 
 pub fn reset() {
     calls::forget_errors();
     measures::forget_times();
-    *hold(&BEFORE) = array::from_fn(sum);
+    *hold(&BEFORE) = sums(0);
     hold(&RATE).samples = [0; RATE_SAMPLES];
 }
 
