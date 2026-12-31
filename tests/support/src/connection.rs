@@ -15,6 +15,7 @@ const ANSWERS: [&[u8]; 4] = [
 ];
 const RECEIVE_LIMIT: usize = 1024 * 1024;
 const READ_AHEAD: usize = 64 * 1024;
+const READ_FEW: usize = 1024;
 const SHORT: usize = 1024;
 const AROUND: usize = 16;
 
@@ -97,7 +98,7 @@ pub fn over(server: &Arc<Server>, stream: TcpStream, name: &str) -> Connection {
     Connection {
         name: name.into(),
         server: server.clone(),
-        stream: BufReader::with_capacity(0, stream),
+        stream: BufReader::with_capacity(READ_FEW, stream),
     }
 }
 
