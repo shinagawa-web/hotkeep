@@ -7,6 +7,12 @@ use std::time::{Duration, Instant};
 
 const SILENCE: Duration = Duration::from_millis(100);
 const BLOCKED: Duration = Duration::from_millis(500);
+const ANSWERS: [&[u8]; 4] = [
+    PONG,
+    b"+QUEUED\r\n",
+    b"*2\r\n$4\r\npong\r\n$0\r\n\r\n",
+    b"-NOAUTH Authentication required.\r\n",
+];
 const RECEIVE_LIMIT: usize = 1024 * 1024;
 const READ_AHEAD: usize = 64 * 1024;
 const SHORT: usize = 1024;
@@ -28,7 +34,7 @@ enum End {
 pub fn on_connection(exchanges: impl FnOnce(&mut Connection)) {
     let mut connection = connect("");
     exchanges(&mut connection);
-    connection.expect_nothing_more();
+    connection.expect_only_an_answer();
 }
 
 pub fn on_connections(count: usize, exchanges: impl FnOnce(&mut [Connection])) {
@@ -176,6 +182,18 @@ impl Connection {
 
     pub fn expect_nothing_more(&mut self) {
         self.expect(b"", End::TimedOut, 1, SILENCE);
+    }
+
+    fn expect_only_an_answer(&mut self) {
+        self.send(PING);
+        self.finish_sending();
+        let (received, end) = self.receive(RECEIVE_LIMIT, TIMEOUT);
+        if !ANSWERS.contains(&&*received) || end != End::Closed {
+            self.fail(&format!(
+                "expected only an answer to PING, received {} ({end:?})",
+                shown(&received, 0)
+            ));
+        }
     }
 
     fn leave_a_reply_unread(&mut self) {
