@@ -718,8 +718,12 @@ fn find_at_once(pattern: &[u8], now: i64, held: &mut Locks, found: &mut Found) -
     Some(is_whole)
 }
 
+fn knows_count(held: &Locks) -> bool {
+    held.is_free() && !scripts::is_busy()
+}
+
 pub fn count(held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
-    let count = if held.is_free() && !scripts::is_busy() {
+    let count = if knows_count(held) {
         remove_all_due(held)?;
         room::keys(held.database) as usize
     } else if let Some(kept) = held.kept_count {
@@ -813,6 +817,9 @@ fn choose_from_all(
     held: &mut Locks,
 ) -> Option<Option<Key>> {
     let (database, visits_all) = (held.database, held.in_script);
+    if knows_count(held) && room::keys(database) == 0 {
+        return Some(None);
+    }
     let mut count = 0;
     let mut chosen = None;
     for shard in 0..shard_count() {
