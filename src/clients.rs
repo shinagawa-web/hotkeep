@@ -37,13 +37,14 @@ const SUBCOMMANDS: [(&str, usize); 11] = [
     ("unpause", 2),
 ];
 
-const FLAGS: [char; 6] = ['O', 'S', 'M', 'P', 'x', 'b'];
+const FLAGS: [char; 7] = ['O', 'S', 'M', 'P', 'x', 'b', 'r'];
 pub const MONITOR: usize = 0;
 pub const REPLICA: usize = 1;
 pub const PRIMARY: usize = 2;
 const SUBSCRIBED: usize = 3;
 const OPEN: usize = 4;
 pub const BLOCKED: usize = 5;
+pub const READING: usize = 6;
 const KNOWN_FLAGS: &[u8] = b"bcdehirtuxABEHIMNOPRSTU";
 const END_PAUSE: Duration = Duration::from_millis(1);
 const NO_CLIENT: &str = "-ERR No such client\r\n";
@@ -65,7 +66,7 @@ pub struct Listed {
     database: AtomicU8,
     last_use: AtomicU32,
     command: [AtomicU64; 4],
-    flags: [AtomicBool; 6],
+    flags: [AtomicBool; 7],
     subscriptions: [AtomicU32; 3],
     queued: AtomicI32,
     watched: AtomicU32,

@@ -28,7 +28,7 @@ use tokio::task::block_in_place;
 use tokio::time::{sleep, timeout};
 
 use blocking::Waiter;
-use clients::{BLOCKED, Client, MONITOR};
+use clients::{BLOCKED, Client, MONITOR, READING};
 use commands::Kind::{
     Blocking, Hashes, Lists, Nearby, Operating, Places, Scripts, Server, Sets, SortedSets, Streams,
     Strings,
@@ -3326,6 +3326,7 @@ async fn answer(
         watching.end(&mut Locks::default())?;
         client.subscriptions = None;
         client.is_reading = false;
+        client.listed.set(READING, false);
         client.leaves_idle_time = false;
         client.change(2, Some(&Key::default()));
         client.select(0);
@@ -3506,11 +3507,10 @@ fn run_command(
         Some(Nearby) => return geo_search::run(name, request, *protocol, held, replies),
         Some(Operating) => return operating::run(name, request, client, held, replies),
         Some(Server) => {
-            client.is_reading = match name {
-                b"READONLY" => true,
-                b"READWRITE" => false,
-                _ => client.is_reading,
-            };
+            if name.starts_with(b"READ") {
+                client.is_reading = name == b"READONLY";
+                client.listed.set(READING, client.is_reading);
+            }
             return server::run(name, request, *protocol, held, replies);
         }
         Some(Scripts) => return scripts::run(name, request, client, held, replies),
