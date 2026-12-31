@@ -49,7 +49,7 @@ pub fn find_slot(key: &[u8]) -> usize {
 
 pub fn may_leave_slot(pattern: &[u8], key: &[u8]) -> bool {
     let Some(star) = pattern.iter().position(|byte| *byte == b'*') else {
-        return false;
+        return find_slot(pattern) != find_slot(key);
     };
     let before = &pattern[..star];
     find_tag(before).len() == before.len() || find_slot(before) != find_slot(key)
