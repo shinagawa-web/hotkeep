@@ -409,6 +409,7 @@ impl Cluster {
             self.set_owner(slot, Some(self.me));
             self.claimed[slot] = now;
         }
+        self.close_moved();
         self.by_hand_until = 0;
         self.election = Election::default();
         Some(())
@@ -604,6 +605,16 @@ impl Cluster {
         self.open.retain(|slot, open| {
             let is_mine = owners.get(usize::from(*slot)) == Some(&Some(owner));
             is_mine != open.is_taken
+        });
+    }
+
+    fn close_moved(&mut self) {
+        let (nodes, owners) = (&self.nodes, &self.owners);
+        let shard = |id: Id| nodes.get(&id).map(|node| node.shard);
+        self.open.retain(|slot, open| {
+            let owner = owners[usize::from(*slot)];
+            let is_moved = owner.is_some_and(|owner| shard(owner) != shard(open.other));
+            !(open.is_taken & is_moved)
         });
     }
 

@@ -185,6 +185,16 @@ impl State {
         is_lost & !can_wait
     }
 
+    fn find_foreign(&self) -> Vec<usize> {
+        let is_primary = self.saved.primary.is_none();
+        let is_foreign = |slot: &usize| {
+            let is_open = self.cluster.open.contains_key(&(*slot as u16));
+            let is_owned = self.saved.states[*slot] != NOBODY;
+            is_primary & !is_open & !self.saved.mine[*slot] & is_owned
+        };
+        (0..SLOTS).filter(is_foreign).collect()
+    }
+
     fn follow(&self) -> Option<()> {
         let primary = self.saved.primary.clone();
         let is_due = primary.is_none() || !(0..SLOTS).any(is_here);
@@ -378,7 +388,9 @@ fn write_changes() -> Option<()> {
     let kept = state.waiting.len() * usize::from(written.is_ok());
     state.waiting.truncate(kept);
     written.ok()?;
-    state.saved = next;
+    let was_replica = mem::replace(&mut state.saved, next).primary.is_some();
+    let foreign = was_replica.then(|| state.find_foreign());
+    state.lost.extend(foreign.into_iter().flatten());
     state.follow()
 }
 
@@ -424,12 +436,7 @@ fn join_taker() -> Option<()> {
 
 pub fn remove_unowned() -> Option<()> {
     let state = STATE.get()?.lock().ok()?;
-    let is_primary = state.saved.primary.is_none();
-    let is_foreign = |slot: &usize| {
-        let is_open = state.cluster.open.contains_key(&(*slot as u16));
-        is_primary & !is_open & !state.mine[*slot] & (state.saved.states[*slot] != NOBODY)
-    };
-    let slots: Vec<_> = (0..SLOTS).filter(is_foreign).collect();
+    let slots = state.find_foreign();
     drop(state);
     let mut held = Locks::new(0);
     for slot in slots {
@@ -452,23 +459,24 @@ fn find_lost() -> Option<usize> {
 
 fn remove_lost() {
     while let Some(slot) = find_lost() {
-        remove_part(slot);
-        thread::sleep(REMOVE_PAUSE);
+        let has_removed = remove_part(slot) > Some(0);
+        thread::sleep(REMOVE_PAUSE * u32::from(has_removed));
     }
 }
 
-fn remove_part(slot: usize) -> Option<()> {
+fn remove_part(slot: usize) -> Option<usize> {
     let mut held = Locks::new(0);
     keys::lock([slot].into_iter(), &mut held)?;
     let is_lost = hold(STATE.get()?).lost.contains(&slot) && !replicas::is_following();
     let count = REMOVED_TOGETHER * usize::from(is_lost);
     let removed = keys::remove_from(slot, count, &mut held)?;
-    if removed.len() < REMOVED_TOGETHER {
+    let count = removed.len();
+    if count < REMOVED_TOGETHER {
         hold(STATE.get()?).lost.remove(&slot);
     }
     drop(held);
     drop(removed);
-    Some(())
+    Some(count)
 }
 
 fn is_late(rest: u64) -> bool {
