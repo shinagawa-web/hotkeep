@@ -348,7 +348,9 @@ impl Cluster {
             ticked: now,
         };
         while !bytes.is_empty() {
-            cluster.learn(&Message::read(&mut bytes)?, now);
+            let message = Message::read(&mut bytes)?;
+            cluster.learn(&message, now);
+            cluster.load_unclaimed(&message);
         }
         cluster.open = own.open;
         cluster.close_slots();
@@ -462,8 +464,29 @@ impl Cluster {
     pub fn save(&self) -> Vec<u8> {
         let others = self.nodes.values().filter(|node| node.id != self.me);
         let nodes = self.nodes.get(&self.me).into_iter().chain(others);
-        let messages = nodes.map(|node| self.message(node, PONG).write());
+        let messages = nodes.map(|node| self.message_to_save(node).write());
         messages.collect::<Vec<_>>().concat()
+    }
+
+    fn message_to_save(&self, node: &Node) -> Message {
+        let mut message = self.message(node, PONG);
+        let slots = self.unclaimed.iter();
+        let slots = slots.filter(|slot| self.owners[**slot] == Some(node.id));
+        let open = Open {
+            other: node.id,
+            is_taken: false,
+        };
+        message.open.extend(slots.map(|slot| (*slot as u16, open)));
+        message
+    }
+
+    fn load_unclaimed(&mut self, message: &Message) {
+        let open = message.open.iter();
+        for (slot, _) in open.filter(|(_, open)| open.other == message.from) {
+            let slot = usize::from(*slot);
+            self.set_owner(slot, Some(message.from));
+            self.unclaimed.insert(slot);
+        }
     }
 
     pub fn slots_of(&self, id: Id) -> impl Iterator<Item = usize> + '_ {
