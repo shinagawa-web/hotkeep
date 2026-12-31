@@ -49,11 +49,15 @@ fn write_until_answered(port: u16) -> String {
     }
 }
 
-fn replace(old: &OwnServer, new: &OwnServer) {
+fn replace(old: &OwnServer, new: &OwnServer, others: &[OwnServer]) {
     let mut taker = new.connect("taker: ");
     old.kill();
     wait_until(|| has(&mut taker, &[b"SET", KEY, b"new"], "+OK"));
     let moved = format!("-MOVED {SLOT} 127.0.0.1:{}\r\n", new.port());
+    for other in others {
+        let mut other = other.connect("other: ");
+        wait_until(|| has(&mut other, &[b"GET", KEY], &moved));
+    }
     scope(|scope| {
         let writers = [(); WRITERS].map(|()| scope.spawn(|| write_until_answered(old.port())));
         old.start_again();
@@ -71,6 +75,6 @@ fn a_primary_that_was_replaced_while_it_was_down_answers_no_writes() {
     let servers = start_cluster_with_replicas(3, &[0]);
     for round in 0..ROUNDS {
         let [old, new] = [[0, 3], [3, 0]][round % 2];
-        replace(&servers[old], &servers[new]);
+        replace(&servers[old], &servers[new], &servers[1..3]);
     }
 }

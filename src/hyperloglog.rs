@@ -483,6 +483,32 @@ fn pack_block(outer: &Block, inner: &Block) -> Block {
     block
 }
 
+fn merge_block<'a>(
+    mut outer: Block,
+    mut inner: Block,
+    sources: &mut [impl Iterator<Item = (&'a Block, &'a Block)>],
+) -> Block {
+    for (before, same) in sources.iter_mut().filter_map(Iterator::next) {
+        raise_block(&mut outer, &mut inner, before, same);
+    }
+    pack_block(&outer, &inner)
+}
+
+fn merge_into(target: &mut [u8], texts: &[&[u8]]) {
+    target[..MARK.len()].copy_from_slice(MARK);
+    let is_large = |text: &&[u8]| text.len() == LARGE_LENGTH;
+    let (large, small): (Vec<_>, Vec<_>) = texts.iter().copied().partition(is_large);
+    let mut sources: Vec<_> = large.into_iter().map(blocks).collect();
+    let mut before = [0; PACKED_TOGETHER];
+    for block in target[MARK.len()..].as_chunks_mut::<PACKED_TOGETHER>().0 {
+        before[1..].copy_from_slice(&block[..PACKED_TOGETHER - 1]);
+        let (mut outer, mut inner) = ([0; PACKED_TOGETHER], [0; PACKED_TOGETHER]);
+        raise_block(&mut outer, &mut inner, &before, block);
+        *block = merge_block(outer, inner, &mut sources);
+    }
+    raise_all(target, &small);
+}
+
 fn merge_large(texts: &[&[u8]]) -> Vec<u8> {
     let mut merged = texts
         .first()
@@ -491,11 +517,7 @@ fn merge_large(texts: &[&[u8]]) -> Vec<u8> {
     if texts.len() > 1 {
         let mut sources: Vec<_> = texts.iter().map(|text| blocks(text)).collect();
         for block in merged[MARK.len()..].as_chunks_mut().0 {
-            let (mut outer, mut inner) = ([0; PACKED_TOGETHER], [0; PACKED_TOGETHER]);
-            for (before, same) in sources.iter_mut().filter_map(Iterator::next) {
-                raise_block(&mut outer, &mut inner, before, same);
-            }
-            *block = pack_block(&outer, &inner);
+            *block = merge_block([0; PACKED_TOGETHER], [0; PACKED_TOGETHER], &mut sources);
         }
     }
     merged
@@ -656,6 +678,54 @@ fn store(key: &mut Key, merged: &[u8], held: &mut Locks) -> Option<Option<Item>>
     Some(shard.insert(hash, mem::take(key), text, expiry.unwrap_or(NEVER)))
 }
 
+fn take_large(hash: u64, key: &[u8], held: &mut Locks) -> Option<Box<[u8]>> {
+    let mut shard = lock_shard(hash, held)?;
+    shard.get(hash, key)?;
+    let found = shard.find(hash, key)?;
+    match &mut shard.rows.items[found].value {
+        Value::Text(text) if text.len() == LARGE_LENGTH && has_many_filled(text) => {
+            Some(mem::take(text))
+        }
+        _ => None,
+    }
+}
+
+fn find_texts<'a>(hashes: &[u64], keys: &[Key], held: &'a Locks) -> Vec<&'a [u8]> {
+    let mut texts = Vec::with_capacity(keys.len());
+    for (hash, key) in hashes.iter().zip(keys) {
+        let item = held[&find_shard(*hash)].get(*hash, key);
+        if let Some(Value::Text(text)) = item.map(|item| &item.value) {
+            texts.push(without_count(text));
+        }
+    }
+    texts
+}
+
+fn merge_in_place(hashes: &[u64], keys: &[Key], held: &mut Locks) -> Option<()> {
+    let (hash, key) = (hashes[0], &keys[0]);
+    let mut target = take_large(hash, key, held)?;
+    let mut texts = find_texts(hashes, keys, held);
+    texts.retain(|text| !text.is_empty());
+    merge_into(&mut target, &texts);
+    let mut shard = lock_shard(hash, held)?;
+    let found = shard.find(hash, key)?;
+    shard.rows.items[found].value = Value::Text(target);
+    shard.mark_changed(key);
+    Some(())
+}
+
+fn merge_keys(hashes: &[u64], keys: &mut [Key], held: &mut Locks) -> Option<Outcome<Option<Item>>> {
+    if let Err(error) = check_all(hashes, keys, held) {
+        return Some(Err(error));
+    }
+    if merge_in_place(hashes, keys, held).is_some() {
+        return Some(Ok(None));
+    }
+    let texts = find_texts(hashes, keys, held);
+    let merged = pack_merged(&texts);
+    store(&mut keys[0], &merged, held).map(Ok)
+}
+
 fn count(key: &[u8], held: &mut Locks) -> Option<Outcome<i64>> {
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
@@ -692,13 +762,8 @@ pub fn run(name: &[u8], keys: &mut [Key], held: &mut Locks, replies: &mut Vec<u8
         count(key, held)?.map(|count| format!(":{count}\r\n"))
     } else if name == b"PFMERGE" {
         let hashes = lock_all(keys.iter(), held)?;
-        let merged = check_all(&hashes, keys, held).map(|texts| pack_merged(&texts));
-        let mut replaced = None;
-        if let Ok(merged) = &merged {
-            replaced = store(&mut keys[0], merged, held)?;
-        }
+        let merged = merge_keys(&hashes, keys, held)?;
         held.let_go();
-        drop(replaced);
         merged.map(|_| "+OK\r\n".to_string())
     } else {
         let hashes = lock_all(keys.iter(), held)?;
