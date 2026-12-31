@@ -36,17 +36,17 @@ fn the_link_to_the_same_primary_is_kept() {
     let servers = [start_server(), start_server()];
     let [mut primary, mut replica] = [0, 1].map(|number| servers[number].connect("server: "));
     let port = servers[0].port();
-    run(&mut replica, &format!("REPLICAOF localhost {port}"), OK);
+    run(&mut replica, &format!("REPLICAOF 127.0.0.1 {port}"), OK);
     wait_until_linked(&mut replica);
     let link = find_link(&mut primary);
-    for line in ["REPLICAOF localhost", "SLAVEOF LocalHost"] {
+    for line in ["REPLICAOF 127.0.0.1", "SLAVEOF 127.0.0.1"] {
         run(&mut replica, &format!("{line} {port}"), ALREADY);
     }
     run(&mut primary, "SET key value", OK);
     primary.send(&request(&[b"WAIT", b"1", b"0"]));
     primary.expect_reply_within(b":1\r\n", PATIENCE);
     assert_eq!(find_link(&mut primary), link);
-    run(&mut replica, &format!("REPLICAOF 127.0.0.1 {port}"), OK);
+    run(&mut replica, &format!("REPLICAOF localhost {port}"), OK);
     run(&mut replica, "REPLICAOF NO ONE", OK);
     run(&mut replica, "REPLICAOF NO ONE", OK);
 }
