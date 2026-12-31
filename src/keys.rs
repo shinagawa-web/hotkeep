@@ -288,7 +288,7 @@ pub fn find_databases(name: &[u8], request: &[Key], database: usize) -> Vec<usiz
         b"SELECT" => select(&request[1]).ok(),
         b"MOVE" => select(&request[2]).ok(),
         b"COPY" => read_copy(&request[3..], database).ok().map(|read| read.1),
-        _ => None,
+        _ => return vec![database],
     };
     [database].into_iter().chain(other).collect()
 }
