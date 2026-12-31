@@ -846,7 +846,7 @@ impl Cluster {
         let (mut lost, mut back) = (0, 0);
         self.epoch = self.epoch.max(message.current_epoch).max(message.epoch);
         let told = [&message.slots, &NO_SLOTS[..]][usize::from(message.primary.is_some())];
-        let is_same = self.bits(from) == told;
+        let is_same = self.bits(from) == told && self.claims_of(from) == told;
         let is_old = me.epoch <= message.epoch;
         let is_related = me.shard == message.shard;
         let mut taken = self.taken.clone();
