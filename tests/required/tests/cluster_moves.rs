@@ -224,6 +224,7 @@ fn forgetting_the_other_server_closes_an_open_slot() {
     assert_eq!(third.slots(third), still_open);
     third.check("GET {foo}1", "value");
     third.check("GET {foo}2", "$-1");
+    wait_until(false, || second.ask("CLUSTER NODES").contains(&first.id));
     first.check(&format!("CLUSTER FORGET {}", third.id), "+OK");
     assert_eq!(first.slots(first), THIRDS[0]);
     let mut connection = first.server.connect("");
