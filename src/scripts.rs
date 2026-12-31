@@ -1296,7 +1296,7 @@ impl Run<'_> {
             let checked = cluster::check_keys(
                 name,
                 &keys,
-                [true, false],
+                [self.client.has_asked, false],
                 is_reading,
                 changes_data,
                 self.held,
