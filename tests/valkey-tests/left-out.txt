@@ -413,8 +413,6 @@ hyperloglog: PFDEBUG GETREG returns the HyperLogLog raw registers
 dump: RESTORE can set LFU
 
 # Compares used_memory, which hotkeep does not lower as soon as a function is gone
-functions: LIBRARIES - named arguments repeated in another case do not leak
-functions: LIBRARIES - deleting a function frees its long description
 
 # Needs the section Keyspace of INFO
 hashexpire: HGETEX PERSIST generates hpersist keyspace notification
