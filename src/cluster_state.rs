@@ -990,6 +990,15 @@ impl Cluster {
         is_answered.then(|| self.letters(vec![(message.place, PONG)]))
     }
 
+    fn note_replaced(&mut self, message: &Message) -> Option<Vec<Letter>> {
+        let mut nodes = self.nodes.values_mut();
+        let is_lost = |node: &&mut Node| !node.suspected && node.place.is_at(&message.place);
+        let node = nodes.find(is_lost).filter(|_| message.kind == PONG)?;
+        node.seen = 0;
+        node.suspected = true;
+        Some(self.tell_all())
+    }
+
     pub fn receive(
         &mut self,
         mut message: Message,
@@ -1009,7 +1018,9 @@ impl Cluster {
         let has_left = self.left.get(&from) > Some(&now);
         let is_met = self.meeting.len() < count || message.kind == MEET && !has_left;
         if !is_met && !self.nodes.contains_key(&from) {
-            return self.answer_left(&message);
+            return self
+                .answer_left(&message)
+                .or_else(|| self.note_replaced(&message));
         }
         let newer = self.find_newer(&message);
         let newer = newer.iter().filter(|_| message.kind != UPDATE);
