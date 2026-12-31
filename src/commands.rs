@@ -734,7 +734,10 @@ pub fn find_valid_keys<'a>(
     name: &[u8],
     request: &'a [Key],
 ) -> Option<impl Iterator<Item = &'a Key> + use<'a>> {
-    find_keys(name, request, &find_valid(name, request)?)
+    let places = find_valid(name, request)?;
+    let is_whole =
+        !matches!(places, CountedPairs) || count_pair_words(&request[1], &request[2..]).is_ok();
+    find_keys(name, request, &places).filter(|_| is_whole)
 }
 
 pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Shards> {
