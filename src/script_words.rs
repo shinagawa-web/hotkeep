@@ -9,6 +9,12 @@ pub enum Word<'a> {
     Number,
 }
 
+impl Word<'_> {
+    pub fn is_plain(&self) -> bool {
+        matches!(self, Word::Text(text) if text.iter().all(is_in_name))
+    }
+}
+
 pub fn read_words(mut text: &[u8]) -> Option<Vec<Word<'_>>> {
     let mut words = Vec::new();
     while let Some(first) = text.first() {

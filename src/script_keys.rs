@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 
 use crate::commands;
@@ -63,6 +63,7 @@ const ONLY_KEYS: [&[u8]; 12] = [
     b"TOUCH",
     b"UNLINK",
 ];
+const TWO_KEYS: [&[u8]; 5] = [b"LMOVE", b"RENAME", b"RENAMENX", b"RPOPLPUSH", b"SMOVE"];
 const WITHOUT_KEYS: [&[u8]; 3] = [b"ECHO", b"PING", b"TIME"];
 const MORE_THAN_THE_KEY: [&[u8]; 2] = [b"CLUSTERSCAN", b"SPUBLISH"];
 
@@ -90,6 +91,7 @@ use Kind::*;
 enum Target {
     Local(usize),
     Global,
+    KeyTable,
     Part,
 }
 
@@ -108,20 +110,25 @@ struct Reader<'a> {
     kinds: HashMap<usize, Kind>,
     parameters: HashMap<usize, Vec<usize>>,
     is_library: bool,
+    function: Option<&'a [u8]>,
+    outer: usize,
+    outers: HashMap<usize, usize>,
+    used: HashSet<usize>,
+    uses_all: bool,
+    is_found: bool,
     keeps: bool,
     has_news: bool,
 }
 
-pub fn keeps_to_keys(text: &[u8]) -> bool {
+pub fn keeps_to_keys(text: &[u8], function: Option<&[u8]>) -> bool {
     read_words(text).is_some_and(|words| {
         let has = |wanted: &[u8]| words.contains(&Word::Name(wanted));
-        let is_library = has(b"register_function");
-        !WAYS_AROUND.into_iter().any(has) && Reader::new(words, is_library).read()
+        !WAYS_AROUND.into_iter().any(has) && Reader::new(words, function).read()
     })
 }
 
 impl<'a> Reader<'a> {
-    fn new(words: Vec<Word<'a>>, is_library: bool) -> Reader<'a> {
+    fn new(words: Vec<Word<'a>>, function: Option<&'a [u8]>) -> Reader<'a> {
         Reader {
             words,
             place: 0,
@@ -130,7 +137,13 @@ impl<'a> Reader<'a> {
             locals: Vec::new(),
             kinds: HashMap::new(),
             parameters: HashMap::new(),
-            is_library,
+            is_library: function.is_some(),
+            function,
+            outer: 0,
+            outers: HashMap::new(),
+            used: HashSet::new(),
+            uses_all: function.is_none(),
+            is_found: function.is_none(),
             keeps: true,
             has_news: true,
         }
@@ -144,7 +157,43 @@ impl<'a> Reader<'a> {
                 self.keeps &= self.place == self.words.len();
             }
         }
-        self.keeps && !self.has_news
+        self.keeps && !self.has_news && self.is_found
+    }
+
+    fn is_used(&self) -> bool {
+        self.uses_all || self.level == 0 || self.used.contains(&self.outer)
+    }
+
+    fn stray(&mut self) {
+        self.keeps &= !self.is_used();
+    }
+
+    fn use_function(&mut self, function: usize) {
+        let outer = self.outers.get(&function).copied().unwrap_or(function);
+        self.has_news |= self.used.insert(outer);
+    }
+
+    fn use_all(&mut self) {
+        self.has_news |= !self.uses_all;
+        self.uses_all = true;
+    }
+
+    fn register(&mut self, name: Kind, function: usize) {
+        match name {
+            Text(place) if self.words[place].is_plain() => {
+                if self
+                    .function
+                    .is_some_and(|name| self.words[place] == Word::Text(name))
+                {
+                    self.is_found = true;
+                    self.use_function(function);
+                }
+            }
+            _ => {
+                self.is_found = true;
+                self.use_all();
+            }
+        }
     }
 
     fn give_up(&mut self) {
@@ -201,8 +250,10 @@ impl<'a> Reader<'a> {
 
     fn release(&mut self, kind: Kind) {
         match kind {
-            KeyTable | EachKey | Server | Call | Register => self.keeps = false,
+            KeyTable => self.stray(),
+            EachKey | Server | Call | Register => self.keeps = false,
             Function(function) => {
+                self.use_function(function);
                 for place in self.find_parameters(function) {
                     self.give(place, Other);
                 }
@@ -236,7 +287,7 @@ impl<'a> Reader<'a> {
         if next == Other && before != Other {
             self.release(before);
         }
-        if next == Other || matches!(kind, EachKey | Server | Call | Register) {
+        if next == Other || matches!(kind, EachKey | Register) {
             self.release(kind);
         }
     }
@@ -397,6 +448,10 @@ impl<'a> Reader<'a> {
     fn read_function(&mut self, function: usize) {
         self.expect(b"(");
         let count = self.locals.len();
+        if self.level == 0 {
+            self.outer = function;
+        }
+        self.outers.insert(function, self.outer);
         self.level += 1;
         let mut places = Vec::new();
         while !self.take(b")") && !self.next().is_empty() {
@@ -447,6 +502,7 @@ impl<'a> Reader<'a> {
         match target {
             Target::Local(place) => self.give(place, kind),
             Target::Global => self.keeps = false,
+            Target::KeyTable => self.stray(),
             Target::Part => self.release(kind),
         }
     }
@@ -514,8 +570,8 @@ impl<'a> Reader<'a> {
                 Function(place)
             }
             Some(Word::Sign(b"{")) => {
-                let kind = self.read_table();
-                self.release(kind);
+                let fields = self.read_table();
+                self.release_all(&fields);
                 Other
             }
             _ => {
@@ -525,8 +581,8 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn read_table(&mut self) -> Kind {
-        let mut callback = Nothing;
+    fn read_table(&mut self) -> [Kind; 2] {
+        let mut fields = [Nothing; 2];
         while !self.take(b"}") && !self.next().is_empty() {
             let name = self.next();
             let has_name = self.words.get(self.place + 1) == Some(&Word::Sign(b"="));
@@ -539,16 +595,16 @@ impl<'a> Reader<'a> {
                 self.expect(b"=");
             }
             let kind = self.read_value();
-            if has_name && name == b"callback" {
-                self.release(mem::replace(&mut callback, kind));
-            } else {
-                self.release(kind);
-            }
+            let names = [&b"function_name"[..], b"callback"];
+            let mut known = names.iter().zip(&mut fields);
+            let field = known.find(|(known, _)| has_name && **known == name);
+            let left = field.map_or(kind, |(_, field)| mem::replace(field, kind));
+            self.release(left);
             if self.next() != b"}" && !self.take(b";") {
                 self.expect(b",");
             }
         }
-        callback
+        fields
     }
 
     fn read_variable(&mut self) -> (Kind, Target) {
@@ -560,6 +616,12 @@ impl<'a> Reader<'a> {
         let is_kept = self.is_library && local.level < self.level;
         let place = local.place;
         let kind = self.kinds.get(&place).copied().unwrap_or(Nothing);
+        if let Function(function) = kind
+            && self.level > 0
+            && self.is_used()
+        {
+            self.use_function(function);
+        }
         if is_kept && matches!(kind, Key | KeyTable) {
             self.release(kind);
             return (Other, Target::Local(place));
@@ -598,7 +660,7 @@ impl<'a> Reader<'a> {
                 b"(" | b"{" | b"'" => self.read_call(kind),
                 _ => return (kind, target),
             };
-            target = [Target::Part, Target::Global][usize::from(is_key_table)];
+            target = [Target::Part, Target::KeyTable][usize::from(is_key_table)];
         }
     }
 
@@ -614,14 +676,17 @@ impl<'a> Reader<'a> {
         let kinds = self.read_arguments(kind);
         match (kind, &*kinds) {
             (Call, kinds) => {
-                self.keeps &= self.names_keys(kinds);
+                if !self.names_keys(kinds) {
+                    self.stray();
+                }
                 self.release_all(kinds);
             }
             (Function(function), kinds) => {
                 let places = self.find_parameters(function);
-                self.give_all(kinds, &places);
+                self.pass_all(kinds, &places);
             }
-            (Register, [_, Function(function)]) => {
+            (Register, [name, Function(function)]) => {
+                self.register(*name, *function);
                 let places = self.find_parameters(*function);
                 self.give_all(&[KeyTable, Other], &places);
             }
@@ -630,9 +695,22 @@ impl<'a> Reader<'a> {
                 return Keys;
             }
             (Each, [KeyTable]) => return EachKey,
+            (Register, kinds) => {
+                self.register(Other, 0);
+                self.release_all(kinds);
+            }
             (_, kinds) => self.release_all(kinds),
         }
         Other
+    }
+
+    fn pass_all(&mut self, kinds: &[Kind], places: &[usize]) {
+        let is_used = self.is_used();
+        let kinds = kinds.iter().map(|kind| match kind {
+            Other | Text(_) if !is_used => Keys,
+            kind => *kind,
+        });
+        self.give_all(&kinds.collect::<Vec<_>>(), places);
     }
 
     fn read_arguments(&mut self, kind: Kind) -> Vec<Kind> {
@@ -641,11 +719,11 @@ impl<'a> Reader<'a> {
             return Vec::new();
         }
         if kind == Register && self.take(b"{") {
-            let callback = self.read_table();
+            let fields = self.read_table();
             if has_brackets {
                 self.expect(b")");
             }
-            return vec![Other, callback];
+            return fields.into();
         }
         if !has_brackets {
             return vec![self.read_simple()];
@@ -665,6 +743,7 @@ impl<'a> Reader<'a> {
             let has_one_key = commands::has_one_key(name) && !MORE_THAN_THE_KEY.contains(&name);
             WITHOUT_KEYS.contains(&name)
                 || has_one_key && rest.first().is_some_and(is_key)
+                || TWO_KEYS.contains(&name) && rest.len() > 1 && rest[..2].iter().all(is_key)
                 || ONLY_KEYS.contains(&name) && rest.iter().all(is_key)
         } else {
             false
