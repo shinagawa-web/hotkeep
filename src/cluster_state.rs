@@ -719,7 +719,9 @@ impl Cluster {
             reports: BTreeMap::new(),
         });
         (is_direct | (message.epoch > node.epoch)).then_some(())?;
-        node.epoch = message.epoch;
+        let is_same_role = node.primary == message.primary;
+        let known = [0, node.epoch][usize::from(is_same_role)];
+        node.epoch = message.epoch.max(known);
         node.primary = message.primary;
         node.shard = message.shard;
         if is_direct {
