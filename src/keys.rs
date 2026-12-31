@@ -271,7 +271,7 @@ fn lock_in_order(mut number: usize, held: &mut Locks) -> Option<()> {
     loop {
         let table = wait_for(&find_table(number)?.0, !held.tables.is_empty())?;
         if let (Some(table), Err(place)) = (table, held.tables.find(number)) {
-            held.tables.insert(place, number, Locked(table));
+            held.tables.insert(place, number, Locked::new(table));
         } else {
             wanted.push(number);
             wanted.extend(held.tables.numbers());
