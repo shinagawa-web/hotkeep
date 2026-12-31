@@ -24,6 +24,7 @@ use crate::slots::{SLOTS, find_slot};
 use crate::{
     Key, Locks, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, blocking, bulk, bulks, channels,
     hash_key, keys, lock_shard, migrate, now, parse_number, random, replicas, show_text,
+    write_integer,
 };
 
 pub const MESSAGE: &[u8] = b"HOTKEEPMESSAGE";
@@ -852,26 +853,28 @@ fn show_slots(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Option
     });
     let mut ranges = ranges.collect::<Vec<_>>();
     ranges.sort_by_key(|(first, ..)| *first);
-    write!(replies, "*{}\r\n", ranges.len()).ok()?;
+    let details = map(protocol, 0);
+    write_integer(b'*', ranges.len() as i64, replies);
     for (first, last, node) in ranges {
         let replicas = cluster.replicas_of(node.id).filter(|node| !node.failed);
         let nodes: Vec<_> = [node].into_iter().chain(replicas).collect();
-        let count = nodes.len() + 2;
-        write!(replies, "*{count}\r\n:{first}\r\n:{last}\r\n").ok()?;
+        write_integer(b'*', nodes.len() as i64 + 2, replies);
+        write_integer(b':', first as i64, replies);
+        write_integer(b':', last as i64, replies);
         for node in nodes {
             replies.extend(b"*4\r\n");
             bulk(node.place.show_address().as_bytes(), replies)?;
-            write!(replies, ":{}\r\n", node.place.port).ok()?;
+            write_integer(b':', node.place.port.into(), replies);
             bulk(node.id.to_string().as_bytes(), replies)?;
-            replies.extend(map(protocol, 0).into_bytes());
+            replies.extend_from_slice(details.as_bytes());
         }
     }
     Some(())
 }
 
 pub fn map(protocol: i64, count: usize) -> String {
-    let starts = [format!("*{}\r\n", count * 2), format!("%{count}\r\n")];
-    starts[usize::from(protocol == 3)].clone()
+    let (kind, count) = [('*', count * 2), ('%', count)][usize::from(protocol == 3)];
+    format!("{kind}{count}\r\n")
 }
 
 fn bulks_alone(texts: &[&str], replies: &mut Vec<u8>) -> Option<()> {
