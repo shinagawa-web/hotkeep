@@ -932,7 +932,15 @@ fn lock_opened(databases: Range<usize>, held: &mut Locks) -> Option<()> {
     Some(())
 }
 
+fn keeps_stored(limit: usize) -> bool {
+    let change = |known| (known > 0 || limit == 0).then_some(limit);
+    MEMORY_LIMIT.try_update(Relaxed, Relaxed, change).is_ok()
+}
+
 pub fn change_memory_limit(limit: usize, held: &mut Locks) -> Option<()> {
+    if keeps_stored(limit) {
+        return Some(());
+    }
     lock_everything(DATABASES, held)?;
     let items = held.tables.values().flat_map(|table| &table.rows.items);
     STORED.0.store(items.map(Item::memory).sum(), Relaxed);
