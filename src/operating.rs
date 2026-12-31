@@ -1,11 +1,11 @@
 use std::io::Write;
-use std::process;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use crate::blocking::TOO_LONG;
 use crate::clients::Client;
+use crate::ending::Ending;
 use crate::measures::{self, SETTINGS, SPIKED, hold};
 use crate::saving::{self, After, Saving};
 use crate::{
@@ -26,7 +26,6 @@ const NO_TYPE: &str =
     "-ERR type should be one of the following: slow, large-request, large-reply\r\n";
 const BAD_COUNT: &str = "-ERR count should be greater than or equal to -1\r\n";
 const NO_MONITOR: &str = "-ERR MONITOR isn't allowed for DENY BLOCKING client\r\n";
-const NO_SHUTDOWN: &str = "-ERR No shutdown in progress.\r\n";
 const NO_FILE: &str =
     "-ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.\r\n";
 const BAD_LOCAL: &str = "-ERR value is out of range, value must between 0 and 1\r\n";
@@ -98,7 +97,9 @@ pub fn run(
             b"HOTKEYS" => hot_keys(words, client.protocol, replies),
             b"MODULE" => bulks('*', 0, [""; 0].iter(), replies).ok_or(""),
             b"MONITOR" => monitor(client, held.in_multi, replies),
-            b"SHUTDOWN" => shut_down(words).map(|saving| client.saving = saving.map(Box::new)),
+            b"SHUTDOWN" => {
+                Ending::read(words, replies).map(|ending| client.ending = ending.map(Box::new))
+            }
             b"SAVE" => {
                 Saving::start(After::Reply).map(|saving| client.saving = Some(Box::new(saving)))
             }
@@ -366,20 +367,6 @@ fn monitor(client: &mut Client, in_multi: bool, replies: &mut Vec<u8>) -> Outcom
     channels::start_monitor(client);
     replies.extend(b"+OK\r\n");
     Ok(())
-}
-
-fn shut_down(words: &[Key]) -> Outcome<Option<Saving>> {
-    let words: Vec<_> = words.iter().map(|word| word.to_ascii_uppercase()).collect();
-    let has = |wanted: &[u8]| words.iter().any(|word| word == wanted);
-    let known: [&[u8]; 5] = [b"NOSAVE", b"SAVE", b"NOW", b"FORCE", b"ABORT"];
-    let is_known = words.iter().all(|word| known.contains(&&**word));
-    let is_mixed = has(b"SAVE") && has(b"NOSAVE") || has(b"ABORT") && words.len() > 1;
-    (is_known && !is_mixed).then_some(()).ok_or(SYNTAX_ERROR)?;
-    (!has(b"ABORT")).then_some(()).ok_or(NO_SHUTDOWN)?;
-    if has(b"SAVE") {
-        return Saving::start(After::End).map(Some);
-    }
-    process::exit(0)
 }
 
 fn show_version(words: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()> {

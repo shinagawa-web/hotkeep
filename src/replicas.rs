@@ -425,6 +425,15 @@ pub fn are_copied() -> bool {
         .all(|replica| replica.is_copied.load(Relaxed))
 }
 
+pub fn are_behind() -> bool {
+    let position = position();
+    let replicas = hold(&REPLICAS);
+    replicas.values().any(|replica| {
+        let is_same = replica.confirmed.load(Relaxed) >= position;
+        replica.is_copied.load(Relaxed) & !is_same
+    })
+}
+
 pub fn were_there() -> bool {
     WERE_THERE.load(Relaxed)
 }
