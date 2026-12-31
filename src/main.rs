@@ -543,6 +543,11 @@ impl Locks {
 }
 
 impl Locks {
+    fn touch_shard(&self, hash: u64) {
+        let shard = find_table(self.database * SHARDS + find_shard(hash));
+        black_box(shard.map(|shard| shard.0.is_poisoned()));
+    }
+
     fn try_shard(&mut self, hash: u64) -> Option<&Table> {
         let number = self.database * SHARDS + find_shard(hash);
         if let Err(place) = self.tables.find(number) {
@@ -555,10 +560,7 @@ impl Locks {
     fn fetch(&self, hashes: &[u64]) -> [Option<&Item>; FETCH_TOGETHER] {
         let mut tables = [None; FETCH_TOGETHER];
         let mut items = [None; FETCH_TOGETHER];
-        let first = self
-            .tables
-            .get(self.database * SHARDS + find_shard(hashes[0]));
-        if !first.is_some_and(Table::is_large) {
+        if !has_many(self.database) {
             return items;
         }
         for (table, hash) in tables.iter_mut().zip(hashes) {
@@ -1607,6 +1609,9 @@ impl<T: Row> Rows<T> {
 
     fn touch_slot(&self, hash: u32) {
         black_box(self.index.get(self.first_slot(hash)).copied());
+        if self.index.is_empty() {
+            self.touch_first();
+        }
     }
 
     fn touch_first(&self) {
@@ -1623,8 +1628,11 @@ impl<T: Row> Rows<T> {
     }
 
     fn guess_place(&self, hash: u32) -> Option<usize> {
+        if self.index.is_empty() {
+            return self.items.iter().position(|item| item.hash() == hash);
+        }
         let mut slot = self.first_slot(hash);
-        let mut content = *self.index.get(slot)?;
+        let mut content = self.index[slot];
         let bits = self.position_bits();
         let wanted = self.slot_content(hash, 0);
         while content != FREE && content & !bits != wanted {
@@ -1757,10 +1765,6 @@ impl Table {
     fn count_new(&mut self) -> isize {
         let before = mem::replace(&mut self.counted, self.rows.items.len());
         self.counted as isize - before as isize
-    }
-
-    fn is_large(&self) -> bool {
-        self.rows.items.len() * shard_count() >= FETCH_LEAST
     }
 
     fn find(&self, hash: u64, key: &[u8]) -> Option<usize> {
@@ -2839,15 +2843,20 @@ fn buffered_key<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
     Some(key)
 }
 
+fn has_many(database: usize) -> bool {
+    room::keys(database) >= FETCH_LEAST as isize
+}
+
 fn fetch_ahead(mut buffer: &[u8], database: usize) -> Option<usize> {
-    let first = hash_key(buffered_key(&mut buffer)?);
-    if !Locks::new(database).try_shard(first)?.is_large() {
+    if !has_many(database) {
         return Some(READ_TOGETHER);
     }
-    let others = iter::from_fn(|| buffered_key(&mut buffer)).map(hash_key);
-    let hashes = iter::once(first).chain(others).take(FETCH_AHEAD);
-    let hashes: Vec<_> = hashes.collect();
+    let hashes = iter::from_fn(|| buffered_key(&mut buffer)).map(hash_key);
+    let hashes: Vec<_> = hashes.take(FETCH_AHEAD).collect();
     let mut held = Locks::new(database);
+    for hash in &hashes {
+        held.touch_shard(*hash);
+    }
     for hash in &hashes {
         held.try_shard(*hash);
     }
@@ -3665,12 +3674,8 @@ fn get_hashed(
     Some(())
 }
 
-fn is_among_many(key: &[u8], held: &mut Locks) -> Option<bool> {
-    Some(lock_shard(hash_key(key), held)?.is_large())
-}
-
 fn hash_all(keys: &[Key], is_whole: bool, held: &mut Locks) -> Option<Vec<u64>> {
-    if keys.len() > 1 && (is_whole || is_among_many(&keys[0], held)?) {
+    if keys.len() > 1 && (is_whole || has_many(held.database)) {
         return lock_all(keys.iter(), held);
     }
     Some(keys.iter().map(|key| hash_key(key)).collect())
