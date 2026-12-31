@@ -1295,6 +1295,7 @@ impl Run<'_> {
         if is_cluster_change {
             return Err(NOT_ALLOWED.into());
         }
+        self.check_room(name, request)?;
         if cluster::is_on()
             && let Some(keys) = commands::find_valid_keys(name, request)
         {
@@ -1318,7 +1319,8 @@ impl Run<'_> {
             (!is_held).then_some(()).ok_or(TRY_LATER)?;
             let slot = keys.first().map(|key| find_slot(key)).or(self.slot);
             let is_other = self.in_one_slot && self.slot.is_some() && slot != self.slot;
-            let is_refused = self.reads_only && named.is_write;
+            let changes_data = named.is_write || SPREADING_COMMANDS.contains(&name);
+            let is_refused = self.reads_only && changes_data;
             let refused = [OTHER_SLOT, ONLY_READS][usize::from(is_refused)];
             (!is_other).then_some(()).ok_or(refused)?;
             self.first_slot = self.first_slot.or(slot);
@@ -1358,11 +1360,14 @@ impl Run<'_> {
         answered.map(|()| reply).ok_or(LOCK_MISSED.into())
     }
 
-    fn check_write(&self, name: &[u8], request: &[Key]) -> Result<(), &'static str> {
+    fn check_room(&self, name: &[u8], request: &[Key]) -> Result<(), &'static str> {
         let is_first = self.stage.load(Relaxed) == RUNS;
-        if self.is_full && is_first && commands::needs_room(name, request) {
-            return Err(OUT_OF_MEMORY.trim_start_matches('-').trim_end());
-        }
+        let is_refused = self.is_full && is_first && commands::needs_room(name, request);
+        let error = OUT_OF_MEMORY.trim_start_matches('-').trim_end();
+        (!is_refused).then_some(()).ok_or(error)
+    }
+
+    fn check_write(&self, name: &[u8], request: &[Key]) -> Result<(), &'static str> {
         if self.reads_only {
             return Err(ONLY_READS);
         }
