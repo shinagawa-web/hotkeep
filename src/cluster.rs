@@ -639,6 +639,7 @@ pub fn check_keys(
     changes_data: bool,
     held: &mut Locks,
 ) -> Option<Result<(), String>> {
+    let is_asking = is_asking && (is_reading || !replicas::is_following());
     let is_reading = is_reading || commands::names_channels(name);
     let mut slots = keys.iter().map(|key| find_slot(key));
     let Some(slot) = slots.next() else {
