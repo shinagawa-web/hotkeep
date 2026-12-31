@@ -30,7 +30,7 @@ const TOTALS: usize = 10;
 pub const KEYS: usize = 0;
 const ENDING: usize = 1;
 const ENDS: usize = 2;
-const WITH_ENDING_FIELDS: usize = 3;
+pub const WITH_ENDING_FIELDS: usize = 3;
 const OF_DATABASE: usize = 4;
 
 pub const OF_COMMAND: usize = 4;
@@ -195,10 +195,6 @@ fn set_database(database: usize, before: [i64; OF_DATABASE], after: [i64; OF_DAT
     for (count, (before, after)) in before.into_iter().zip(after).enumerate() {
         add_to(database, count, after.wrapping_sub(before));
     }
-}
-
-pub fn forget_database(database: usize) {
-    set_database(database, of_database(database), [0; OF_DATABASE]);
 }
 
 pub fn swap_databases(first: usize, second: usize) {

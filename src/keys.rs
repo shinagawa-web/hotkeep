@@ -53,6 +53,18 @@ impl Table {
         other.note_exchanged(rooms[1]);
     }
 
+    fn forget_counts(&self, (rows, expiries, field_expiries): &Contents) {
+        let database = self.number / SHARDS;
+        counts::add_to(database, counts::KEYS, -(rows.items.len() as i64));
+        let with_ending_fields = field_expiries.len() as i64;
+        counts::add_to(database, counts::WITH_ENDING_FIELDS, -with_ending_fields);
+        if !expiries.is_empty() {
+            for item in &rows.items {
+                counts::change_end(database, item.end.time(), NEVER);
+            }
+        }
+    }
+
     fn note_exchanged(&mut self, room: usize) {
         self.note_move();
         self.note_room(room);
@@ -711,9 +723,10 @@ pub fn remove_all(
         held.database..held.database + 1
     };
     let numbers = databases.start * SHARDS..databases.end * SHARDS;
-    lock_opened(databases.clone(), held)?;
-    held.note(&[name]);
-    find_opened(databases).for_each(counts::forget_database);
+    if !lock_all_used(databases.clone(), held)? {
+        lock_opened(databases, held)?;
+        held.note(&[name]);
+    }
     let mut removed = Vec::new();
     let tables = held.tables.values_mut();
     let tables = tables.filter(|table| numbers.contains(&table.number));
@@ -723,6 +736,7 @@ pub fn remove_all(
             change_stored(items.map(|item| item.memory()).sum(), 0);
         }
         let contents = table.empty();
+        table.forget_counts(&contents);
         table.count_changes(contents.0.items.len() as i64);
         removed.push(contents);
     }
@@ -730,6 +744,19 @@ pub fn remove_all(
     let_others_run(|| drop(removed));
     replies.extend(b"+OK\r\n");
     Some(())
+}
+
+fn lock_all_used(databases: Range<usize>, held: &mut Locks) -> Option<bool> {
+    if !held.is_free() || scripts::is_busy() {
+        return Some(false);
+    }
+    lock_used(held)?;
+    let is_alone = find_opened(databases).all(|database| database == held.database);
+    let holds_all = is_alone && !replicas::are_there();
+    if !holds_all {
+        held.tables.clear();
+    }
+    Some(holds_all)
 }
 
 pub fn lock_everything(count: usize, held: &mut Locks) -> Option<()> {
