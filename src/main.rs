@@ -3320,7 +3320,8 @@ async fn answer(
         return Some(());
     }
     let is_asking = transaction.as_ref().is_some_and(|open| open.is_asking);
-    let is_asking = mem::replace(&mut client.is_asking, name == b"ASKING") || is_asking;
+    let asks_next = name == b"ASKING" && transaction.is_none();
+    let is_asking = mem::replace(&mut client.is_asking, asks_next) || is_asking;
     let is_asking = is_asking || name == b"RESTORE-ASKING";
     let mut is_held = false;
     let (error, mut held) = loop {
