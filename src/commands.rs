@@ -381,7 +381,7 @@ commands! {
         b"TIME" => (Server, 1..=1, Nothing),
 
         b"BGREWRITEAOF" => (Operating, 1..=1, Nothing),
-        b"BGSAVE" => (Operating, 1..=MANY, NotInMulti),
+        b"BGSAVE" => (Operating, 1..=MANY, Nothing),
         b"COMMANDLOG" => (Operating, 2..=MANY, Nothing),
         b"DEBUG" => (Operating, 2..=MANY, AllShards),
         b"HOTKEYS" => (Operating, 2..=MANY, Nothing),

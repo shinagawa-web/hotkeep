@@ -8,7 +8,7 @@ use tokio::sync::{Notify, RwLockWriteGuard};
 use tokio::task::{spawn_blocking, yield_now};
 use tokio::time::{sleep, timeout};
 
-use crate::saving::{After, NOT_SAVED, Saving};
+use crate::saving::{NOT_SAVED, Saving};
 use crate::{Key, Outcome, SYNTAX_ERROR, failover, replicas, scripts};
 
 const NO_SHUTDOWN: &str = "-ERR No shutdown in progress.\r\n";
@@ -25,7 +25,7 @@ static STOP: RwLock<()> = RwLock::new(());
 type Held = RwLockWriteGuard<'static, ()>;
 
 pub struct Ending {
-    saving: Option<Saving>,
+    saves: bool,
     waits: bool,
 }
 
@@ -42,9 +42,8 @@ impl Ending {
             replies.extend(b"+OK\r\n");
             return Ok(None);
         }
-        let saving = has(b"SAVE").then(|| Saving::start(After::Reply));
         Ok(Some(Ending {
-            saving: saving.transpose()?,
+            saves: has(b"SAVE"),
             waits: !has(b"NOW"),
         }))
     }
@@ -55,7 +54,7 @@ impl Ending {
             held = wait_for_replicas().await;
         }
         if held.is_some() {
-            let _ = spawn_blocking(|| end(self.saving)).await;
+            let _ = spawn_blocking(move || end(self.saves)).await;
         }
         replies.extend([NOT_SAVED, ABORTED_REPLY][usize::from(held.is_none())]);
     }
@@ -65,11 +64,11 @@ pub fn is_stopping() -> bool {
     IS_STOPPING.load(Relaxed)
 }
 
-fn end(saving: Option<Saving>) {
+fn end(saves: bool) {
     let _held = STOP.write().unwrap_or_else(PoisonError::into_inner);
     IS_STOPPING.store(true, Relaxed);
     stop_workers();
-    if saving.is_none_or(Saving::save) {
+    if !saves || Saving::start_instead().is_some_and(Saving::save) {
         process::exit(0);
     }
     IS_STOPPING.store(false, Relaxed);

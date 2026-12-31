@@ -103,8 +103,7 @@ pub fn run(
             b"SAVE" => {
                 Saving::start(After::Reply).map(|saving| client.saving = Some(Box::new(saving)))
             }
-            b"BGSAVE" => saving::save_behind(words, replies)
-                .map(|saving| client.saving = saving.map(Box::new)),
+            b"BGSAVE" => saving::save_behind(words, &mut client.saving, held.in_multi, replies),
             b"BGREWRITEAOF" => {
                 replies.extend(b"+Background append only file rewriting started\r\n");
                 Ok(())

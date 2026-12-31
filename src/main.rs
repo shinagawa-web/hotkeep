@@ -3444,7 +3444,7 @@ async fn answer(
         }
         open.failed = true;
         client.is_refused = true;
-        if [&b"BGSAVE"[..], b"SAVE", b"SHUTDOWN"].contains(&name) {
+        if [&b"SAVE"[..], b"SHUTDOWN"].contains(&name) {
             replies.extend(b"-ERR Command '");
             replies.extend(name.to_ascii_lowercase());
             replies.extend(b"' not allowed inside a transaction\r\n");
