@@ -214,6 +214,7 @@ thread_local! {
 pub struct Script {
     text: Key,
     pub reads_only: bool,
+    may_write: bool,
     in_one_slot: bool,
     not_in_cluster: bool,
     ignores_limit: bool,
@@ -306,6 +307,7 @@ impl Script {
         Script {
             text: text.into(),
             reads_only: has("no-writes"),
+            may_write: has_flags && !has("no-writes"),
             in_one_slot: has_flags && !has("allow-cross-slot-keys"),
             not_in_cluster: has("no-cluster"),
             ignores_limit: has("allow-oom"),
@@ -848,6 +850,10 @@ pub fn run(
             return Some(());
         }
     };
+    if script.may_write && name.ends_with(b"_RO") {
+        replies.extend(functions::NOT_READ_ONLY.as_bytes());
+        return Some(());
+    }
     if script.not_in_cluster && cluster::is_on() {
         replies.extend(NO_CLUSTER.as_bytes());
         return Some(());
