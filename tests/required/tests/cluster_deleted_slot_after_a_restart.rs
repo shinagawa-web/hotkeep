@@ -147,6 +147,8 @@ fn a_deleted_slot_keeps_its_owner_for_a_server_that_starts_again() {
     other.hear(&message);
     let moved = format!("-MOVED 12182 127.0.0.1:{}", old.server.port());
     other.check("GET foo", &moved);
+    let raised = ask(&mut other.connection, "CLUSTER BUMPEPOCH");
+    assert!(raised.starts_with("+BUMPED "), "{raised}");
     for _ in 0..2 {
         other.server.start_again();
         other.connection = other.server.connect("member: ");
