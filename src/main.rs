@@ -2202,6 +2202,8 @@ fn main() -> Result<()> {
         }
         workers.push(runtime);
     }
+    let handles = workers.iter().map(|runtime| runtime.handle().clone());
+    scripts::WORKERS.get_or_init(|| handles.collect());
     if let Some([host, port]) = primary {
         let entered = workers[0].enter();
         replicas::follow_from_start(&host, &port)?;

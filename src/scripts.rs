@@ -7,7 +7,7 @@ use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use std::{mem, thread};
 
@@ -18,6 +18,7 @@ use mlua::{
     Function, HookTriggers, IntoLua, LightUserData, Lua, LuaOptions, StdLib, Table, Thread, Value,
     VmState, ffi, lua_State,
 };
+use tokio::runtime::Handle;
 use tokio::task::block_in_place;
 
 use crate::calls::{self, Tally};
@@ -59,6 +60,7 @@ const WRONG_NUMBER_START: &[u8] = b"-ERR wrong number of arguments for '";
 const LATE_SPINS: usize = 10_000_000;
 const TOO_DEEP: &str = "-ERR reached lua stack limit\r\n";
 const MEMORY: usize = 256 * 1024 * 1024;
+const SMALL_GAIN: usize = 64 * 1024;
 const DEPTH: usize = 100;
 const TABLES: usize = 1_000_000;
 const KEPT: usize = 1000;
@@ -222,6 +224,7 @@ const KILLED: u8 = 2;
 
 pub static AWAITED: AtomicUsize = AtomicUsize::new(NOT_AWAITED);
 pub static WERE_RUN: AtomicBool = AtomicBool::new(false);
+pub static WORKERS: OnceLock<Vec<Handle>> = OnceLock::new();
 static LONG: AtomicUsize = AtomicUsize::new(0);
 static LONG_FUNCTION: AtomicBool = AtomicBool::new(false);
 static LONG_RUNS: Mutex<Vec<Long>> = Mutex::new(Vec::new());
@@ -663,6 +666,38 @@ pub fn use_state<T>(action: impl FnOnce(&mut State) -> T) -> Option<T> {
     })
 }
 
+fn is_stored(hash: &str) -> bool {
+    let Some((_, name)) = hash.split_once(':') else {
+        return SCRIPTS.lock().is_ok_and(|known| known.contains_key(hash));
+    };
+    let found = functions::find(name.as_bytes(), false);
+    found.is_some_and(|found| found.is_ok_and(|(known, _)| known == hash))
+}
+
+fn forget_removed() {
+    STATE.with_borrow_mut(|state| {
+        if let Some(state) = state {
+            state.compiled.retain(|hash, _| is_stored(hash));
+            collect(&state.lua);
+        }
+    });
+}
+
+fn collect(lua: &Lua) {
+    let mut before = usize::MAX;
+    while lua.used_memory().saturating_add(SMALL_GAIN) < before {
+        before = lua.used_memory();
+        lua.gc_collect().unwrap_or_default();
+    }
+}
+
+pub fn give_memory_back() {
+    forget_removed();
+    for worker in WORKERS.get().into_iter().flatten() {
+        worker.spawn(async { forget_removed() });
+    }
+}
+
 pub fn read_first_line(line: &[u8]) -> Option<(String, Vec<String>)> {
     let words = split_words(line)?;
     let mut words = words.iter().map(|word| String::from_utf8_lossy(word));
@@ -783,6 +818,7 @@ pub fn manage(subcommand: &[u8], words: &[Key], replies: &mut Vec<u8>) -> Option
         }
         (b"FLUSH", _) => {
             SCRIPTS.lock().ok()?.clear();
+            give_memory_back();
             replies.extend(b"+OK\r\n");
         }
         _ => replies.extend(kill(false)?.as_bytes()),

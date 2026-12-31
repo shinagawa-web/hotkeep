@@ -173,6 +173,8 @@ fn change(update: impl FnOnce(&mut Libraries) -> Loaded<()>) -> Loaded<()> {
         changes.add(&[b"FUNCTION", b"RESTORE", &to_bytes(&libraries), b"FLUSH"]);
         changes.send();
     }
+    drop(libraries);
+    scripts::give_memory_back();
     Ok(())
 }
 
