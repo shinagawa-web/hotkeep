@@ -274,9 +274,7 @@ hashexpire: HSETEX HEXPIREAT 0/past time works correctly with 1 field
 hashexpire: HSETEX HPEXPIREAT 0/past time works correctly with 1 field
 hashexpire: HGETEX PERSIST generates hpersist keyspace notification
 hashexpire: Field TTL expires before key TTL: only the specific field should expire: s,
-hashexpire: Key and field TTL expire simultaneously: entire hash should be deleted: s,
 hashexpire: Field TTL expires before key TTL: only the specific field should expire: ms
-hashexpire: Key and field TTL expire simultaneously: entire hash should be deleted: ms
 
 # Needs CLIENT UNBLOCK or CLIENT PAUSE
 type/list: client unblock tests
@@ -450,11 +448,6 @@ hyperloglog: PFADD propagates elements applied before a corrupted sparse HLL err
 hyperloglog: PFADD / PFCOUNT cache invalidation works
 dump: RESTORE rejects stream with shared NACK across consumers
 hyperloglog: Corrupted dense HyperLogLogs are detected: Wrong length
-
-# Other reply: an ended key that was read stays until the sweep, with DEBUG SET-ACTIVE-EXPIRE 0
-expire: Server should lazy expire keys
-type/string: MSETEX with expired keys using XX
-multi: EXEC NX lazy-deletes expired condition key on primary
 
 # Needs the field qbuf of CLIENT LIST
 querybuf: query buffer resized correctly
