@@ -1,4 +1,5 @@
 use crate::{Connection, OK, exchange, request, server_memory};
+use std::iter;
 use std::ops::Range;
 
 const BATCH_BYTES: usize = 32 * 1024;
@@ -51,13 +52,23 @@ pub fn count_present(connection: &mut Connection, name: &str, numbers: Range<usi
     let mut present = 0;
     for start in numbers.clone().step_by(BATCH_KEYS) {
         let numbers = start..numbers.end.min(start + BATCH_KEYS);
-        let length = b":0\r\n".len() * numbers.len();
-        let requests: Vec<_> = numbers
-            .map(|number| request(&[b"EXISTS", &key(name, number)]))
-            .collect();
-        connection.send(&requests.concat());
-        let replies = connection.receive_exactly(length);
-        present += replies.iter().filter(|byte| **byte == b'1').count();
+        let keys: Vec<_> = numbers.map(|number| key(name, number)).collect();
+        let words = iter::once(&b"EXISTS"[..]).chain(keys.iter().map(Vec::as_slice));
+        connection.send(&request(&words.collect::<Vec<_>>()));
+        present += receive_number(connection);
     }
     present
+}
+
+fn receive_number(connection: &mut Connection) -> usize {
+    let mut line = Vec::new();
+    while !line.ends_with(b"\r\n") {
+        line.extend(connection.receive_exactly(1));
+    }
+    let line = String::from_utf8(line).unwrap();
+    let number = line.strip_prefix(':').map(|rest| rest.trim_end().parse());
+    match number {
+        Some(Ok(number)) => number,
+        _ => panic!("expected a number, received {line:?}"),
+    }
 }
