@@ -2728,8 +2728,10 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             Ok(()) => {
                 let is_usual =
                     logged_in && transaction.is_none() && client.is_usual() && is_usual();
+                let mut position = 0;
                 if !is_usual {
                     writing = failover::start_write(&request, transaction.as_ref()).await;
+                    position = replicas::position();
                 }
                 let before = replies.len();
                 let is_quick = meter.is_quick(&request, client);
@@ -2788,6 +2790,9 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 if !is_plain {
                     let queued = transaction.as_ref().map(|open| open.requests.len());
                     client.listed.note_open(queued, watching.count());
+                    if writing.is_some() && replicas::position() > position {
+                        client.written = replicas::position();
+                    }
                 }
                 answered
             }
