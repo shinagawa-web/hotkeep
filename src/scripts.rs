@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::{CStr, c_void};
 use std::hint::spin_loop;
@@ -25,13 +25,14 @@ use crate::clients::Client;
 use crate::commands::{self, Command, Shards};
 use crate::lua_patterns::{Part, Search};
 use crate::measures::{self, SETTINGS};
+use crate::parts::write;
 use crate::script_libraries::read_raw_text;
 use crate::slots::find_slot;
 use crate::{
     ALL_KEYS, ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, NOT_AWAITED, OUT_OF_MEMORY,
     Outcome, POLICY, REDIS_VERSION, SHARDS, SPINS, STORED, TURN, bulk, cluster, database_count,
-    find_shard, functions, hash_key, is_full, keys, migrate, missing, parse_number, replicas,
-    script_keys, script_libraries, select, shorten, split_words, wait_for,
+    find_shard, functions, hash_key, is_full, keys, migrate, missing, parse_number, read_buffered,
+    replicas, script_keys, script_libraries, select, shorten, split_words, wait_for,
 };
 
 const BUSY: &str =
@@ -206,7 +207,7 @@ thread_local! {
     static PLACE: RefCell<Option<String>> = const { RefCell::new(None) };
     static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
     static RUN: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
-    static KNOWN: RefCell<HashMap<Key, String>> = RefCell::default();
+    static KNOWN: RefCell<BTreeMap<Key, String>> = const { RefCell::new(BTreeMap::new()) };
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     static NAMED: Cell<Named> = Cell::default();
 }
@@ -233,7 +234,7 @@ struct Long {
 
 struct Watch {
     start: Instant,
-    function: Option<Call>,
+    function: Option<Vec<u8>>,
     handovers: u32,
     end: Duration,
     stage: Arc<AtomicU8>,
@@ -244,7 +245,7 @@ pub struct State {
     start: Function,
     load: Function,
     fields: [mlua::LuaString; 7],
-    compiled: HashMap<String, Function>,
+    compiled: BTreeMap<String, Function>,
     protocol: Arc<AtomicU8>,
 }
 
@@ -533,12 +534,13 @@ impl State {
             lua.create_string("big_number")?,
             lua.create_string("verbatim_string")?,
         ];
+        check_often(&lua)?;
         Ok(State {
             fields,
             lua,
             start,
             load,
-            compiled: HashMap::new(),
+            compiled: BTreeMap::new(),
             protocol,
         })
     }
@@ -597,11 +599,14 @@ impl State {
             format!("Error compiling function: {shown}")
         })?;
         let stage = Arc::new(AtomicU8::new(RUNS));
-        watch(&self.lua, stage.clone(), None, LOAD_LIMIT)?;
+        watch(stage.clone(), None, Instant::now(), LOAD_LIMIT);
         let load = &self.load;
         let result = load.call::<(Option<Vec<Table>>, Option<mlua::LuaString>)>(library);
         let is_killed = stage.load(Relaxed) == KILLED;
-        (!is_killed).then_some(()).ok_or(LOADS_TOO_LONG)?;
+        if is_killed {
+            check_often(&self.lua)?;
+            return Err(LOADS_TOO_LONG.into());
+        }
         let (tables, error) = result?;
         let error = error.map(|error| error.to_string_lossy());
         let error = error.unwrap_or_default();
@@ -903,8 +908,7 @@ pub fn run(
             named: NAMED.take(),
             answer: Ok(Ok(Vec::new())),
         };
-        let function =
-            is_function.then(|| (String::from_utf8_lossy(text).into(), request.to_vec()));
+        let function = is_function.then(|| write(&request[0], request));
         let reply =
             use_state(|state| start(state, &hash, &script, names, values, function, &mut run));
         let (strays, has_changed, tally) = (run.strays, run.has_changed, run.tally);
@@ -936,7 +940,7 @@ fn start(
     script: &Script,
     names: &[Key],
     values: &[Key],
-    function: Option<Call>,
+    function: Option<Vec<u8>>,
     run: &mut Run,
 ) -> Option<Vec<u8>> {
     let script = state.compile(hash, &script.text).ok()?;
@@ -946,12 +950,13 @@ fn start(
     TIME.set(SystemTime::UNIX_EPOCH.elapsed().ok());
     let long = LongRun(stage.clone());
     let killed = [KILLED_REPLY, KILLED_FUNCTION][usize::from(function.is_some())];
-    watch(&state.lua, stage.clone(), function, Duration::MAX).ok()?;
+    watch(stage.clone(), function, run.tally.started, Duration::MAX);
     let protocol = run.client.protocol;
     RUN.set(ptr::from_mut(run).cast());
     let result = run_script(state, script, [names, values], protocol);
     drop(long);
     if stage.load(Relaxed) == KILLED {
+        check_often(&state.lua).ok()?;
         let place = PLACE.take().unwrap_or_default();
         return Some(format!("{killed} script: on {place}.\r\n").into());
     }
@@ -978,19 +983,17 @@ fn run_script(
     Ok(reply)
 }
 
-fn watch(
-    lua: &Lua,
-    stage: Arc<AtomicU8>,
-    function: Option<Call>,
-    end: Duration,
-) -> mlua::Result<()> {
+fn watch(stage: Arc<AtomicU8>, function: Option<Vec<u8>>, start: Instant, end: Duration) {
     WATCH.set(Some(Watch {
-        start: Instant::now(),
+        start,
         function,
         handovers: 0,
         end,
         stage,
     }));
+}
+
+fn check_often(lua: &Lua) -> mlua::Result<()> {
     let every = HookTriggers::new().every_nth_instruction(INSTRUCTIONS);
     lua.set_global_hook(every, |lua, _| check_or_stop(lua))
 }
@@ -1015,6 +1018,12 @@ fn check_or_stop(lua: &Lua) -> mlua::Result<VmState> {
     Err(mlua::Error::runtime(error))
 }
 
+fn read_call(written: Vec<u8>) -> Option<Call> {
+    let mut words = Vec::new();
+    read_buffered(&written, &mut words)?;
+    Some((String::from_utf8_lossy(&words[1]).into(), words))
+}
+
 fn check_run() -> Outcome<()> {
     WATCH.with_borrow_mut(|watch| {
         let watch = watch.as_mut().ok_or(KILLED_REPLY)?;
@@ -1032,7 +1041,7 @@ fn check_run() -> Outcome<()> {
                 runs.push(Long {
                     start: watch.start,
                     stage: watch.stage.clone(),
-                    function: watch.function.take(),
+                    function: watch.function.take().and_then(read_call),
                 });
                 note_long(&runs);
             }

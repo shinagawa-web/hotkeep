@@ -25,7 +25,7 @@ thread_local! {
 }
 
 pub struct Tally {
-    started: Instant,
+    pub started: Instant,
     calls: Vec<((usize, usize), u64)>,
     words: BTreeMap<String, u64>,
     last_error: Vec<u8>,
