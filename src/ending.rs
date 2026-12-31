@@ -6,7 +6,7 @@ use tokio::sync::{Notify, RwLockWriteGuard};
 use tokio::time::{sleep, timeout};
 
 use crate::saving::{After, Saving};
-use crate::{Key, Outcome, SYNTAX_ERROR, failover, replicas};
+use crate::{Key, Outcome, SYNTAX_ERROR, failover, replicas, scripts};
 
 const NO_SHUTDOWN: &str = "-ERR No shutdown in progress.\r\n";
 const ABORTED_REPLY: &[u8] = b"-ERR Errors trying to SHUTDOWN. Check logs.\r\n";
@@ -48,6 +48,9 @@ impl Ending {
         if self.waits && replicas::are_there() {
             held = wait_for_replicas().await;
         }
+        if self.waits && matches!(held, Some(None)) {
+            let _ = timeout(LONGEST_WAIT, finish_scripts()).await;
+        }
         match (&held, self.saving) {
             (None, _) => replies.extend(ABORTED_REPLY),
             (_, Some(saving)) => saving.run(replies).await,
@@ -83,4 +86,17 @@ async fn hold_until_same() -> Held {
         sleep(PAUSE).await;
     }
     held
+}
+
+async fn finish_scripts() {
+    let ended = async {
+        let _held = failover::hold_writes().await;
+        sleep(PAUSE).await;
+    };
+    let busy = async {
+        while !scripts::is_busy() {
+            sleep(PAUSE).await;
+        }
+    };
+    replicas::first_of(ended, busy).await;
 }

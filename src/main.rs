@@ -2728,7 +2728,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             Ok(()) => {
                 let is_usual =
                     logged_in && transaction.is_none() && client.is_usual() && is_usual();
-                if !is_usual {
+                if !is_usual || failover::runs_script(&request[0]) {
                     writing = failover::start_write(&request, transaction.as_ref()).await;
                 }
                 let position = replicas::position();
@@ -2803,6 +2803,9 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             }
         };
         blocking::serve_ready();
+        if writing.is_some() && failover::are_writes_wanted() {
+            send(&mut output, &mut replies).await?;
+        }
         if !is_plain {
             while let Some(migration) = client.migration.take() {
                 send(&mut output, &mut replies).await?;
