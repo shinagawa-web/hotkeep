@@ -30,13 +30,14 @@ pub fn read(mut words: &[Key]) -> Result<Vec<Condition<'_>>, &'static str> {
 pub fn are_met(conditions: &[Condition], held: &mut Locks) -> Option<Result<bool, &'static str>> {
     for condition in conditions {
         let hash = hash_key(condition.key);
-        let table = lock_shard(hash, held)?;
+        let mut table = lock_shard(hash, held)?;
         let found = table.get(hash, condition.key).map(|item| &item.value);
         let is_met = match (condition.value, found) {
             (Some(_), Some(Value::Group(_))) => return Some(Err(OTHER_TYPE)),
             (Some(value), Some(Value::Text(text))) => text == value,
             (_, found) => found.is_some(),
         };
+        drop(table.remove_past_key(hash, condition.key));
         if is_met != condition.wanted {
             return Some(Ok(false));
         }

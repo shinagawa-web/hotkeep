@@ -278,7 +278,9 @@ fn set_pairs(pairs: &mut [[Key; 2]], options: &SetOptions, held: &mut Locks) -> 
     if let Some(wanted) = options.condition {
         for [key, _] in pairs.iter() {
             let hash = hash_key(key);
-            if lock_shard(hash, held)?.get(hash, key).is_some() != wanted {
+            let mut shard = lock_shard(hash, held)?;
+            drop(shard.remove_past_key(hash, key));
+            if shard.get(hash, key).is_some() != wanted {
                 return Some(false);
             }
         }

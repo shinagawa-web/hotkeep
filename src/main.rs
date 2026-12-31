@@ -2001,6 +2001,12 @@ impl Table {
         Some(self.remove_and_check(hash, key)?.0)
     }
 
+    pub fn remove_past_key(&mut self, hash: u64, key: &[u8]) -> Option<Item> {
+        let position = self.find(hash, key)?;
+        let is_past = !self.rows.items[position].is_unexpired() && !replicas::is_following();
+        is_past.then(|| self.remove_at(position))
+    }
+
     fn remove_and_check(&mut self, hash: u64, key: &[u8]) -> Option<(Item, bool)> {
         let position = self.find(hash, key)?;
         let item = &self.rows.items[position];
@@ -3776,11 +3782,15 @@ fn get_hashed(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let shard = lock_shard(hash, held)?;
+    let mut shard = lock_shard(hash, held)?;
     match counts::found(shard.get(hash, key)).map(|item| &item.value) {
         Some(Value::Text(text)) => bulk(text, replies)?,
         Some(Value::Group(_)) if name == b"GET" => replies.extend(WRONG_TYPE.as_bytes()),
-        _ => missing(protocol, replies),
+        Some(Value::Group(_)) => missing(protocol, replies),
+        None => {
+            missing(protocol, replies);
+            drop(shard.remove_past_key(hash, key));
+        }
     }
     Some(())
 }
