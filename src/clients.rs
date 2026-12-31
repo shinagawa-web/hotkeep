@@ -13,6 +13,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::blocking::{Waiter, Waiting};
 use crate::channels::Subscriptions;
+use crate::ending::Ending;
 use crate::measures::hold;
 use crate::migrate::Migration;
 use crate::replicas::Wait;
@@ -97,6 +98,7 @@ pub struct Client {
     pub follower: Option<Key>,
     pub wait: Option<Wait>,
     pub saving: Option<Box<Saving>>,
+    pub ending: Option<Box<Ending>>,
     pub task: Arc<OnceLock<AbortHandle>>,
     pub subscriptions: Option<Box<Subscriptions>>,
     pub address: SocketAddr,
@@ -131,6 +133,7 @@ impl Client {
             follower: None,
             wait: None,
             saving: None,
+            ending: None,
             task: listed.task.clone(),
             subscriptions: None,
             address,

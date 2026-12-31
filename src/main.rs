@@ -68,6 +68,7 @@ mod copies;
 mod counts;
 mod descriptions;
 mod encodings;
+mod ending;
 mod ends;
 mod failover;
 mod field_expiry;
@@ -2823,6 +2824,12 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             if let Some(wait) = client.wait.take() {
                 client.listed.set(BLOCKED, true);
                 Box::pin(wait.run(&mut input, &mut output, &mut replies)).await?;
+                client.listed.set(BLOCKED, false);
+            }
+            if let Some(ending) = client.ending.take() {
+                let _ = send(&mut output, &mut replies).await;
+                client.listed.set(BLOCKED, true);
+                Box::pin(ending.run(&mut replies)).await;
                 client.listed.set(BLOCKED, false);
             }
             if let Some(saving) = client.saving.take() {
