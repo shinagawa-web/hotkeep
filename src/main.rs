@@ -1666,11 +1666,15 @@ impl<T: Row> Rows<T> {
         if self.items.len() >= NO_INDEX_LIMIT {
             let slots = (self.items.len() + self.items.len() / 4 + 1) * 4 / 3;
             self.index = vec![FREE; fitting::<u32>(slots)];
-            for position in 0..self.items.len() {
-                let hash = self.items[position].hash();
-                let slot = self.find_slot(hash, FREE);
-                self.index[slot] = self.slot_content(hash, position);
-            }
+            self.fill_index();
+        }
+    }
+
+    fn fill_index(&mut self) {
+        for position in 0..self.items.len() {
+            let hash = self.items[position].hash();
+            let slot = self.find_slot(hash, FREE);
+            self.index[slot] = self.slot_content(hash, position);
         }
     }
 
@@ -1705,8 +1709,44 @@ impl<T: Row> Rows<T> {
         item
     }
 
+    fn remove_many(&mut self, positions: &[u32]) -> (Vec<T>, Vec<u32>) {
+        let kept = self.items.len() - positions.len();
+        let mut moved = vec![0; positions.len()];
+        for position in positions {
+            if let Some(place) = (*position as usize).checked_sub(kept) {
+                moved[place] = FREE;
+            }
+        }
+        let free = positions
+            .iter()
+            .filter(|position| (**position as usize) < kept);
+        let last = (kept..)
+            .zip(&mut moved)
+            .filter(|(_, place)| **place != FREE);
+        for (position, (from, place)) in free.zip(last) {
+            self.items.swap(*position as usize, from);
+            *place = *position;
+        }
+        let removed = self.items.drain(kept..).collect();
+        self.mend_index();
+        (removed, moved)
+    }
+
+    fn mend_index(&mut self) {
+        if self.has_much_room() {
+            self.shrink();
+        } else if !self.index.is_empty() {
+            self.index.fill(FREE);
+            self.fill_index();
+        }
+    }
+
+    fn has_much_room(&self) -> bool {
+        self.items.len() < self.items.capacity() / 4
+    }
+
     fn shrink(&mut self) {
-        if self.items.len() < self.items.capacity() / 4 {
+        if self.has_much_room() {
             self.items.shrink_to(self.items.len() * 2);
             self.build_index();
         }

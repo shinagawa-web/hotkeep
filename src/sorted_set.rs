@@ -16,6 +16,7 @@ const SORTED_SET_MEMORY: usize = 80;
 const BLOCK_LIMIT: usize = 512;
 const SCORE_ROOM: &[u8] = &[0; 8];
 const LARGEST_WHOLE: u64 = 1 << 62;
+const MANY_REMOVED: usize = 32;
 const NO_LIMIT: (usize, usize) = (0, usize::MAX);
 
 pub const NOT_A_FLOAT: &str = "-ERR value is not a valid float\r\n";
@@ -336,16 +337,10 @@ impl SortedSet {
                 packed.remove(range.start * 2, range.len() * 2);
                 range.map(|_| Key::default()).collect()
             }
-            SortedSet::Large(large) => {
-                let mut place = large.place_at(range.start);
-                let remove_next = |_| {
-                    if place.1 == large.blocks[place.0].len() {
-                        place = (place.0 + 1, 0);
-                    }
-                    large.remove_at(place)
-                };
-                range.map(remove_next).collect()
+            SortedSet::Large(large) if range.len() * MANY_REMOVED < large.members.items.len() => {
+                large.remove_each(range)
             }
+            SortedSet::Large(large) => large.remove_together(range),
         }
     }
 
@@ -630,6 +625,68 @@ impl LargeSortedSet {
         self.members.shrink();
         self.memory -= allocated(member.name.len());
         member.name
+    }
+
+    fn remove_each(&mut self, range: Range<usize>) -> Vec<Key> {
+        let mut place = self.place_at(range.start);
+        let remove_next = |_| {
+            if place.1 == self.blocks[place.0].len() {
+                place = (place.0 + 1, 0);
+            }
+            self.remove_at(place)
+        };
+        range.map(remove_next).collect()
+    }
+
+    fn remove_together(&mut self, range: Range<usize>) -> Vec<Key> {
+        let positions = self.take_range_from_order(range);
+        let (removed, moved) = self.members.remove_many(&positions);
+        self.follow_moved(&moved);
+        let names = removed.into_iter().map(|member| member.name);
+        let names: Vec<_> = names.collect();
+        self.memory -= names
+            .iter()
+            .map(|name| allocated(name.len()))
+            .sum::<usize>();
+        names
+    }
+
+    fn take_range_from_order(&mut self, range: Range<usize>) -> Vec<u32> {
+        let mut positions = Vec::with_capacity(range.len());
+        let (mut block, mut start) = self.place_at(range.start);
+        while positions.len() < range.len() {
+            let left = range.len() - positions.len();
+            self.change_block(block, |block| {
+                let end = block.len().min(start + left);
+                positions.extend(block.drain(start..end).map(|place| place.position));
+                shrink(block);
+            });
+            (block, start) = (block + 1, 0);
+        }
+        self.drop_empty_blocks();
+        positions
+    }
+
+    fn drop_empty_blocks(&mut self) {
+        self.blocks.retain(|block| {
+            let is_empty = block.is_empty();
+            self.memory -= if is_empty { room(block) } else { 0 };
+            !is_empty
+        });
+        if self.blocks.is_empty() {
+            self.blocks.push(Vec::new());
+        }
+        shrink(&mut self.blocks);
+    }
+
+    fn follow_moved(&mut self, moved: &[u32]) {
+        let kept = self.members.items.len();
+        for place in self.blocks.iter_mut().flatten() {
+            let position = place.position as usize;
+            if position >= kept {
+                place.position = moved[position - kept];
+            }
+        }
     }
 }
 
