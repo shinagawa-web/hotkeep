@@ -36,6 +36,7 @@ const LEFT: [&[&str]; 4] = [
     &["PUBSUB", "CHANNELS"],
     &["PUBSUB", "SHARDCHANNELS"],
 ];
+const EMPTY: [&[&str]; 3] = [&["FLUSHALL"], &["SCRIPT", "FLUSH"], &["FUNCTION", "FLUSH"]];
 const NO_CHANNELS: &[u8] = b":0\r\n*0\r\n*0\r\n";
 const LAST_PING: &[u8] = b"*2\r\n$4\r\nPING\r\n$9\r\nlast ping\r\n";
 const LAST_PONGS: [&[u8]; 2] = [
@@ -1420,7 +1421,7 @@ const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 16] = [
     (1, b"RESET", &[]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 74] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 81] = [
     KnownDifference {
         command: "DUMP",
         reason: "each server has its own form, it must restore the same value",
@@ -1646,6 +1647,23 @@ const KNOWN_DIFFERENCES: [KnownDifference; 74] = [
             time_between(valkey, hotkeep).is_some() && read_time(valkey) > read_time(hotkeep)
         },
     },
+    KnownDifference {
+        command: "FUNCTION",
+        reason: "the order in LIST is not fixed, hotkeep shows other bytes for a word that is not UTF-8",
+        is_expected: |words, valkey, hotkeep| {
+            if valkey.starts_with(b"-ERR Unknown argument ") {
+                return String::from_utf8_lossy(valkey).as_bytes() == hotkeep;
+            }
+            let sorted = sort_all(valkey);
+            has_word(words, b"LIST") && sorted.is_some() && sorted == sort_all(hotkeep)
+        },
+    },
+    largest_number("EVAL"),
+    largest_number("EVAL_RO"),
+    largest_number("EVALSHA"),
+    largest_number("EVALSHA_RO"),
+    largest_number("FCALL"),
+    largest_number("FCALL_RO"),
     any_set_order("SORT"),
     any_set_order("SORT_RO"),
     other_name("GEOSEARCH"),
@@ -2344,6 +2362,134 @@ enum Argument {
     Word,
 }
 
+const LOWEST: &str = ":-9223372036854775808\r\n";
+const HIGHEST: &str = ":9223372036854775807\r\n";
+const NO_HASH: &[u8] = b"ffffffffffffffffffffffffffffffffffffffff";
+const HASHES: [&[u8]; 6] = [b"hash", b"hash", b"hash", b"hash", NO_HASH, b"text"];
+const LIBRARIES: [&str; 3] = ["one", "two", "Two"];
+const FUNCTIONS: [&str; 3] = ["first", "second", "First"];
+const FUNCTION_FLAGS: [&str; 6] = [
+    "",
+    "",
+    "'no-writes'",
+    "'allow-oom', 'no-writes'",
+    "'allow-stale'",
+    "'text'",
+];
+const SCRIPT_STARTS: [&str; 10] = [
+    "",
+    "",
+    "",
+    "",
+    "redis.setresp(3) ",
+    "redis.setresp(3) ",
+    "redis.setresp(2) ",
+    "#!lua\n",
+    "#!lua flags=no-writes\n",
+    "#!lua flags=allow-oom,allow-stale\n",
+];
+const HELPERS: &str = "local function shape(x) if type(x) ~= 'table' then return type(x) end \
+    if x.err then return 'error' end local n = 0 for _ in ipairs(x) do n = n + 1 end return n end \
+    local function text() return (string.gsub(ARGV[1] or 'text', '%z', '')) end \
+    local function number() local n = tonumber(ARGV[1]) return n and n < 2^63 and n or 1.5 end ";
+const SCRIPT_CALLS: [&str; 4] = ["redis.call", "redis.call", "redis.pcall", "server.pcall"];
+const SCRIPT_STATEMENTS: [&str; 10] = [
+    "r[#r + 1] = CALL ",
+    "r[#r + 1] = CALL ",
+    "r[#r + 1] = CALL ",
+    "CALL ",
+    "if r[1] then r[#r + 1] = CALL else r[#r + 1] = CALL end ",
+    "if tonumber(ARGV[1]) then r[#r + 1] = CALL end ",
+    "for i = 1, 3 do r[#r + 1] = CALL end ",
+    "for i, key in ipairs(KEYS) do r[i] = redis.call('TYPE', key) end ",
+    "do local x = CALL if type(x) == 'table' then \
+        for _, part in ipairs(x) do r[#r + 1] = part end else r[#r + 1] = tostring(x) end end ",
+    "do local ok, x = pcall(function() return CALL end) r[#r + 1] = ok r[#r + 1] = x end ",
+];
+const SCRIPT_ENDS: [&str; 34] = [
+    "return r",
+    "return r",
+    "return r",
+    "return r",
+    "return r[1]",
+    "return r[1]",
+    "return r[1]",
+    "return r[#r]",
+    "return {r, r[1], {r[2], {r}}}",
+    "return #r",
+    "return type(r[1])",
+    "for i, x in ipairs(r) do if type(x) == 'table' then r[i] = x.err or x end end \
+        return cjson.encode(r)",
+    "return redis.status_reply(text())",
+    "return redis.error_reply(text())",
+    "return {ok = text()}",
+    "return {err = text()}",
+    "return {r[1], redis.error_reply('MY text'), redis.status_reply('fine')}",
+    "return number()",
+    "return tostring(number())",
+    "return {1, 2.9, -2.9, false, true, 'x', nil, 3}",
+    "return {double = 1.5}",
+    "return {{double = -0.1}, {map = {a = {1, true}}}, {set = {a = true}}}",
+    "return {map = {a = {double = 3}}}",
+    "return {set = {[1] = true}}",
+    "return {big_number = '12345678901234567890'}",
+    "return {verbatim_string = {format = 'txt', string = 'x'}}",
+    "return true",
+    "return false",
+    "return nil",
+    "return {{}, {{}}, ''}",
+    "error('text')",
+    "error({err = 'MY text'})",
+    "return KEYS",
+    "return ARGV",
+];
+const SCRIPT_KEYS: [&[u8]; 11] = [
+    SAME_SCORE_KEY,
+    LIST_KEY,
+    SET_KEY,
+    HASH_KEY,
+    b"#4",
+    b"#5",
+    WORLD_KEY,
+    INLAND_KEY,
+    STREAM_KEY,
+    PATHS_KEY,
+    b"1",
+];
+const SCRIPT_COMMANDS: &[(usize, &[u8], &[Argument])] = &[
+    (
+        4,
+        b"SCRIPT",
+        &[One(&[b"EXISTS"]), One(&HASHES), One(&HASHES)],
+    ),
+    (1, b"SCRIPT", &[One(&[b"EXISTS"])]),
+    (2, b"SCRIPT", &[One(&[b"FLUSH"]), Any(&FLUSH_OPTIONS)]),
+    (2, b"SCRIPT", &[One(&[b"FLUSH"])]),
+    (2, b"SCRIPT", &[Subcommand]),
+    (4, b"FUNCTION", &[One(&[b"DELETE"]), LIBRARY]),
+    (2, b"FUNCTION", &[One(&[b"FLUSH"]), Any(&FLUSH_OPTIONS)]),
+    (2, b"FUNCTION", &[One(&[b"FLUSH"])]),
+    (6, b"FUNCTION", &[One(&[b"LIST"]), Any(&[b"WITHCODE"])]),
+    (
+        6,
+        b"FUNCTION",
+        &[
+            One(&[b"LIST"]),
+            One(&[b"LIBRARYNAME"]),
+            One(&[b"one", b"t*", b"T*", b"*", b"text", b""]),
+            Any(&[b"WITHCODE", b"text"]),
+        ],
+    ),
+    (2, b"FUNCTION", &[One(&[b"STATS", b"text", b""])]),
+    (4, b"EVALSHA", &[One(&HASHES), POSITIONS_OF_KEYS, Fields]),
+    (4, b"EVALSHA_RO", &[One(&HASHES), POSITIONS_OF_KEYS, Fields]),
+    (4, b"FCALL", &[FUNCTION, POSITIONS_OF_KEYS, Fields]),
+    (4, b"FCALL_RO", &[FUNCTION, POSITIONS_OF_KEYS, Fields]),
+];
+const LIBRARY: Argument = One(&[b"one", b"two", b"Two", b"text", b""]);
+const FUNCTION: Argument = One(&[b"first", b"second", b"First", b"text"]);
+const POSITIONS_OF_KEYS: Argument = One(&[b"0", b"1", b"1", b"2", b"-1", b"9", b"text"]);
+
 type IsExpected = fn(&[Vec<u8>], &[u8], &[u8]) -> bool;
 
 struct KnownDifference {
@@ -2365,6 +2511,12 @@ struct Server {
     child: Child,
     port: u16,
     dir: PathBuf,
+}
+
+struct Script {
+    text: String,
+    keys: Vec<Vec<u8>>,
+    values: Vec<Vec<u8>>,
 }
 
 struct Difference {
@@ -2526,6 +2678,29 @@ fn is_same_sorted(valkey: &[u8], hotkeep: &[u8], parts: usize) -> bool {
     sorted.is_some() && sorted == sort_fields(hotkeep, parts)
 }
 
+const fn largest_number(command: &'static str) -> KnownDifference {
+    KnownDifference {
+        command,
+        reason: "Valkey turns 2^63 of Lua into the lowest number, hotkeep into the highest",
+        is_expected: |_, valkey, hotkeep| {
+            let shown = String::from_utf8_lossy(valkey).replace(LOWEST, HIGHEST);
+            shown == String::from_utf8_lossy(hotkeep).replace(LOWEST, HIGHEST)
+        },
+    }
+}
+
+fn sort_all(reply: &[u8]) -> Option<Vec<u8>> {
+    let kind = *reply.first()?;
+    if !b"*%~".contains(&kind) {
+        return Some(reply.to_vec());
+    }
+    let (count, parts) = sort_fields(reply, 1)?;
+    let parts: Option<Vec<_>> = parts.iter().map(|part| sort_all(part)).collect();
+    let mut parts = parts?;
+    parts.sort();
+    Some([count, &parts.concat()].concat())
+}
+
 fn split_lines(reply: &[u8]) -> Vec<&[u8]> {
     reply.split(|byte| *byte == b'\n').collect()
 }
@@ -2590,6 +2765,15 @@ fn with_dump(words: &[Vec<u8>], dump: &[u8]) -> Vec<Vec<u8>> {
 
 /// Only times and the size of the tree may differ. In the entries that wait for XACK the time
 /// stands before the number of deliveries.
+fn with_hash(mut words: Vec<Vec<u8>>, hash: &[u8]) -> Vec<Vec<u8>> {
+    if is_one_of(&words, &["EVALSHA", "EVALSHA_RO", "SCRIPT"]) {
+        for word in words.iter_mut().filter(|word| *word == b"hash") {
+            *word = hash.to_vec();
+        }
+    }
+    words
+}
+
 fn has_same_stream(valkey: &[u8], hotkeep: &[u8]) -> bool {
     let [valkey, hotkeep] = [valkey, hotkeep].map(split_lines);
     valkey.len() == hotkeep.len()
@@ -3602,6 +3786,142 @@ fn any_path_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
     maybe_in_multi(random, commands)
 }
 
+fn is_script_key(word: &[u8]) -> bool {
+    KEYS.contains(&word) || SCRIPT_KEYS.contains(&word)
+}
+
+fn has_any_order(words: &[Vec<u8>]) -> bool {
+    let mut known = KNOWN_DIFFERENCES.iter();
+    is_one_of(words, &["LCS"]) || known.any(|known| is_one_of(words, &[known.command]))
+}
+
+fn is_refused_subcommand(words: &[Vec<u8>]) -> bool {
+    is_one_of(words, &["ACL", "CLIENT"]) && !has_word(words, b"SETNAME")
+}
+
+fn any_called_words(random: &mut Random) -> Vec<Vec<u8>> {
+    loop {
+        let words = any_words(random);
+        let is_left_out = is_float_step(&words)
+            || is_refused_subcommand(&words)
+            || is_one_of(&words, &["INFO", "PFADD", "PFMERGE"]);
+        if !is_left_out {
+            return words;
+        }
+    }
+}
+
+impl Script {
+    fn any(random: &mut Random) -> Script {
+        let mut script = Script {
+            text: "local r = {} ".into(),
+            keys: Vec::new(),
+            values: Vec::new(),
+        };
+        for _ in 0..1 + random.below(3) {
+            let mut parts = random.pick(&SCRIPT_STATEMENTS).split("CALL");
+            script.text.extend(parts.next());
+            for part in parts {
+                let call = script.any_call(random);
+                script.text.push_str(&call);
+                script.text.push_str(part);
+            }
+        }
+        script.text.push_str(random.pick(&SCRIPT_ENDS));
+        script
+    }
+
+    fn any_call(&mut self, random: &mut Random) -> String {
+        let words = any_called_words(random);
+        let mut call = format!("('{}'", words[0].escape_ascii());
+        for word in &words[1..] {
+            let (name, words) = if is_script_key(word) {
+                ("KEYS", &mut self.keys)
+            } else {
+                ("ARGV", &mut self.values)
+            };
+            words.push(word.clone());
+            call.push_str(&format!(", {name}[{}]", words.len()));
+        }
+        if has_any_order(&words) {
+            format!("shape(redis.pcall{call}))")
+        } else {
+            format!("{}{call})", random.pick(&SCRIPT_CALLS))
+        }
+    }
+
+    fn evaluated(&self, random: &mut Random) -> Vec<u8> {
+        let start = random.pick(&SCRIPT_STARTS);
+        format!("{start}{HELPERS}{}", self.text).into_bytes()
+    }
+
+    fn library(&self, random: &mut Random, function: &str) -> Vec<u8> {
+        let library = random.pick(&LIBRARIES);
+        let start = random.pick(&["", "redis.setresp(3) "]);
+        let text = &self.text;
+        let callback = format!("function(KEYS, ARGV) {start}{HELPERS}{text} end");
+        let register = match random.pick(&FUNCTION_FLAGS) {
+            "" => format!("('{function}', {callback})"),
+            flags => {
+                format!(
+                    "{{function_name = '{function}', flags = {{{flags}}}, callback = {callback}}}"
+                )
+            }
+        };
+        format!("#!lua name={library}\nredis.register_function{register}").into_bytes()
+    }
+
+    fn call(&self, random: &mut Random, name: &[u8], script: &[u8]) -> Vec<Vec<u8>> {
+        let count = match random.below(16) {
+            0 => random.pick(&POSITIONS).to_vec(),
+            _ => self.keys.len().to_string().into_bytes(),
+        };
+        let mut words = vec![any_case(random, name), script.to_vec(), count];
+        words.extend(self.keys.iter().chain(&self.values).cloned());
+        words
+    }
+}
+
+fn any_script_calls(random: &mut Random) -> Vec<Vec<Vec<u8>>> {
+    let script = Script::any(random);
+    let to_words = |words: &[&[u8]]| words.iter().map(|word| word.to_vec()).collect();
+    match random.below(4) {
+        0 | 1 => {
+            let text = script.evaluated(random);
+            let name = random.pick(&[b"EVAL".as_slice(), b"EVAL", b"EVAL", b"EVAL_RO"]);
+            vec![script.call(random, name, &text)]
+        }
+        2 => {
+            let load = to_words(&[b"SCRIPT", b"LOAD", &script.evaluated(random)]);
+            let name = random.pick(&[b"EVALSHA".as_slice(), b"EVALSHA", b"EVALSHA_RO"]);
+            vec![load, script.call(random, name, b"hash")]
+        }
+        _ => {
+            let function = random.pick(&FUNCTIONS);
+            let library = script.library(random, function);
+            let load = if random.below(4) == 0 {
+                to_words(&[b"FUNCTION", b"LOAD", &library])
+            } else {
+                to_words(&[b"FUNCTION", b"LOAD", b"REPLACE", &library])
+            };
+            let name = random.pick(&[b"FCALL".as_slice(), b"FCALL", b"FCALL_RO"]);
+            vec![load, script.call(random, name, function.as_bytes())]
+        }
+    }
+}
+
+fn any_script_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
+    let mut commands = VecDeque::new();
+    for _ in 0..1 + random.below(3) {
+        if random.below(4) == 0 {
+            commands.push_back(any_words_of(random, SCRIPT_COMMANDS));
+        } else {
+            commands.extend(any_script_calls(random));
+        }
+    }
+    maybe_in_multi(random, commands)
+}
+
 fn any_dump_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
     let restore = any_words_of(random, RESTORE_COMMANDS);
     let mut reads = Vec::new();
@@ -3648,6 +3968,7 @@ fn any_commands(random: &mut Random) -> VecDeque<Vec<Vec<u8>>> {
         3 => return any_stream_commands(random),
         4 => return any_path_commands(random),
         5 => return any_dump_commands(random),
+        6 => return any_script_commands(random),
         _ => return [any_words(random)].into(),
     }
     let mut commands = VecDeque::new();
@@ -3923,16 +4244,18 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
     let mut connections = Vec::new();
     for server in servers {
         let mut connection = server.connect_alone()?;
-        connection
-            .get_mut()
-            .write_all(&request(&[b"FLUSHALL".to_vec()]))?;
-        read_reply(&mut connection, &mut Vec::new())?;
+        for words in EMPTY {
+            let words: Vec<_> = words.iter().map(|&word| word.into()).collect();
+            connection.get_mut().write_all(&request(&words))?;
+            read_reply(&mut connection, &mut Vec::new())?;
+        }
         let opened: io::Result<Vec<_>> = (0..=SUBSCRIBER).map(|_| server.connect()).collect();
         connections.push(opened?);
     }
     let mut queued = [const { Vec::new() }; SUBSCRIBER + 1];
     let mut waiting: Option<&Step> = None;
     let mut dumps = [b"dump".to_vec(), b"dump".to_vec()];
+    let mut hash = b"hash".to_vec();
     let mut position = 0;
     let groups = steps.chunk_by(|a, b| {
         b.with_last
@@ -3940,7 +4263,7 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
             && !is_quit(a)
             && !is_scan(&a.words)
             && !is_choice(&a.words)
-            && !is_one_of(&a.words, &["DUMP"])
+            && !is_one_of(&a.words, &["DUMP", "SCRIPT"])
     });
     for group in groups {
         if [READER, WAITER].contains(&group[0].connection)
@@ -3964,7 +4287,7 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
             requests.extend(
                 group
                     .iter()
-                    .flat_map(|step| request(&with_dump(&step.words, dump))),
+                    .flat_map(|step| request(&with_hash(with_dump(&step.words, dump), &hash))),
             );
             if group[0].connection == SUBSCRIBER {
                 requests.extend(LAST_PING);
@@ -4013,6 +4336,9 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
                 && let (Some(valkey), Some(hotkeep)) = (read_dump(&valkey.1), read_dump(&hotkeep.1))
             {
                 dumps = [valkey.to_vec(), hotkeep.to_vec()];
+            }
+            if is_one_of(&step.words, &["SCRIPT"]) && valkey.1.starts_with(b"$40\r\n") {
+                hash = valkey.1[5..45].to_vec();
             }
             let has_float_step = is_float_step(&step.words)
                 || is_exec(step) && queue.iter().any(|step| is_float_step(&step.words));
