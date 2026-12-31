@@ -29,7 +29,12 @@ struct Options<'a> {
     target: Option<&'a Key>,
 }
 
-fn read_options<'a>(command: &[u8], words: &'a [Key]) -> Outcome<Options<'a>> {
+fn check_slot(pattern: &[u8], key: &[u8], refused: &'static str) -> Outcome<()> {
+    let is_refused = cluster::is_on() && may_leave_slot(pattern, key);
+    (!is_refused).then_some(()).ok_or(refused)
+}
+
+fn read_options<'a>(command: &[u8], key: &[u8], words: &'a [Key]) -> Outcome<Options<'a>> {
     let mut options = Options {
         by: None,
         keeps_order: false,
@@ -63,11 +68,13 @@ fn read_options<'a>(command: &[u8], words: &'a [Key]) -> Outcome<Options<'a>> {
                 after
             }
             (b"BY", [pattern, after @ ..]) => {
+                check_slot(pattern, key, BY_REFUSED)?;
                 options.keeps_order |= !pattern.contains(&b'*');
                 options.by = Some(pattern);
                 after
             }
             (b"GET", [pattern, after @ ..]) => {
+                check_slot(pattern, key, GET_REFUSED)?;
                 options.patterns.push(pattern);
                 after
             }
@@ -81,8 +88,8 @@ fn read_options<'a>(command: &[u8], words: &'a [Key]) -> Outcome<Options<'a>> {
     Ok(options)
 }
 
-pub fn reads_other_keys(command: &[u8], words: &[Key]) -> bool {
-    read_options(command, words).is_ok_and(|options| options.reads_other_keys())
+pub fn reads_other_keys(command: &[u8], key: &[u8], words: &[Key]) -> bool {
+    read_options(command, key, words).is_ok_and(|options| options.reads_other_keys())
 }
 
 impl Options<'_> {
@@ -90,17 +97,6 @@ impl Options<'_> {
         let by = self.by.map(|pattern| &**pattern);
         let mut patterns = self.patterns.iter().copied().chain(by);
         !cluster::is_on() && patterns.any(|pattern| pattern.contains(&b'*'))
-    }
-
-    fn check_slots(&self, key: &[u8]) -> Outcome<()> {
-        let leaves = |pattern: &[u8]| cluster::is_on() && may_leave_slot(pattern, key);
-        if self.by.is_some_and(|pattern| leaves(pattern)) {
-            return Err(BY_REFUSED);
-        }
-        if self.patterns.iter().any(|pattern| leaves(pattern)) {
-            return Err(GET_REFUSED);
-        }
-        Ok(())
     }
 
     fn shards(&self, key: &[u8]) -> Shards {
@@ -245,9 +241,7 @@ pub fn run(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let read = read_options(command, words);
-    let checked = read.and_then(|options| options.check_slots(key).map(|()| options));
-    let mut options = match checked {
+    let mut options = match read_options(command, key, words) {
         Ok(options) => options,
         Err(error) => {
             replies.extend(error.as_bytes());

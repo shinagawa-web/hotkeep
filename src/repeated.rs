@@ -28,7 +28,7 @@ pub struct Repeated {
 fn can_repeat(name: &[u8], request: &[Key]) -> bool {
     match name {
         b"RENAME" | b"RENAMENX" | b"COPY" | b"MOVE" => true,
-        b"SORT" => request.len() > 3 && !sort::reads_other_keys(name, &request[2..]),
+        b"SORT" => request.len() > 3 && !sort::reads_other_keys(name, &request[1], &request[2..]),
         _ => FROM_OTHER_KEYS.contains(&name),
     }
 }
