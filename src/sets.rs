@@ -260,10 +260,14 @@ fn count_names(sources: &[Key], most: usize, held: &Locks) -> Outcome<usize> {
         .map(|key| Ok(counts::found(find_set(key, held)?).unwrap_or(&empty)));
     let mut sets = sets.collect::<Outcome<Vec<_>>>()?;
     sets.sort_by_key(|set| set.len());
-    let is_shared = |name: &&[u8]| sets[1..].iter().all(|set| set.contains(name));
+    let is_shared = |name: &[u8]| sets[1..].iter().all(|set| set.contains(name));
+    if let Set::Whole(whole) = sets[0] {
+        let places = (0..whole.len()).filter(|place| is_shared(&whole.digits(*place)));
+        return Ok(places.take(most).count());
+    }
     let shown = Shown::new();
     let names = sets[0].names(&shown);
-    Ok(names.filter(is_shared).take(most).count())
+    Ok(names.filter(|name| is_shared(name)).take(most).count())
 }
 
 fn find_set<'a>(key: &[u8], held: &'a Locks) -> Outcome<Option<&'a Set>> {
