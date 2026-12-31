@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::hint::spin_loop;
+use std::hint::{black_box, spin_loop};
 use std::io::Write;
 use std::iter::successors;
 use std::ops::Range;
@@ -182,9 +182,14 @@ pub fn lock(shards: impl Iterator<Item = usize>, held: &mut Locks) -> Option<()>
     }
     held.tables.reserve(numbers.len());
     if held.is_free() {
+        numbers.iter().for_each(|number| touch_table(*number));
         lock_whole(&numbers, held)?;
     }
     lock_sorted(numbers.into_iter(), held)
+}
+
+fn touch_table(number: usize) {
+    black_box(find_table(number).map(|shard| shard.0.is_poisoned()));
 }
 
 fn lock_whole(numbers: &[usize], held: &mut Locks) -> Option<()> {
