@@ -25,12 +25,13 @@ def read_counts():
 
 
 # A name that a file uses again gets the number of its use.
+# A test that waits can print dots before its result, on the same line.
 def read_results(directory, file):
     path = Path(directory) / file
     output = path.read_text(errors="replace") if path.exists() else ""
     output = re.sub(r"\x1b\[[0-9;]*m", "", output)
     results, uses = {}, Counter()
-    for status, text in re.findall(r"^\[(ok|err|skip)\]: (.*)", output, re.M):
+    for status, text in re.findall(r"^\.*\[(ok|err|skip)\]: (.*)", output, re.M):
         if status == "ok":
             text = re.sub(r" \(\d+ ms\)$", "", text)
         elif status == "err":
