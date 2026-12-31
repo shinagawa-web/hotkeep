@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::process::ExitCode;
@@ -358,6 +359,26 @@ fn keys_of(port: u16, slot: &str) -> io::Result<Vec<Vec<u8>>> {
     Ok(keys.into_iter().map(text).collect())
 }
 
+fn epochs_at(port: u16) -> io::Result<BTreeMap<String, u64>> {
+    let nodes = ask_port(port, &[b"CLUSTER".to_vec(), b"NODES".to_vec()])?;
+    let nodes = String::from_utf8_lossy(&nodes);
+    let read = |line: &str| {
+        let mut parts = line.split(' ');
+        Some((parts.next()?.into(), parts.nth(5)?.parse().ok()?))
+    };
+    Ok(nodes.lines().filter_map(read).collect())
+}
+
+/// A server that takes a slot goes one above the epochs that it knows. If the other one has
+/// a higher epoch by then, a message that it sent before takes the slot back.
+fn wait_for_epochs(ports: [u16; 2]) -> io::Result<()> {
+    wait_until("both servers know the epochs", || {
+        let [first, second] = [epochs_at(ports[0])?, epochs_at(ports[1])?];
+        let different: BTreeSet<_> = first.values().collect();
+        Ok(first == second && different.len() == ports.len())
+    })
+}
+
 /// The new owner is told first, so that the slot always has an owner.
 fn hand_over(from: u16, to: u16, slot: &str) -> io::Result<()> {
     let keys = keys_of(from, slot)?;
@@ -373,10 +394,12 @@ fn hand_over(from: u16, to: u16, slot: &str) -> io::Result<()> {
     let id = id_at(to)?;
     [to, from]
         .iter()
-        .try_for_each(|port| change_port(*port, &format!("CLUSTER SETSLOT {slot} NODE {id}")))
+        .try_for_each(|port| change_port(*port, &format!("CLUSTER SETSLOT {slot} NODE {id}")))?;
+    wait_for_epochs([from, to])
 }
 
 fn reset(first: u16, second: u16) -> io::Result<()> {
+    wait_for_epochs([first, second])?;
     let ids = [id_at(first)?, id_at(second)?];
     for (slot, owner) in [(LEAVING_SLOT, 0), (COMING_SLOT, 1)] {
         let ports = [first, second];
@@ -390,6 +413,7 @@ fn reset(first: u16, second: u16) -> io::Result<()> {
         change_port(ports[owner], &line)?;
         let line = format!("CLUSTER SETSLOT {slot} IMPORTING {}", ids[owner]);
         change_port(ports[1 - owner], &line)?;
+        wait_for_epochs(ports)?;
     }
     for slot in ["3300", "5061"] {
         // It has an owner already unless the sequence before ended too early.

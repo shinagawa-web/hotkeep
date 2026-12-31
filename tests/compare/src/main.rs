@@ -4250,20 +4250,33 @@ fn read_until_last_ping(input: &mut impl BufRead, replies: &mut Vec<u8>) -> io::
     }
 }
 
-fn split_messages(words: &[Vec<u8>], mut replies: &[u8]) -> [Vec<Vec<u8>>; 3] {
-    let [mut ordered, mut unordered, mut counts] = [const { Vec::new() }; 3];
-    while !replies.is_empty() {
+fn read_replies(mut input: &[u8]) -> Vec<Vec<u8>> {
+    let mut replies = Vec::new();
+    while !input.is_empty() {
         let mut reply = Vec::new();
-        if read_reply(&mut replies, &mut reply).is_err() {
-            ordered.push(reply);
+        let is_read = read_reply(&mut input, &mut reply).is_ok();
+        replies.push(reply);
+        if !is_read {
             break;
         }
+    }
+    replies
+}
+
+fn split_messages(words: &[Vec<u8>], replies: &[u8]) -> [Vec<Vec<u8>>; 3] {
+    let [mut ordered, mut unordered, mut counts] = [const { Vec::new() }; 3];
+    let replies = read_replies(replies);
+    let is_refused = replies.last().is_some_and(|reply| reply.starts_with(b"-"));
+    let own = (words.len() - 1) * usize::from(!is_refused);
+    // The channels of a slot that has left end in any order, before the reply.
+    let count_before = replies.len().saturating_sub(own);
+    for (place, mut reply) in replies.into_iter().enumerate() {
         let starts_with = |kind: &[u8]| reply.get(4..).is_some_and(|rest| rest.starts_with(kind));
         if starts_with(b"$8\r\npmessage") {
             unordered.push(reply);
         } else if words.len() == 1
             && (starts_with(b"$11\r\nunsubscribe") || starts_with(b"$12\r\npunsubscribe"))
-            || (words.len() == 1 || !is_one_of(words, &["SUNSUBSCRIBE"]))
+            || (place < count_before || !is_one_of(words, &["SUNSUBSCRIBE"]))
                 && starts_with(b"$12\r\nsunsubscribe")
         {
             let end = reply.iter().rposition(|byte| *byte == b':').unwrap_or(0);
