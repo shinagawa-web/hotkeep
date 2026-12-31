@@ -42,7 +42,7 @@ pub async fn start_write(
     request: &[Key],
     transaction: Option<&Transaction>,
 ) -> Option<RwLockReadGuard<'static, ()>> {
-    if !replicas::were_there() {
+    if !replicas::were_there() && !runs_script(&request[0]) {
         return None;
     }
     let name = request[0].to_ascii_uppercase();
@@ -59,6 +59,15 @@ pub async fn start_write(
     } else {
         None
     }
+}
+
+pub fn runs_script(name: &[u8]) -> bool {
+    let start = name.get(..4).unwrap_or_default();
+    start.eq_ignore_ascii_case(b"EVAL") || start.eq_ignore_ascii_case(b"FCAL")
+}
+
+pub fn are_writes_wanted() -> bool {
+    WRITES.try_read().is_err()
 }
 
 pub fn state() -> &'static str {

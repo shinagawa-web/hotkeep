@@ -2728,13 +2728,13 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             Ok(()) => {
                 let is_usual =
                     logged_in && transaction.is_none() && client.is_usual() && is_usual();
+                let is_quick = meter.is_quick(&request, client);
                 let mut position = 0;
-                if !is_usual {
+                if !is_usual || !is_quick && failover::runs_script(&request[0]) {
                     writing = failover::start_write(&request, transaction.as_ref()).await;
                     position = replicas::position();
                 }
                 let before = replies.len();
-                let is_quick = meter.is_quick(&request, client);
                 is_plain = is_quick && is_usual && !is_refused_now(&request);
                 let is_refused =
                     !is_quick && meter.watch(&request, transaction.is_some(), client, &mut replies);
@@ -2805,6 +2805,9 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
         };
         blocking::serve_ready();
         if !is_plain {
+            if writing.is_some() && failover::are_writes_wanted() {
+                send(&mut output, &mut replies).await?;
+            }
             while let Some(migration) = client.migration.take() {
                 send(&mut output, &mut replies).await?;
                 Box::pin(migration.run(&mut replies)).await;
