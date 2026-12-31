@@ -302,6 +302,7 @@ struct Locks {
     in_script: bool,
     missed: bool,
     kept_count: Option<isize>,
+    delay: Option<u64>,
     idle: Option<Vec<(Key, u32)>>,
     is_noted_later: bool,
     turn: Option<MutexGuard<'static, ()>>,
