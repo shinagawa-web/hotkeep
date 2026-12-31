@@ -301,9 +301,11 @@ struct Locks {
     changes: Changes,
 }
 
+struct Name([u8; NAME_LIMIT], usize);
+
 struct Transaction {
     database: usize,
-    requests: VecDeque<(Key, Vec<Key>)>,
+    requests: VecDeque<(Name, Vec<Key>)>,
     shards: Vec<usize>,
     databases: Vec<(usize, bool)>,
     whole: usize,
@@ -596,6 +598,21 @@ fn find_whole(name: &[u8], request: &[Key]) -> usize {
     DATABASES * usize::from(operating::changes_limit(name, request))
 }
 
+impl Name {
+    fn new(name: &[u8]) -> Name {
+        let (name, length) = read_name(name);
+        Name(name, length)
+    }
+}
+
+impl Deref for Name {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0[..self.1]
+    }
+}
+
 impl Transaction {
     fn new(database: usize) -> Transaction {
         Transaction {
@@ -667,7 +684,7 @@ impl Transaction {
             .map(|part| part.len() as u64 + ARGUMENT_MEMORY)
             .sum::<u64>();
         self.memory_left = self.memory_left.checked_sub(memory + ARGUMENT_MEMORY)?;
-        self.requests.push_back((name.into(), request));
+        self.requests.push_back((Name::new(name), request));
         Some(())
     }
 
