@@ -738,6 +738,14 @@ fn find(hash: &[u8]) -> Option<Option<Found>> {
     Some(script.map(|script| (hash, script)))
 }
 
+fn is_flush_mode(modes: &[Key]) -> bool {
+    match modes {
+        [] => true,
+        [mode] => mode.eq_ignore_ascii_case(b"SYNC") || mode.eq_ignore_ascii_case(b"ASYNC"),
+        _ => false,
+    }
+}
+
 pub fn manage(subcommand: &[u8], words: &[Key], replies: &mut Vec<u8>) -> Option<()> {
     match (subcommand, words) {
         (b"LOAD", [text]) => match load(text)? {
@@ -754,9 +762,7 @@ pub fn manage(subcommand: &[u8], words: &[Key], replies: &mut Vec<u8>) -> Option
                 write!(replies, ":{}\r\n", i32::from(find(hash)?.is_some())).ok()?;
             }
         }
-        (b"FLUSH", [mode])
-            if !mode.eq_ignore_ascii_case(b"SYNC") && !mode.eq_ignore_ascii_case(b"ASYNC") =>
-        {
+        (b"FLUSH", modes) if !is_flush_mode(modes) => {
             replies.extend(b"-ERR SCRIPT FLUSH only support SYNC|ASYNC option\r\n")
         }
         (b"FLUSH", _) => {
