@@ -189,6 +189,12 @@ impl State {
         is_lost & !can_wait
     }
 
+    fn ends_channels(&self, slot: usize) -> bool {
+        let primary = self.cluster.my_primary().map(|primary| primary.id);
+        let served = [Some(self.cluster.me), primary];
+        self.cluster.owners[slot].is_none_or(|owner| !served.contains(&Some(owner)))
+    }
+
     fn follow(&self) -> Option<()> {
         let primary = self.saved.primary.clone();
         let is_due = primary.is_none() || !(0..SLOTS).any(is_here);
@@ -497,7 +503,10 @@ fn change_slots(slots: &[usize], held: &mut Locks) -> Option<()> {
         OWNERS[*slot].store(state.saved.states[*slot], Relaxed);
         counts.push(usize::MAX * usize::from(state.note_owner(*slot)));
     }
+    let ended = slots.iter().copied();
+    let ended = ended.filter(|slot| state.ends_channels(*slot)).collect();
     drop(state);
+    channels::end_sharded(&ended)?;
     for (slot, count) in slots.iter().zip(counts) {
         keys::remove_from(*slot, count, held)?;
     }
