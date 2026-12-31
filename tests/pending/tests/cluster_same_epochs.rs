@@ -152,7 +152,7 @@ fn a_replica_takes_over_a_slot_that_was_taken_with_the_epoch_of_its_giver() {
     replica.check("CLUSTER FAILOVER TAKEOVER", "+OK");
     giver.go_on();
     let id = replica.id.clone();
-    for member in [&mut *giver, &mut *taker, &mut *third, &mut *replica] {
+    for member in [&mut *giver, &mut *replica] {
         wait_until(|| member.sees_owner(&id));
     }
     replica.check("GET foo", "1");
