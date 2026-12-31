@@ -176,7 +176,7 @@ const CLOCK_START: u32 = 1 << 31;
 const REMOVE_PAUSE: Duration = Duration::from_millis(100);
 
 const LOOKS: usize = 16;
-const ENTRY_MEMORY: usize = 65;
+const ENTRY_MEMORY: usize = 61;
 const EXPIRY_MEMORY: usize = 29;
 const FIELD_EXPIRY_MEMORY: usize = 29;
 const GROUP_MEMORY: usize = 32;
@@ -1508,15 +1508,21 @@ impl Item {
     }
 
     fn memory(&self) -> usize {
-        let key = allocated(self.key().len());
         let expiry = usize::from(self.expiry() != NEVER) * EXPIRY_MEMORY;
         let has_ending_fields = self.value().first_expiry() != NEVER;
         let field_expiry = usize::from(has_ending_fields) * FIELD_EXPIRY_MEMORY;
+        ENTRY_MEMORY + self.block_memory() + expiry + field_expiry
+    }
+
+    fn block_memory(&self) -> usize {
+        if self.is_short() {
+            return 0;
+        }
         let value = match self.value() {
             View::Text(text) => allocated(text.len()),
             View::Group(group) => group.memory(),
         };
-        ENTRY_MEMORY + key + value + expiry + field_expiry
+        allocated(self.key().len()) + value
     }
 
     fn limited_memory(&self) -> usize {
@@ -1546,10 +1552,15 @@ impl Item {
     }
 
     fn touch_key(&self) {
-        black_box(self.key().first().copied());
+        if !self.is_short() {
+            black_box(self.key().first().copied());
+        }
     }
 
     fn touch_value(&self) {
+        if self.is_short() {
+            return;
+        }
         black_box(self.value().kind());
         if let View::Text(text) = self.value() {
             black_box(text.first().copied());
