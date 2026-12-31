@@ -2820,7 +2820,7 @@ fn read_buffered(buffer: &[u8], request: &mut Vec<Key>) -> Option<usize> {
     let mut rest = buffer;
     let count = buffered_number(&mut rest, b'*', i64::MIN..=COUNT_LIMIT)?;
     let most = rest.len() / LEAST_PART;
-    request.reserve(usize::try_from(count).map_or(0, |count| count.min(most)));
+    request.reserve_exact(usize::try_from(count).map_or(0, |count| count.min(most)));
     for _ in 0..count {
         request.push(buffered_part(&mut rest)?.into());
     }
