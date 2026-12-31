@@ -7,8 +7,10 @@ use crate::{
 };
 
 pub const PART_OF_GROUP: &[u8] = b"HOTKEEP.GROUP";
-const REPEATED: [&[u8]; 27] = [
+const REPEATED: [&[u8]; 35] = [
     b"APPEND",
+    b"BITFIELD",
+    b"GEOADD",
     b"HDEL",
     b"HSET",
     b"HSETNX",
@@ -19,6 +21,8 @@ const REPEATED: [&[u8]; 27] = [
     b"LREM",
     b"LSET",
     b"LTRIM",
+    b"PFADD",
+    b"PFCOUNT",
     b"RPOP",
     b"RPUSH",
     b"RPUSHX",
@@ -27,7 +31,11 @@ const REPEATED: [&[u8]; 27] = [
     b"SETRANGE",
     b"SREM",
     b"XACK",
+    b"XACKDEL",
     b"XDEL",
+    b"XDELEX",
+    b"XGROUP",
+    b"XSETID",
     b"ZADD",
     b"ZPOPMAX",
     b"ZPOPMIN",
@@ -63,7 +71,14 @@ const REWRITTEN: [&[u8]; 24] = [
     b"XTRIM",
 ];
 const FIELD_EXPIRING: [&[u8]; 4] = [b"HEXPIRE", b"HEXPIREAT", b"HPEXPIRE", b"HPEXPIREAT"];
-const EXPIRING: [&[u8]; 4] = [b"EXPIRE", b"EXPIREAT", b"PEXPIRE", b"PEXPIREAT"];
+const EXPIRING: [&[u8]; 6] = [
+    b"EXPIRE",
+    b"EXPIREAT",
+    b"GETEX",
+    b"PERSIST",
+    b"PEXPIRE",
+    b"PEXPIREAT",
+];
 
 pub struct Command {
     words: Vec<Key>,
@@ -137,13 +152,13 @@ impl Before {
     }
 }
 
-fn join(name: &[u8], words: &[&[u8]]) -> Option<Vec<u8>> {
+pub fn join(name: &[u8], words: &[&[u8]]) -> Option<Vec<u8>> {
     let mut request = Vec::new();
     write_request(&[&[name], words].concat(), &mut request);
     Some(request)
 }
 
-fn write(name: &[u8], request: &[Key]) -> Vec<u8> {
+pub fn write(name: &[u8], request: &[Key]) -> Vec<u8> {
     let mut words: Vec<_> = request.iter().map(|word| &**word).collect();
     words[0] = name;
     let mut written = Vec::new();
@@ -151,7 +166,7 @@ fn write(name: &[u8], request: &[Key]) -> Vec<u8> {
     written
 }
 
-fn lock(mut numbers: impl Iterator<Item = usize>, held: &mut Locks) -> Option<()> {
+pub fn lock(mut numbers: impl Iterator<Item = usize>, held: &mut Locks) -> Option<()> {
     let first = numbers.next()?;
     match numbers.next() {
         None => keys::lock_sorted([first].into_iter(), held),
@@ -248,9 +263,7 @@ impl Command {
             return written.take();
         }
         match &*words[0] {
-            b"EXPIRE" | b"EXPIREAT" | b"PEXPIRE" | b"PEXPIREAT" => {
-                join(b"PEXPIREAT", &[key, item.expiry().to_string().as_bytes()])
-            }
+            name if EXPIRING.contains(&name) => write_end(key, item.expiry()),
             b"HPERSIST" => self.change_fields(key, value.hash()?, reply),
             name if FIELD_EXPIRING.contains(&name) => self.change_fields(key, value.hash()?, reply),
             b"HGETEX" => {
@@ -357,6 +370,13 @@ impl Command {
         } else {
             join(push, &[key, &find_new(value, words, to_front)?])
         }
+    }
+}
+
+fn write_end(key: &[u8], expiry: i64) -> Option<Vec<u8>> {
+    match expiry {
+        NEVER => join(b"PERSIST", &[key]),
+        _ => join(b"PEXPIREAT", &[key, expiry.to_string().as_bytes()]),
     }
 }
 
