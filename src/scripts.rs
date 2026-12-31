@@ -31,9 +31,9 @@ use crate::script_libraries::read_raw_text;
 use crate::slots::find_slot;
 use crate::{
     ALL_KEYS, ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, NOT_AWAITED, OUT_OF_MEMORY,
-    Outcome, POLICY, REDIS_VERSION, SHARDS, SPINS, STORED, TURN, bulk, cluster, database_count,
-    find_shard, functions, hash_key, is_full, keys, migrate, missing, parse_number, read_buffered,
-    replicas, script_keys, script_libraries, select, shorten, split_words, wait_for,
+    Outcome, POLICY, REDIS_VERSION, SHARDS, SPINS, TURN, bulk, change_texts, cluster, counted,
+    database_count, find_shard, functions, hash_key, is_full, keys, migrate, missing, parse_number,
+    read_buffered, replicas, script_keys, script_libraries, select, shorten, split_words, wait_for,
 };
 
 const BUSY: &str =
@@ -66,6 +66,7 @@ const TABLES: usize = 1_000_000;
 const KEPT: usize = 1000;
 const KEPT_OF_EVAL: usize = 500;
 const HASHES: usize = 100;
+const SCRIPT_MEMORY: usize = 700;
 const HASH_LENGTH: usize = 40;
 const SHORT_TEXT: usize = 1000;
 const ROOM_STEPS: usize = 4;
@@ -361,6 +362,10 @@ impl Script {
         }
     }
 
+    fn memory(&self) -> usize {
+        SCRIPT_MEMORY + 2 * self.text.len()
+    }
+
     fn expected_habit(&self) -> u8 {
         match self.habit.load(Relaxed) {
             UNKNOWN if self.names_all_keys => KEEPS,
@@ -388,34 +393,48 @@ impl Scripts {
         }
     }
 
-    fn keep(&mut self, hash: &str) {
-        let used = self.known.get_mut(hash).and_then(|known| known.used.take());
-        used.and_then(|used| self.of_eval.remove(&used));
+    fn keep(&mut self, hash: &str) -> Outcome<()> {
+        let known = self.known.get_mut(hash);
+        if let Some(known) = known.filter(|known| known.used.is_some()) {
+            change_texts(0, known.script.memory(), true)?;
+            let used = known.used.take();
+            used.and_then(|used| self.of_eval.remove(&used));
+        }
+        Ok(())
     }
 
-    fn find_used(&mut self, hash: &str, stays: bool) -> Option<Arc<Script>> {
+    fn find_used(&mut self, hash: &str, stays: bool) -> Outcome<Option<Arc<Script>>> {
         if stays {
-            self.keep(hash);
+            self.keep(hash)?;
         } else {
             self.note_use(hash);
         }
-        self.get(hash)
+        Ok(self.get(hash))
     }
 
-    fn add(&mut self, hash: &str, script: Arc<Script>, stays: bool) {
-        if !self.known.contains_key(hash) {
+    fn add(&mut self, hash: &str, script: Arc<Script>, stays: bool) -> Outcome<()> {
+        let is_new = !self.known.contains_key(hash);
+        if is_new {
             self.uses += 1;
             let used = Some(self.uses);
             self.known.insert(hash.into(), Known { script, used });
             self.of_eval.insert(self.uses, hash.into());
         }
-        if stays {
-            self.keep(hash);
-        }
-        if self.of_eval.len() > KEPT_OF_EVAL {
-            let oldest = self.of_eval.pop_first();
-            oldest.and_then(|(_, hash)| self.known.remove(&hash));
-        }
+        let kept = if stays { self.keep(hash) } else { Ok(()) };
+        let left = match kept {
+            Err(_) if is_new => self.of_eval.pop_last(),
+            _ if self.of_eval.len() > KEPT_OF_EVAL => self.of_eval.pop_first(),
+            _ => None,
+        };
+        left.and_then(|(_, hash)| self.known.remove(&hash));
+        kept
+    }
+
+    fn flush(&mut self) -> Outcome<()> {
+        let known = mem::take(self).known.into_values();
+        let kept = known.filter(|known| known.used.is_none());
+        let memory = kept.map(|known| known.script.memory()).sum();
+        change_texts(memory, 0, false)
     }
 }
 
@@ -852,8 +871,8 @@ fn read_script(text: &[u8]) -> Result<Script, String> {
 fn load(text: &[u8], stays: bool) -> Option<Result<Found, Vec<u8>>> {
     let hash = find_hash(text);
     let known = SCRIPTS.lock().ok()?.find_used(&hash, stays);
-    if let Some(script) = known {
-        return Some(Ok((hash, script)));
+    if let Some(known) = known.transpose() {
+        return Some(known.map(|script| (hash, script)).map_err(Into::into));
     }
     let script = match read_script(text) {
         Ok(script) => Arc::new(script),
@@ -863,7 +882,12 @@ fn load(text: &[u8], stays: bool) -> Option<Result<Found, Vec<u8>>> {
         return Some(Err(error));
     }
     let mut scripts = SCRIPTS.lock().ok()?;
-    scripts.add(&hash, script.clone(), stays);
+    let added = scripts.add(&hash, script.clone(), stays);
+    drop(scripts);
+    if let Err(error) = added {
+        forget_removed(false);
+        return Some(Err(error.into()));
+    }
     Some(Ok((hash, script)))
 }
 
@@ -910,7 +934,7 @@ pub fn manage(subcommand: &[u8], words: &[Key], replies: &mut Vec<u8>) -> Option
             replies.extend(b"-ERR SCRIPT FLUSH only support SYNC|ASYNC option\r\n")
         }
         (b"FLUSH", _) => {
-            *SCRIPTS.lock().ok()? = Scripts::default();
+            SCRIPTS.lock().ok()?.flush().ok()?;
             give_memory_back();
             replies.extend(b"+OK\r\n");
         }
@@ -1451,7 +1475,7 @@ impl Run<'_> {
         let limit = MEMORY_LIMIT.load(Relaxed);
         let added = ENTRY_MEMORY + request.iter().map(|part| part.len()).sum::<usize>();
         let removes = limit > 0 && POLICY.load(Relaxed) == ALL_KEYS;
-        let is_full = removes && STORED.0.load(Relaxed) + added > limit + limit / 4;
+        let is_full = removes && counted() + added > limit + limit / 4;
         if is_full && !SHRINKING_COMMANDS.contains(&name) {
             return Err(OUT_OF_MEMORY.trim_start_matches('-').trim_end());
         }
