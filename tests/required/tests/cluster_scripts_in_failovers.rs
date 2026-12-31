@@ -4,12 +4,13 @@ use support::{Connection, OwnServer, free_port, request, start_server_with};
 
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
 const FAILOVER_LIMIT: Duration = Duration::from_secs(6);
-const PAUSE: Duration = Duration::from_millis(1);
+const PAUSE: Duration = Duration::from_millis(5);
 const START: Duration = Duration::from_millis(50);
 const SOON: Duration = Duration::from_millis(100);
-const SHORT_SCRIPT: Duration = Duration::from_millis(250);
+const SHORT_START: Duration = Duration::from_millis(30);
+const SHORT_SCRIPT: Duration = Duration::from_millis(150);
 const LONG_WAITS: [Duration; 3] = [
-    Duration::from_millis(600),
+    Duration::from_millis(400),
     Duration::from_millis(1500),
     Duration::from_millis(4000),
 ];
@@ -174,13 +175,13 @@ fn find_apart(primary: &Member, replica: &mut Member) -> [Connection; 2] {
         let mut next = primary.start_with(&["PING"]);
         assert_eq!(receive(&mut next), "+PONG");
         run_long(&mut next, FIRST_KEY, SHORT_SCRIPT);
-        sleep(START);
+        sleep(SHORT_START);
         ask(&mut replica.connection, &format!("PUBLISH news <{left}>"));
-        let (news, _) = listener.receive_for(SOON);
+        let (news, _) = listener.receive_for(START);
         let mut is_apart = String::from_utf8_lossy(&news).contains(&format!("<{left}>"));
         for other in &mut found {
             send(other, &["PING"]);
-            let is_served = !other.receive_for(START).0.is_empty();
+            let is_served = !other.receive_for(SHORT_START).0.is_empty();
             is_apart &= is_served;
             if !is_served {
                 assert_eq!(receive(other), "+PONG");
