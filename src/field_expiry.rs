@@ -127,7 +127,7 @@ impl Hash {
 
     pub fn expiry(&self, position: usize) -> i64 {
         match self {
-            Hash::Timed(packed) => packed.times().nth(position).unwrap_or(NEVER),
+            Hash::Small(packed) => packed.time(position),
             Hash::Expiring(expiring) => expiring.times[position],
             _ => NEVER,
         }
@@ -140,7 +140,8 @@ impl Hash {
 
     pub fn reading_time(&self) -> i64 {
         match self {
-            Hash::Timed(_) | Hash::Expiring(_) => field_time(),
+            Hash::Small(packed) if packed.is_timed() => field_time(),
+            Hash::Expiring(_) => field_time(),
             _ => NEVER,
         }
     }
@@ -154,7 +155,9 @@ impl Hash {
 
     pub fn count_unexpired(&self, now: i64) -> usize {
         let expired = match self {
-            Hash::Timed(packed) => packed.times().filter(|time| is_past(*time, now)).count(),
+            Hash::Small(packed) if packed.is_timed() => {
+                packed.times().filter(|time| is_past(*time, now)).count()
+            }
             Hash::Expiring(expiring) if is_past(expiring.first(), now) => {
                 let times = expiring.times.iter();
                 times.filter(|time| is_past(**time, now)).count()
@@ -192,10 +195,7 @@ impl Hash {
             return;
         }
         match self {
-            Hash::Small(packed) if packed.is_short() => {
-                packed.add_times(packed.len() / 2);
-                *self = Hash::Timed(mem::take(packed));
-            }
+            Hash::Small(packed) if !packed.is_wide() => packed.set_time(position, expiry),
             Hash::Small(_) => {
                 self.enlarge();
                 self.keep_times(vec![NEVER; self.len()]);
@@ -206,34 +206,23 @@ impl Hash {
             }
             _ => {}
         }
-        if let Hash::Timed(packed) = self {
-            packed.set_time(position, expiry);
-        } else if let Hash::Expiring(expiring) = self {
+        if let Hash::Expiring(expiring) = self {
             expiring.change(position, expiry);
         }
         self.leave_times();
     }
 
     pub fn leave_times(&mut self) {
-        match self {
-            Hash::Timed(packed) if packed.times().all(|time| time == NEVER) => {
-                let count = packed.len() / 3;
-                packed.remove(count * 2, count);
-                *self = Hash::Small(mem::take(packed));
-            }
-            Hash::Expiring(expiring) if expiring.order.is_empty() => {
-                *self = mem::take(&mut expiring.fields);
-            }
-            _ => {}
+        if let Hash::Expiring(expiring) = self
+            && expiring.order.is_empty()
+        {
+            *self = mem::take(&mut expiring.fields);
         }
     }
 
     fn first(&self) -> i64 {
         match self {
-            Hash::Timed(packed) => {
-                let times = packed.times().filter(|time| *time != NEVER);
-                times.min().unwrap_or(NEVER)
-            }
+            Hash::Small(packed) => packed.first_time(),
             Hash::Expiring(expiring) => expiring.first(),
             _ => NEVER,
         }
@@ -241,7 +230,7 @@ impl Hash {
 
     fn first_expired(&self, now: i64) -> Option<usize> {
         match self {
-            Hash::Timed(packed) => packed.times().position(|time| is_past(time, now)),
+            Hash::Small(packed) => packed.times().position(|time| is_past(time, now)),
             Hash::Expiring(expiring) => {
                 let expired = expiring.order.range(..Due::new(now + 1, 0)).next_back();
                 expired.map(|due| due.position as usize)
@@ -252,7 +241,7 @@ impl Hash {
 
     fn last_expired(&self, now: i64) -> Option<i64> {
         let mut last = None;
-        if let Hash::Timed(packed) = self {
+        if let Hash::Small(packed) = self {
             last = packed.times().filter(|time| is_past(*time, now)).max();
         } else if let Hash::Expiring(expiring) = self {
             let expired = expiring.order.range(..Due::new(now + 1, 0)).next_back();
@@ -281,19 +270,20 @@ impl Hash {
     }
 
     fn remove_past(&mut self, now: i64) -> usize {
-        let Hash::Timed(packed) = self else {
+        let Hash::Small(packed) = self else {
             return 0;
         };
-        let kept = packed.without_past(now);
-        let removed = (packed.len() - kept.len()) / 3;
-        *packed = kept;
-        self.leave_times();
-        removed
+        let times = packed.times().enumerate();
+        let past: Vec<_> = times.filter(|(_, time)| is_past(*time, now)).collect();
+        for (position, _) in past.iter().rev() {
+            packed.remove_pair(*position);
+        }
+        past.len()
     }
 
     pub fn has_ended(&self, now: impl FnOnce() -> i64) -> bool {
         match self {
-            Hash::Timed(packed) => {
+            Hash::Small(packed) if packed.is_timed() => {
                 let now = now();
                 packed.times().all(|time| is_past(time, now))
             }
