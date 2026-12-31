@@ -106,7 +106,7 @@ fn set_slot(member: &mut Member, action: &str, id: &str) {
 
 #[test]
 fn an_import_ends_when_a_third_server_takes_the_slot() {
-    let [owner, importer, third] = &mut join(["12182 12182", "0 8191", "8192 12181"]);
+    let [owner, importer, third] = &mut join(["12182 16383", "0 8191", "8192 12181"]);
     set_slot(importer, "IMPORTING", &owner.id);
     let id = importer.id.clone();
     assert!(importer.line_of(&id).contains("[12182-<-"));

@@ -294,39 +294,65 @@ impl Feed {
         feed
     }
 
-    fn take(&mut self, first: Option<Arc<Message>>, limit: usize, bytes: &mut Vec<u8>) {
-        let mut next = first;
-        while let Some(message) = next {
-            self.waiting.fetch_sub(message.bytes.len(), Relaxed);
-            self.position = message.position;
-            if let Some([first, last]) = message.databases {
-                if first != self.database {
-                    write_select(first, bytes);
-                }
-                self.database = last;
+    fn add(&mut self, databases: Option<[usize; 2]>, added: &[u8], bytes: &mut Vec<u8>) {
+        if let Some([first, last]) = databases {
+            if first != self.database {
+                write_select(first, bytes);
             }
-            bytes.extend(&message.bytes);
-            let has_room = bytes.len() < limit;
-            next = has_room.then(|| self.queue.try_recv().ok()).flatten();
+            self.database = last;
         }
+        bytes.extend(added);
     }
 
-    fn copy(&mut self, shard: usize) -> Option<Vec<u8>> {
+    fn add_message(&mut self, message: &Message, bytes: &mut Vec<u8>) {
+        self.waiting.fetch_sub(message.bytes.len(), Relaxed);
+        self.position = message.position;
+        self.add(message.databases, &message.bytes, bytes);
+    }
+
+    fn take(&mut self, mut count: usize, bytes: &mut Vec<u8>) -> usize {
+        while count > 0
+            && bytes.len() < PIECE
+            && let Ok(message) = self.queue.try_recv()
+        {
+            self.add_message(&message, bytes);
+            count -= 1;
+        }
+        count
+    }
+
+    fn copy(&self, shard: usize) -> Option<(usize, Changes)> {
         let mut held = Locks::default();
         let numbers = (0..database_count()).map(|database| database * SHARDS + shard);
         keys::lock_tables(numbers.collect(), &mut held)?;
         (!self.queue.is_closed()).then_some(())?;
         let mut changes = Changes::default();
-        let first = self.queue.try_recv().ok();
-        self.take(first, usize::MAX, &mut changes.bytes);
-        changes.databases = Some([self.database; 2]);
         for table in held.tables.values() {
-            self.database = table.number / SHARDS;
-            changes.select(self.database);
+            changes.select(table.number / SHARDS);
             table.rows.items.iter().for_each(|item| changes.put(item));
         }
         changes.write_texts();
-        Some(changes.bytes)
+        Some((self.queue.len(), changes))
+    }
+
+    async fn write_copy(
+        &mut self,
+        shard: usize,
+        bytes: &mut Vec<u8>,
+        output: &mut WriteHalf<'_>,
+    ) -> io::Result<()> {
+        let (mut earlier, copied) = self.copy(shard).ok_or(ErrorKind::Other)?;
+        loop {
+            earlier = self.take(earlier, bytes);
+            if earlier == 0 {
+                self.add(copied.databases, &copied.bytes, bytes);
+            }
+            send(output, bytes).await?;
+            yield_now().await;
+            if earlier == 0 {
+                return Ok(());
+            }
+        }
     }
 
     async fn write(mut self, output: &mut WriteHalf<'_>) -> io::Result<()> {
@@ -336,9 +362,7 @@ impl Feed {
         let dump = functions::dump().ok_or(ErrorKind::Other)?;
         write_request(&[b"FUNCTION", b"RESTORE", &dump, b"FLUSH"], &mut bytes);
         for shard in 0..shard_count() {
-            bytes.extend(self.copy(shard).ok_or(ErrorKind::Other)?);
-            send(output, &mut bytes).await?;
-            yield_now().await;
+            self.write_copy(shard, &mut bytes, output).await?;
         }
         self.is_copied.store(true, Relaxed);
         loop {
@@ -347,7 +371,10 @@ impl Feed {
             write_request(&words, &mut bytes);
             send(output, &mut bytes).await?;
             let next = timeout(POSITION_PAUSE, self.queue.recv()).await;
-            self.take(next.ok().flatten(), PIECE, &mut bytes);
+            if let Ok(Some(message)) = next {
+                self.add_message(&message, &mut bytes);
+            }
+            self.take(usize::MAX, &mut bytes);
         }
     }
 }

@@ -26,6 +26,7 @@ const NOT_WITH_NX: &str =
 const GT_AND_LT: &str = "-ERR GT and LT options at the same time are not compatible\r\n";
 const MOST_TRIES: usize = 64;
 const READ_TOGETHER: usize = 16;
+const MOST_USED_PART: usize = 4;
 const EXPIRY_OPTIONS: [&[u8]; 4] = [b"NX", b"XX", b"GT", b"LT"];
 
 #[derive(Default)]
@@ -89,6 +90,10 @@ impl Table {
 
     fn is_unknown(&self) -> bool {
         self.is_unused() && self.watched.is_empty() && self.waiting.is_empty()
+    }
+
+    fn has_ends(&self) -> bool {
+        !self.expiries.is_empty() || !self.field_expiries.is_empty()
     }
 
     fn has_due(&self, now: i64) -> bool {
@@ -479,18 +484,68 @@ pub fn swap(first: &[u8], second: &[u8], held: &mut Locks, replies: &mut Vec<u8>
             return Some(());
         }
     };
+    let sorted = [first.min(second), first.max(second)];
+    let holds_used = lock_both_used(sorted, held)?;
+    if !holds_used {
+        lock_both(sorted, held)?;
+    }
+    let words = [first, second].map(|database| database.to_string());
+    held.note(&[b"SWAPDB", words[0].as_bytes(), words[1].as_bytes()]);
+    if holds_used {
+        exchange_held(sorted, held)?;
+    } else {
+        exchange(first, second, held)?;
+    }
+    held.let_go();
+    replies.extend(b"+OK\r\n");
+    Some(())
+}
+
+fn lock_both([first, second]: [usize; 2], held: &mut Locks) -> Option<()> {
     let shards = 0..if first == second { 0 } else { shard_count() };
-    let sorted = [first.min(second), first.max(second)].into_iter();
-    let sorted = sorted.flat_map(|database| {
+    let sorted = [first, second].into_iter().flat_map(|database| {
         let start = database * SHARDS;
         shards.clone().map(move |shard| start + shard)
     });
-    lock_sorted(sorted, held)?;
-    let words = [first, second].map(|database| database.to_string());
-    held.note(&[b"SWAPDB", words[0].as_bytes(), words[1].as_bytes()]);
-    exchange(first, second, held)?;
-    held.let_go();
-    replies.extend(b"+OK\r\n");
+    lock_sorted(sorted, held)
+}
+
+fn lock_both_used(databases: [usize; 2], held: &mut Locks) -> Option<bool> {
+    let is_alone = held.is_free() && !scripts::is_busy() && databases[0] != databases[1];
+    let has_few = room::count_used(&databases) < shard_count() / MOST_USED_PART;
+    if !is_alone || !has_few || databases.into_iter().any(counts::has_ends) {
+        return Some(false);
+    }
+    lock_until_held(|_| list_both_used(databases), held)?;
+    let holds_all = !replicas::are_there() && !held.tables.values().any(Table::has_ends);
+    held.tables.keep_if(holds_all);
+    Some(holds_all)
+}
+
+fn list_both_used(databases: [usize; 2]) -> Vec<usize> {
+    let used = room::list_used(&databases);
+    let numbers = databases.iter().flat_map(|database| {
+        let first = database * SHARDS;
+        used.iter().map(move |shard| first + shard)
+    });
+    numbers.collect()
+}
+
+fn exchange_held([first, second]: [usize; 2], held: &mut Locks) -> Option<()> {
+    let numbers = held.tables.numbers();
+    let numbers: Vec<_> = numbers
+        .take_while(|number| number / SHARDS == first)
+        .collect();
+    let mut moved = 0;
+    for number in numbers {
+        let shard = number % SHARDS;
+        let [one, other] = held.tables.pair(number, second * SHARDS + shard)?;
+        moved += other.rows.items.len() as i64 - one.rows.items.len() as i64;
+        one.exchange(other);
+    }
+    counts::add_to(first, counts::KEYS, moved);
+    counts::add_to(second, counts::KEYS, -moved);
+    count_changes(0, 1);
     Some(())
 }
 
@@ -667,12 +722,21 @@ pub fn count(held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let count = if held.is_free() && !scripts::is_busy() {
         remove_all_due(held)?;
         room::keys(held.database) as usize
+    } else if let Some(kept) = held.kept_count {
+        kept as usize
     } else if held.in_multi && !held.in_script {
         count_held(held)
     } else {
         count_one_by_one(held)?
     };
     write!(replies, ":{count}\r\n").ok()
+}
+
+pub fn keep_count(database: usize, held: &mut Locks) -> bool {
+    let kept = room::keys(database);
+    let is_right = !counts::has_ends(database) && !scripts::is_busy();
+    held.kept_count = is_right.then_some(kept);
+    is_right
 }
 
 fn remove_all_due(held: &mut Locks) -> Option<()> {

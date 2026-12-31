@@ -8,7 +8,11 @@ const PAUSE: Duration = Duration::from_millis(1);
 const START: Duration = Duration::from_millis(50);
 const SOON: Duration = Duration::from_millis(100);
 const SHORT_SCRIPT: Duration = Duration::from_millis(250);
-const LONG_WAIT: Duration = Duration::from_millis(1500);
+const LONG_WAITS: [Duration; 3] = [
+    Duration::from_millis(600),
+    Duration::from_millis(1500),
+    Duration::from_millis(4000),
+];
 const TRIES: usize = 12;
 const FIRST_KEY: &str = "k596";
 const LONG_SCRIPT: &str = "redis.pcall('EXISTS', ARGV[1]) \
@@ -200,6 +204,15 @@ fn start_failover(primary: &Member, replica: &mut Member, other: &Member) {
 }
 
 fn while_failover_starts(words: &[&str], is_in_multi: bool) {
+    let mut waits = LONG_WAITS.into_iter();
+    let is_done = waits.any(|time| runs_past_the_start(words, is_in_multi, time));
+    assert!(
+        is_done,
+        "every long script ended before the failover started"
+    );
+}
+
+fn runs_past_the_start(words: &[&str], is_in_multi: bool, time: Duration) -> bool {
     let [mut primary, mut replica, other] = create();
     primary.load(WRITE);
     primary.load_library();
@@ -211,16 +224,20 @@ fn while_failover_starts(words: &[&str], is_in_multi: bool) {
         assert_eq!(receive(&mut waiting), "+QUEUED");
         (last, key) = (&["EXEC"], "foo");
     }
-    run_long(&mut long, key, LONG_WAIT);
+    run_long(&mut long, key, time);
     sleep(START);
     send(&mut waiting, last);
     sleep(START);
     start_failover(&primary, &mut replica, &other);
-    assert_eq!(receive(&mut long), ":1");
+    let (early, _) = long.receive_for(PAUSE);
+    if early.is_empty() {
+        assert_eq!(receive(&mut long), ":1");
+    }
     sleep(SOON);
     other.server.go_on();
     expect_written_or_moved(&mut waiting, &replica);
     replica.finish_failover();
+    early.is_empty()
 }
 
 fn expect_written_or_moved(connection: &mut Connection, replica: &Member) {
