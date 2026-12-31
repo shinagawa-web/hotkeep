@@ -743,6 +743,18 @@ pub fn adds_data(name: &[u8], text: &[u8]) -> bool {
     find_known(name, text).is_some_and(|(_, script)| script.adds_data)
 }
 
+pub fn is_write(name: &[u8], request: &[Key]) -> bool {
+    if !replicas::is_following() || !commands::is_script(name) || request.len() < 3 {
+        return false;
+    }
+    let text = &request[1];
+    if [&b"EVAL"[..], b"EVAL_RO"].contains(&name) {
+        let is_allowed = |flags: Vec<String>| !flags.iter().any(|flag| flag == "no-writes");
+        return text.starts_with(b"#!") && read_flags(text).is_ok_and(is_allowed);
+    }
+    find_known(name, text).is_some_and(|(_, script)| script.may_write)
+}
+
 pub fn may_change(name: &[u8], request: &[Key]) -> bool {
     if !commands::is_script(name) || name.ends_with(b"_RO") || request.len() < 3 {
         return false;
