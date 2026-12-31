@@ -297,7 +297,12 @@ struct LongRun(Arc<AtomicU8>);
 pub struct Frozen(Option<Duration>);
 
 impl Script {
-    pub fn new(text: &[u8], has_flags: bool, has: impl Fn(&str) -> bool) -> Script {
+    pub fn new(
+        text: &[u8],
+        function: Option<&[u8]>,
+        has_flags: bool,
+        has: impl Fn(&str) -> bool,
+    ) -> Script {
         Script {
             text: text.into(),
             reads_only: has("no-writes"),
@@ -305,7 +310,7 @@ impl Script {
             not_in_cluster: has("no-cluster"),
             ignores_limit: has("allow-oom"),
             adds_data: has_flags && !has("allow-oom") && !has("no-writes"),
-            names_all_keys: script_keys::keeps_to_keys(skip_first_line(text)),
+            names_all_keys: script_keys::keeps_to_keys(skip_first_line(text), function),
             habit: AtomicU8::new(UNKNOWN),
         }
     }
@@ -686,7 +691,7 @@ fn read_script(text: &[u8]) -> Result<Script, String> {
     let has_flags = text.starts_with(b"#!");
     let flags = has_flags.then(|| read_flags(text)).transpose()?;
     let flags = flags.unwrap_or_default();
-    Ok(Script::new(text, has_flags, |wanted| {
+    Ok(Script::new(text, None, has_flags, |wanted| {
         flags.iter().any(|flag| flag == wanted)
     }))
 }

@@ -77,7 +77,9 @@ fn read_function(table: &Table, hash: &str, text: &[u8]) -> Loaded<(String, Func
     let name = table.raw_get::<String>("name")?;
     let flags = table.raw_get::<Vec<String>>("flags")?;
     let description = table.raw_get::<Option<mlua::LuaString>>("description")?;
-    let script = Script::new(text, true, |wanted| flags.iter().any(|flag| flag == wanted));
+    let script = Script::new(text, Some(name.as_bytes()), true, |wanted| {
+        flags.iter().any(|flag| flag == wanted)
+    });
     let function = Function {
         description: description.map(|text| (*text.as_bytes()).into()),
         flags,
