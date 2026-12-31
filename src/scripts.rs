@@ -250,6 +250,7 @@ pub struct State {
 
 struct Answer<'a> {
     protocol: i64,
+    shows_booleans: bool,
     tables: Cell<usize>,
     fields: &'a [mlua::LuaString; 7],
 }
@@ -968,6 +969,7 @@ fn run_script(
     let value = state.start.call::<Value>((script, words))?;
     let answer = Answer {
         protocol,
+        shows_booleans: state.protocol.load(Relaxed) == 3,
         tables: Cell::new(TABLES),
         fields: &state.fields,
     };
@@ -1472,6 +1474,15 @@ fn write_whole(number: i64, reply: &mut Vec<u8>) {
     reply.extend(b"\r\n");
 }
 
+fn boolean(value: bool, protocol: i64) -> &'static str {
+    let forms = if protocol == 3 {
+        ["#f\r\n", "#t\r\n"]
+    } else {
+        [":0\r\n", ":1\r\n"]
+    };
+    forms[usize::from(value)]
+}
+
 fn write_line(kind: u8, text: &[u8], reply: &mut Vec<u8>) {
     reply.push(kind);
     reply.extend(join_lines(text));
@@ -1490,6 +1501,9 @@ fn write_value(
         }
         Value::Integer(number) => write_whole(*number, reply),
         Value::Number(number) => write_whole(*number as i64, reply),
+        Value::Boolean(value) if answer.shows_booleans => {
+            reply.extend(boolean(*value, answer.protocol).as_bytes());
+        }
         Value::Boolean(true) => reply.extend(b":1\r\n"),
         Value::Table(table) => {
             let is_small = depth > 0 && answer.tables.get() > 0;
