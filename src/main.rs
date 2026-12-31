@@ -2930,7 +2930,7 @@ async fn send(output: &mut (impl AsyncWrite + Unpin), replies: &mut Vec<u8>) -> 
 }
 
 async fn let_others_read() {
-    let mut waited = false;
+    let mut waited = ending::is_stopping();
     poll_fn(|context| {
         if mem::replace(&mut waited, true) {
             return Poll::Ready(());
