@@ -604,7 +604,8 @@ impl Cluster {
 
     pub fn give(&mut self, slot: usize, id: Id, now: u64) {
         self.claimed[slot] = now;
-        let was_mine = self.owners[slot] == Some(self.me);
+        let before = self.owners[slot];
+        let was_mine = before == Some(self.me);
         self.set_owner(slot, Some(id));
         let is_last = was_mine & self.joins_takers & !self.has_slots(self.me);
         self.taker = [self.taker, Some(id)][usize::from(is_last)];
@@ -612,9 +613,9 @@ impl Cluster {
         if was_mine & (id != self.me) {
             self.given.insert(slot, now + GIVEN_TIME);
         }
-        if let Some(open) = open.filter(|open| id == self.me && open.is_taken) {
-            self.taken
-                .insert(slot as u16, (open.other, now + TAKEN_TIME));
+        let source = open.map(|open| open.other).or(before);
+        if let Some(source) = source.filter(|_| (id == self.me) & !was_mine) {
+            self.taken.insert(slot as u16, (source, now + TAKEN_TIME));
             self.raise_epoch();
         }
     }
