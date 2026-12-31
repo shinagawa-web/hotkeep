@@ -55,15 +55,14 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
     let subcommand = request.get(1).map(|word| word.to_ascii_uppercase());
     let subcommand = subcommand.unwrap_or_default();
     let lengths = match (name, &*subcommand) {
-        (_, b"") => return Ok(()),
-        (b"SLOWLOG", b"GET") => 2..=3,
+        (_, b"") if request.len() == 1 => return Ok(()),
         (b"SLOWLOG", b"LEN" | b"RESET")
         | (b"LATENCY", b"DOCTOR" | b"LATEST")
         | (b"MODULE", b"LIST")
         | (b"HOTKEYS", b"GET" | b"HELP" | b"RESET") => 2..=2,
         (b"COMMANDLOG", b"GET") => 4..=4,
         (b"COMMANDLOG", b"LEN" | b"RESET") | (b"LATENCY", b"HISTORY") => 3..=3,
-        (b"LATENCY", b"HISTOGRAM" | b"RESET") => 2..=MANY,
+        (b"SLOWLOG", b"GET") | (b"LATENCY", b"HISTOGRAM" | b"RESET") => 2..=MANY,
         (b"SLOWLOG" | b"LATENCY" | b"MODULE" | b"HOTKEYS" | b"COMMANDLOG", _) => {
             let shown = shorten(&request[1], ERROR_LIMIT);
             let start = b"-ERR unknown subcommand '";
@@ -92,6 +91,7 @@ pub fn run(
     let answered = check(name, request).and_then(|()| {
         let words = &request[1..];
         match name {
+            b"SLOWLOG" if words.len() > 2 => return Err(refuse_get(&words[0])),
             b"SLOWLOG" => slow_log(words, replies),
             b"COMMANDLOG" => command_log(words, replies),
             b"LATENCY" => latency(words, client.protocol, replies),
@@ -208,8 +208,16 @@ pub fn changes_limit(name: &[u8], request: &[Key]) -> bool {
         && request[2..].chunks(2).any(is_limit)
 }
 
-fn show_log(kind: usize, count: &[u8], replies: &mut Vec<u8>) -> Outcome<()> {
-    let count = parse_number(count, -1..=i64::MAX).ok_or(BAD_COUNT)?;
+fn refuse_get(subcommand: &[u8]) -> Vec<u8> {
+    let start = b"-ERR unknown subcommand or wrong number of arguments for '";
+    [start, subcommand, b"'. Try SLOWLOG HELP.\r\n"].concat()
+}
+
+fn read_log_count(count: &[u8]) -> Outcome<i64> {
+    parse_number(count, -1..=i64::MAX).ok_or(BAD_COUNT)
+}
+
+fn show_log(kind: usize, count: i64, replies: &mut Vec<u8>) -> Outcome<()> {
     let logs = measures::logs();
     let entries = &logs[kind].entries;
     let count = entries.len().min(count as usize);
@@ -238,20 +246,24 @@ fn change_log(kind: usize, subcommand: &[u8], replies: &mut Vec<u8>) -> Outcome<
 fn slow_log(words: &[Key], replies: &mut Vec<u8>) -> Outcome<()> {
     if words[0].eq_ignore_ascii_case(b"GET") {
         let count = words.get(1).map_or(b"10".as_slice(), |count| count);
-        return show_log(0, count, replies);
+        return show_log(0, read_log_count(count)?, replies);
     }
     change_log(0, &words[0], replies)
 }
 
 fn command_log(words: &[Key], replies: &mut Vec<u8>) -> Outcome<()> {
     let kinds = ["slow", "large-request", "large-reply"];
+    let count = match words {
+        [_, count, _] => Some(read_log_count(count)?),
+        _ => None,
+    };
     let given = &words[words.len() - 1];
     let mut known = kinds.iter();
     let kind = known.position(|kind| given.eq_ignore_ascii_case(kind.as_bytes()));
     let kind = kind.ok_or(NO_TYPE)?;
-    match words {
-        [_, count, _] => show_log(kind, count, replies),
-        _ => change_log(kind, &words[0], replies),
+    match count {
+        Some(count) => show_log(kind, count, replies),
+        None => change_log(kind, &words[0], replies),
     }
 }
 

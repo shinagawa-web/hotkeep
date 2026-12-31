@@ -392,7 +392,6 @@ impl Cluster {
         let primary = me.primary.take();
         me.epoch = epoch;
         self.epoch = self.epoch.max(epoch);
-        self.last_vote = self.epoch;
         for slot in self.slots_of(primary?).collect::<Vec<_>>() {
             self.set_owner(slot, Some(self.me));
             self.claimed[slot] = now;
