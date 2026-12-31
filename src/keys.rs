@@ -184,6 +184,9 @@ pub fn lock(shards: impl Iterator<Item = usize>, held: &mut Locks) -> Option<()>
     if held.is_free() {
         numbers.iter().for_each(|number| touch_table(*number));
         lock_whole(&numbers, held)?;
+        if !held.tables.is_empty() {
+            return Some(());
+        }
     }
     lock_sorted(numbers.into_iter(), held)
 }
