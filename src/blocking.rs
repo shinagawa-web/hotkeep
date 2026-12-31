@@ -32,7 +32,7 @@ const NOT_MILLISECONDS: &str = "-ERR timeout is not an integer or out of range\r
 pub const TOO_LONG: &str = "-ERR timeout is out of range\r\n";
 const NEGATIVE: &str = "-ERR timeout is negative\r\n";
 const NOTHING: [&[u8]; 3] = [b"$-1\r\n", b"*-1\r\n", b"_\r\n"];
-const ROLE_CHANGED: &str = "-UNBLOCKED force unblock from blocking operation, \
+pub const ROLE_CHANGED: &str = "-UNBLOCKED force unblock from blocking operation, \
     instance state changed (master -> replica?)\r\n";
 const LOOK_PAUSE: Duration = Duration::from_millis(100);
 
@@ -183,6 +183,10 @@ pub fn is_stream_awaited() -> bool {
 
 pub fn note_changed_role() {
     CHANGED.notify_waiters();
+}
+
+pub fn changed_role() -> Notified<'static> {
+    CHANGED.notified()
 }
 
 pub async fn notice_close(input: &ReadHalf<'_>) -> io::Error {
@@ -407,7 +411,7 @@ pub fn run(
         waiter,
         receiver,
         timeout,
-        changed: Box::pin(CHANGED.notified()),
+        changed: Box::pin(changed_role()),
     });
     Some(())
 }
