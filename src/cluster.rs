@@ -112,6 +112,7 @@ struct State {
     applying: usize,
     mine: Vec<bool>,
     lost: BTreeSet<usize>,
+    unowned: BTreeSet<usize>,
     is_removing: bool,
     waiting: VecDeque<(u64, Letter)>,
     links: BTreeMap<(IpAddr, u16), Sender<Arc<Vec<u8>>>>,
@@ -174,7 +175,8 @@ impl State {
     fn note_owner(&mut self, slot: usize) -> bool {
         let (state, is_mine) = (self.saved.states[slot], self.saved.mine[slot]);
         let was_mine = mem::replace(&mut self.mine[slot], is_mine);
-        let is_taken = was_mine & !is_mine & (state != NOBODY);
+        let was_unowned = (state != NOBODY) && self.unowned.remove(&slot);
+        let is_taken = (was_mine | was_unowned) & !is_mine & (state != NOBODY);
         let is_lost = self.lost.remove(&slot) | is_taken;
         let is_lost = is_lost & self.saved.primary.is_none();
         let can_wait = !is_mine & [ELSEWHERE, STOPPED].contains(&state);
@@ -303,6 +305,7 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
         applying: 0,
         mine: Vec::new(),
         lost: BTreeSet::new(),
+        unowned: BTreeSet::new(),
         is_removing: false,
         waiting: VecDeque::new(),
         links: BTreeMap::new(),
@@ -431,6 +434,11 @@ pub fn remove_unowned() -> Option<()> {
     for slot in slots {
         keys::remove_from(slot, usize::MAX, &mut held)?;
     }
+    let counts = lock_and_count(0..SLOTS, &mut held)?;
+    let mut state = STATE.get()?.lock().ok()?;
+    let counts = counts.iter().zip(&state.saved.states).enumerate();
+    let unowned = counts.filter(|(_, (count, owner))| (**count > 0) & (**owner == NOBODY));
+    state.unowned = unowned.map(|(slot, _)| slot).collect();
     Some(())
 }
 
