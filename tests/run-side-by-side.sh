@@ -15,7 +15,7 @@ sed -n 's/^ *Executable \(tests\|groups\)\/\(.*\)\.rs (\(.*\))$/\1 \2 \3/p' /tmp
       "$program" --list --format terse | sed -n "s|::.*: test\$| $program|p" | uniq
     fi
   done | sort >/tmp/files
-xargs -P 8 -n 2 sh -c '
+xargs -P 12 -n 2 sh -c '
   tests=$("$1" --list --format terse | sed -n "s/^\($0::.*\): test\$/\1/p")
   timeout -k 5 60 "$1" --exact $tests >"/tmp/$0.output" 2>&1 || echo "$0" >>/tmp/failed
 ' </tmp/files
