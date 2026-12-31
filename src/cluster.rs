@@ -137,7 +137,9 @@ impl State {
         let version = self.next.version;
         let letters = letters.into_iter().map(|letter| (version, letter));
         self.waiting.extend(letters);
-        CONTACT_UNTIL.store(self.cluster.contact_until(), Relaxed);
+        if self.mine == self.next.mine {
+            CONTACT_UNTIL.store(self.cluster.contact_until(), Relaxed);
+        }
         Some(())
     }
 
