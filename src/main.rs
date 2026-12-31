@@ -3666,7 +3666,7 @@ fn count_present(keys: &[Key], marks: bool, held: &mut Locks) -> Option<usize> {
 
 fn count_at_once(keys: &[Key], marks: bool, held: &mut Locks) -> Option<usize> {
     if held.is_free()
-        && keys.len() > FETCH_TOGETHER
+        && (keys.len() > FETCH_TOGETHER || !has_many(held.database))
         && let Some(found) = count_in_groups(keys, marks, held)?
     {
         return Some(found);
@@ -3684,10 +3684,13 @@ fn count_at_once(keys: &[Key], marks: bool, held: &mut Locks) -> Option<usize> {
 fn count_in_groups(keys: &[Key], marks: bool, held: &mut Locks) -> Option<Option<usize>> {
     let hashes: Vec<_> = keys.iter().map(|key| hash_key(key)).collect();
     let before = count_moves(&hashes);
+    let locks_together = has_many(held.database);
     let frozen = scripts::freeze_time();
     let mut found = 0;
     for (hashes, keys) in in_groups(&hashes, keys) {
-        keys::lock(hashes.iter().map(|hash| find_shard(*hash)), held)?;
+        if locks_together {
+            keys::lock(hashes.iter().map(|hash| find_shard(*hash)), held)?;
+        }
         found += count_held(hashes, keys, marks, held)?;
         held.finish();
     }
