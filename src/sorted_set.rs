@@ -1300,7 +1300,7 @@ pub fn reply_score(score: Option<f64>, protocol: i64, replies: &mut Vec<u8>) -> 
     with_text(score, |text| write_score(text, protocol, replies))
 }
 
-fn with_text<T>(score: f64, show: impl FnOnce(&str) -> T) -> T {
+pub fn with_text<T>(score: f64, show: impl FnOnce(&str) -> T) -> T {
     let whole = score as i64;
     let is_whole = (whole as f64).to_bits() == score.to_bits();
     if is_whole && whole.unsigned_abs() <= LARGEST_WHOLE {
