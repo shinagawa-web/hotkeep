@@ -233,6 +233,7 @@ static FILLED: [Filled; DATABASES] =
     [const { [const { AtomicU64::new(0) }; SHARDS / 64] }; DATABASES];
 static ENDING: [Filled; DATABASES] =
     [const { [const { AtomicU64::new(0) }; SHARDS / 64] }; DATABASES];
+static ENDING_SHARDS: Apart = Apart(AtomicUsize::new(0));
 static DUE: [[AtomicI64; SHARDS]; DATABASES] =
     [const { [const { AtomicI64::new(0) }; SHARDS] }; DATABASES];
 static GROUPS_DUE: [[AtomicI64; SHARDS / GROUP]; DATABASES] =
@@ -241,13 +242,13 @@ static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 static MEMORY_LIMIT: AtomicUsize = AtomicUsize::new(0);
 static POLICY: AtomicU8 = AtomicU8::new(ALL_KEYS);
 static PASSWORD: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-static STORED: Stored = Stored(AtomicUsize::new(0));
+static STORED: Apart = Apart(AtomicUsize::new(0));
 static CHANGES: [AtomicU64; SHARDS] = [const { AtomicU64::new(0) }; SHARDS];
 static MOVES: [AtomicU64; SHARDS] = [const { AtomicU64::new(0) }; SHARDS];
 static CLOCK: AtomicU32 = AtomicU32::new(CLOCK_START);
 
 #[repr(align(128))]
-struct Stored(AtomicUsize);
+struct Apart(AtomicUsize);
 
 #[repr(align(128))]
 struct Shard(Mutex<Table>);
@@ -1856,19 +1857,26 @@ impl Table {
     }
 
     fn note_ending(&self) {
-        self.note_in(&ENDING, self.expiries.is_empty());
+        let is_empty = self.expiries.is_empty();
+        if self.note_in(&ENDING, is_empty) {
+            let added = [1, usize::MAX][usize::from(is_empty)];
+            ENDING_SHARDS.0.fetch_add(added, Relaxed);
+        }
     }
 
-    fn note_in(&self, tables: &[Filled; DATABASES], is_empty: bool) {
-        if MEMORY_LIMIT.load(Relaxed) > 0 {
-            let shard = self.number % SHARDS;
-            let word = &tables[self.number / SHARDS][shard / 64];
-            if is_empty {
-                word.fetch_and(!(1 << (shard % 64)), Relaxed);
-            } else {
-                word.fetch_or(1 << (shard % 64), Relaxed);
-            }
+    fn note_in(&self, tables: &[Filled; DATABASES], is_empty: bool) -> bool {
+        if MEMORY_LIMIT.load(Relaxed) == 0 {
+            return false;
         }
+        let shard = self.number % SHARDS;
+        let word = &tables[self.number / SHARDS][shard / 64];
+        let mark = 1 << (shard % 64);
+        let before = if is_empty {
+            word.fetch_and(!mark, Relaxed)
+        } else {
+            word.fetch_or(mark, Relaxed)
+        };
+        (before & mark == 0) != is_empty
     }
 
     fn insert_unless_past(
@@ -2287,16 +2295,23 @@ fn is_full(request: &[Key]) -> bool {
 }
 
 fn can_remove(policy: u8) -> bool {
-    let has_ending = |filled: &Filled| filled.iter().any(|word| word.load(Relaxed) != 0);
     match policy {
         ALL_KEYS => true,
         KEEPS_DATA => false,
-        _ => ENDING.iter().any(has_ending),
+        _ => ENDING_SHARDS.0.load(Relaxed) > 0,
     }
 }
 
 fn is_refused(name: &[u8], request: &[Key]) -> bool {
     is_full(request) && commands::needs_room(name, request)
+}
+
+fn is_refused_now(request: &[Key]) -> bool {
+    let is_added = || {
+        let (name, length) = read_name(&request[0]);
+        commands::needs_room(&name[..length], request)
+    };
+    is_full(request) && is_added()
 }
 
 fn removes_at_once(expiry: i64, now: impl FnOnce() -> i64) -> bool {
@@ -2636,7 +2651,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 }
                 let before = replies.len();
                 let is_quick = meter.is_quick(&request, client);
-                is_plain = is_quick && is_usual && !is_full(&request);
+                is_plain = is_quick && is_usual && !is_refused_now(&request);
                 let is_refused =
                     !is_quick && meter.watch(&request, transaction.is_some(), client, &mut replies);
                 fetched = usize::saturating_sub(fetched, 1);
