@@ -323,7 +323,6 @@ struct Transaction {
 #[derive(Clone)]
 enum Hash {
     Small(Packed),
-    Timed(Packed),
     Large(Box<LargeHash>),
     Expiring(Box<ExpiringHash>),
 }
@@ -913,7 +912,6 @@ impl Hash {
     fn len(&self) -> usize {
         match self {
             Hash::Small(packed) => packed.len() / 2,
-            Hash::Timed(packed) => packed.len() / 3,
             Hash::Large(large) => large.fields.items.len(),
             Hash::Expiring(expiring) => expiring.fields.len(),
         }
@@ -921,7 +919,7 @@ impl Hash {
 
     fn memory(&self) -> usize {
         match self {
-            Hash::Small(packed) | Hash::Timed(packed) => packed.memory(),
+            Hash::Small(packed) => packed.memory(),
             Hash::Large(large) => HASH_MEMORY + large.fields.room() + large.memory,
             Hash::Expiring(expiring) => expiring.memory(),
         }
@@ -930,17 +928,15 @@ impl Hash {
     fn find(&self, field: &[u8]) -> Option<usize> {
         match self {
             Hash::Small(packed) => Some(packed.find::<2>(field)? / 2),
-            Hash::Timed(packed) => {
-                let position = packed.find::<2>(field)? / 2;
-                (position < packed.len() / 3).then_some(position)
-            }
             Hash::Large(large) => large.fields.find(hash_member(field), field),
             Hash::Expiring(expiring) => expiring.fields.find(field),
         }
     }
 
     fn find_values(&self, names: &[Key], now: i64) -> [Option<&[u8]>; TOUCHED_TOGETHER] {
-        if let Hash::Small(packed) = self {
+        if let Hash::Small(packed) = self
+            && !packed.is_timed()
+        {
             let mut values = [None; TOUCHED_TOGETHER];
             packed.find_values(names, &mut values);
             return values;
@@ -959,7 +955,7 @@ impl Hash {
 
     fn value(&self, position: usize) -> &[u8] {
         match self {
-            Hash::Small(packed) | Hash::Timed(packed) => packed.entry(position * 2 + 1),
+            Hash::Small(packed) => packed.entry(position * 2 + 1),
             Hash::Large(large) => large.fields.items[position].pair().1,
             Hash::Expiring(expiring) => expiring.fields.value(position),
         }
@@ -981,19 +977,19 @@ impl Hash {
 
     fn visit(&self, now: i64, mut show: impl FnMut(&[u8], &[u8]) -> Option<()>) -> Option<()> {
         match self {
-            Hash::Small(packed) => {
-                let mut entries = packed.entries(0);
-                while let Some(field) = entries.next() {
-                    show(field, entries.next()?)?;
-                }
-            }
-            Hash::Timed(packed) => {
+            Hash::Small(packed) if packed.is_timed() => {
                 let mut entries = packed.entries(0);
                 for time in packed.times() {
                     let (field, value) = (entries.next()?, entries.next()?);
                     if !field_expiry::is_past(time, now) {
                         show(field, value)?;
                     }
+                }
+            }
+            Hash::Small(packed) => {
+                let mut entries = packed.entries(0);
+                while let Some(field) = entries.next() {
+                    show(field, entries.next()?)?;
                 }
             }
             Hash::Large(large) => {
@@ -1025,27 +1021,22 @@ impl Hash {
     fn insert(&mut self, pair: &mut [Key; 2]) -> (usize, Option<Key>) {
         match self {
             Hash::Small(packed) if !packed.has_room_for_pair(pair) => {
-                if !packed.widen_for(pair) {
+                if packed.is_timed() {
+                    let times = packed.times().collect();
+                    self.enlarge();
+                    self.keep_times(times);
+                } else if !packed.widen_for(pair) {
                     self.enlarge();
                 }
             }
-            Hash::Timed(packed) if !packed.has_room_beside(packed.len() / 3, pair) => {
-                let times = packed.times().collect();
-                self.enlarge();
-                self.keep_times(times);
-            }
             _ => {}
         }
-        let (count, is_timed) = (self.len(), matches!(self, Hash::Timed(_)));
         match self {
-            Hash::Small(packed) | Hash::Timed(packed) => {
-                let place = packed.find::<2>(&pair[0]);
-                let Some(place) = place.filter(|place| *place < count * 2) else {
-                    packed.insert(count * 2, pair);
-                    if is_timed {
-                        packed.add_times(1);
-                    }
-                    return (count, None);
+            Hash::Small(packed) => {
+                let Some(place) = packed.find::<2>(&pair[0]) else {
+                    let count = packed.len();
+                    packed.insert(count, pair);
+                    return (count / 2, None);
                 };
                 packed.put(place + 1, &pair[1]);
                 (place / 2, Some(Key::default()))
@@ -1063,13 +1054,9 @@ impl Hash {
     }
 
     fn remove_at(&mut self, position: usize) -> Key {
-        let (count, is_timed) = (self.len(), matches!(self, Hash::Timed(_)));
         let removed = match self {
-            Hash::Small(packed) | Hash::Timed(packed) => {
-                if is_timed {
-                    packed.remove(count * 2 + position, 1);
-                }
-                packed.remove(position * 2, 2);
+            Hash::Small(packed) => {
+                packed.remove_pair(position);
                 Key::default()
             }
             Hash::Large(large) => large.remove_at(position),

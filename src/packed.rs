@@ -3,7 +3,6 @@ use std::iter::from_fn;
 use std::ops::Range;
 use std::slice;
 
-use crate::field_expiry::is_past;
 use crate::{Key, NEVER, allocated};
 
 pub const COUNT_LIMIT: usize = 128;
@@ -13,8 +12,10 @@ const SIZE_LIMIT: usize = 1536;
 const PAIR_SIZE_LIMIT: usize = 4096;
 pub const BLOCK_LIMIT: usize = 2048;
 const WIDE: u8 = u8::MAX;
+const TIMED: u8 = WIDE - 1;
+const TIMED_END: usize = 3;
 const FILTER: usize = 64;
-const TIME: usize = size_of::<i64>();
+const STAMP: usize = 1 + size_of::<i64>();
 const WORD: usize = size_of::<u64>();
 const EACH: u64 = u64::MAX / 0xff;
 const EVEN: u64 = u64::MAX / 0x101;
@@ -33,7 +34,7 @@ pub struct Spot {
 impl Packed {
     pub fn len(&self) -> usize {
         match self.0[..] {
-            [.., pairs, WIDE] => usize::from(pairs) * 2,
+            [.., pairs, TIMED | WIDE] => usize::from(pairs) * 2,
             [.., count] => count.into(),
             [] => 0,
         }
@@ -44,7 +45,15 @@ impl Packed {
     }
 
     pub fn is_short(&self) -> bool {
-        self.0.last() != Some(&WIDE)
+        !self.is_wide() && !self.is_timed()
+    }
+
+    pub fn is_wide(&self) -> bool {
+        self.0.last() == Some(&WIDE)
+    }
+
+    pub fn is_timed(&self) -> bool {
+        self.0.last() == Some(&TIMED)
     }
 
     pub fn has_longer(&self, limit: u8) -> bool {
@@ -84,10 +93,10 @@ impl Packed {
     }
 
     fn limits(&self) -> (usize, usize) {
-        if self.is_short() {
-            (COUNT_LIMIT, SIZE_LIMIT)
-        } else {
+        if self.is_wide() {
             (PAIR_COUNT_LIMIT, PAIR_SIZE_LIMIT - 1)
+        } else {
+            (COUNT_LIMIT, SIZE_LIMIT + self.end(0) - 1)
         }
     }
 
@@ -96,11 +105,13 @@ impl Packed {
     }
 
     fn end(&self, count: usize) -> usize {
-        if self.is_short() { 1 } else { 2 + count / 2 }
-    }
-
-    pub fn has_room_beside(&self, times: usize, added: &[impl AsRef<[u8]>]) -> bool {
-        self.has_room_within(COUNT_LIMIT + times, SIZE_LIMIT + times * (TIME + 1), added)
+        if self.is_wide() {
+            2 + count / 2
+        } else if self.is_timed() {
+            TIMED_END + self.stamps().len() * STAMP
+        } else {
+            1
+        }
     }
 
     fn has_room_within(&self, count: usize, bytes: usize, added: &[impl AsRef<[u8]>]) -> bool {
@@ -135,7 +146,7 @@ impl Packed {
     }
 
     pub fn locate<const STEP: usize>(&self, wanted: &[u8]) -> Option<Spot> {
-        if !self.is_short() {
+        if self.is_wide() {
             return self.find_by_tag(wanted);
         }
         let mut start = 0;
@@ -378,7 +389,7 @@ impl Packed {
         if self.0.is_empty() {
             self.0.push(0);
         }
-        if !self.is_short() {
+        if self.is_wide() {
             self.replace_tags(halves(&range), added);
         }
         self.resize(table + range.start..table + range.end, added.len());
@@ -405,39 +416,76 @@ impl Packed {
     }
 
     pub fn times(&self) -> impl Iterator<Item = i64> {
-        let times = self.0[self.times_start()..].as_chunks::<TIME>().0;
-        let times = times.iter().take(self.len() / 3);
-        times.map(|time| i64::from_le_bytes(*time))
+        let mut stamps = self.stamps().iter().peekable();
+        (0..self.len() / 2).map(move |position| {
+            let stamp = stamps.next_if(|stamp| usize::from(stamp[0]) == position);
+            stamp.map_or(NEVER, read_time)
+        })
     }
 
-    pub fn without_past(&self, now: i64) -> Packed {
-        let mut entries = self.entries(0);
-        let mut kept = Vec::with_capacity(self.len());
-        let mut times = Vec::with_capacity(self.len() / 3);
-        for time in self.times() {
-            let pair = [entries.next(), entries.next()];
-            if !is_past(time, now) {
-                kept.extend(pair.into_iter().flatten());
-                times.push(time.to_le_bytes());
-            }
-        }
-        kept.extend(times.iter().map(<[u8; TIME]>::as_slice));
-        let mut packed = Packed::default();
-        packed.insert(0, &kept);
-        packed
+    pub fn time(&self, position: usize) -> i64 {
+        let mut stamps = self.stamps().iter();
+        let stamp = stamps.find(|stamp| usize::from(stamp[0]) == position);
+        stamp.map_or(NEVER, read_time)
+    }
+
+    pub fn first_time(&self) -> i64 {
+        self.stamps().iter().map(read_time).min().unwrap_or(NEVER)
     }
 
     pub fn set_time(&mut self, position: usize, time: i64) {
-        let start = self.times_start() + position * TIME;
-        self.0[start..][..TIME].copy_from_slice(&time.to_le_bytes());
+        if !self.is_timed() {
+            self.start_times();
+        }
+        let stamps = self.stamps();
+        let place = stamps.partition_point(|stamp| usize::from(stamp[0]) < position);
+        let is_there = self.time(position) != NEVER;
+        let start = self.0.len() - TIMED_END - (stamps.len() - place) * STAMP;
+        let stamp = [&[position as u8][..], &time.to_le_bytes()].concat();
+        let stamp = &stamp[..STAMP * usize::from(time != NEVER)];
+        let old = start..start + STAMP * usize::from(is_there);
+        self.grow(self.0.len() + stamp.len() - old.len());
+        self.resize(old, stamp.len());
+        self.0[start..][..stamp.len()].copy_from_slice(stamp);
+        self.count_stamps(is_there, time != NEVER);
     }
 
-    pub fn add_times(&mut self, count: usize) {
-        self.insert(self.len(), &vec![NEVER.to_le_bytes(); count]);
+    fn start_times(&mut self) {
+        let pairs = self.len() / 2;
+        self.grow(self.0.len() - 1 + TIMED_END + STAMP);
+        self.0.pop();
+        self.0.extend([0, pairs as u8, TIMED]);
     }
 
-    fn times_start(&self) -> usize {
-        self.table() - self.len() / 3 * TIME
+    fn count_stamps(&mut self, was_there: bool, is_there: bool) {
+        let (count, place) = (self.len(), self.0.len() - TIMED_END);
+        let stamps = self.0[place] + u8::from(is_there) - u8::from(was_there);
+        self.0[place] = stamps;
+        if stamps == 0 {
+            self.0.truncate(place);
+            self.0.push(count as u8);
+        }
+        self.shrink();
+    }
+
+    pub fn remove_pair(&mut self, position: usize) {
+        if self.is_timed() {
+            self.set_time(position, NEVER);
+            let end = self.0.len() - self.end(0);
+            let stamps = self.0[end..].as_chunks_mut::<STAMP>().0;
+            for stamp in stamps {
+                stamp[0] -= u8::from(usize::from(stamp[0]) > position);
+            }
+        }
+        self.remove(position * 2, 2);
+    }
+
+    fn stamps(&self) -> &[[u8; STAMP]] {
+        let [before @ .., count, _, TIMED] = &self.0[..] else {
+            return &[];
+        };
+        let start = before.len() - usize::from(*count) * STAMP;
+        before[start..].as_chunks().0
     }
 
     pub fn table(&self) -> usize {
@@ -482,6 +530,10 @@ impl Packed {
             self.0.reserve_exact(allocated(length) - self.0.len());
         }
     }
+}
+
+fn read_time([_, time @ ..]: &[u8; STAMP]) -> i64 {
+    i64::from_le_bytes(*time)
 }
 
 fn slide(bytes: &mut [u8], hole: Range<usize>, place: usize) -> usize {
