@@ -150,14 +150,15 @@ impl Node {
 
 impl Display for Id {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+        let mut parts = self.0.as_chunks().0.iter();
+        parts.try_for_each(|part| write!(f, "{:08x}", u32::from_be_bytes(*part)))
     }
 }
 
 impl Place {
     pub fn show_address(&self) -> String {
-        let shown = [self.address.to_string(), String::new()];
-        shown[usize::from(self.address.is_unspecified())].clone()
+        let mut shown = [self.address.to_string(), String::new()];
+        mem::take(&mut shown[usize::from(self.address.is_unspecified())])
     }
 
     fn write(&self, bytes: &mut Vec<u8>) {
