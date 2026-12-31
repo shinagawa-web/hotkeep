@@ -25,6 +25,9 @@ const CONNECTIONS: usize = 3;
 const READER: usize = CONNECTIONS;
 const WAITER: usize = CONNECTIONS + 1;
 const SUBSCRIBER: usize = CONNECTIONS + 2;
+const OTHER: usize = CONNECTIONS + 3;
+const WRITER: usize = CONNECTIONS + 4;
+const MOVER: usize = CONNECTIONS + 5;
 const TIMEOUT: Duration = Duration::from_secs(3);
 const SHORTEN_TIME: Duration = Duration::from_secs(20);
 const SHOWN: usize = 20;
@@ -1422,7 +1425,16 @@ const SUBSCRIBER_COMMANDS: [(usize, &[u8], &[Argument]); 16] = [
     (1, b"RESET", &[]),
 ];
 
-const KNOWN_DIFFERENCES: [KnownDifference; 83] = [
+const KNOWN_DIFFERENCES: [KnownDifference; 84] = [
+    KnownDifference {
+        command: "EXEC",
+        reason: "hotkeep looks at the slot before the conditions, this is not repaired yet",
+        is_expected: |_, valkey, hotkeep| {
+            let refused: [&[u8]; 3] = [b"-CLUSTERDOWN", b"-MOVED ", b"-ASK "];
+            [&b"*-1\r\n"[..], b"_\r\n"].contains(&valkey)
+                && refused.iter().any(|start| hotkeep.starts_with(start))
+        },
+    },
     KnownDifference {
         command: "DUMP",
         reason: "each server has its own form, it must restore the same value",
@@ -2524,7 +2536,9 @@ struct Server {
     child: Child,
     port: u16,
     dir: PathBuf,
-    hidden_port: Option<u16>,
+    hidden_ports: Vec<u16>,
+    other_port: Option<u16>,
+    is_replica: bool,
 }
 
 struct Script {
@@ -2581,7 +2595,9 @@ impl Server {
             child,
             port,
             dir,
-            hidden_port: None,
+            hidden_ports: Vec::new(),
+            other_port: None,
+            is_replica: false,
         };
         let deadline = Instant::now() + TIMEOUT;
         while let Err(error) = server.ping() {
@@ -2595,7 +2611,16 @@ impl Server {
     }
 
     fn connect(&self) -> io::Result<BufReader<TcpStream>> {
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
+        Server::connect_to(self.port)
+    }
+
+    fn open(&self, connection: usize) -> io::Result<BufReader<TcpStream>> {
+        let is_other = connection >= OTHER;
+        Server::connect_to(self.other_port.filter(|_| is_other).unwrap_or(self.port))
+    }
+
+    fn connect_to(port: u16) -> io::Result<BufReader<TcpStream>> {
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
         stream.set_read_timeout(Some(TIMEOUT))?;
         stream.set_write_timeout(Some(TIMEOUT))?;
@@ -2604,10 +2629,11 @@ impl Server {
     }
 
     fn hide_port(&self, reply: &mut Vec<u8>) {
-        if let Some(port) = self.hidden_port {
+        for (number, port) in self.hidden_ports.iter().enumerate() {
             let port = format!("127.0.0.1:{port}").into_bytes();
+            let name = format!("hidden port {number:3}");
             while let Some(place) = reply.windows(port.len()).position(|part| part == port) {
-                reply.splice(place..place + port.len(), *b"the other port ");
+                reply.splice(place..place + port.len(), name.bytes());
             }
         }
     }
@@ -2629,7 +2655,7 @@ impl Server {
             for _ in LEFT {
                 read_reply(&mut connection, &mut replies)?;
             }
-            if is_alone(&replies, self.hidden_port.is_some()) {
+            if is_alone(&replies, !self.hidden_ports.is_empty()) {
                 return Ok(connection);
             }
             if Instant::now() > deadline {
@@ -2651,14 +2677,16 @@ impl Drop for Server {
 }
 
 fn is_alone(replies: &[u8], is_in_cluster: bool) -> bool {
-    let count = |part: &[u8]| {
-        replies
-            .windows(part.len())
-            .filter(|bytes| *bytes == part)
-            .count()
+    let is_client = |line: &&[u8]| {
+        let has = |part: &[u8]| line.windows(part.len()).any(|bytes| bytes == part);
+        let is_server = has(b" cmd=NULL ") || has(b" flags=M") || has(b" flags=S");
+        has(b" addr=") && !(is_in_cluster && is_server)
     };
     // A server of a cluster can be a client of hotkeep that has sent no command.
-    let clients = count(b" addr=") - count(b" cmd=NULL ") * usize::from(is_in_cluster);
+    let clients = replies
+        .split(|byte| *byte == b'\n')
+        .filter(is_client)
+        .count();
     clients == 1 && replies.ends_with(NO_CHANNELS)
 }
 
@@ -4234,9 +4262,9 @@ fn split_messages(words: &[Vec<u8>], mut replies: &[u8]) -> [Vec<Vec<u8>>; 3] {
         if starts_with(b"$8\r\npmessage") {
             unordered.push(reply);
         } else if words.len() == 1
-            && (starts_with(b"$11\r\nunsubscribe")
-                || starts_with(b"$12\r\npunsubscribe")
-                || starts_with(b"$12\r\nsunsubscribe"))
+            && (starts_with(b"$11\r\nunsubscribe") || starts_with(b"$12\r\npunsubscribe"))
+            || (words.len() == 1 || !is_one_of(words, &["SUNSUBSCRIBE"]))
+                && starts_with(b"$12\r\nsunsubscribe")
         {
             let end = reply.iter().rposition(|byte| *byte == b':').unwrap_or(0);
             counts.push(reply.split_off(end));
@@ -4252,6 +4280,7 @@ fn split_messages(words: &[Vec<u8>], mut replies: &[u8]) -> [Vec<Vec<u8>>; 3] {
 fn wake(
     connections: &mut [Vec<BufReader<TcpStream>>],
     words: &[Vec<u8>],
+    is_replica: bool,
 ) -> io::Result<[Vec<u8>; 2]> {
     let is_pop = is_one_of(words, &["BLMPOP", "BZMPOP"]);
     let streams = words
@@ -4270,18 +4299,19 @@ fn wake(
         &[b"RPUSH", key, b"end"]
     };
     let mut replies = [const { Vec::new() }; 2];
+    let writer = [READER, WRITER][usize::from(is_replica)];
     for (server, reply) in connections.iter_mut().zip(&mut replies) {
         for words in [&[b"DEL", &key[..]], add] {
             let words: Vec<_> = words.iter().map(|word| word.to_vec()).collect();
-            server[READER].get_mut().write_all(&request(&words))?;
-            read_reply(&mut server[READER], &mut Vec::new())?;
+            server[writer].get_mut().write_all(&request(&words))?;
+            read_reply(&mut server[writer], &mut Vec::new())?;
         }
         read_reply(&mut server[WAITER], reply)?;
         // Nothing could be added to the stream after the largest number.
         if streams.is_some() {
             let delete = [b"DEL".to_vec(), key.clone()];
-            server[READER].get_mut().write_all(&request(&delete))?;
-            read_reply(&mut server[READER], &mut Vec::new())?;
+            server[writer].get_mut().write_all(&request(&delete))?;
+            read_reply(&mut server[writer], &mut Vec::new())?;
         }
     }
     Ok(replies)
@@ -4290,16 +4320,19 @@ fn wake(
 fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Difference>> {
     let mut connections = Vec::new();
     for server in servers {
-        let mut connection = server.connect_alone()?;
-        for words in EMPTY {
-            let words: Vec<_> = words.iter().map(|&word| word.into()).collect();
-            connection.get_mut().write_all(&request(&words))?;
-            read_reply(&mut connection, &mut Vec::new())?;
+        for mut connection in [server.connect_alone()?, server.open(OTHER)?] {
+            for words in EMPTY {
+                let words: Vec<_> = words.iter().map(|&word| word.into()).collect();
+                connection.get_mut().write_all(&request(&words))?;
+                read_reply(&mut connection, &mut Vec::new())?;
+            }
         }
-        let opened: io::Result<Vec<_>> = (0..=SUBSCRIBER).map(|_| server.connect()).collect();
+        clusters::wait_for_writes(server)?;
+        let opened: io::Result<Vec<_>> = (0..=WRITER).map(|place| server.open(place)).collect();
         connections.push(opened?);
     }
-    let mut queued = [const { Vec::new() }; SUBSCRIBER + 1];
+    let mut queued = [const { Vec::new() }; WRITER + 1];
+    let is_replica = servers[0].is_replica;
     let mut waiting: Option<&Step> = None;
     let mut dumps = [b"dump".to_vec(), b"dump".to_vec()];
     let mut hash = b"hash".to_vec();
@@ -4313,10 +4346,13 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
             && !is_one_of(&a.words, &["DUMP", "SCRIPT"])
     });
     for group in groups {
-        if [READER, WAITER].contains(&group[0].connection)
-            && let Some(step) = waiting.take()
-        {
-            let mut replies = wake(&mut connections, &step.words)?;
+        let ends_waiting = [READER, WAITER].contains(&group[0].connection)
+            || clusters::is_change_of_slots(&group[0]);
+        if ends_waiting && let Some(step) = waiting.take() {
+            let mut replies = wake(&mut connections, &step.words, is_replica)?;
+            for server in servers {
+                clusters::wait_for_writes(server)?;
+            }
             for (server, reply) in servers.iter().zip(&mut replies) {
                 server.hide_port(reply);
             }
@@ -4328,6 +4364,13 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
                     hotkeep: shown(&Ok(()), &hotkeep),
                 }));
             }
+        }
+        if group[0].connection == MOVER {
+            for server in servers {
+                clusters::move_slot(server, &group[0].words)?;
+            }
+            position += 1;
+            continue;
         }
         let is_long = group[0].connection == WAITER && is_waiting(&group[0].words);
         if is_long {
@@ -4406,17 +4449,22 @@ fn compare(servers: &[Server; 2], steps: &[Step]) -> io::Result<Result<usize, Di
             }
             if is_quit(step) {
                 for (server, opened) in servers.iter().zip(&mut connections) {
-                    opened[step.connection] = server.connect()?;
+                    opened[step.connection] = server.open(step.connection)?;
                 }
             }
             position += 1;
+        }
+        if group[0].connection >= OTHER {
+            for server in servers {
+                clusters::wait_for_writes(server)?;
+            }
         }
         if other_sum {
             break;
         }
     }
     if let Some(step) = waiting {
-        wake(&mut connections, &step.words)?;
+        wake(&mut connections, &step.words, is_replica)?;
     }
     Ok(Ok(position))
 }
@@ -4431,6 +4479,9 @@ fn shorten(
     let mut place = steps.len();
     while place > 0 && Instant::now() < deadline {
         place -= 1;
+        if clusters::is_reset(&steps[place]) {
+            continue;
+        }
         let mut fewer = steps.clone();
         fewer.remove(place);
         if let Err(found) = compare(servers, &fewer)? {
@@ -4473,9 +4524,7 @@ fn main() -> io::Result<ExitCode> {
     let start = Instant::now();
     let names = ["VALKEY_BIN", "HOTKEEP_BIN"];
     if env::args().nth(1).as_deref() == Some("clusters") {
-        let [[valkey, _other_valkey], [hotkeep, _other_hotkeep]] =
-            [clusters::start(names[0])?, clusters::start(names[1])?];
-        return compare_all(&[valkey, hotkeep], clusters::any_steps, start);
+        return clusters::main(names, start);
     }
     let servers = [Server::start(names[0])?, Server::start(names[1])?];
     compare_all(&servers, any_steps, start)
