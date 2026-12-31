@@ -769,11 +769,11 @@ impl Arrived {
         }
         let next = Arrived::new(self.changes.database);
         let Arrived {
-            mut changes,
+            changes,
             mut shards,
             ..
         } = mem::replace(self, next);
-        shards.extend(mem::take(&mut changes.shards));
+        shards.extend(changes.list_shards());
         shards.sort_unstable();
         shards.dedup();
         let mut held = Locks::new(client.database);

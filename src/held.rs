@@ -20,6 +20,13 @@ impl Tables {
         self.find(number).is_ok()
     }
 
+    pub fn has_all(&self, sorted: &[usize]) -> bool {
+        let mut held = self.numbers();
+        sorted
+            .iter()
+            .all(|wanted| held.any(|number| number == *wanted))
+    }
+
     pub fn get(&self, number: usize) -> Option<&Table> {
         let place = self.find(number).ok()?;
         Some(&self.0[place].1)

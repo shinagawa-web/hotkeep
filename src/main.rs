@@ -303,6 +303,7 @@ struct Transaction {
     database: usize,
     requests: VecDeque<(Key, Vec<Key>)>,
     shards: BTreeSet<usize>,
+    databases: Vec<(usize, bool)>,
     whole: usize,
     may_stray: bool,
     is_asking: bool,
@@ -599,6 +600,7 @@ impl Transaction {
             database,
             requests: VecDeque::new(),
             shards: BTreeSet::new(),
+            databases: Vec::new(),
             whole: 0,
             may_stray: false,
             is_asking: false,
@@ -617,7 +619,12 @@ impl Transaction {
         } else {
             shards
         };
-        let shards = shards.list();
+        if matches!(shards, Shards::All) {
+            let takes_all = name != b"DBSIZE";
+            let noted = databases.iter().map(|database| (*database, takes_all));
+            self.databases.extend(noted);
+        }
+        let shards = shards.certain();
         for database in &databases {
             let numbers = shards.iter().map(|shard| database * SHARDS + shard);
             if self.shards.is_empty() {
@@ -690,7 +697,23 @@ impl Transaction {
             held.turn = Some(wait_for(&TURN, false)??);
         }
         keys::lock_everything(self.whole, held)?;
-        keys::lock_sorted(self.shards.iter().copied(), held)
+        if self.databases.is_empty() {
+            return keys::lock_sorted(self.shards.iter().copied(), held);
+        }
+        keys::lock_until_held(|_| self.list_shards(), held)
+    }
+
+    fn list_shards(&self) -> Vec<usize> {
+        let mut databases = self.databases.clone();
+        databases.sort_unstable();
+        databases.dedup();
+        let used = databases.into_iter().flat_map(|(database, takes_all)| {
+            keys::list_numbers(database, takes_all || self.may_stray)
+        });
+        let mut numbers: Vec<_> = self.shards.iter().copied().chain(used).collect();
+        numbers.sort();
+        numbers.dedup();
+        numbers
     }
 
     async fn run(
