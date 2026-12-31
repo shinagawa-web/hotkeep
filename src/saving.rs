@@ -13,7 +13,7 @@ use tokio::task::spawn_blocking;
 
 use crate::{
     CHANGES, Key, LOCK_PAUSE, Locks, Outcome, Result, SHARDS, SYNTAX_ERROR, TURN, Table,
-    database_count, find_shard, find_table, functions, hash_key, hold, keys, now, open,
+    database_count, find_shard, find_table, functions, hash_key, hold, keys, now, open, scripts,
     shard_count, values,
 };
 
@@ -26,6 +26,8 @@ const RUNNING: &str = "-ERR Background save already in progress\r\n";
 const NOT_RUNNING: &str = "-ERR Background saving is currently not in progress or scheduled\r\n";
 const ONLY_CANCEL: &str = "-ERR Cancel cannot be combined with other options\r\n";
 const STARTED: &[u8] = b"+Background saving started\r\n";
+const SCHEDULED: &[u8] = b"+Background saving scheduled\r\n";
+const UNSCHEDULED: &[u8] = b"+Scheduled background saving cancelled\r\n";
 const CANCELLED: &[u8] = b"+Background saving cancelled\r\n";
 pub const NOT_SAVED: &[u8] = b"-ERR The data could not be saved\r\n";
 
@@ -48,6 +50,7 @@ static COPIED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 pub enum After {
     Reply,
     GoOn,
+    Exec,
 }
 
 pub struct Saving {
@@ -69,22 +72,38 @@ impl Saving {
         STARTED_AT.store(now(), Relaxed);
         Ok(Saving {
             after,
-            changes: count_changes(),
+            changes: 0,
             pieces: Vec::new(),
         })
     }
 
+    pub fn start_instead() -> Option<Saving> {
+        let starts = repeat_with(|| {
+            change_phase(WRITING, STOPPED);
+            sleep(LOCK_PAUSE);
+            Saving::start(After::Reply).ok()
+        });
+        starts.flatten().next()
+    }
+
     pub async fn run(self, replies: &mut Vec<u8>) {
+        let is_answered = self.after == After::Exec;
+        let reply = self.go().await;
+        replies.extend(&reply[..reply.len() * usize::from(!is_answered)]);
+    }
+
+    async fn go(self) -> &'static [u8] {
         let after = self.after;
         let copying = spawn_blocking(move || self.copy());
-        let copied = copying.await.ok().flatten();
-        let writing = spawn_blocking(move || copied.is_some_and(Saving::finish));
-        if after == After::GoOn {
-            replies.extend(STARTED);
-            return;
+        let Some(copied) = copying.await.ok().flatten() else {
+            return scripts::busy_reply().as_bytes();
+        };
+        let writing = spawn_blocking(move || copied.finish());
+        if after != After::Reply {
+            return STARTED;
         }
         let is_saved = writing.await.is_ok_and(|is_saved| is_saved);
-        replies.extend([NOT_SAVED, b"+OK\r\n"][usize::from(is_saved)]);
+        [NOT_SAVED, b"+OK\r\n"][usize::from(is_saved)]
     }
 
     pub fn save(self) -> bool {
@@ -92,7 +111,10 @@ impl Saving {
     }
 
     fn copy(mut self) -> Option<Saving> {
-        let mut held = repeat_with(hold_data).flatten().next()?;
+        let tries = repeat_with(hold_data);
+        let mut waits = tries.take_while(|held| held.is_some() || !scripts::is_busy());
+        let mut held = waits.find_map(|held| held)?;
+        self.changes = count_changes();
         let mut piece = vec![FUNCTIONS];
         write_bytes(&functions::dump()?, &mut piece);
         self.pieces.push(piece);
@@ -178,19 +200,31 @@ fn add_piece(sum: u64, piece: &[u8]) -> u64 {
     values::add_up(sums.map(u64::to_le_bytes).as_flattened())
 }
 
-pub fn save_behind(words: &[Key], replies: &mut Vec<u8>) -> Outcome<Option<Saving>> {
+pub fn save_behind(
+    words: &[Key],
+    saving: &mut Option<Box<Saving>>,
+    in_multi: bool,
+    replies: &mut Vec<u8>,
+) -> Outcome<()> {
     let words: Vec<_> = words.iter().map(|word| word.to_ascii_uppercase()).collect();
     let words: Vec<_> = words.iter().map(Vec::as_slice).collect();
     match &*words {
-        [] | [b"SCHEDULE"] => Saving::start(After::GoOn).map(Some),
+        [] | [b"SCHEDULE"] => {
+            if saving.is_none() {
+                let after = [After::GoOn, After::Exec][usize::from(in_multi)];
+                *saving = Some(Box::new(Saving::start(after)?));
+            }
+            replies.extend([b"", SCHEDULED][usize::from(in_multi)]);
+        }
+        [b"CANCEL"] if saving.take().is_some() => replies.extend(UNSCHEDULED),
         [b"CANCEL"] => {
             change_phase(WRITING, STOPPED).ok_or(NOT_RUNNING)?;
             replies.extend(CANCELLED);
-            Ok(None)
         }
-        [b"CANCEL", _] | [_, b"CANCEL"] => Err(ONLY_CANCEL),
-        _ => Err(SYNTAX_ERROR),
+        [b"CANCEL", _] | [_, b"CANCEL"] => return Err(ONLY_CANCEL),
+        _ => return Err(SYNTAX_ERROR),
     }
+    Ok(())
 }
 
 pub fn last_time() -> i64 {
