@@ -1,7 +1,9 @@
+use std::io;
 use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, RwLockWriteGuard};
 use tokio::time::{sleep, timeout};
 
@@ -53,6 +55,15 @@ impl Ending {
             (_, Some(saving)) => saving.run(replies).await,
             _ => process::exit(0),
         }
+    }
+}
+
+pub async fn end_on_signal() -> io::Result<()> {
+    let mut asked = signal(SignalKind::terminate())?;
+    loop {
+        asked.recv().await;
+        let (saving, waits) = (None, true);
+        Ending { saving, waits }.run(&mut Vec::new()).await;
     }
 }
 

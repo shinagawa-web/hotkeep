@@ -2276,6 +2276,7 @@ fn main() -> Result<()> {
     for (runtime, listener) in accepting {
         runtime.spawn(accept(listener));
     }
+    workers[0].spawn(ending::end_on_signal());
     if let Some(links) = links {
         thread::spawn(move || links.block_on(pending::<()>()));
     }
