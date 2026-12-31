@@ -6,11 +6,12 @@ use std::slice;
 use crate::field_expiry::is_past;
 use crate::{Key, NEVER, allocated};
 
-const COUNT_LIMIT: usize = 128;
+pub const COUNT_LIMIT: usize = 128;
 const PAIR_COUNT_LIMIT: usize = 256;
 const ENTRY_LIMIT: usize = 128;
 const SIZE_LIMIT: usize = 1536;
 const PAIR_SIZE_LIMIT: usize = 4096;
+pub const BLOCK_LIMIT: usize = 2048;
 const WIDE: u8 = u8::MAX;
 const FILTER: usize = 64;
 const TIME: usize = size_of::<i64>();
@@ -21,7 +22,7 @@ const EACH_SUM: u64 = u64::MAX / 0xffff;
 const SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;
 
 #[derive(Clone, Default)]
-pub struct Packed(Vec<u8>);
+pub struct Packed(pub Vec<u8>);
 
 #[derive(Clone, Copy, Default)]
 pub struct Spot {
@@ -268,7 +269,11 @@ impl Packed {
     }
 
     pub fn entries(&self, first: usize) -> impl Iterator<Item = &[u8]> {
-        let mut rest = &self.0[self.bytes(0..first).end..];
+        self.entries_after(0, first)
+    }
+
+    pub fn entries_after(&self, gap: usize, first: usize) -> impl Iterator<Item = &[u8]> {
+        let mut rest = &self.0[gap + self.bytes(0..first).end..];
         self.lengths()[first..].iter().map(move |length| {
             let (entry, after) = rest.split_at(usize::from(*length));
             rest = after;
@@ -282,6 +287,33 @@ impl Packed {
 
     pub fn remove(&mut self, position: usize, count: usize) {
         self.replace(position..position + count, &[[]; 0]);
+    }
+
+    pub fn push(&mut self, entry: &[u8]) {
+        let (count, table) = (self.len(), self.table());
+        let end = table + entry.len();
+        self.grow(end + count + 2);
+        self.0.resize(end + count + 2, 0);
+        self.0.copy_within(table..table + count, end);
+        self.0[table..end].copy_from_slice(entry);
+        self.0[end + count] = entry.len() as u8;
+        self.0[end + count + 1] = count as u8 + 1;
+    }
+
+    pub fn split_off(&mut self, position: usize) -> Packed {
+        let mut after = Packed::default();
+        after.insert(0, &self.entries(position).collect::<Vec<_>>());
+        self.remove(position, self.len() - position);
+        after
+    }
+
+    pub fn join(&mut self, next: &Packed) -> bool {
+        let fits =
+            self.len() + next.len() <= COUNT_LIMIT && self.0.len() + next.0.len() <= BLOCK_LIMIT;
+        if fits {
+            self.insert(self.len(), &next.entries(0).collect::<Vec<_>>());
+        }
+        fits
     }
 
     pub fn move_pair(&mut self, pair: Spot, place: Spot, added: [&[u8]; 2]) {
@@ -323,6 +355,18 @@ impl Packed {
         } else {
             self.replace(position..position + 1, slice::from_ref(entry));
         }
+    }
+
+    pub fn put_if_fits(&mut self, position: usize, entry: &Key) -> bool {
+        let bytes = self.bytes(position..position + 1);
+        let size = self.0.len() - bytes.len() + entry.len();
+        let fits = entry.len() <= usize::from(u8::MAX) && size <= BLOCK_LIMIT;
+        if bytes.len() == entry.len() {
+            self.0[bytes].copy_from_slice(entry);
+        } else if fits {
+            self.replace(position..position + 1, slice::from_ref(entry));
+        }
+        fits
     }
 
     pub fn replace(&mut self, range: Range<usize>, added: &[impl AsRef<[u8]>]) {
@@ -396,13 +440,13 @@ impl Packed {
         self.table() - self.len() / 3 * TIME
     }
 
-    fn table(&self) -> usize {
+    pub fn table(&self) -> usize {
         self.0
             .len()
             .saturating_sub(self.len() + self.end(self.len()))
     }
 
-    fn lengths(&self) -> &[u8] {
+    pub fn lengths(&self) -> &[u8] {
         &self.0[self.table()..][..self.len()]
     }
 
@@ -410,7 +454,7 @@ impl Packed {
         &self.0[self.table() + self.len()..self.0.len() - self.width()]
     }
 
-    fn bytes(&self, range: Range<usize>) -> Range<usize> {
+    pub fn bytes(&self, range: Range<usize>) -> Range<usize> {
         let lengths = self.lengths();
         let start = sum(&lengths[..range.start]);
         start..start + sum(&lengths[range])
@@ -433,7 +477,7 @@ impl Packed {
         }
     }
 
-    fn grow(&mut self, length: usize) {
+    pub fn grow(&mut self, length: usize) {
         if length > self.0.capacity() {
             self.0.reserve_exact(allocated(length) - self.0.len());
         }

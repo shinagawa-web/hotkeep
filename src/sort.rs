@@ -202,7 +202,7 @@ fn before_zero(text: &[u8]) -> &[u8] {
 fn list_elements<'a>(group: &'a Group, shown: &'a Shown) -> Outcome<Vec<&'a [u8]>> {
     Ok(match group {
         Group::List(List::Small(packed)) => packed.entries(0).collect(),
-        Group::List(List::Large(large)) => large.values.iter().map(|value| &**value).collect(),
+        Group::List(List::Large(large)) => large.values(0..large.len()).collect(),
         Group::Set(set) => set.names(shown).collect(),
         Group::SortedSet(set) => set.in_order().map(|(name, _)| name).collect(),
         Group::Hash(_) | Group::Paths(_) | Group::Stream(_) => return Err(WRONG_TYPE),
