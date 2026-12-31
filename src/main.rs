@@ -10,7 +10,8 @@ use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::num::NonZeroU16;
 use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
 use std::sync::atomic::{
-    AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed,
+    AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::task::Poll;
@@ -213,6 +214,7 @@ const MISSING_POLICY: &str = "hotkeep does not have this rule yet, only allkeys-
     noeviction, volatile-lru and volatile-ttl";
 
 const SHARDS: usize = SLOTS;
+const GROUP: usize = 64;
 const BESIDE: usize = 16;
 const DATABASES: usize = 2 * BESIDE;
 const FREE: u32 = u32::MAX;
@@ -231,6 +233,8 @@ static ENDING: [Filled; DATABASES] =
     [const { [const { AtomicU64::new(0) }; SHARDS / 64] }; DATABASES];
 static DUE: [[AtomicI64; SHARDS]; DATABASES] =
     [const { [const { AtomicI64::new(0) }; SHARDS] }; DATABASES];
+static GROUPS_DUE: [[AtomicI64; SHARDS / GROUP]; DATABASES] =
+    [const { [const { AtomicI64::new(0) }; SHARDS / GROUP] }; DATABASES];
 static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 static MEMORY_LIMIT: AtomicUsize = AtomicUsize::new(0);
 static POLICY: AtomicU8 = AtomicU8::new(ALL_KEYS);
@@ -427,6 +431,7 @@ impl Shard {
             let fields = table.remove_expired_fields(now);
             let first = table.first_due();
             table.due().store(first, Relaxed);
+            table.group_due().fetch_min(first, Release);
             if table.is_unused() {
                 room::note_unused(table.number);
             }
@@ -1745,7 +1750,7 @@ impl Table {
             room::change(self.number, before, after);
         }
         if after == 0 {
-            self.due().store(NEVER, Relaxed);
+            self.lower_due(NEVER);
         }
     }
 
@@ -1950,6 +1955,10 @@ impl Table {
         &DUE[self.number / SHARDS][self.number % SHARDS]
     }
 
+    fn group_due(&self) -> &'static AtomicI64 {
+        &GROUPS_DUE[self.number / SHARDS][self.number % SHARDS / GROUP]
+    }
+
     fn first_due(&self) -> i64 {
         let firsts = [self.expiries.first(), self.field_expiries.first()];
         let firsts = firsts.into_iter().flatten().map(|(time, _)| *time);
@@ -1957,14 +1966,21 @@ impl Table {
     }
 
     fn note_due(&self, time: i64) {
-        if time != NEVER && time < self.due().load(Relaxed) {
+        if time != NEVER {
+            self.lower_due(time);
+        }
+    }
+
+    fn lower_due(&self, time: i64) {
+        if time < self.due().load(Relaxed) {
             self.due().store(time, Relaxed);
+            self.group_due().fetch_min(time, Release);
         }
     }
 
     fn drop_later(&mut self, replaced: Option<Item>) {
         if replaced.is_some() {
-            self.due().store(NEVER, Relaxed);
+            self.lower_due(NEVER);
         }
         self.replaced.extend(replaced);
     }
@@ -2192,24 +2208,54 @@ fn removes_at_once(expiry: i64, now: impl FnOnce() -> i64) -> bool {
 
 fn remove_expired() -> ! {
     let start = Instant::now();
+    let mut seen = None;
     loop {
         let time = start.elapsed().as_millis() / REMOVE_PAUSE.as_millis();
         CLOCK.store(CLOCK_START.wrapping_add(time as u32), Relaxed);
         copies::free_left();
         if !remove_due(operating::removal_time()) {
             counts::sample_rate();
-            counts::measure_memory();
+            counts::note_peak(&mut seen);
             thread::sleep(REMOVE_PAUSE);
         }
     }
 }
 
 fn find_due(now: i64) -> Vec<&'static Shard> {
-    let opened = DATA.iter().zip(&DUE);
-    let opened = opened.filter_map(|(shards, due)| Some((shards.get()?, due)));
-    let shards = opened.flat_map(|(shards, due)| shards.iter().zip(due));
-    let due = shards.filter(|(_, due)| due.load(Relaxed) <= now);
-    due.map(|(shard, _)| shard).collect()
+    let mut found = Vec::new();
+    for (database, shards) in DATA.iter().enumerate() {
+        let shards = shards
+            .get()
+            .into_iter()
+            .flat_map(|shards| shards.chunks(GROUP));
+        let dues = DUE[database].chunks(GROUP).zip(&GROUPS_DUE[database]);
+        for (shards, (dues, first)) in shards.zip(dues) {
+            if first.load(Relaxed) <= now {
+                find_due_in(shards, dues, first, now, &mut found);
+            }
+        }
+    }
+    found
+}
+
+fn find_due_in(
+    shards: &'static [Shard],
+    dues: &[AtomicI64],
+    first: &AtomicI64,
+    now: i64,
+    found: &mut Vec<&'static Shard>,
+) {
+    first.swap(i64::MAX, Acquire);
+    let mut next = i64::MAX;
+    for (shard, due) in shards.iter().zip(dues) {
+        let due = due.load(Relaxed);
+        if due <= now {
+            found.push(shard);
+        } else {
+            next = next.min(due);
+        }
+    }
+    first.fetch_min(next, Relaxed);
 }
 
 fn remove_due(now: i64) -> bool {
