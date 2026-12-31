@@ -560,8 +560,10 @@ pub fn is_unheld(slot: Option<usize>) -> bool {
 fn point_to(slot: usize, state: u8) -> Option<String> {
     let held = STATE.get()?.lock().ok()?;
     let cluster = &held.cluster;
+    let is_other = |id: &Id| *id != cluster.me;
     let (word, id) = match state {
         ELSEWHERE | TAKING | FOLLOWED => ("MOVED", cluster.owners[slot]?),
+        NOBODY => ("MOVED", cluster.owners[slot].filter(is_other)?),
         GIVING => {
             let moved = ("MOVED", cluster.owners[slot]?);
             let open = cluster.open.get(&(slot as u16));
