@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
@@ -271,18 +272,20 @@ struct Rows<T> {
 }
 
 #[derive(Default)]
+#[repr(C)]
 struct Table {
     number: usize,
     rows: Rows<Item>,
+    counted: usize,
+    past: RefCell<BTreeSet<u32>>,
+    dirty: BTreeSet<Key>,
+    ended: Vec<(Key, Vec<Key>)>,
     expiries: BTreeSet<(i64, u32)>,
     field_expiries: BTreeSet<(i64, u32)>,
     watched: BTreeMap<Key, Vec<Mark>>,
     waiting: BTreeMap<Key, Vec<Arc<Waiter>>>,
     replaced: Vec<Item>,
-    dirty: BTreeSet<Key>,
-    ended: Vec<(Key, Vec<Key>)>,
     leaving: BTreeSet<Key>,
-    counted: usize,
 }
 
 struct Locked(MutexGuard<'static, Table>);
@@ -323,7 +326,6 @@ struct Transaction {
 #[derive(Clone)]
 enum Hash {
     Small(Packed),
-    Timed(Packed),
     Large(Box<LargeHash>),
     Expiring(Box<ExpiringHash>),
 }
@@ -463,6 +465,9 @@ impl DerefMut for Locked {
 
 impl Drop for Locked {
     fn drop(&mut self) {
+        if !self.past.get_mut().is_empty() {
+            self.remove_past();
+        }
         room::count_keys(self.number / SHARDS, self.count_new());
         if !self.dirty.is_empty() || !self.ended.is_empty() {
             let mut changes = Changes::default();
@@ -913,7 +918,6 @@ impl Hash {
     fn len(&self) -> usize {
         match self {
             Hash::Small(packed) => packed.len() / 2,
-            Hash::Timed(packed) => packed.len() / 3,
             Hash::Large(large) => large.fields.items.len(),
             Hash::Expiring(expiring) => expiring.fields.len(),
         }
@@ -921,7 +925,7 @@ impl Hash {
 
     fn memory(&self) -> usize {
         match self {
-            Hash::Small(packed) | Hash::Timed(packed) => packed.memory(),
+            Hash::Small(packed) => packed.memory(),
             Hash::Large(large) => HASH_MEMORY + large.fields.room() + large.memory,
             Hash::Expiring(expiring) => expiring.memory(),
         }
@@ -930,17 +934,15 @@ impl Hash {
     fn find(&self, field: &[u8]) -> Option<usize> {
         match self {
             Hash::Small(packed) => Some(packed.find::<2>(field)? / 2),
-            Hash::Timed(packed) => {
-                let position = packed.find::<2>(field)? / 2;
-                (position < packed.len() / 3).then_some(position)
-            }
             Hash::Large(large) => large.fields.find(hash_member(field), field),
             Hash::Expiring(expiring) => expiring.fields.find(field),
         }
     }
 
     fn find_values(&self, names: &[Key], now: i64) -> [Option<&[u8]>; TOUCHED_TOGETHER] {
-        if let Hash::Small(packed) = self {
+        if let Hash::Small(packed) = self
+            && !packed.is_timed()
+        {
             let mut values = [None; TOUCHED_TOGETHER];
             packed.find_values(names, &mut values);
             return values;
@@ -959,7 +961,7 @@ impl Hash {
 
     fn value(&self, position: usize) -> &[u8] {
         match self {
-            Hash::Small(packed) | Hash::Timed(packed) => packed.entry(position * 2 + 1),
+            Hash::Small(packed) => packed.entry(position * 2 + 1),
             Hash::Large(large) => large.fields.items[position].pair().1,
             Hash::Expiring(expiring) => expiring.fields.value(position),
         }
@@ -981,19 +983,19 @@ impl Hash {
 
     fn visit(&self, now: i64, mut show: impl FnMut(&[u8], &[u8]) -> Option<()>) -> Option<()> {
         match self {
-            Hash::Small(packed) => {
-                let mut entries = packed.entries(0);
-                while let Some(field) = entries.next() {
-                    show(field, entries.next()?)?;
-                }
-            }
-            Hash::Timed(packed) => {
+            Hash::Small(packed) if packed.is_timed() => {
                 let mut entries = packed.entries(0);
                 for time in packed.times() {
                     let (field, value) = (entries.next()?, entries.next()?);
                     if !field_expiry::is_past(time, now) {
                         show(field, value)?;
                     }
+                }
+            }
+            Hash::Small(packed) => {
+                let mut entries = packed.entries(0);
+                while let Some(field) = entries.next() {
+                    show(field, entries.next()?)?;
                 }
             }
             Hash::Large(large) => {
@@ -1025,27 +1027,22 @@ impl Hash {
     fn insert(&mut self, pair: &mut [Key; 2]) -> (usize, Option<Key>) {
         match self {
             Hash::Small(packed) if !packed.has_room_for_pair(pair) => {
-                if !packed.widen_for(pair) {
+                if packed.is_timed() {
+                    let times = packed.times().collect();
+                    self.enlarge();
+                    self.keep_times(times);
+                } else if !packed.widen_for(pair) {
                     self.enlarge();
                 }
             }
-            Hash::Timed(packed) if !packed.has_room_beside(packed.len() / 3, pair) => {
-                let times = packed.times().collect();
-                self.enlarge();
-                self.keep_times(times);
-            }
             _ => {}
         }
-        let (count, is_timed) = (self.len(), matches!(self, Hash::Timed(_)));
         match self {
-            Hash::Small(packed) | Hash::Timed(packed) => {
-                let place = packed.find::<2>(&pair[0]);
-                let Some(place) = place.filter(|place| *place < count * 2) else {
-                    packed.insert(count * 2, pair);
-                    if is_timed {
-                        packed.add_times(1);
-                    }
-                    return (count, None);
+            Hash::Small(packed) => {
+                let Some(place) = packed.find::<2>(&pair[0]) else {
+                    let count = packed.len();
+                    packed.insert(count, pair);
+                    return (count / 2, None);
                 };
                 packed.put(place + 1, &pair[1]);
                 (place / 2, Some(Key::default()))
@@ -1063,13 +1060,9 @@ impl Hash {
     }
 
     fn remove_at(&mut self, position: usize) -> Key {
-        let (count, is_timed) = (self.len(), matches!(self, Hash::Timed(_)));
         let removed = match self {
-            Hash::Small(packed) | Hash::Timed(packed) => {
-                if is_timed {
-                    packed.remove(count * 2 + position, 1);
-                }
-                packed.remove(position * 2, 2);
+            Hash::Small(packed) => {
+                packed.remove_pair(position);
                 Key::default()
             }
             Hash::Large(large) => large.remove_at(position),
@@ -1861,13 +1854,44 @@ impl Table {
     }
 
     fn get_with_ended(&self, hash: u64, key: &[u8]) -> Option<&Item> {
-        let item = &self.rows.items[self.find(hash, key)?];
-        item.is_unexpired().then(|| item.mark_used())
+        let position = self.find(hash, key)?;
+        let item = &self.rows.items[position];
+        if !item.is_unexpired() {
+            self.note_past(position);
+            return None;
+        }
+        Some(item.mark_used())
     }
 
     fn item_at(&self, position: usize) -> Option<&Item> {
+        Some(self.present_at(position)?.mark_used())
+    }
+
+    fn present_at(&self, position: usize) -> Option<&Item> {
         let item = &self.rows.items[position];
-        item.is_present().then(|| item.mark_used())
+        if !item.is_present() {
+            self.note_past(position);
+            return None;
+        }
+        Some(item)
+    }
+
+    #[cold]
+    fn note_past(&self, position: usize) {
+        self.past.borrow_mut().insert(position as u32);
+    }
+
+    #[cold]
+    fn remove_past(&mut self) {
+        let places = mem::take(self.past.get_mut());
+        let places = places.into_iter().filter(|_| !replicas::is_following());
+        for position in places.map(|place| place as usize).rev() {
+            let item = self.rows.items.get(position);
+            if item.is_some_and(|item| !item.is_unexpired()) {
+                let removed = self.remove_at(position);
+                self.drop_later(Some(removed));
+            }
+        }
     }
 
     fn insert(&mut self, hash: u64, key: Key, value: Value, expiry: i64) -> Option<Item> {
@@ -2184,10 +2208,10 @@ impl Table {
         let Some(position) = self.find(hash, key) else {
             return false;
         };
-        let item = &self.rows.items[position];
-        if !item.is_present() && !replicas::is_following() {
+        if self.present_at(position).is_none() && !replicas::is_following() {
             return false;
         }
+        let item = &self.rows.items[position];
         let (memory, before) = (item.memory(), item.end);
         item.mark_used();
         let end = self.change_end(position, before, expiry);
@@ -2893,7 +2917,7 @@ async fn send(output: &mut (impl AsyncWrite + Unpin), replies: &mut Vec<u8>) -> 
 }
 
 async fn let_others_read() {
-    let mut waited = false;
+    let mut waited = ending::is_stopping();
     poll_fn(|context| {
         if mem::replace(&mut waited, true) {
             return Poll::Ready(());
@@ -3747,8 +3771,7 @@ fn count_held(hashes: &[u64], keys: &[Key], marks: bool, held: &mut Locks) -> Op
 fn is_there(hash: u64, key: &[u8], marks: bool, held: &mut Locks) -> Option<bool> {
     let shard = lock_shard(hash, held)?;
     let position = shard.find(hash, key);
-    let item = position.map(|position| &shard.rows.items[position]);
-    let item = item.filter(|item| item.is_present());
+    let item = position.and_then(|position| shard.present_at(position));
     if marks {
         item.map(Item::mark_used);
     }

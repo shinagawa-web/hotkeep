@@ -57,8 +57,7 @@ static SETTING_NAMES: LazyLock<Vec<&str>> = LazyLock::new(|| {
 
 impl Table {
     pub fn look_at(&self, key: &[u8]) -> Option<&Item> {
-        let item = &self.rows.items[self.find(hash_key(key), key)?];
-        item.is_present().then_some(item)
+        self.present_at(self.find(hash_key(key), key)?)
     }
 }
 

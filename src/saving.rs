@@ -1,10 +1,10 @@
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
+use std::mem;
 use std::sync::atomic::{
     AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering::Acquire, Ordering::Relaxed,
     Ordering::Release,
 };
-use std::{mem, process};
 
 use tokio::task::spawn_blocking;
 
@@ -23,7 +23,7 @@ const NOT_RUNNING: &str = "-ERR Background saving is currently not in progress o
 const ONLY_CANCEL: &str = "-ERR Cancel cannot be combined with other options\r\n";
 const STARTED: &[u8] = b"+Background saving started\r\n";
 const CANCELLED: &[u8] = b"+Background saving cancelled\r\n";
-const REPLIES: [&[u8]; 2] = [b"-ERR The data could not be saved\r\n", b"+OK\r\n"];
+pub const NOT_SAVED: &[u8] = b"-ERR The data could not be saved\r\n";
 
 const FUNCTIONS: u8 = 255;
 
@@ -43,7 +43,6 @@ static SAVED_CHANGES: AtomicU64 = AtomicU64::new(0);
 pub enum After {
     Reply,
     GoOn,
-    End,
 }
 
 pub struct Saving {
@@ -80,10 +79,11 @@ impl Saving {
             return;
         }
         let is_saved = writing.await.is_ok_and(|is_saved| is_saved);
-        if is_saved && after == After::End {
-            process::exit(0);
-        }
-        replies.extend(REPLIES[usize::from(is_saved)]);
+        replies.extend([NOT_SAVED, b"+OK\r\n"][usize::from(is_saved)]);
+    }
+
+    pub fn save(self) -> bool {
+        self.copy().is_some_and(Saving::finish)
     }
 
     fn copy(mut self) -> Option<Saving> {

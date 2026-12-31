@@ -1,20 +1,26 @@
 use std::process;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc::{self, RecvTimeoutError::Disconnected, Sender};
+use std::sync::{PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, RwLockWriteGuard};
+use tokio::task::{spawn_blocking, yield_now};
 use tokio::time::{sleep, timeout};
 
-use crate::saving::{After, Saving};
-use crate::{Key, Outcome, SYNTAX_ERROR, failover, replicas};
+use crate::saving::{After, NOT_SAVED, Saving};
+use crate::{Key, Outcome, SYNTAX_ERROR, failover, replicas, scripts};
 
 const NO_SHUTDOWN: &str = "-ERR No shutdown in progress.\r\n";
 const ABORTED_REPLY: &[u8] = b"-ERR Errors trying to SHUTDOWN. Check logs.\r\n";
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
 const PAUSE: Duration = Duration::from_millis(5);
+const TURNS: usize = 8;
 
 static WAITING: AtomicUsize = AtomicUsize::new(0);
 static ABORTED: Notify = Notify::const_new();
+static IS_STOPPING: AtomicBool = AtomicBool::new(false);
+static STOP: RwLock<()> = RwLock::new(());
 
 type Held = RwLockWriteGuard<'static, ()>;
 
@@ -36,7 +42,7 @@ impl Ending {
             replies.extend(b"+OK\r\n");
             return Ok(None);
         }
-        let saving = has(b"SAVE").then(|| Saving::start(After::End));
+        let saving = has(b"SAVE").then(|| Saving::start(After::Reply));
         Ok(Some(Ending {
             saving: saving.transpose()?,
             waits: !has(b"NOW"),
@@ -48,12 +54,46 @@ impl Ending {
         if self.waits && replicas::are_there() {
             held = wait_for_replicas().await;
         }
-        match (&held, self.saving) {
-            (None, _) => replies.extend(ABORTED_REPLY),
-            (_, Some(saving)) => saving.run(replies).await,
-            _ => process::exit(0),
+        if held.is_some() {
+            let _ = spawn_blocking(|| end(self.saving)).await;
         }
+        replies.extend([NOT_SAVED, ABORTED_REPLY][usize::from(held.is_none())]);
     }
+}
+
+pub fn is_stopping() -> bool {
+    IS_STOPPING.load(Relaxed)
+}
+
+fn end(saving: Option<Saving>) {
+    let _held = STOP.write().unwrap_or_else(PoisonError::into_inner);
+    IS_STOPPING.store(true, Relaxed);
+    stop_workers();
+    if saving.is_none_or(Saving::save) {
+        process::exit(0);
+    }
+    IS_STOPPING.store(false, Relaxed);
+}
+
+fn stop_workers() {
+    let start = Instant::now();
+    let (running, stopped) = mpsc::channel();
+    for worker in scripts::WORKERS.get().into_iter().flatten() {
+        worker.spawn(stop(running.clone()));
+    }
+    drop(running);
+    while !scripts::is_busy()
+        && start.elapsed() < LONGEST_WAIT
+        && stopped.recv_timeout(PAUSE) != Err(Disconnected)
+    {}
+}
+
+async fn stop(running: Sender<()>) {
+    for _ in 0..TURNS {
+        yield_now().await;
+    }
+    drop(running);
+    drop(STOP.read());
 }
 
 fn abort() -> Outcome<()> {
