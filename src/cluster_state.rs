@@ -719,7 +719,7 @@ impl Cluster {
         let followed = me.primary.unwrap_or(self.me);
         let next = message.primary.filter(|next| *next != self.me);
         let next = next.filter(|_| followed == from);
-        let (mut claimed, mut lost, mut back) = (0, 0, 0);
+        let (mut lost, mut back) = (0, 0);
         self.epoch = self.epoch.max(message.current_epoch).max(message.epoch);
         let told = [&message.slots, &NO_SLOTS[..]][usize::from(message.primary.is_some())];
         let is_same = self.bits(from) == told;
@@ -739,7 +739,6 @@ impl Cluster {
         });
         for slot in 0..SLOTS * usize::from(!is_same) {
             let has = has(told, slot) && !taken.contains_key(&(slot as u16));
-            claimed += usize::from(has);
             let owner = self.owners[slot];
             let before = || self.nodes.get(&owner?);
             let is_newer = || before().is_none_or(|node| node.epoch < message.epoch);
@@ -761,7 +760,7 @@ impl Cluster {
         self.epoch = self.epoch.saturating_add(is_raised as u64);
         let me = self.nodes.get_mut(&self.me)?;
         me.epoch = [me.epoch, self.epoch][is_raised];
-        let is_replaced = is_related && lost > 0 && lost == claimed;
+        let is_replaced = is_related && lost > 0;
         let has_slots = self.has_slots(followed);
         let is_taker = self.joins_takers && lost > 0;
         let taker = [self.taker, Some(from)][usize::from(is_taker)];
