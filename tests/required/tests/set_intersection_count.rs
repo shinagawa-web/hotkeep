@@ -327,3 +327,21 @@ fn whole_numbers_and_texts() {
         );
     });
 }
+
+#[test]
+fn limits_with_a_few_shared_members() {
+    on_connection(|connection| {
+        for start in ["", "member-"] {
+            let [all, few] = ["all", "few"].map(|name| format!("shared-{start}{name}"));
+            add_numbers(connection, &all, start, 1);
+            let others = (2000..4000).map(|number| format!("{start}{number}"));
+            let shared = [0, 1, 599, 600, 997, 1198, 1199].map(|n| format!("{start}{n}"));
+            let members: Vec<_> = others.chain(shared).collect();
+            add(connection, &few, &members.join(" "));
+            for (limit, count) in [(1, 1), (6, 6), (7, 7), (8, 7), (100, 7), (0, 7)] {
+                let arguments = format!("2 {all} {few} LIMIT {limit}");
+                check_counts(connection, &[(&arguments, count)]);
+            }
+        }
+    });
+}
