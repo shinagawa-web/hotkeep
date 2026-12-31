@@ -94,6 +94,7 @@ impl Member {
 
 fn create() -> [Member; 4] {
     let mut members = [(); 4].map(|()| Member::start());
+    members.sort_by(|one, other| other.id.cmp(&one.id));
     let [port, bus_port] = [members[0].server.port(), members[0].bus_port];
     let ranges = ["12182 12182", "0 8191", "8192 12181"];
     for (member, range) in members.iter_mut().zip(ranges) {
