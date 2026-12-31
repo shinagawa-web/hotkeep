@@ -93,6 +93,13 @@ def expand(cores):
     return found
 
 
+def commands_sent(path):
+    try:
+        return json.loads(path.read_text())["ALL STATS"]["Totals"]["Count"]
+    except (OSError, ValueError, KeyError):
+        return None
+
+
 def reasons(run, base, stats, environment):
     found = []
     if run.get("server_running") != "true":
@@ -110,6 +117,9 @@ def reasons(run, base, stats, environment):
             continue
         if run.get(f"{part}_exit") != "0":
             found.append(f"memtier ended with {run.get(f'{part}_exit')} in the part {part}")
+        sent = commands_sent(Path(f"{base}.{part}.json"))
+        if part.startswith("load") and sent != int(run["keys"]):
+            found.append(f"{sent} commands in the part {part} instead of one for each of {run['keys']} keys")
         text = Path(f"{base}.{part}.txt")
         errors = [line for line in text.read_text().splitlines() if "error" in line.lower()] if text.exists() else []
         if errors:
