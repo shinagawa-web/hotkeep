@@ -20,6 +20,7 @@ const NOT_A_REPLICA: &str = "-ERR FAILOVER target HOST and PORT is not a replica
 const TOO_SMALL: &str = "-ERR FAILOVER timeout must be greater than 0\r\n";
 const FORCE_NEEDS_MORE: &str =
     "-ERR FAILOVER with force option requires both a timeout and target HOST and IP.\r\n";
+const SPREAD: [&[u8]; 3] = [b"PUBLISH", b"SPUBLISH", b"PFCOUNT"];
 
 static STATE: AtomicUsize = AtomicUsize::new(0);
 static WRITES: RwLock<()> = RwLock::const_new(());
@@ -47,7 +48,11 @@ pub async fn start_write(
     let name = request[0].to_ascii_uppercase();
     let is_write = match transaction {
         Some(open) => name == b"EXEC" && open.may_change(),
-        None => commands::is_valid_write(&name, request) || scripts::may_change(&name, request),
+        None => {
+            commands::is_valid_write(&name, request)
+                || scripts::may_change(&name, request)
+                || SPREAD.contains(&&*name)
+        }
     };
     if is_write {
         Some(WRITES.read().await)
