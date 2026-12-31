@@ -62,7 +62,7 @@ impl Member {
         let port = bus_port.to_string();
         let mut arguments = vec!["--cluster-enabled", "yes", "--cluster-port", &port];
         arguments.extend(["--cluster-config-file", "nodes.conf"]);
-        arguments.extend(["--cluster-node-timeout", "15000"]);
+        arguments.extend(["--cluster-node-timeout", "8000"]);
         let server = start_server_with(&arguments, &[]);
         let mut connection = server.connect("member: ");
         let id = ask(&mut connection, "CLUSTER MYID");

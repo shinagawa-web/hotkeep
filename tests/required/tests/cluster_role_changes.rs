@@ -6,7 +6,7 @@ const LONGEST_WAIT: Duration = Duration::from_secs(60);
 const PAUSE: Duration = Duration::from_millis(5);
 const SCRIPTS: [[Duration; 2]; 2] = [
     [Duration::from_millis(1000), Duration::from_millis(1300)],
-    [Duration::from_millis(4000), Duration::from_millis(4800)],
+    [Duration::from_millis(2500), Duration::from_millis(3000)],
 ];
 const START: Duration = Duration::from_millis(200);
 const LAST_SLOT: usize = 16_383;
