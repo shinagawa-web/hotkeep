@@ -3196,7 +3196,12 @@ async fn answer(
         && !is_refused(name, request)
     {
         client.is_refused = true;
-        channels::refuse(name, request, replies);
+        let mut held = Locks::new(client.database);
+        let error = check_request(name, request, [false; 2], client, &mut held)?;
+        match error.filter(|error| error != cluster::HELD_BACK) {
+            Some(error) => replies.extend(error.as_bytes()),
+            None => channels::refuse(name, request, replies),
+        }
         return Some(());
     }
     let may_change = || {
