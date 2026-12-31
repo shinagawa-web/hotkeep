@@ -261,8 +261,7 @@ fn keys_of_slots_of_others_are_removed_when_a_server_starts() {
     third.check("SET foo value", "+OK");
     third.check("SET a value", "+OK");
     third.check(&format!("CLUSTER DELSLOTS {FOO}"), "+OK");
-    first.set_slot(FOO, "NODE", first);
-    wait_until(true, || third.owner_of(FOO) == first.id);
+    take_slot(FOO, third, first);
     third.check("DBSIZE", ":2");
     third.check("SAVE", "+OK");
     third.start_again();
