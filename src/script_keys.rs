@@ -656,19 +656,19 @@ impl<'a> Reader<'a> {
     }
 
     fn names_keys(&self, kinds: &[Kind]) -> bool {
-        let [Text(place), rest @ ..] = kinds else {
-            return false;
-        };
-        let name = match self.words[*place] {
-            Word::Text(name) => name.to_ascii_uppercase(),
-            _ => Vec::new(),
-        };
-        let name = &*name;
-        let is_key = |kind: &Kind| matches!(kind, Key | Keys | Nothing);
-        let has_one_key = commands::has_one_key(name) && !MORE_THAN_THE_KEY.contains(&name);
-        WITHOUT_KEYS.contains(&name)
-            || has_one_key && rest.first().is_some_and(is_key)
-            || ONLY_KEYS.contains(&name) && rest.iter().all(is_key)
+        if let [Text(place), rest @ ..] = kinds
+            && let Word::Text(name) = &self.words[*place]
+        {
+            let name = name.to_ascii_uppercase();
+            let name = &*name;
+            let is_key = |kind: &Kind| matches!(kind, Key | Keys | Nothing);
+            let has_one_key = commands::has_one_key(name) && !MORE_THAN_THE_KEY.contains(&name);
+            WITHOUT_KEYS.contains(&name)
+                || has_one_key && rest.first().is_some_and(is_key)
+                || ONLY_KEYS.contains(&name) && rest.iter().all(is_key)
+        } else {
+            false
+        }
     }
 }
 
