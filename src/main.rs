@@ -2670,11 +2670,11 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 cluster::receive(&request[1..], input.socket().as_ref())
             }
             Ok(()) => {
-                let is_usual =
-                    logged_in && transaction.is_none() && client.is_usual() && is_usual();
-                if !is_usual {
+                if replicas::were_there() {
                     writing = failover::start_write(&request, transaction.as_ref()).await;
                 }
+                let is_usual =
+                    logged_in && transaction.is_none() && client.is_usual() && is_usual();
                 let before = replies.len();
                 let is_quick = meter.is_quick(&request, client);
                 is_plain = is_quick && is_usual && !is_refused_now(&request);
@@ -2754,7 +2754,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 };
                 blocking::serve_ready();
             }
-            drop(writing);
+            drop(writing.take());
             if let Some(tasks) = client.killed.take() {
                 Box::pin(clients::wait_for_end(tasks)).await;
             }
@@ -2776,6 +2776,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 Box::pin(saving.run(&mut replies)).await;
             }
         }
+        drop(writing);
         if input.buffer().is_empty() {
             meter.end(&request, client);
         }
@@ -3137,8 +3138,7 @@ fn check_request(
 
 fn is_usual() -> bool {
     !cluster::is_holding(b"")
-        && !replicas::were_there()
-        && !replicas::is_following()
+        && !(replicas::is_following() && cluster::is_on())
         && !scripts::is_busy()
 }
 
@@ -3168,6 +3168,12 @@ fn answer_plain(
     let mut held = Locks::new(client.database);
     if cluster::is_on() {
         cluster::lock_open(name, request, &mut held)?;
+    }
+    if replicas::is_following() && commands::is_write(name) {
+        return None;
+    }
+    if replicas::are_there() && commands::is_write(name) {
+        return Some(run_noted(name, request, client, &mut held, replies));
     }
     Some(run_command(name, request, client, &mut held, replies))
 }

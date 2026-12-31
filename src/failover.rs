@@ -8,6 +8,7 @@ use tokio::time::timeout;
 use crate::replicas::{self, Address, change_primary, find_same, wait_until_same};
 use crate::{
     Key, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Transaction, cluster, commands, parse_number,
+    read_name,
 };
 
 const STATES: [&str; 3] = ["no-failover", "waiting-for-sync", "failover-in-progress"];
@@ -41,13 +42,11 @@ pub async fn start_write(
     request: &[Key],
     transaction: Option<&Transaction>,
 ) -> Option<RwLockReadGuard<'static, ()>> {
-    if !replicas::were_there() {
-        return None;
-    }
-    let name = request[0].to_ascii_uppercase();
+    let (name, length) = read_name(&request[0]);
+    let name = &name[..length];
     let is_write = match transaction {
         Some(open) => name == b"EXEC" && open.changes_data(),
-        None => commands::is_valid_write(&name, request),
+        None => commands::is_valid_write(name, request),
     };
     if is_write {
         Some(WRITES.read().await)
