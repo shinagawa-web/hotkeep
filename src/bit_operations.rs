@@ -3,8 +3,8 @@ use std::mem;
 
 use crate::counts;
 use crate::{
-    Key, Locks, NEVER, Outcome, SYNTAX_ERROR, Value, WRONG_TYPE, find_shard, hash_key, lock_all,
-    lock_shard,
+    Item, Key, Locks, NEVER, Outcome, SYNTAX_ERROR, Value, View, WRONG_TYPE, find_shard, hash_key,
+    lock_all, lock_shard,
 };
 
 const ONE_SOURCE: &str = "-ERR BITOP NOT must be called with a single source key.\r\n";
@@ -55,9 +55,9 @@ fn check(operation: &[u8], sources: &[Key]) -> Outcome<()> {
 fn find_text<'a>(key: &[u8], held: &'a Locks) -> Outcome<&'a [u8]> {
     let hash = hash_key(key);
     let item = counts::found(held[&find_shard(hash)].get(hash, key));
-    match item.map(|item| &item.value) {
-        Some(Value::Text(text)) => Ok(text),
-        Some(Value::Group(_)) => Err(WRONG_TYPE),
+    match item.map(Item::value) {
+        Some(View::Text(text)) => Ok(text),
+        Some(View::Group(_)) => Err(WRONG_TYPE),
         None => Ok(b""),
     }
 }

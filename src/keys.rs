@@ -118,7 +118,7 @@ impl Table {
 
     fn remove_last(&mut self, count: usize) -> Vec<Item> {
         let items = self.rows.items.iter().enumerate().rev();
-        let kept = items.filter(|(_, item)| !self.leaving.contains(&item.key));
+        let kept = items.filter(|(_, item)| !self.leaving.contains(item.key()));
         let places: Vec<_> = kept.take(count).map(|(place, _)| place).collect();
         let removed = places.into_iter().map(|place| self.remove_at(place));
         removed.collect()
@@ -136,7 +136,7 @@ impl Table {
         for key in changed.cloned().collect::<Vec<_>>() {
             self.mark_changes(&key, 0);
             let item = self.find(hash_key(&key), &key);
-            let kind = item.map(|position| self.rows.items[position].value.kind());
+            let kind = item.map(|position| self.rows.items[position].value().kind());
             self.note_ready(&key, kind.unwrap_or_default());
         }
     }
@@ -151,10 +151,10 @@ impl Found {
     ) -> Option<()> {
         let takes_all = pattern == b"*";
         for item in items {
-            let is_wanted = takes_all || scan::matches(pattern, &item.key);
-            if is_wanted && item.is_unexpired_at(now) && !item.value.has_ended() {
+            let is_wanted = takes_all || scan::matches(pattern, item.key());
+            if is_wanted && item.is_unexpired_at(now) && !item.value().has_ended() {
                 self.count += 1;
-                bulk(&item.key, &mut self.bulks)?;
+                bulk(item.key(), &mut self.bulks)?;
             }
         }
         Some(())
@@ -617,9 +617,9 @@ fn put(
     }
     let expiry = item.expiry();
     let value = if moves {
-        shard.remove(old, from)?.value
+        shard.remove(old, from)?.into_value()
     } else {
-        item.value.clone()
+        item.value().to_value()
     };
     if database == held.database {
         held.forget_idle(to);
@@ -815,7 +815,7 @@ fn try_shard(shard: usize, now: i64, held: &mut Locks) -> Option<Option<Key>> {
         let position = random() % room::most(database);
         let item = table.rows.items.get(position);
         let item = item.filter(|item| item.is_present());
-        item.map(|item| item.key.clone())
+        item.map(|item| item.key().into())
     })
 }
 
@@ -839,7 +839,7 @@ fn choose_from_all(
             let items: Vec<_> = items.collect();
             count += items.len();
             if !items.is_empty() && random() % count < items.len() {
-                chosen = Some(items[random() % items.len()].key.clone());
+                chosen = Some(items[random() % items.len()].key().into());
             }
         })?;
     }

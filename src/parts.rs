@@ -1,7 +1,7 @@
 use crate::stream::{Id, Stream};
 use crate::streams::{find_new_id, read_id, read_streams};
 use crate::{
-    Group, Hash, Item, Key, Locks, NEVER, SHARDS, Table, Value, commands, find_shard, hash_key,
+    Group, Hash, Item, Key, Locks, NEVER, SHARDS, Table, View, commands, find_shard, hash_key,
     keys, lists, parse_number, read_buffered,
     replicas::{self, write_request},
 };
@@ -114,18 +114,18 @@ fn can_be_short(item: &Item, name: &[u8]) -> bool {
     EXPIRING.contains(&name) || item.is_present()
 }
 
-fn length(value: &Value) -> usize {
+fn length(value: View) -> usize {
     value.group().map_or(0, Group::len)
 }
 
-fn stream(value: &Value) -> Option<&Stream> {
+fn stream(value: View<'_>) -> Option<&Stream> {
     match value.group() {
         Ok(Group::Stream(stream)) => Some(stream),
         _ => None,
     }
 }
 
-fn find_new(value: &Value, words: &[Key], in_front: bool) -> Option<Key> {
+fn find_new(value: View, words: &[Key], in_front: bool) -> Option<Key> {
     Some(match value.group() {
         Ok(Group::SortedSet(set)) => format!("{:e}", set.score(&words[3])?).into_bytes().into(),
         Ok(Group::List(list)) if in_front => list.get(0)?.into(),
@@ -134,7 +134,7 @@ fn find_new(value: &Value, words: &[Key], in_front: bool) -> Option<Key> {
     })
 }
 
-fn last_read(value: &Value, request: &[Key]) -> Option<Id> {
+fn last_read(value: View, request: &[Key]) -> Option<Id> {
     let read = read_streams(b"XREADGROUP", request).ok()?;
     Some(stream(value)?.groups.get(&**read.group?[0])?.last())
 }
@@ -178,11 +178,11 @@ impl Before {
     fn read(table: &Table, key: &Key, name: &[u8], request: &[Key]) -> Option<Before> {
         let item = &table.rows.items[table.find(hash_key(key), key)?];
         let is_short = can_be_short(item, name) && !table.dirty.contains(key);
-        let last = (name == b"XREADGROUP").then(|| last_read(&item.value, request));
+        let last = (name == b"XREADGROUP").then(|| last_read(item.value(), request));
         is_short.then(|| Before {
             key: key.clone(),
             expiry: item.expiry(),
-            length: length(&item.value),
+            length: length(item.value()),
             last: last.flatten().unwrap_or_default(),
         })
     }
@@ -294,7 +294,7 @@ impl Command {
         reply: &[u8],
         written: &mut Option<Vec<u8>>,
     ) -> Option<Vec<u8>> {
-        let (words, key, value) = (&self.words, &before.key, &item.value);
+        let (words, key, value) = (&self.words, &before.key, item.value());
         let changes_expiry = |name: &Key| EXPIRING.contains(&&**name);
         let is_same = item.expiry() == before.expiry || words.first().is_some_and(changes_expiry);
         is_same.then_some(())?;
@@ -415,7 +415,7 @@ impl Command {
         write_part(&before.key, stream, [name, consumer], &ids)
     }
 
-    fn move_value(&self, key: &Key, value: &Value) -> Option<Vec<u8>> {
+    fn move_value(&self, key: &Key, value: View) -> Option<Vec<u8>> {
         let words = &self.words;
         let [from_front, to_front] = match &*words[0] {
             b"RPOPLPUSH" | b"BRPOPLPUSH" => [false, true],
@@ -480,7 +480,7 @@ fn write_ends(key: &[u8], hash: &Hash, fields: Vec<&Key>) -> Option<Vec<u8>> {
     write_fields(&start, present.into_iter())
 }
 
-fn pop(name: &[u8], before: &Before, value: &Value) -> Option<Vec<u8>> {
+fn pop(name: &[u8], before: &Before, value: View) -> Option<Vec<u8>> {
     let count = before.length.checked_sub(length(value))?.to_string();
     join(name, &[&before.key, count.as_bytes()])
 }

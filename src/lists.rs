@@ -144,7 +144,7 @@ pub fn read_fields(
 ) -> Option<()> {
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
-    match counts::found(shard.get_with_ended(hash, key)).map(|item| item.value.group()) {
+    match counts::found(shard.get_with_ended(hash, key)).map(|item| item.value().group()) {
         Some(Ok(Group::Hash(hash))) => read(hash, replies),
         Some(_) => reply_text(WRONG_TYPE, replies),
         None => read(&Hash::default(), replies),
@@ -503,7 +503,7 @@ fn kind(key: &[u8], held: &mut Locks) -> Option<&'static str> {
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
     let item = shard.get(hash, key);
-    Some(item.map_or("none", |item| item.value.kind()))
+    Some(item.map_or("none", |item| item.value().kind()))
 }
 
 pub fn run(

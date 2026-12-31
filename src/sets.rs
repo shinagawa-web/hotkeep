@@ -290,7 +290,7 @@ fn count_places(length: usize, most: usize, is_shared: impl Fn(usize) -> bool) -
 fn find_set<'a>(key: &[u8], held: &'a Locks) -> Outcome<Option<&'a Set>> {
     let hash = hash_key(key);
     let item = held[&find_shard(hash)].get(hash, key);
-    match item.map(|item| item.value.group()) {
+    match item.map(|item| item.value().group()) {
         Some(Ok(Group::Set(set))) => Ok(Some(set)),
         Some(_) => Err(WRONG_TYPE),
         None => Ok(None),

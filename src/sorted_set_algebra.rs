@@ -39,7 +39,7 @@ impl<'a> Source<'a> {
     fn find(key: &[u8], shown: &'a Shown, held: &'a Locks) -> Outcome<Self> {
         let hash = hash_key(key);
         let item = counts::found(held[&find_shard(hash)].get(hash, key));
-        match item.map(|item| item.value.group()).transpose()? {
+        match item.map(|item| item.value().group()).transpose()? {
             Some(Group::Set(set)) => Ok(Source::Plain(set, shown)),
             Some(Group::SortedSet(set)) => Ok(Source::Sorted(set)),
             Some(_) => Err(WRONG_TYPE),

@@ -1,6 +1,6 @@
 use crate::parts::{join, lock, write};
 use crate::{
-    Group, Key, Locks, NEVER, SHARDS, Value, commands, find_shard, hash_key, keys, now, replicas,
+    Group, Key, Locks, NEVER, SHARDS, View, commands, find_shard, hash_key, keys, now, replicas,
     sort,
 };
 
@@ -63,7 +63,7 @@ fn place_keys(name: &[u8], request: &[Key], database: usize) -> Option<Vec<(usiz
     Some(keys.into_iter().enumerate().map(place).collect())
 }
 
-fn has_order(value: &Value) -> bool {
+fn has_order(value: View) -> bool {
     matches!(value.group(), Ok(Group::List(_)))
 }
 
@@ -80,7 +80,7 @@ impl Repeated {
             Some(&table.rows.items[table.find(hash_key(key), key)?])
         });
         let items: Vec<_> = items.collect();
-        let is_same = name != b"SORT" || items.first().is_some_and(|item| has_order(&item.value));
+        let is_same = name != b"SORT" || items.first().is_some_and(|item| has_order(item.value()));
         let first_end = items.iter().map(|item| item.expiry());
         let first_end = first_end.filter(|expiry| *expiry != NEVER).min();
         is_same.then_some(())?;

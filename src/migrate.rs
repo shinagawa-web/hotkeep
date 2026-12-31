@@ -12,8 +12,8 @@ use crate::counts;
 use crate::watch::Watching;
 use crate::{
     CLOCK, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REMOVE_PAUSE, SYNTAX_ERROR, Table,
-    Value, bulk, bulks, cluster, commands, find_shard, hash_key, keys, lock_shard, missing, now,
-    parse_number, read_line, scripts, values,
+    Value, View, bulk, bulks, cluster, commands, find_shard, hash_key, keys, lock_shard, missing,
+    now, parse_number, read_line, scripts, values,
 };
 
 const BUSY: &str = "-BUSYKEY Target key name already exists.\r\n";
@@ -87,7 +87,7 @@ pub fn dump(key: &[u8], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) 
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
     match counts::found(shard.get(hash, key)) {
-        Some(item) => bulk(&values::to_bytes(&item.value), replies)?,
+        Some(item) => bulk(&values::to_bytes(item.value()), replies)?,
         None => missing(protocol, replies),
     }
     Some(())
@@ -307,7 +307,7 @@ impl Migration {
             HOLDING.fetch_add(usize::from(tries > 0 && !self.is_holding), Relaxed);
             self.is_holding |= tries > 0;
             let mut watching = Watching::default();
-            let gone = (values::to_bytes(&Value::Text(Key::default())), 1);
+            let gone = (values::to_bytes(View::Text(b"")), 1);
             let found = until_free(|| read_key(from, &key, &mut watching)).await;
             if found.is_none() && cluster::is_on() {
                 continue;
@@ -422,7 +422,7 @@ fn read_key(database: usize, key: &Key, watching: &mut Watching) -> Option<Optio
     let mut held = Locks::new(database);
     let mut shard = lock_shard(hash, &mut held)?;
     let found = shard.get(hash, key);
-    let found = found.map(|item| (values::to_bytes(&item.value), item.expiry()));
+    let found = found.map(|item| (values::to_bytes(item.value()), item.expiry()));
     let is_first = found.is_some() && cluster::is_on() && shard.leaving.insert(key.clone());
     Some(found.filter(|_| is_first || !cluster::is_on()))
 }

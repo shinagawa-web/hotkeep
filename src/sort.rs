@@ -7,8 +7,9 @@ use crate::slots::may_leave_slot;
 use crate::sorted_set::{read_score, skip_spaces};
 use crate::whole::Shown;
 use crate::{
-    Group, Key, List, Locks, NEVER, NOT_A_NUMBER, Outcome, SHARDS, SYNTAX_ERROR, Value, WRONG_TYPE,
-    bulk, cluster, find_shard, hash_key, keys, lock_shard, missing, parse_number, shard_count,
+    Group, Key, List, Locks, NEVER, NOT_A_NUMBER, Outcome, SHARDS, SYNTAX_ERROR, Value, View,
+    WRONG_TYPE, bulk, cluster, find_shard, hash_key, keys, lock_shard, missing, parse_number,
+    shard_count,
 };
 
 const NOT_A_SCORE: &str = "-ERR One or more scores can't be converted into double\r\n";
@@ -131,7 +132,7 @@ impl Options<'_> {
         let hash = hash_key(key);
         let shown = Shown::new();
         let item = held[&find_shard(hash)].get(hash, key);
-        let group = item.and_then(|item| item.value.group().ok());
+        let group = item.and_then(|item| item.value().group().ok());
         let elements = group.and_then(|group| list_elements(group, &shown).ok());
         let elements = elements.unwrap_or_default();
         let patterns = self.by.map(|pattern| &**pattern);
@@ -151,7 +152,7 @@ impl Options<'_> {
         let Some(item) = counts::found(held[&find_shard(hash)].get(hash, key)) else {
             return Ok(Vec::new());
         };
-        let group = item.value.group()?;
+        let group = item.value().group()?;
         let mut elements = list_elements(group, shown)?;
         let has_order = !self.keeps_order || !matches!(group, Group::Set(_));
         let is_repeatable = self.target.is_some() || held.in_script;
@@ -227,13 +228,11 @@ fn find_value<'a>(pattern: &[u8], element: &'a [u8], held: &'a Locks) -> Option<
     let (key, field) = find_key(pattern, element)?;
     let hash = hash_key(&key);
     match (
-        &counts::found(held[&find_shard(hash)].get(hash, &key))?.value,
+        counts::found(held[&find_shard(hash)].get(hash, &key))?.value(),
         field,
     ) {
-        (Value::Text(text), None) => Some(text),
-        (Value::Group(group), Some(field)) if let Group::Hash(fields) = &**group => {
-            fields.get(field)
-        }
+        (View::Text(text), None) => Some(text),
+        (View::Group(Group::Hash(fields)), Some(field)) => fields.get(field),
         _ => None,
     }
 }

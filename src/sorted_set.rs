@@ -1123,7 +1123,7 @@ pub fn read(
 ) -> Option<()> {
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
-    match counts::found(shard.get(hash, key)).map(|item| item.value.group()) {
+    match counts::found(shard.get(hash, key)).map(|item| item.value().group()) {
         Some(Ok(Group::SortedSet(set))) => read(set, replies),
         Some(_) => {
             replies.extend(WRONG_TYPE.as_bytes());

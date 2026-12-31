@@ -5,8 +5,8 @@ use Overflow::{Fail, Limit, Wrap};
 
 use crate::strings::{change_text, read_text};
 use crate::{
-    Key, LENGTH_LIMIT, Locks, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Value, WRONG_TYPE, hash_key,
-    lock_shard, missing, parse_number,
+    Item, Key, LENGTH_LIMIT, Locks, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, View, WRONG_TYPE,
+    hash_key, lock_shard, missing, parse_number,
 };
 
 const BAD_TYPE: &str = "-ERR Invalid bitfield type. Use something like i16 u8. \
@@ -192,9 +192,9 @@ fn change(
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
     let is_new = shard.get(hash, key).is_none();
-    let grows = match shard.get(hash, key).map(|item| &item.value) {
-        Some(Value::Text(text)) => text.len() < end,
-        Some(Value::Group(_)) => {
+    let grows = match shard.get(hash, key).map(Item::value) {
+        Some(View::Text(text)) => text.len() < end,
+        Some(View::Group(_)) => {
             replies.extend(WRONG_TYPE.as_bytes());
             return Some(());
         }
