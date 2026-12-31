@@ -321,7 +321,7 @@ impl Cluster {
             owners: vec![None; SLOTS],
             ranges: OnceLock::new(),
             slots: BTreeMap::new(),
-            open: own.open,
+            open: BTreeMap::new(),
             claimed: vec![0; SLOTS],
             unclaimed: BTreeSet::new(),
             taken: BTreeMap::new(),
@@ -341,6 +341,7 @@ impl Cluster {
         while !bytes.is_empty() {
             cluster.learn(&Message::read(&mut bytes)?, now);
         }
+        cluster.open = own.open;
         cluster.close_slots();
         for node in cluster.nodes.values_mut().filter(|node| node.id != me) {
             node.seen = 0;
@@ -611,6 +612,15 @@ impl Cluster {
         }
     }
 
+    fn end_import(&mut self, slot: usize, shard: Id) {
+        let nodes = &self.nodes;
+        let ended = self.open.extract_if(slot as u16..=slot as u16, |_, open| {
+            let source = nodes.get(&open.other);
+            open.is_taken & source.is_some_and(|source| source.shard != shard)
+        });
+        ended.for_each(drop);
+    }
+
     fn close_slots(&mut self) {
         let owner = self.my_primary().map_or(self.me, |primary| primary.id);
         let owners = &self.owners;
@@ -747,6 +757,7 @@ impl Cluster {
             if has && (is_kept || is_free || is_newer()) {
                 lost += usize::from(owner == Some(followed));
                 self.set_owner(slot, Some(from));
+                self.end_import(slot, message.shard);
                 self.claimed[slot] = now;
             } else if is_kept && now > self.claimed[slot].max(confirmed) + RELEASE_TIME {
                 let is_back = self.given.get(&slot) > Some(&now);

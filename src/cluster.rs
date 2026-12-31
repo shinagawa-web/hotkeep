@@ -621,7 +621,7 @@ pub fn check_keys(
         return Some(Ok(()));
     }
     let state = [state, GIVING][usize::from(is_readable)];
-    let is_open = state == GIVING || state == TAKING && is_asking;
+    let is_open = state == GIVING || state == TAKING && (is_asking || name == b"MIGRATE");
     let is_answered = missing == 0 || state == TAKING && keys.len() == 1;
     let is_mixed = state == TAKING || missing < keys.len();
     Some(match (is_open, is_answered, is_mixed) {
