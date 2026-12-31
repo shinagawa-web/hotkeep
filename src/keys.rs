@@ -229,21 +229,24 @@ fn lock_first(table: &'static Shard, number: usize) -> Option<Locked> {
     })
 }
 
-fn lock_in_order(number: usize, held: &mut Locks) -> Option<()> {
-    let mut wanted = vec![number];
-    while let Some(number) = wanted.pop() {
+fn lock_in_order(mut number: usize, held: &mut Locks) -> Option<()> {
+    let mut wanted = Vec::new();
+    loop {
         let table = wait_for(&find_table(number)?.0, !held.tables.is_empty())?;
         if let (Some(table), Err(place)) = (table, held.tables.find(number)) {
             held.tables.insert(place, number, Locked(table));
-            continue;
+        } else {
+            wanted.push(number);
+            wanted.extend(held.tables.numbers());
+            wanted.sort_unstable_by(|number, other| other.cmp(number));
+            held.tables.clear();
+            thread::sleep(LOCK_PAUSE);
         }
-        wanted.push(number);
-        wanted.extend(held.tables.numbers());
-        wanted.sort_unstable_by(|number, other| other.cmp(number));
-        held.tables.clear();
-        thread::sleep(LOCK_PAUSE);
+        let Some(next) = wanted.pop() else {
+            return Some(());
+        };
+        number = next;
     }
-    Some(())
 }
 
 pub fn find_databases(name: &[u8], request: &[Key], database: usize) -> Vec<usize> {
