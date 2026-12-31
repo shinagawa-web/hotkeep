@@ -8,7 +8,7 @@ use std::task::Poll;
 use std::time::Duration;
 use std::{future::poll_fn, mem};
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::net::tcp::WriteHalf;
 use tokio::sync::Notify;
@@ -696,6 +696,38 @@ async fn keep_following(address: Address, round: u64, mut hands_over: bool) {
     }
 }
 
+async fn ask(
+    words: &[&[u8]],
+    start: &[u8],
+    input: &mut (impl AsyncBufRead + Unpin),
+    output: &mut WriteHalf<'_>,
+) -> Result<Vec<u8>> {
+    let mut request = Vec::new();
+    write_request(words, &mut request);
+    send(output, &mut request).await?;
+    let line = timeout(LINK_LIMIT, read_line(input, "")).await??;
+    let rest = line.strip_prefix(start).ok_or("refused")?;
+    Ok(rest.to_vec())
+}
+
+async fn check_target(
+    input: &mut (impl AsyncBufRead + Unpin),
+    output: &mut WriteHalf<'_>,
+) -> Result<()> {
+    let length = ask(&[b"INFO", b"replication"], b"$", input, output).await?;
+    let length = parse_number(&length, 0..=PIECE as i64).ok_or("no length")?;
+    let mut text = vec![0; length as usize + 2];
+    timeout(LINK_LIMIT, input.read_exact(&mut text)).await??;
+    let text = String::from_utf8_lossy(&text);
+    let name = format!("master_replid:{}", *NAME);
+    let has_data = ["master_link_status:up", &name].map(|line| text.contains(line));
+    if has_data != [true; 2] {
+        failover::end_without_change();
+        return Err("refused".into());
+    }
+    Ok(())
+}
+
 async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) -> Result<()> {
     let mut stream = timeout(LINK_LIMIT, TcpStream::connect((&**host, *port))).await??;
     stream.set_nodelay(true)?;
@@ -704,28 +736,24 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     let own = Some(hold(&crate::PASSWORD).clone());
     let own = own.filter(|own| cluster::is_on() && !own.is_empty());
     let password = password.or(own.as_deref().map(Key::from));
-    let mut greeting = Vec::new();
-    if let Some(password) = &password {
-        write_request(&[b"AUTH", password], &mut greeting);
-    }
-    if *hands_over {
-        write_request(&[b"REPLICAOF", b"NO", b"ONE"], &mut greeting);
-    }
-    let port = PORT.load(Relaxed).to_string();
-    write_request(&[b"HOTKEEP.FOLLOW", port.as_bytes()], &mut greeting);
     let mut client = Client::new(&stream, address, usize::MAX).ok_or("refused")?;
     client.listed.set(FROM_PRIMARY, true);
     let (input, mut output) = stream.split();
-    send(&mut output, &mut greeting).await?;
     let mut input = BufReader::with_capacity(PIECE, Input::new(input));
-    for _ in 0..1 + usize::from(password.is_some()) + usize::from(*hands_over) {
-        let line = timeout(LINK_LIMIT, read_line(&mut input, "")).await??;
-        line.starts_with(b"+").then_some(()).ok_or("refused")?;
+    if let Some(password) = &password {
+        ask(&[b"AUTH", password], b"+", &mut input, &mut output).await?;
     }
-    update_primary(round, |primary| primary.is_whole = false);
-    if mem::take(hands_over) {
+    if *hands_over {
+        check_target(&mut input, &mut output).await?;
+        let words: [&[u8]; 3] = [b"REPLICAOF", b"NO", b"ONE"];
+        ask(&words, b"+", &mut input, &mut output).await?;
+        *hands_over = false;
         failover::note_taken();
     }
+    let port = PORT.load(Relaxed).to_string();
+    let words = [b"HOTKEEP.FOLLOW", port.as_bytes()];
+    ask(&words, b"+", &mut input, &mut output).await?;
+    update_primary(round, |primary| primary.is_whole = false);
     let mut copy = Some(Copy::start(&mut client).await);
     let mut arrived = Arrived::new(client.database);
     loop {
