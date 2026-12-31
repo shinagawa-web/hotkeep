@@ -277,6 +277,7 @@ struct Table {
     number: usize,
     rows: Rows<Item>,
     counted: usize,
+    is_uncopied: bool,
     past: RefCell<BTreeSet<u32>>,
     dirty: BTreeSet<Key>,
     ended: Vec<(Key, Vec<Key>)>,
@@ -289,6 +290,15 @@ struct Table {
 }
 
 struct Locked(MutexGuard<'static, Table>);
+
+impl Locked {
+    fn new(mut table: MutexGuard<'static, Table>) -> Locked {
+        if mem::take(&mut table.is_uncopied) {
+            saving::copy_table(&table);
+        }
+        Locked(table)
+    }
+}
 
 enum Access<'a> {
     Taken(Locked),
@@ -421,15 +431,15 @@ enum SetReply {
 
 impl Shard {
     fn lock(&'static self) -> Option<Locked> {
-        self.0.lock().ok().map(Locked)
+        self.0.lock().ok().map(Locked::new)
     }
 
     fn try_lock(&'static self) -> Option<Locked> {
-        self.0.try_lock().ok().map(Locked)
+        self.0.try_lock().ok().map(Locked::new)
     }
 
     fn wait(&'static self) -> Option<Locked> {
-        wait_for(&self.0, false)?.map(Locked)
+        wait_for(&self.0, false)?.map(Locked::new)
     }
 
     fn remove_ended(&'static self, now: i64) -> bool {

@@ -1,16 +1,20 @@
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
+use std::iter::repeat_with;
 use std::mem;
+use std::sync::Mutex;
 use std::sync::atomic::{
     AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering::Acquire, Ordering::Relaxed,
     Ordering::Release,
 };
+use std::thread::sleep;
 
 use tokio::task::spawn_blocking;
 
 use crate::{
-    CHANGES, DATA, Key, Outcome, Result, SHARDS, SYNTAX_ERROR, database_count, find_shard,
-    find_table, functions, hash_key, now, open, shard_count, values,
+    CHANGES, Key, LOCK_PAUSE, Locks, Outcome, Result, SHARDS, SYNTAX_ERROR, TURN, Table,
+    database_count, find_shard, find_table, functions, hash_key, hold, keys, now, open,
+    shard_count, values,
 };
 
 const FILE: &str = "hotkeep.data";
@@ -38,6 +42,7 @@ static SAVED_AT: AtomicI64 = AtomicI64::new(0);
 static SECONDS: AtomicI64 = AtomicI64::new(-1);
 static IS_SAVED: AtomicBool = AtomicBool::new(true);
 static SAVED_CHANGES: AtomicU64 = AtomicU64::new(0);
+static COPIED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum After {
@@ -87,23 +92,19 @@ impl Saving {
     }
 
     fn copy(mut self) -> Option<Saving> {
+        let mut held = repeat_with(hold_data).flatten().next()?;
         let mut piece = vec![FUNCTIONS];
         write_bytes(&functions::dump()?, &mut piece);
         self.pieces.push(piece);
-        for (database, shards) in DATA[..database_count()].iter().enumerate() {
-            for shard in shards.get().into_iter().flatten() {
-                let mut piece = Vec::new();
-                for item in &shard.lock()?.rows.items {
-                    let value = values::to_bytes(&item.value);
-                    piece.push(database as u8);
-                    piece.extend(item.expiry().to_le_bytes());
-                    for bytes in [&*item.key, &value] {
-                        write_bytes(bytes, &mut piece);
-                    }
-                }
-                self.pieces.push(piece);
-            }
+        for table in held.tables.values_mut() {
+            table.is_uncopied = true;
         }
+        let numbers: Vec<_> = held.tables.numbers().collect();
+        drop(held);
+        for number in numbers {
+            find_table(number)?.lock()?;
+        }
+        self.pieces.append(&mut hold(&COPIED));
         Some(self)
     }
 
@@ -139,6 +140,27 @@ impl Saving {
         SAVED_CHANGES.store(self.changes, Relaxed);
         Ok(())
     }
+}
+
+fn hold_data() -> Option<Locks> {
+    sleep(LOCK_PAUSE);
+    let mut held = Locks::new(0);
+    held.turn = TURN.lock().ok();
+    keys::lock_everything(database_count(), &mut held)?;
+    Some(held)
+}
+
+pub fn copy_table(table: &Table) {
+    let mut piece = Vec::new();
+    for item in &table.rows.items {
+        let value = values::to_bytes(&item.value);
+        piece.push((table.number / SHARDS) as u8);
+        piece.extend(item.expiry().to_le_bytes());
+        for bytes in [&*item.key, &value] {
+            write_bytes(bytes, &mut piece);
+        }
+    }
+    hold(&COPIED).push(piece);
 }
 
 fn change_phase(from: u8, to: u8) -> Option<()> {
