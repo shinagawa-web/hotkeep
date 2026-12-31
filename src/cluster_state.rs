@@ -204,6 +204,12 @@ impl Message {
         }
     }
 
+    fn is_after(&self, owner: &Node, slot: usize) -> bool {
+        let open = self.open.get(&(slot as u16));
+        let is_taken = open.is_some_and(|open| open.is_taken & (open.other == owner.id));
+        (self.epoch, is_taken) > (owner.epoch, false)
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut bytes = START.to_vec();
         bytes.push(self.kind);
@@ -733,14 +739,14 @@ impl Cluster {
         self.epoch = self.epoch.max(message.current_epoch).max(message.epoch);
         let told = [&message.slots, &NO_SLOTS[..]][usize::from(message.primary.is_some())];
         let is_same = self.bits(from) == told;
-        let is_old = me.epoch < message.epoch;
+        let is_old = me.epoch <= message.epoch;
         let is_related = me.shard == message.shard;
         let mut taken = self.taken.clone();
         taken.retain(|slot, (other, until)| {
             let open = message.open.get(slot);
             let from_me = open.is_some_and(|open| open.is_taken & (open.other == self.me));
             let is_later = from_me & (*other != from);
-            let is_kept = !is_related & !is_later & !self.open.contains_key(slot);
+            let is_kept = !is_related & !is_later;
             is_kept & is_old & has(told, usize::from(*slot)) & (now < *until)
         });
         let confirmed = self.slots.get_mut(&from).map_or(0, |slots| {
@@ -751,7 +757,7 @@ impl Cluster {
             let has = has(told, slot) && !taken.contains_key(&(slot as u16));
             let owner = self.owners[slot];
             let before = || self.nodes.get(&owner?);
-            let is_newer = || before().is_none_or(|node| node.epoch < message.epoch);
+            let is_newer = || before().is_none_or(|node| message.is_after(node, slot));
             let is_kept = owner == Some(from);
             let is_free = self.unclaimed.contains(&slot);
             if has && (is_kept || is_free || is_newer()) {
