@@ -11,11 +11,13 @@ use tokio::task::AbortHandle;
 
 use crate::clients::{Client, MONITOR};
 use crate::measures::{MONITORED, change_flag, hold};
+use crate::slots::find_slot;
 use crate::{ERROR_LIMIT, Key, REPLIES_LIMIT, bulk, bulks, missing, scan, shorten};
 
 const WAITING_LIMIT: usize = 32 * 1024 * 1024;
 const MESSAGE_MEMORY: usize = 64;
 const SHARDED: usize = 2;
+const ENDED: u8 = b'-';
 
 type Message = Arc<Vec<u8>>;
 type Names = BTreeMap<Key, BTreeMap<u64, Arc<Subscriber>>>;
@@ -98,9 +100,20 @@ impl Subscriptions {
         Some(())
     }
 
-    fn write(&self, message: &Message, protocol: i64, replies: &mut Vec<u8>) {
+    fn end(&mut self, name: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+        let name = self.names[SHARDED].get(name)?.clone();
+        self.leave(SHARDED, &name)?;
+        let count = self.count(SHARDED);
+        confirm(b"sunsubscribe", Some(&name), count, protocol, replies)
+    }
+
+    fn write(&mut self, message: &Message, protocol: i64, replies: &mut Vec<u8>) {
         let length = message.len() + MESSAGE_MEMORY;
         self.subscriber.waiting.fetch_sub(length, Relaxed);
+        if let [ENDED, name @ ..] = &message[..] {
+            self.end(name, protocol, replies);
+            return;
+        }
         if message.first() != Some(&b'+') {
             replies.push(start(protocol));
         }
@@ -136,6 +149,8 @@ impl Client {
             {
                 subscriptions.write(&message, self.protocol, replies);
             }
+            let counts = subscriptions.names.each_ref().map(BTreeSet::len);
+            self.listed.note_subscriptions(counts);
             if !self.is_monitor && subscriptions.is_over() {
                 self.subscriptions = None;
             }
@@ -208,26 +223,44 @@ pub fn change(
     }
     let kind = name.to_ascii_lowercase();
     for name in names {
-        replies.push(start(client.protocol));
-        replies.extend(b"3\r\n");
-        bulk(&kind, replies)?;
         match name {
-            Some(name) => {
-                if joins {
-                    all.join(group, name)?;
-                } else {
-                    all.leave(group, name)?;
-                }
-                bulk(name, replies)?;
-            }
-            None => missing(client.protocol, replies),
+            Some(name) if joins => all.join(group, name)?,
+            Some(name) => all.leave(group, name)?,
+            None => {}
         }
-        write!(replies, ":{}\r\n", all.count(group)).ok()?;
+        confirm(&kind, name, all.count(group), client.protocol, replies)?;
     }
     client
         .listed
         .note_subscriptions(all.names.each_ref().map(BTreeSet::len));
     client.subscriptions = subscriptions;
+    Some(())
+}
+
+fn confirm(
+    kind: &[u8],
+    name: Option<&Key>,
+    count: usize,
+    protocol: i64,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    replies.push(start(protocol));
+    replies.extend(b"3\r\n");
+    bulk(kind, replies)?;
+    match name {
+        Some(name) => bulk(name, replies)?,
+        None => missing(protocol, replies),
+    }
+    write!(replies, ":{count}\r\n").ok()
+}
+
+pub fn end_sharded(slots: &BTreeSet<usize>) -> Option<()> {
+    let channels = CHANNELS.lock().ok()?;
+    let sharded = channels[SHARDED].iter();
+    for (name, subscribers) in sharded.filter(|(name, _)| slots.contains(&find_slot(name))) {
+        let message = Arc::new([&[ENDED], &name[..]].concat());
+        subscribers.values().for_each(|one| one.send(&message));
+    }
     Some(())
 }
 
