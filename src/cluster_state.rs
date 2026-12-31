@@ -872,7 +872,8 @@ impl Cluster {
             let is_newer = || before().is_none_or(|node| message.is_after(node, slot));
             let is_kept = owner == Some(from);
             let is_released = now > self.claimed[slot].max(confirmed) + RELEASE_TIME;
-            let is_back = is_released & (self.given.get(&slot) > Some(&now));
+            let is_gone = is_released & !self::has(&message.slots, slot);
+            let is_back = is_gone & (self.given.get(&slot) > Some(&now));
             if has && (is_kept || is_free || is_newer()) {
                 lost += usize::from(owner == Some(followed));
                 self.set_owner(slot, Some(from));
