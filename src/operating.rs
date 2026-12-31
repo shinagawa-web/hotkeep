@@ -319,8 +319,7 @@ fn histograms(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()
         let mut parts = [name].into_iter().chain(container);
         parts.any(|part| names.iter().any(|wanted| wanted.eq_ignore_ascii_case(part)))
     };
-    let mut found = calls::list_times();
-    found.retain(|(name, _)| names.is_empty() || is_wanted(name));
+    let found = calls::list_times(|name| names.is_empty() || is_wanted(name));
     replies.extend(map(found.len(), protocol).into_bytes());
     for (name, counts) in found {
         bulk(&name, replies).ok_or("")?;
