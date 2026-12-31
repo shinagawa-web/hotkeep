@@ -73,6 +73,10 @@ pub fn note_taken() {
     TAKEN.notify_waiters();
 }
 
+pub fn end_without_change() {
+    ABORTED.notify_waiters();
+}
+
 fn read_options(words: &[Key]) -> Outcome<Options> {
     let mut options = Options::default();
     let mut rest = words;
