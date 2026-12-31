@@ -2731,6 +2731,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 if !is_usual {
                     writing = failover::start_write(&request, transaction.as_ref()).await;
                 }
+                let position = replicas::position();
                 let before = replies.len();
                 let is_quick = meter.is_quick(&request, client);
                 is_plain = is_quick && is_usual && !is_refused_now(&request);
@@ -2762,6 +2763,9 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                     )
                     .await
                 };
+                if writing.is_some() && replicas::position() > position {
+                    client.written = replicas::position();
+                }
                 let is_refused = scripts::REFUSED.take();
                 replies.truncate([replies.len(), before][usize::from(is_refused)]);
                 let busy = scripts::busy_reply().as_bytes();

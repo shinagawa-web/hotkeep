@@ -538,7 +538,7 @@ pub async fn wait_until_same(target: &Option<Address>, position: u64) -> Address
 }
 
 impl Wait {
-    fn read(count: &[u8], time: &[u8]) -> Outcome<Wait> {
+    fn read(count: &[u8], time: &[u8], position: u64) -> Outcome<Wait> {
         (!is_following()).then_some(()).ok_or(NO_WAIT)?;
         let count = operating::read_wait_count(count)?;
         let time = operating::read_wait_time(time)?;
@@ -546,7 +546,7 @@ impl Wait {
         Ok(Wait {
             count,
             limit: limit.map_or(Duration::MAX, Duration::from_millis),
-            position: POSITION.load(Relaxed),
+            position,
         })
     }
 
@@ -581,7 +581,7 @@ pub fn wait(
     held: &Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    match Wait::read(count, time) {
+    match Wait::read(count, time, client.written) {
         Ok(wait) => {
             let count = count_confirmed(wait.position)?;
             if held.in_multi || count >= wait.count {
