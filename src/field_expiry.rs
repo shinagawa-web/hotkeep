@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::mem;
 use std::sync::atomic::Ordering::Relaxed;
 
+use crate::ends::{Due, change_due};
 use crate::hashes::{WRONG_COUNT, read_fields};
 use crate::replicas::field_time;
 use crate::{
@@ -23,39 +24,6 @@ const ORDER_MEMORY: usize = 26;
 
 pub fn is_past(expiry: i64, now: i64) -> bool {
     expiry != NEVER && expiry <= now
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Due {
-    high: i32,
-    low: u32,
-    position: u32,
-}
-
-impl Due {
-    fn new(expiry: i64, position: usize) -> Due {
-        Due {
-            high: (expiry >> 32) as i32,
-            low: expiry as u32,
-            position: position as u32,
-        }
-    }
-
-    fn expiry(self) -> i64 {
-        i64::from(self.high) << 32 | i64::from(self.low)
-    }
-}
-
-fn change_due(order: &mut BTreeSet<Due>, position: usize, before: i64, after: i64) {
-    if before == after {
-        return;
-    }
-    if before != NEVER {
-        order.remove(&Due::new(before, position));
-    }
-    if after != NEVER {
-        order.insert(Due::new(after, position));
-    }
 }
 
 #[derive(Clone)]
@@ -233,7 +201,7 @@ impl Hash {
             Hash::Small(packed) => packed.times().position(|time| is_past(time, now)),
             Hash::Expiring(expiring) => {
                 let expired = expiring.order.range(..Due::new(now + 1, 0)).next_back();
-                expired.map(|due| due.position as usize)
+                expired.map(|due| due.position())
             }
             _ => None,
         }
@@ -254,7 +222,7 @@ impl Hash {
         let expired: Vec<_> = match self {
             Hash::Expiring(expiring) => {
                 let expired = expiring.order.range(..Due::new(now + 1, 0)).take(most);
-                expired.map(|due| due.position as usize).collect()
+                expired.map(|due| due.position()).collect()
             }
             _ => {
                 let places = 0..self.len();
@@ -412,10 +380,10 @@ impl Table {
     pub fn remove_expired_fields(&mut self, now: i64) -> Vec<Value> {
         let mut removed = Vec::new();
         while removed.len() < REMOVED_TOGETHER
-            && let Some((expiry, position)) = self.field_expiries.first()
-            && *expiry <= now
+            && let Some(due) = self.field_expiries.first()
+            && due.expiry() <= now
         {
-            let position = *position as usize;
+            let position = due.position();
             if self.rows.items[position].is_present() {
                 let most = REMOVED_TOGETHER - removed.len();
                 removed.extend(self.remove_fields(position, now, most));
@@ -427,8 +395,8 @@ impl Table {
     }
 
     pub fn remove_ended_hashes(&mut self, now: i64) -> Vec<Item> {
-        let due = self.field_expiries.range(..(now + 1, 0));
-        let due = due.map(|(_, position)| *position as usize);
+        let due = self.field_expiries.range(..Due::new(now + 1, 0));
+        let due = due.map(|due| due.position());
         let ended = due.filter(|position| !self.rows.items[*position].is_present());
         let mut ended = ended.collect::<Vec<_>>();
         ended.sort_unstable();
