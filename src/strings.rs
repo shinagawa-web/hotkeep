@@ -7,9 +7,9 @@ use crate::sorted_set::NOT_A_FLOAT;
 use crate::{
     Item, Key, LENGTH_LIMIT, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, SetOptions,
     SetReply, Table, Value, WRONG_TYPE, add, bit_fields, bit_operations, bits, bulk, change_stored,
-    find_range, from_start, get, get_and_remove, hash_key, hyperloglog, lock_shard, missing, now,
-    parse_number, read_expiry, read_options, read_positions, set, set_all, strings_with_options,
-    wrong_number,
+    find_range, from_start, get_all, get_and_remove, hash_key, hyperloglog, lock_shard, missing,
+    now, parse_number, read_expiry, read_options, read_positions, set, set_all,
+    strings_with_options, wrong_number,
 };
 
 pub const NOT_FINITE: &str = "-ERR increment would produce NaN or Infinity\r\n";
@@ -268,9 +268,7 @@ pub fn run(
     match (name, &mut *request) {
         (b"MGET", [_, _, ..]) => {
             replies.extend(format!("*{}\r\n", request.len() - 1).into_bytes());
-            for key in &request[1..] {
-                get(name, key, protocol, held, replies)?;
-            }
+            get_all(&request[1..], protocol, held, replies)?;
         }
         (b"INCR", [_, key]) => add(key, 1, held, replies)?,
         (b"DECR", [_, key]) => add(key, -1, held, replies)?,

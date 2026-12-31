@@ -3713,6 +3713,18 @@ fn get_hashed(
     Some(())
 }
 
+fn get_all(keys: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+    let hashes: Vec<_> = keys.iter().map(|key| hash_key(key)).collect();
+    for (hashes, keys) in in_groups(&hashes, keys) {
+        let items = held.fetch(hashes);
+        items.iter().flatten().for_each(|item| item.touch_value());
+        for (hash, key) in hashes.iter().zip(keys) {
+            get_hashed(b"MGET", *hash, key, protocol, held, replies)?;
+        }
+    }
+    Some(())
+}
+
 fn hash_all(keys: &[Key], is_whole: bool, held: &mut Locks) -> Option<Vec<u64>> {
     if keys.len() > 1 && (is_whole || has_many(held.database)) {
         return lock_all(keys.iter(), held);
