@@ -2,11 +2,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::ffi::{CStr, c_void};
+use std::hint::spin_loop;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 use std::{mem, thread};
 
@@ -28,9 +29,9 @@ use crate::script_libraries::read_raw_text;
 use crate::slots::find_slot;
 use crate::{
     ALL_KEYS, ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, NOT_AWAITED, OUT_OF_MEMORY,
-    Outcome, POLICY, REDIS_VERSION, SHARDS, STORED, TURN, bulk, cluster, database_count,
+    Outcome, POLICY, REDIS_VERSION, SHARDS, SPINS, STORED, TURN, bulk, cluster, database_count,
     find_shard, functions, hash_key, is_full, keys, migrate, missing, parse_number, replicas,
-    script_libraries, select, shorten, split_words, wait_for,
+    script_keys, script_libraries, select, shorten, split_words, wait_for,
 };
 
 const BUSY: &str =
@@ -54,6 +55,7 @@ const ONLY_READS: &str = "ERR Write commands are not allowed from read-only scri
 const WRONG_NUMBER: &str = "ERR Wrong number of args calling command from script";
 const OTHER_SLOT: &str = "ERR Script attempted to access keys that do not hash to the same slot";
 const WRONG_NUMBER_START: &[u8] = b"-ERR wrong number of arguments for '";
+const LATE_SPINS: usize = 10_000_000;
 const TOO_DEEP: &str = "-ERR reached lua stack limit\r\n";
 const MEMORY: usize = 256 * 1024 * 1024;
 const DEPTH: usize = 100;
@@ -183,8 +185,6 @@ const SHRINKING_COMMANDS: &[&[u8]] = &[
 
 const OPENING_COMMANDS: [&[u8]; 4] = [b"COPY", b"MOVE", b"SELECT", b"SWAPDB"];
 
-const WAYS_AROUND: [&str; 4] = ["_G", "load", "loadstring", "server"];
-
 const UNKNOWN: u8 = 0;
 const KEEPS: u8 = 1;
 const STRAYS: u8 = 2;
@@ -194,7 +194,6 @@ const WROTE: u8 = 1;
 const KILLED: u8 = 2;
 
 pub static AWAITED: AtomicUsize = AtomicUsize::new(NOT_AWAITED);
-pub static LATE: AtomicUsize = AtomicUsize::new(0);
 pub static WERE_RUN: AtomicBool = AtomicBool::new(false);
 static LONG: AtomicUsize = AtomicUsize::new(0);
 static LONG_FUNCTION: AtomicBool = AtomicBool::new(false);
@@ -281,6 +280,8 @@ struct Run<'a> {
     first_slot: Option<usize>,
     slot: Option<usize>,
     strays: bool,
+    may_stray: bool,
+    has_changed: bool,
     stage: Arc<AtomicU8>,
     protocol: Arc<AtomicU8>,
     tally: Tally,
@@ -304,15 +305,15 @@ impl Script {
             not_in_cluster: has("no-cluster"),
             ignores_limit: has("allow-oom"),
             adds_data: has_flags && !has("allow-oom") && !has("no-writes"),
-            names_all_keys: str::from_utf8(text).is_ok_and(names_all_keys),
+            names_all_keys: script_keys::keeps_to_keys(skip_first_line(text)),
             habit: AtomicU8::new(UNKNOWN),
         }
     }
 
     fn expected_habit(&self) -> u8 {
-        match self.names_all_keys {
-            true => KEEPS,
-            false => self.habit.load(Relaxed),
+        match self.habit.load(Relaxed) {
+            UNKNOWN if self.names_all_keys => KEEPS,
+            habit => habit,
         }
     }
 }
@@ -609,7 +610,7 @@ fn skip_first_line(text: &[u8]) -> &[u8] {
 }
 
 pub fn is_straying() -> bool {
-    AWAITED.load(Relaxed) != NOT_AWAITED || LATE.load(Relaxed) > 0
+    AWAITED.load(Relaxed) != NOT_AWAITED
 }
 
 pub fn use_state<T>(action: impl FnOnce(&mut State) -> T) -> Option<T> {
@@ -679,33 +680,6 @@ pub fn keeps_to_keys(name: &[u8], request: &[Key]) -> bool {
     let is_script = name.starts_with(b"EVAL") && request.len() > 2;
     let known = is_script.then(|| find_known(name, &request[1])).flatten();
     known.is_some_and(|(_, script)| script.names_all_keys)
-}
-
-fn names_all_keys(text: &str) -> bool {
-    let mut words = text.split(|letter: char| !letter.is_ascii_alphanumeric() && letter != '_');
-    let mut parts = text.split("redis");
-    let start = parts.next().unwrap_or_default();
-    !words.any(|word| WAYS_AROUND.contains(&word))
-        && !start.contains("KEYS")
-        && parts.all(|part| skip_named_key(part).is_some_and(|rest| !rest.contains("KEYS")))
-}
-
-fn skip_named_key(part: &str) -> Option<&str> {
-    let part = part.strip_prefix('.')?;
-    let Some(call) = part.strip_prefix("call").or(part.strip_prefix("pcall")) else {
-        return part.starts_with(char::is_alphabetic).then_some(part);
-    };
-    let words = call.strip_prefix('(')?.trim_start_matches(' ');
-    let quote = ["'", "\""]
-        .into_iter()
-        .find(|quote| words.starts_with(quote))?;
-    let (name, rest) = words[1..].split_once(quote)?;
-    let has_one_key = commands::has_one_key(name.to_ascii_uppercase().as_bytes());
-    let rest = rest.trim_start_matches(' ').strip_prefix(',')?;
-    let place = rest.trim_start_matches(' ').strip_prefix("KEYS[")?;
-    let rest = place.trim_start_matches(|digit: char| digit.is_ascii_digit());
-    let rest = rest.strip_prefix(']')?.trim_start_matches(' ');
-    (has_one_key && rest.starts_with([',', ')'])).then_some(rest)
 }
 
 fn read_script(text: &[u8]) -> Result<Script, String> {
@@ -812,6 +786,12 @@ pub fn lock_ahead(name: &[u8], request: &[Key], held: &mut Locks) -> Option<()> 
     lock_before(habit, held)
 }
 
+fn try_turn() -> Option<MutexGuard<'static, ()>> {
+    let turn = TURN.try_lock().ok();
+    turn.is_none().then(spin_loop);
+    turn
+}
+
 fn lock_before(habit: u8, held: &mut Locks) -> Option<()> {
     let locks_all = habit == UNKNOWN || measures::is_monitored();
     if locks_all || habit == STRAYS {
@@ -878,16 +858,16 @@ pub fn run(
     declared.dedup();
     let (database, in_multi, protocol) = (held.database, held.in_multi, client.protocol);
     let mut result = None;
+    let mut expected = script.expected_habit();
     while result.is_none() {
         let habit = script.habit.load(Relaxed);
         if held.is_free() && held.turn.is_none() {
-            lock_before(script.expected_habit(), held)?;
+            lock_before(expected, held)?;
         }
         if !in_multi {
             keys::lock_sorted(declared.iter().copied(), held)?;
         }
         (held.in_multi, held.in_script, held.missed) = (true, true, false);
-        held.has_effect = false;
         let stage = Arc::new(AtomicU8::new(RUNS));
         let slot = names
             .first()
@@ -903,6 +883,8 @@ pub fn run(
             first_slot: slot,
             slot,
             strays: false,
+            may_stray: !script.names_all_keys,
+            has_changed: false,
             stage: stage.clone(),
             protocol: stage.clone(),
             tally: Tally::new(),
@@ -913,7 +895,7 @@ pub fn run(
             is_function.then(|| (String::from_utf8_lossy(text).into(), request.to_vec()));
         let reply =
             use_state(|state| start(state, &hash, &script, names, values, function, &mut run));
-        let (strays, tally) = (run.strays, run.tally);
+        let (strays, has_changed, tally) = (run.strays, run.has_changed, run.tally);
         NAMED.set(run.named);
         let missed = held.missed;
         let strays = strays || missed;
@@ -926,7 +908,8 @@ pub fn run(
                 .habit
                 .store([KEEPS, STRAYS][usize::from(strays)], Relaxed);
         }
-        if !missed | in_multi | held.has_effect {
+        expected = STRAYS;
+        if !missed | in_multi | has_changed {
             tally.end(client);
             result = Some(reply??);
         }
@@ -1155,7 +1138,13 @@ impl Run<'_> {
         }
         let place = named.place;
         let place = place.unwrap_or_else(|| calls::find_place(&named.name, &request));
-        let answer = self.call(&named, &mut request);
+        let answer = match self.held.missed {
+            true => Err(LOCK_MISSED.into()),
+            false => self.call(&named, &mut request),
+        };
+        if self.held.missed {
+            self.has_changed |= self.stage.swap(KILLED, Relaxed) == WROTE;
+        }
         self.tally.note(place, &answer);
         self.named = named;
         answer
@@ -1214,6 +1203,9 @@ impl Run<'_> {
         if self.reads_only && SPREADING_COMMANDS.contains(&name) {
             return Err(ONLY_READS.into());
         }
+        if named.is_write || SPREADING_COMMANDS.contains(&name) {
+            self.take_turn(self.may_stray).ok_or(LOCK_MISSED)?;
+        }
         if named.is_write && !commands::is_help(name, request) {
             self.check_write(name, request)?;
         }
@@ -1221,7 +1213,6 @@ impl Run<'_> {
             keys::lock_tables([0].into(), self.held).ok_or(LOCK_MISSED)?;
         }
         self.note_shards(named, request).ok_or(LOCK_MISSED)?;
-        self.held.has_effect |= named.is_write || SPREADING_COMMANDS.contains(&name);
         let mut reply = Vec::with_capacity(REPLY_ROOM);
         measures::show_line(self.client, self.client.database, self.client.address);
         let inner = measures::watch_inner(name, request, 0, self.client);
@@ -1265,6 +1256,16 @@ impl Run<'_> {
         (before != Err(KILLED)).then_some(()).ok_or(KILLED_REPLY)
     }
 
+    fn take_turn(&mut self, is_needed: bool) -> Option<()> {
+        if is_needed && self.held.turn.is_none() {
+            let has_changed = self.stage.load(Relaxed) == WROTE;
+            let tries = [SPINS, LATE_SPINS][usize::from(has_changed)];
+            self.held.turn = (0..tries).find_map(|_| try_turn());
+            self.held.missed = self.held.turn.is_none();
+        }
+        (!self.held.missed).then_some(())
+    }
+
     fn is_declared(&self, number: usize) -> bool {
         self.declared.binary_search(&number).is_ok()
     }
@@ -1274,6 +1275,7 @@ impl Run<'_> {
             let shard = find_shard(hash_key(&request[1]));
             let number = self.held.database * SHARDS + shard;
             self.strays |= !self.is_declared(number);
+            self.take_turn(self.strays && !self.may_stray)?;
             return keys::lock_sorted([number].into_iter(), self.held);
         }
         let name = &*named.name;
@@ -1285,7 +1287,7 @@ impl Run<'_> {
             }),
             shards => matches!(shards, Some(Shards::All)),
         };
-        Some(())
+        self.take_turn(self.strays && !self.may_stray)
     }
 }
 

@@ -95,7 +95,9 @@ mod replicas;
 mod room;
 mod saving;
 mod scan;
+mod script_keys;
 mod script_libraries;
+mod script_words;
 mod scripts;
 mod server;
 mod sets;
@@ -144,7 +146,6 @@ const BULK_EXTRA: usize = 32;
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 const SPINS: usize = 200;
 const LOCK_STARTS: usize = 8;
-const LATE_TRIES: usize = 1000;
 const NOT_AWAITED: usize = usize::MAX;
 const FREED_AT_ONCE: usize = 4096;
 const LOCK_PAUSE: Duration = Duration::from_micros(20);
@@ -285,7 +286,6 @@ struct Locks {
     in_multi: bool,
     in_script: bool,
     missed: bool,
-    has_effect: bool,
     idle: Option<Vec<(Key, u32)>>,
     is_noted_later: bool,
     turn: Option<MutexGuard<'static, ()>>,
