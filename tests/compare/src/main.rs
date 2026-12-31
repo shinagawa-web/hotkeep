@@ -3795,6 +3795,11 @@ fn has_any_order(words: &[Vec<u8>]) -> bool {
     is_one_of(words, &["LCS"]) || known.any(|known| is_one_of(words, &[known.command]))
 }
 
+fn misses_places(words: &[Vec<u8>]) -> bool {
+    let name = words[0].to_ascii_uppercase();
+    name == b"GEOSEARCH" || name.starts_with(b"GEORADIUS")
+}
+
 fn is_refused_subcommand(words: &[Vec<u8>]) -> bool {
     is_one_of(words, &["ACL", "CLIENT"]) && !has_word(words, b"SETNAME")
 }
@@ -3843,7 +3848,9 @@ impl Script {
             words.push(word.clone());
             call.push_str(&format!(", {name}[{}]", words.len()));
         }
-        if has_any_order(&words) {
+        if misses_places(&words) {
+            format!("type(redis.pcall{call}))")
+        } else if has_any_order(&words) {
             format!("shape(redis.pcall{call}))")
         } else {
             format!("{}{call})", random.pick(&SCRIPT_CALLS))
