@@ -15,7 +15,7 @@ use crate::{
     let_others_run, lock_shard, lock_table, missing, now, parse_number, random, room, run_noted,
     scan, select, shard_count, shorten, wait_for,
 };
-use crate::{commands, copies, counts, operating, replicas, scripts};
+use crate::{commands, copies, counts, measures, operating, replicas, scripts};
 
 pub const NO_KEY: &str = "-ERR no such key\r\n";
 const NO_SWAP: &str = "-ERR SWAPDB is not allowed in cluster mode\r\n";
@@ -881,6 +881,7 @@ pub fn remove_all(
     } else {
         held.database..held.database + 1
     };
+    measures::forget_hot_keys(&databases);
     let numbers = databases.start * SHARDS..databases.end * SHARDS;
     if !lock_all_used(databases.clone(), held)? {
         lock_opened(databases, held)?;

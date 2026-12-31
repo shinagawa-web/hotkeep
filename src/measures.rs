@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Display;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -193,6 +193,9 @@ impl Setting {
         LARGE.store(large as i64, Relaxed);
         change_flag(ALL_TIMED, (0..SHORT_TIME).contains(&slow.get()));
         change_flag(HOT_KEYS, SETTINGS[TOP].get() > 0);
+        if SETTINGS[TOP].get() == 0 {
+            forget_hot_keys(&(0..usize::MAX));
+        }
         shorten_logs();
     }
 }
@@ -479,10 +482,11 @@ pub fn hot_keys() -> Vec<(HotKey, u64)> {
         .collect()
 }
 
-pub fn forget_hot_keys() {
+pub fn forget_hot_keys(databases: &Range<usize>) {
+    let is_kept = |(database, _): &HotKey| !databases.contains(database);
     let mut hot = hold(&HOT);
-    hot.counts.clear();
-    hot.last.clear();
+    hot.counts.retain(|key, _| is_kept(key));
+    hot.last.retain(|(_, key)| is_kept(key));
 }
 
 fn find_times(command: usize) -> Arc<Times> {
