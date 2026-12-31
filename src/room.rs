@@ -75,20 +75,30 @@ pub fn next_used(database: usize, from: usize) -> usize {
     SHARDS
 }
 
-pub fn list_used(databases: &[usize]) -> Vec<usize> {
-    let words = (0..shard_count() / 64).map(|place| {
+fn all_used(databases: &[usize]) -> impl Iterator<Item = u64> {
+    (0..shard_count() / 64).map(|place| {
         let words = databases
             .iter()
             .map(|database| &ROOM[*database].used[place]);
         words.fold(0, |all, word| all | word.load(Relaxed))
-    });
-    let shards = words.enumerate().flat_map(|(place, mut word)| {
-        (0..word.count_ones()).map(move |_| {
-            let bit = word.trailing_zeros() as usize;
-            word &= word - 1;
-            place * 64 + bit
-        })
-    });
+    })
+}
+
+pub fn count_used(databases: &[usize]) -> usize {
+    let counts = all_used(databases).map(|word| word.count_ones() as usize);
+    counts.sum()
+}
+
+pub fn list_used(databases: &[usize]) -> Vec<usize> {
+    let shards = all_used(databases)
+        .enumerate()
+        .flat_map(|(place, mut word)| {
+            (0..word.count_ones()).map(move |_| {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                place * 64 + bit
+            })
+        });
     shards.collect()
 }
 
