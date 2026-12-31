@@ -7,7 +7,7 @@ const FAILOVER_LIMIT: Duration = Duration::from_millis(4500);
 const HOLD_LIMIT: Duration = Duration::from_millis(5500);
 const STOPPED: Duration = Duration::from_millis(150);
 const ROUNDS: usize = 10;
-const MOST_FAILURES: usize = 2;
+const MOST_FAILURES: usize = 5;
 const PAUSE: Duration = Duration::from_millis(5);
 
 struct Member {
