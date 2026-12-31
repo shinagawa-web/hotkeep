@@ -846,6 +846,7 @@ impl Cluster {
         let updates = newer.map(|node| self.message(node, UPDATE).write());
         let updates = updates.map(|bytes| Letter { place, bytes });
         let mut letters: Vec<_> = updates.collect();
+        let followed = self.my_primary().map(|primary| primary.id);
         self.learn(&message, now);
         self.note_open(&message);
         self.close_slots();
@@ -876,8 +877,7 @@ impl Cluster {
                 letters.extend(vote.and_then(|()| self.letter(place, VOTE)));
             }
             VOTE => {
-                let won = self.count_vote(&message, now);
-                letters.extend(won.map_or(Vec::new(), |()| self.tell_all()));
+                self.count_vote(&message, now);
             }
             HOLD if is_mine => {
                 self.held.insert(from, now + BY_HAND_TIME);
@@ -892,6 +892,9 @@ impl Cluster {
                 letters.extend(asks.then(|| self.ask(now)).into_iter().flatten());
             }
             _ => {}
+        }
+        if self.my_primary().map(|primary| primary.id) != followed {
+            letters.extend(self.tell_all());
         }
         Some(letters)
     }
