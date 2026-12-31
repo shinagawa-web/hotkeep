@@ -530,6 +530,7 @@ impl State {
             lua.create_string("big_number")?,
             lua.create_string("verbatim_string")?,
         ];
+        check_often(&lua)?;
         Ok(State {
             fields,
             lua,
@@ -594,11 +595,14 @@ impl State {
             format!("Error compiling function: {shown}")
         })?;
         let stage = Arc::new(AtomicU8::new(RUNS));
-        watch(&self.lua, stage.clone(), None, LOAD_LIMIT)?;
+        watch(stage.clone(), None, LOAD_LIMIT);
         let load = &self.load;
         let result = load.call::<(Option<Vec<Table>>, Option<mlua::LuaString>)>(library);
         let is_killed = stage.load(Relaxed) == KILLED;
-        (!is_killed).then_some(()).ok_or(LOADS_TOO_LONG)?;
+        if is_killed {
+            check_often(&self.lua)?;
+            return Err(LOADS_TOO_LONG.into());
+        }
         let (tables, error) = result?;
         let error = error.map(|error| error.to_string_lossy());
         let error = error.unwrap_or_default();
@@ -939,12 +943,13 @@ fn start(
     TIME.set(SystemTime::UNIX_EPOCH.elapsed().ok());
     let long = LongRun(stage.clone());
     let killed = [KILLED_REPLY, KILLED_FUNCTION][usize::from(function.is_some())];
-    watch(&state.lua, stage.clone(), function, Duration::MAX).ok()?;
+    watch(stage.clone(), function, Duration::MAX);
     let protocol = run.client.protocol;
     RUN.set(ptr::from_mut(run).cast());
     let result = run_script(state, script, [names, values], protocol);
     drop(long);
     if stage.load(Relaxed) == KILLED {
+        check_often(&state.lua).ok()?;
         let place = PLACE.take().unwrap_or_default();
         return Some(format!("{killed} script: on {place}.\r\n").into());
     }
@@ -970,12 +975,7 @@ fn run_script(
     Ok(reply)
 }
 
-fn watch(
-    lua: &Lua,
-    stage: Arc<AtomicU8>,
-    function: Option<Call>,
-    end: Duration,
-) -> mlua::Result<()> {
+fn watch(stage: Arc<AtomicU8>, function: Option<Call>, end: Duration) {
     WATCH.set(Some(Watch {
         start: Instant::now(),
         function,
@@ -983,6 +983,9 @@ fn watch(
         end,
         stage,
     }));
+}
+
+fn check_often(lua: &Lua) -> mlua::Result<()> {
     let every = HookTriggers::new().every_nth_instruction(INSTRUCTIONS);
     lua.set_global_hook(every, |lua, _| check_or_stop(lua))
 }
