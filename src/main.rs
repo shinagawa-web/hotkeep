@@ -224,6 +224,7 @@ const BESIDE: usize = 16;
 const DATABASES: usize = 2 * BESIDE;
 const FREE: u32 = u32::MAX;
 const NO_INDEX_LIMIT: usize = 16;
+const SHORT_POSITION: u32 = (1 << 13) - 1;
 const SHORT_TEXTS: usize = 25;
 const TOUCHED_TOGETHER: usize = 16;
 
@@ -591,11 +592,8 @@ impl Locks {
             Some((rows, &rows.items[place]))
         });
         let mut last = [None; FETCH_TOGETHER];
-        for ((place, found), hash) in last.iter_mut().zip(tables).zip(hashes) {
-            *place = found.inspect(|(rows, item)| {
-                rows.touch_after(*hash as u32);
-                item.touch();
-            });
+        for (place, found) in last.iter_mut().zip(tables) {
+            *place = found.inspect(|(_, item)| item.touch());
         }
         for (rows, item) in last.iter().flatten() {
             rows.touch_slot(item.hash);
@@ -1642,7 +1640,22 @@ impl<T: Row> Rows<T> {
     }
 
     fn slot_content(&self, hash: u32, position: usize) -> u32 {
-        hash.swap_bytes() & !self.position_bits() | position as u32
+        let bits = self.position_bits();
+        let marks = if bits > SHORT_POSITION {
+            hash.swap_bytes()
+        } else {
+            hash
+        };
+        marks & !bits | position as u32
+    }
+
+    fn start_of(&self, content: u32) -> usize {
+        let bits = self.position_bits();
+        let first = self.first_slot(content & !bits);
+        if bits <= SHORT_POSITION && first == self.first_slot(content | bits) {
+            return first;
+        }
+        self.first_slot(self.items[(content & bits) as usize].hash())
     }
 
     fn find(&self, hash: u32, key: &[u8]) -> Option<usize> {
@@ -1672,14 +1685,6 @@ impl<T: Row> Rows<T> {
 
     fn touch_first(&self) {
         black_box(self.items.first().map(Row::hash));
-    }
-
-    fn touch_after(&self, hash: u32) {
-        let slots = self.index.iter().skip(self.first_slot(hash));
-        for content in slots.take_while(|content| **content != FREE) {
-            let position = content & self.position_bits();
-            black_box(self.items[position as usize].hash());
-        }
     }
 
     fn is_at(&self, position: usize, hash: u32, key: &[u8]) -> bool {
@@ -1722,8 +1727,7 @@ impl<T: Row> Rows<T> {
     fn free_slot(&mut self, mut free: usize) {
         let mut slot = self.next_slot(free);
         while self.index[slot] != FREE {
-            let position = self.index[slot] & self.position_bits();
-            let first = self.first_slot(self.items[position as usize].hash());
+            let first = self.start_of(self.index[slot]);
             if self.slots_between(first, slot) >= self.slots_between(free, slot) {
                 self.index[free] = self.index[slot];
                 free = slot;
