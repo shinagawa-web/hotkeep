@@ -1024,6 +1024,7 @@ impl Cluster {
             let arrow = ["->-", "-<-"][usize::from(open.is_taken)];
             format!(" [{slot}{arrow}{}]", open.other)
         });
+        let primary = node.primary.filter(|id| self.nodes.contains_key(id));
         let down = usize::from(node.suspected) + usize::from(node.failed);
         format!(
             "{} {}:{}@{} {}{}{} {} {} {} {} {}{}{}\n",
@@ -1034,7 +1035,7 @@ impl Cluster {
             ["", "myself,"][is_me],
             ["master", "slave"][usize::from(node.primary.is_some())],
             ["", ",fail?", ",fail"][down],
-            node.primary.map_or("-".into(), |id| id.to_string()),
+            primary.map_or("-".into(), |id| id.to_string()),
             node.pinged * u64::from(node.pinged > node.seen),
             [node.seen, 0][is_me],
             node.epoch,
