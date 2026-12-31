@@ -736,18 +736,18 @@ impl Transaction {
         let used: Vec<_> = compared.iter().copied().chain(used.flatten()).collect();
         let mut requests = self.requests.iter();
         let has_channels = requests.any(|(name, _)| commands::is_for_channels(name));
-        let mut check = |keys: &[&Key]| {
+        let mut check = |keys: &[&Key], ignores_missing| {
             let checked = cluster::check_keys(
                 b"EXEC",
                 keys,
-                [self.is_asking, has_channels],
+                [self.is_asking, ignores_missing],
                 is_reading,
                 self.changes_data(),
                 held,
             );
             Some(checked?.err())
         };
-        Some([check(&compared)?, check(&used)?])
+        Some([check(&compared, false)?, check(&used, has_channels)?])
     }
 
     fn lock(&self, held: &mut Locks) -> Option<()> {
