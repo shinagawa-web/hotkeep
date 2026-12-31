@@ -274,9 +274,7 @@ hashexpire: HSETEX HEXPIREAT 0/past time works correctly with 1 field
 hashexpire: HSETEX HPEXPIREAT 0/past time works correctly with 1 field
 hashexpire: HGETEX PERSIST generates hpersist keyspace notification
 hashexpire: Field TTL expires before key TTL: only the specific field should expire: s,
-hashexpire: Key and field TTL expire simultaneously: entire hash should be deleted: s,
 hashexpire: Field TTL expires before key TTL: only the specific field should expire: ms
-hashexpire: Key and field TTL expire simultaneously: entire hash should be deleted: ms
 
 # Needs CLIENT UNBLOCK or CLIENT PAUSE
 type/list: client unblock tests
