@@ -3131,6 +3131,14 @@ fn is_usual() -> bool {
         && !scripts::is_busy()
 }
 
+fn pass_on(name: &[u8], channel: &[u8], text: &[u8]) {
+    if cluster::is_on() {
+        cluster::publish(channel, text);
+    } else {
+        replicas::publish(name, channel, text);
+    }
+}
+
 fn read_name(first: &[u8]) -> ([u8; NAME_LIMIT], usize) {
     let length = first.len().min(NAME_LIMIT);
     let mut name = [0; NAME_LIMIT];
@@ -3439,8 +3447,7 @@ fn run_command(
             channels::change(name, names, client, replies)?
         }
         (b"PUBLISH", [_, channel, text]) => {
-            cluster::publish(channel, text);
-            replicas::publish(name, channel, text);
+            pass_on(name, channel, text);
             channels::publish(channel, text, replies)?
         }
         (b"SPUBLISH", [_, channel, text]) => {
