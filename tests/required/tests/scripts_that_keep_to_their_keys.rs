@@ -16,12 +16,14 @@ fn call(connection: &mut Connection, words: &[&str], reply: &str) {
     exchange(connection, &request(&words), reply.as_bytes());
 }
 
-fn check_scripts(scripts: &[(&str, &str)]) {
+fn check_scripts(name: &str, scripts: &[(&str, &str)]) {
+    let [first, second, third] = [1, 2, 3].map(|number| format!("{name}:{number}"));
+    let fill = format!("MSET {first} 1 {second} 2 {third} 3");
     on_connection(|connection| {
         for (script, reply) in scripts {
             for _ in 0..2 {
-                run(connection, "MSET kept:1 1 kept:2 2 kept:3 3", OK);
-                let words = ["EVAL", script, "2", "kept:1", "kept:2", "kept:3"];
+                run(connection, &fill, OK);
+                let words = ["EVAL", script, "2", &first, &second, &third];
                 call(connection, &words, reply);
             }
         }
@@ -30,7 +32,7 @@ fn check_scripts(scripts: &[(&str, &str)]) {
 
 #[test]
 fn scripts_name_their_keys_in_many_styles() {
-    check_scripts(&[
+    let scripts = [
         ("local k = KEYS[1] return redis.call(\"INCR\", k)", ":2\r\n"),
         (
             "local a, b = KEYS[1], KEYS[2] local c = b return redis.call('INCR', c)",
@@ -102,7 +104,8 @@ fn scripts_name_their_keys_in_many_styles() {
             "$6\r\n[\"ab\"]\r\n",
         ),
         ("return", "$-1\r\n"),
-    ]);
+    ];
+    check_scripts("kept", &scripts);
 }
 
 #[test]
@@ -125,7 +128,7 @@ fn scripts_use_other_keys_in_many_ways() {
         "(".repeat(120),
         ")".repeat(120)
     );
-    check_scripts(&[
+    let scripts = [
         (
             "local k = KEYS[1] k = ARGV[1] return redis.call('GET', k)",
             third,
@@ -199,7 +202,8 @@ fn scripts_use_other_keys_in_many_ways() {
         ("return #redis.call('SCAN', 0)", ":2\r\n"),
         (&many, third),
         (&deep, third),
-    ]);
+    ];
+    check_scripts("other", &scripts);
 }
 
 #[test]
