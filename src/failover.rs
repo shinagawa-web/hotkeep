@@ -7,7 +7,7 @@ use tokio::time::timeout;
 
 use crate::replicas::{self, Address, change_primary, find_same, wait_until_same};
 use crate::{
-    Key, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Transaction, cluster, commands, parse_number,
+    Key, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Transaction, cluster, commands, parse_number, scripts,
 };
 
 const STATES: [&str; 3] = ["no-failover", "waiting-for-sync", "failover-in-progress"];
@@ -46,8 +46,8 @@ pub async fn start_write(
     }
     let name = request[0].to_ascii_uppercase();
     let is_write = match transaction {
-        Some(open) => name == b"EXEC" && open.changes_data(),
-        None => commands::is_valid_write(&name, request),
+        Some(open) => name == b"EXEC" && open.may_change(),
+        None => commands::is_valid_write(&name, request) || scripts::may_change(&name, request),
     };
     if is_write {
         Some(WRITES.read().await)
