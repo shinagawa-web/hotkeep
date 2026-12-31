@@ -200,6 +200,12 @@ impl Message {
         }
     }
 
+    fn is_after(&self, owner: &Node, slot: usize) -> bool {
+        let open = self.open.get(&(slot as u16));
+        let is_taken = open.is_some_and(|open| open.is_taken & (open.other == owner.id));
+        (self.epoch, is_taken) > (owner.epoch, false)
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut bytes = START.to_vec();
         bytes.push(self.kind);
@@ -707,7 +713,7 @@ impl Cluster {
             claimed += usize::from(has);
             let owner = self.owners[slot];
             let before = || self.nodes.get(&owner?);
-            let is_newer = || before().is_none_or(|node| node.epoch < message.epoch);
+            let is_newer = || before().is_none_or(|node| message.is_after(node, slot));
             let is_kept = owner == Some(from);
             let is_free = self.unclaimed.contains(&slot);
             if has && (is_kept || is_free || is_newer()) {
