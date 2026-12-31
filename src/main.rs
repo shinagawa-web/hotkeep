@@ -2660,11 +2660,15 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                     fetched = fetch_ahead(input.buffer(), client.database).unwrap_or(0);
                 }
                 scripts::REFUSED.set(false);
+                let plain = is_plain.then(|| answer_plain(&mut request, client, &mut replies));
+                let plain = plain.flatten();
+                is_plain = plain.is_some();
                 let answered = if is_refused {
                     Some(())
-                } else if is_plain {
-                    answer_plain(&mut request, client, &mut replies)
+                } else if let Some(answered) = plain {
+                    answered
                 } else {
+                    scripts::REFUSED.set(false);
                     answer(
                         &mut request,
                         &mut logged_in,
@@ -3101,8 +3105,7 @@ fn check_request(
 }
 
 fn is_usual() -> bool {
-    !cluster::is_on()
-        && !cluster::is_holding(b"")
+    !cluster::is_holding(b"")
         && !replicas::were_there()
         && !replicas::is_following()
         && !scripts::is_busy()
@@ -3116,10 +3119,18 @@ fn read_name(first: &[u8]) -> ([u8; NAME_LIMIT], usize) {
     (name, length)
 }
 
-fn answer_plain(request: &mut [Key], client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
+fn answer_plain(
+    request: &mut [Key],
+    client: &mut Client,
+    replies: &mut Vec<u8>,
+) -> Option<Option<()>> {
     let (name, length) = read_name(&request[0]);
+    let name = &name[..length];
     let mut held = Locks::new(client.database);
-    run_command(&name[..length], request, client, &mut held, replies)
+    if cluster::is_on() {
+        cluster::lock_open(name, request, &mut held)?;
+    }
+    Some(run_command(name, request, client, &mut held, replies))
 }
 
 async fn answer(
