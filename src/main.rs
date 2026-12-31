@@ -304,7 +304,7 @@ struct Locks {
 struct Transaction {
     database: usize,
     requests: VecDeque<(Key, Vec<Key>)>,
-    shards: BTreeSet<usize>,
+    shards: Vec<usize>,
     databases: Vec<(usize, bool)>,
     whole: usize,
     may_stray: bool,
@@ -601,7 +601,7 @@ impl Transaction {
         Transaction {
             database,
             requests: VecDeque::new(),
-            shards: BTreeSet::new(),
+            shards: Vec::new(),
             databases: Vec::new(),
             whole: 0,
             may_stray: false,
@@ -629,17 +629,21 @@ impl Transaction {
         let shards = shards.certain();
         for database in &databases {
             let numbers = shards.iter().map(|shard| database * SHARDS + shard);
-            if self.shards.is_empty() {
-                self.shards = numbers.collect();
-            } else {
-                self.shards.extend(numbers);
-            }
+            self.hold_shards(numbers);
         }
         if name == b"SELECT" {
             self.database = *databases.last()?;
         }
         request.shrink_to_fit();
         self.queue(name, mem::take(request))
+    }
+
+    fn hold_shards(&mut self, numbers: impl Iterator<Item = usize>) {
+        for number in numbers {
+            if let Err(place) = self.shards.binary_search(&number) {
+                self.shards.insert(place, number);
+            }
+        }
     }
 
     fn changes_data(&self) -> bool {
@@ -744,9 +748,8 @@ impl Transaction {
         let read = conditions::read(conditions);
         let conditions = read.as_deref().unwrap_or_default();
         let keys = conditions.iter().map(|condition| condition.key);
-        self.shards
-            .extend(keys.map(|key| client.database * SHARDS + find_shard(hash_key(key))));
-        self.shards.extend(watching.shards());
+        self.hold_shards(keys.map(|key| client.database * SHARDS + find_shard(hash_key(key))));
+        self.hold_shards(watching.shards());
         let mut is_held = false;
         let may_change = self.may_change();
         let (errors, mut held) = loop {
