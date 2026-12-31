@@ -619,11 +619,13 @@ impl Cluster {
         }
     }
 
-    fn end_import(&mut self, slot: usize, shard: Id) {
+    fn end_import(&mut self, slot: usize, message: &Message) {
         let nodes = &self.nodes;
         let ended = self.open.extract_if(slot as u16..=slot as u16, |_, open| {
             let source = nodes.get(&open.other);
-            open.is_taken & source.is_some_and(|source| source.shard != shard)
+            let is_other = source.is_some_and(|source| source.shard != message.shard);
+            let is_newer = source.is_some_and(|source| message.is_after(source, slot));
+            open.is_taken & is_other & is_newer
         });
         ended.for_each(drop);
     }
@@ -766,7 +768,7 @@ impl Cluster {
             if has && (is_kept || is_free || is_newer()) {
                 lost += usize::from(owner == Some(followed));
                 self.set_owner(slot, Some(from));
-                self.end_import(slot, message.shard);
+                self.end_import(slot, message);
                 self.claimed[slot] = now;
             } else if is_kept && now > self.claimed[slot].max(confirmed) + RELEASE_TIME {
                 let is_back = self.given.get(&slot) > Some(&now);
