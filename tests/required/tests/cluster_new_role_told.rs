@@ -68,6 +68,13 @@ impl Member {
         });
     }
 
+    fn wait_for_members(&mut self, count: usize) {
+        wait_until(LONGEST_WAIT, || {
+            let nodes = ask(&mut self.connection, "CLUSTER NODES");
+            nodes.matches('@').count() == count && !nodes.contains("handshake")
+        });
+    }
+
     fn shows(&mut self, replica: &str, primary: &str) -> bool {
         let nodes = ask(&mut self.connection, "CLUSTER NODES");
         let mut lines = nodes.lines().filter(|line| line.starts_with(replica));
@@ -93,7 +100,7 @@ fn create() -> [Member; 4] {
         }
     }
     for member in &mut members {
-        member.wait_for("CLUSTER INFO", "cluster_known_nodes:4");
+        member.wait_for_members(4);
         member.wait_for("CLUSTER INFO", "cluster_state:ok");
     }
     let [primary, replica, ..] = &mut members;

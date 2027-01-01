@@ -68,6 +68,13 @@ impl Member {
         wait_until(|| ask(&mut self.connection, line).contains(part));
     }
 
+    fn wait_for_members(&mut self, count: usize) {
+        wait_until(|| {
+            let nodes = ask(&mut self.connection, "CLUSTER NODES");
+            nodes.matches('@').count() == count && !nodes.contains("handshake")
+        });
+    }
+
     fn owner_of(&mut self, slot: usize) -> String {
         let text = ask(&mut self.connection, "CLUSTER NODES");
         let owns = |range: &str| {
@@ -91,7 +98,7 @@ fn create() -> [Member; 3] {
         member.check(&format!("CLUSTER MEET 127.0.0.1 {port} {bus_port}"), "+OK");
     }
     for member in &mut members {
-        member.wait_for("CLUSTER INFO", "cluster_known_nodes:3");
+        member.wait_for_members(3);
         member.wait_for("CLUSTER INFO", "cluster_state:ok");
     }
     members
