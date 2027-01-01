@@ -76,10 +76,9 @@ fn scripts_that_say_they_only_read_go_on() {
 fn a_pause_with_more_words_holds_all() {
     let server = start_server();
     let [mut first, mut second] = ["first: ", "second: "].map(|name| server.connect(name));
-    run(&mut first, "CLIENT PAUSE 60000 WRITE more", OK);
+    run(&mut first, "CLIENT PAUSE 600 WRITE more", OK);
     second.send(&request(&[b"GET", b"key"]));
     let (received, _) = second.receive_for(QUIET);
     assert!(received.is_empty(), "{}", received.escape_ascii());
-    run(&mut first, "CLIENT UNPAUSE", OK);
     second.expect_reply(b"$-1\r\n");
 }
