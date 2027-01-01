@@ -276,10 +276,10 @@ hashexpire: HGETEX PERSIST generates hpersist keyspace notification
 hashexpire: Field TTL expires before key TTL: only the specific field should expire: s,
 hashexpire: Field TTL expires before key TTL: only the specific field should expire: ms
 
-# Needs CLIENT UNBLOCK or CLIENT PAUSE
+# Needs CLIENT UNBLOCK
+pause: CLIENT UNBLOCK is not allow to unblock client blocked by CLIENT PAUSE
 type/list: client unblock tests
 type/list: client unblock tests #2
-type/list: Blocking timeout following PAUSE should honor the timeout
 type/list: Blocking command accounted only once in commandstats after timeout
 
 # Needs COMMAND LIST, COMMAND DOCS or ACL DELUSER
@@ -558,28 +558,6 @@ tracking: Coverage: Basic CLIENT CACHING
 tracking: Coverage: Basic CLIENT TRACKINGINFO
 tracking: Coverage: Basic CLIENT GETREDIR
 
-# Needs CLIENT PAUSE
-pause: Test check paused info in info clients
-pause: Test read commands are not blocked by client pause
-pause: Test old pause-all takes precedence over new pause-write (less restrictive)
-pause: Test new pause time is smaller than old one, then old time preserved
-pause: Test write commands are paused by RO
-pause: Test special commands are paused by RO
-pause: Test read/admin multi-execs are not blocked by pause RO
-pause: Test write multi-execs are blocked by pause RO
-pause: Test scripts are blocked by pause RO
-pause: Test RO scripts are not blocked by pause RO
-pause: Test read-only scripts in multi-exec are not blocked by pause RO
-pause: Test write scripts in multi-exec are blocked by pause RO
-pause: Test multiple clients can be queued up and unblocked
-pause: Test clients with syntax errors will get responses immediately
-pause: Test eviction is skipped during client pause
-pause: Test both active and passive expires are skipped during client pause
-pause: Test that client pause starts at the end of a transaction
-pause: Test the randomkey command will not cause the server to get into an infinite loop during the client pause write
-pause: CLIENT UNBLOCK is not allow to unblock client blocked by CLIENT PAUSE
-cluster/slot-ownership: Primary lost a slot during the client pause command
-
 # Needs the fields qbuf and obl of CLIENT LIST
 protocol: Partial command after blocking command is completed on unblock
 protocol: Stale argc with DONT_PARSE should not crash
@@ -694,3 +672,9 @@ cluster/base: Coverage: CLUSTER HELP
 
 # Not run: reads what is sent to a replica of a server that it starts inside of the test
 scripting: INCRBYFLOAT: We can call scripts expanding client->argv from Lua
+
+# Waits for a line in the log of Valkey
+cluster/slot-ownership: Primary lost a slot during the client pause command
+
+# Sets a limit that the scripts of the tests before already take, so hotkeep removes no keys for it
+pause: Test eviction is skipped during client pause
