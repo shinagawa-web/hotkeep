@@ -89,6 +89,7 @@ struct Given {
 struct Meeting {
     id: Id,
     until: u64,
+    is_asked: bool,
 }
 
 struct Gossip {
@@ -150,6 +151,8 @@ pub struct Cluster {
     unclaimed: Vec<u8>,
     taken: BTreeMap<u16, Taken>,
     dropped: BTreeMap<u16, Taken>,
+    copied: BTreeSet<u16>,
+    pub foreign: BTreeSet<u16>,
     given: BTreeMap<usize, Given>,
     epoch: u64,
     timeout: u64,
@@ -363,6 +366,8 @@ impl Cluster {
             unclaimed: NO_SLOTS.to_vec(),
             taken: BTreeMap::new(),
             dropped: BTreeMap::new(),
+            copied: BTreeSet::new(),
+            foreign: BTreeSet::new(),
             given: BTreeMap::new(),
             epoch: 0,
             timeout,
@@ -457,6 +462,8 @@ impl Cluster {
         self.open.clear();
         self.given.clear();
         self.dropped.clear();
+        self.copied.clear();
+        self.foreign.clear();
         self.held.clear();
         self.taker = None;
         self.by_hand_until = 0;
@@ -523,9 +530,28 @@ impl Cluster {
             self.set_owner(slot, Some(self.me));
             self.claimed[slot] = now;
         }
+        self.note_copied();
         self.by_hand_until = 0;
         self.election = Election::default();
         Some(())
+    }
+
+    fn note_copied(&mut self) {
+        let slots = 0..SLOTS as u16;
+        let owners = &self.owners;
+        let is_foreign = |slot: &u16| owners[usize::from(*slot)] != Some(self.me);
+        let copied = slots.filter(|slot| is_foreign(slot) & !self.open.contains_key(slot));
+        self.copied = copied.collect();
+    }
+
+    fn note_foreign(&mut self, from: Id, told: &[u8]) {
+        let (owners, open) = (&self.owners, &self.open);
+        let is_told = |slot: &u16| {
+            let is_open = open.contains_key(slot);
+            let slot = usize::from(*slot);
+            has(told, slot) & (owners[slot] == Some(from)) & !is_open
+        };
+        self.foreign.extend(self.copied.extract_if(.., is_told));
     }
 
     pub fn take_over_alone(&mut self, now: u64) -> Option<()> {
@@ -693,13 +719,15 @@ impl Cluster {
             .collect()
     }
 
-    pub fn meet(&mut self, place: Place, now: u64) {
+    pub fn meet(&mut self, place: Place, is_asked: bool, now: u64) {
         let until = now + self.timeout.max(MEETING_TIME);
         let meeting = || Meeting {
             id: new_id(),
             until,
+            is_asked,
         };
-        self.meeting.entry(place).or_insert_with(meeting);
+        let meeting = self.meeting.entry(place).or_insert_with(meeting);
+        meeting.is_asked |= is_asked;
     }
 
     pub fn set_epoch(&mut self, epoch: u64) -> Result<(), &'static str> {
@@ -989,6 +1017,8 @@ impl Cluster {
             let is_back = is_gone & self.comes_back(slot, message, now);
             if has && (is_kept || is_free || is_newer()) {
                 lost += usize::from(owner == Some(followed));
+                let is_mine = owner == Some(self.me);
+                self.foreign.extend(is_mine.then_some(slot as u16));
                 self.set_owner(slot, Some(from));
                 self.end_import(slot, message);
                 self.claimed[slot] = now;
@@ -998,6 +1028,9 @@ impl Cluster {
             } else if is_kept {
                 self.unclaimed[slot / 8] |= 1 << (slot % 8);
             }
+        }
+        if is_direct {
+            self.note_foreign(from, told);
         }
         let is_raised = usize::from((taken.len() > asking.len()) | (back > 0));
         self.epoch = self.epoch.saturating_add(is_raised as u64);
@@ -1172,7 +1205,7 @@ impl Cluster {
                 node.reports.insert(from, now * u64::from(told.down));
                 node.unproven_until = [node.unproven_until, None][usize::from(is_proven)];
             } else if !told.down && self.forgotten.get(&told.id) < Some(&now) {
-                self.meet(told.place, now);
+                self.meet(told.place, false, now);
             }
         }
         let is_mine = message.primary == Some(self.me);
@@ -1265,10 +1298,14 @@ impl Cluster {
         !self.needs_all_slots || is_covered
     }
 
+    fn asked_meetings(&self) -> impl Iterator<Item = (&Place, &Meeting)> {
+        let meeting = self.meeting.iter();
+        meeting.filter(|(_, meeting)| meeting.is_asked)
+    }
+
     pub fn show_nodes(&self) -> String {
         let nodes = self.nodes.values().map(|node| self.show(node));
-        let meeting = self.meeting.iter();
-        let meeting = meeting.map(|(place, meeting)| {
+        let meeting = self.asked_meetings().map(|(place, meeting)| {
             format!(
                 "{} {}:{}@{} handshake - 0 0 0 disconnected\n",
                 meeting.id, place.address, place.port, place.bus_port
@@ -1329,7 +1366,7 @@ impl Cluster {
             cluster_slots_fail:{failed}\r\ncluster_known_nodes:{}\r\ncluster_size:{}\r\n\
             cluster_current_epoch:{}\r\ncluster_my_epoch:{my_epoch}\r\n",
             assigned - suspected - failed,
-            self.nodes.len(),
+            self.nodes.len() + self.asked_meetings().count(),
             self.primaries().len(),
             self.epoch,
         )

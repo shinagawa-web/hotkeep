@@ -263,6 +263,25 @@ impl State {
         is_lost & !can_wait
     }
 
+    fn note_foreign(&mut self) {
+        if self.applied == self.next.version {
+            let foreign = mem::take(&mut self.cluster.foreign).into_iter();
+            let is_primary = self.saved.primary.is_none();
+            let is_lost = |slot: &usize| {
+                let state = OWNERS[*slot].load(Relaxed);
+                is_primary & [ELSEWHERE, STOPPED].contains(&state)
+            };
+            self.lost.extend(foreign.map(usize::from).filter(is_lost));
+            self.start_to_remove();
+        }
+    }
+
+    fn start_to_remove(&mut self) {
+        let is_first = !self.lost.is_empty() & !self.is_removing;
+        self.is_removing |= is_first;
+        is_first.then(|| self.runtime.spawn_blocking(remove_lost));
+    }
+
     fn ends_channels(&self, slot: usize) -> bool {
         let primary = self.cluster.my_primary().map(|primary| primary.id);
         let served = [Some(self.cluster.me), primary];
@@ -449,6 +468,7 @@ fn step(work: impl FnOnce(&mut Cluster) -> Option<Vec<Letter>>) -> Option<()> {
             STATE.get().map(|state| hold(state).applying -= 1)
         });
     }
+    state.note_foreign();
     state.deliver()
 }
 
@@ -498,9 +518,7 @@ fn apply(version: u64, held: &mut Locks) -> Option<()> {
     state.settle(version);
     let is_behind = state.applied < state.next.version;
     IS_HOLDING.store(is_behind | state.cluster.is_holding(), Relaxed);
-    let is_first = !state.lost.is_empty() & !state.is_removing;
-    state.is_removing |= is_first;
-    is_first.then(|| state.runtime.spawn_blocking(remove_lost));
+    state.start_to_remove();
     let has_taker = state.cluster.has_taker();
     has_taker.then(|| state.runtime.spawn_blocking(join_taker));
     state.deliver()
@@ -545,12 +563,13 @@ fn find_lost() -> Option<usize> {
 
 fn remove_lost() {
     while let Some(slot) = find_lost() {
-        remove_part(slot);
-        thread::sleep(REMOVE_PAUSE);
+        if remove_part(slot) != Some(0) {
+            thread::sleep(REMOVE_PAUSE);
+        }
     }
 }
 
-fn remove_part(slot: usize) -> Option<()> {
+fn remove_part(slot: usize) -> Option<usize> {
     let mut held = Locks::new(0);
     keys::lock([slot].into_iter(), &mut held)?;
     let is_lost = hold(STATE.get()?).lost.contains(&slot) && !replicas::is_following();
@@ -560,8 +579,7 @@ fn remove_part(slot: usize) -> Option<()> {
         hold(STATE.get()?).lost.remove(&slot);
     }
     drop(held);
-    drop(removed);
-    Some(())
+    Some(removed.len())
 }
 
 fn find_delay() -> u64 {
@@ -949,8 +967,10 @@ fn show_replicas(name: &[u8], replies: &mut Vec<u8>) -> Option<()> {
 
 fn count_reports(name: &[u8], replies: &mut Vec<u8>) -> Option<()> {
     let state = STATE.get()?.lock().ok()?;
-    let id = find_node(&state.cluster, name, "Unknown node");
-    let count = id.map(|id| state.cluster.count_reports(id, now() as u64));
+    let cluster = &state.cluster;
+    let id = find_node(cluster, name, "Unknown node");
+    let count = id.map(|id| cluster.count_reports(id, now() as u64));
+    let count = count.or_else(|error| cluster.find_met(name).map(|_| 0).ok_or(error));
     let reply = count.map(|count| format!(":{count}\r\n"));
     replies.extend(reply.unwrap_or_else(|error| error).into_bytes());
     Some(())
@@ -1003,7 +1023,7 @@ fn meet(cluster: &mut Cluster, words: &[Key]) -> Result<(), String> {
         port,
         bus_port: bus_port.ok_or(error())? as u16,
     };
-    cluster.meet(place, now() as u64);
+    cluster.meet(place, true, now() as u64);
     Ok(())
 }
 

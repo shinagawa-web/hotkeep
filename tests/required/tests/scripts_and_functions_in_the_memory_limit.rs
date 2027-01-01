@@ -35,7 +35,9 @@ fn ask(connection: &mut Connection, words: &[&[u8]]) -> Vec<u8> {
 
 fn is_valkey(connection: &mut Connection) -> bool {
     let text = ask(connection, &[b"INFO", b"server"]);
-    String::from_utf8(text).unwrap().contains("valkey_version:")
+    String::from_utf8(text)
+        .unwrap()
+        .contains("server_name:valkey")
 }
 
 fn start_limited(limit: &str, policy: &str) -> (OwnServer, Connection) {

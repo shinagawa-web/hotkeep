@@ -10,8 +10,8 @@ use crate::slots::find_slot;
 use crate::{
     CLOCK, ERROR_LIMIT, Item, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome, POLICY,
     POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, channels, cluster, counts,
-    database_count, descriptions, functions, hash_key, lock_shard, measures, missing, operating,
-    parse_number, replicas, saving, scan, scripts, shorten, uses, wrong_number,
+    database_count, descriptions, functions, hash_key, help, lock_shard, measures, missing,
+    operating, parse_number, replicas, saving, scan, scripts, shorten, uses, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
@@ -108,7 +108,7 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
         ) => 4..=MANY,
         (b"ACL", b"WHOAMI")
         | (b"COMMAND", b"COUNT")
-        | (b"OBJECT" | b"XGROUP" | b"XINFO", b"HELP")
+        | (b"COMMAND" | b"CONFIG" | b"OBJECT" | b"PUBSUB" | b"XGROUP" | b"XINFO", b"HELP")
         | (b"CONFIG", b"RESETSTAT")
         | (b"PUBSUB", b"NUMPAT") => 2..=2,
         (b"COMMAND", b"INFO")
@@ -347,6 +347,7 @@ pub fn run(
             functions::manage(subcommand, request, protocol, replies)
         }
         (b"SCRIPT", subcommand, [_, _, words @ ..]) => scripts::manage(subcommand, words, replies)?,
+        (b"COMMAND" | b"CONFIG" | b"PUBSUB", b"HELP", _) => help::write(name, replies)?,
         (b"CONFIG", b"SET", [_, _, setting, password])
             if PASSWORD_SETTINGS.contains(&&*setting.to_ascii_lowercase()) =>
         {
@@ -368,7 +369,7 @@ pub fn run(
         }
         (b"PUBSUB", _, [_, _, ..]) => channels::describe(request, replies)?,
         (b"COMMAND", b"COUNT", _) => write!(replies, ":{}\r\n", NAMES.len()).ok()?,
-        (b"COMMAND", b"GETKEYS", [_, _, words @ ..]) => match commands::list_keys(words) {
+        (b"COMMAND", b"GETKEYS", [_, _, words @ ..]) => match commands::show_keys(words) {
             Ok(keys) => bulks('*', keys.len(), keys.into_iter(), replies)?,
             Err(error) => replies.extend(error.as_bytes()),
         },

@@ -8,9 +8,10 @@ on:
 permissions:
   contents: read
 
+# On main a run that has started goes on, of those that wait only the newest is kept.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   valkey:
@@ -47,11 +48,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+      # Pending tests alone cannot change what this job finds.
+      - id: changes
+        run: |
+          files=$(git diff --name-only HEAD^1 HEAD)
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] || grep -qv '^tests/pending/' <<<"$files"; then
+            echo more=true >>"$GITHUB_OUTPUT"
+          fi
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.changes.outputs.more
         with:
           path: target
           key: server-${{ hashFiles('.cargo/config.toml', 'Cargo.toml', 'Cargo.lock', 'tests/common.sh', '.github/workflows/tests.yml') }}
       - run: tests/compare-with-valkey.sh
+        if: steps.changes.outputs.more
         env:
           SERVER_DIR: ${{ github.workspace }}/target
 
@@ -63,11 +74,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+      # Pending tests alone cannot change what this job finds.
+      - id: changes
+        run: |
+          files=$(git diff --name-only HEAD^1 HEAD)
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] || grep -qv '^tests/pending/' <<<"$files"; then
+            echo more=true >>"$GITHUB_OUTPUT"
+          fi
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.changes.outputs.more
         with:
           path: target
           key: coverage-${{ hashFiles('.cargo/config.toml', 'Cargo.toml', 'Cargo.lock', 'tests/common.sh', 'tests/find-code-no-test-runs.sh', '.github/workflows/tests.yml') }}
       - run: tests/find-code-no-test-runs.sh
+        if: steps.changes.outputs.more
         env:
           SERVER_DIR: ${{ github.workspace }}/target
 
@@ -97,13 +118,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+      # Pending tests alone cannot change what this job finds.
+      - id: changes
+        run: |
+          files=$(git diff --name-only HEAD^1 HEAD)
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] || grep -qv '^tests/pending/' <<<"$files"; then
+            echo more=true >>"$GITHUB_OUTPUT"
+          fi
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.changes.outputs.more
         with:
           path: target
           key: fuzz-${{ hashFiles('.cargo/config.toml', 'Cargo.toml', 'Cargo.lock', 'tests/common.sh', '.github/workflows/tests.yml') }}
       - run: rustup toolchain install 1.100.1 --profile minimal
+        if: steps.changes.outputs.more
       - run: cargo +1.100.1 build --locked --package hotkeep --package fuzz
+        if: steps.changes.outputs.more
       - run: target/debug/fuzz
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && steps.changes.outputs.more
         env:
           SERVER_BIN: target/debug/hotkeep

@@ -40,7 +40,7 @@ fn find_memory(connection: &mut Connection) -> usize {
 }
 
 fn is_valkey(connection: &mut Connection) -> bool {
-    ask(connection, &[b"INFO", b"server"]).contains("valkey_version:")
+    ask(connection, &[b"INFO", b"server"]).contains("server_name:valkey")
 }
 
 fn write_meeting(number: u16, address: Ipv4Addr, port: u16) -> Vec<u8> {

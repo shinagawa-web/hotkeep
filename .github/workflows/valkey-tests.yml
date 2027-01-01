@@ -4,6 +4,11 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    # These tests run in the workflow Tests and change nothing here.
+    paths-ignore:
+      - bench/**
+      - tests/pending/**
+      - tests/required/**
   pull_request:
     paths:
       - .github/workflows/valkey-tests.yml

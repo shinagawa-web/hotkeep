@@ -82,6 +82,7 @@ mod geo;
 mod geo_search;
 mod hashes;
 mod held;
+mod help;
 mod hyperloglog;
 mod info;
 mod item;

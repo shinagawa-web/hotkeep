@@ -53,6 +53,16 @@ impl Member {
             sleep(PAUSE);
         }
     }
+
+    fn wait_for_members(&mut self, count: usize) {
+        let deadline = Instant::now() + LONGEST_WAIT;
+        let mut nodes = String::new();
+        while nodes.matches('@').count() != count || nodes.contains("handshake") {
+            assert!(Instant::now() < deadline, "{nodes}");
+            nodes = ask(&mut self.connection, "CLUSTER NODES");
+            sleep(PAUSE);
+        }
+    }
 }
 
 fn create() -> [Member; 3] {
@@ -67,7 +77,7 @@ fn create() -> [Member; 3] {
         members[first].check(&format!("CLUSTER MEET 127.0.0.1 {port} {bus_port}"));
     }
     for member in &mut members {
-        member.wait_for("CLUSTER INFO", "cluster_known_nodes:3");
+        member.wait_for_members(3);
         member.wait_for("CLUSTER INFO", "cluster_state:ok");
     }
     let primary = members[0].id.clone();
