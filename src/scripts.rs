@@ -1389,7 +1389,7 @@ impl Run<'_> {
         let is_empty = request.is_empty();
         let error = "ERR Please specify at least one argument for this call";
         (!is_empty).then_some(()).ok_or(error)?;
-        if named.is_refused {
+        if named.is_refused && !commands::is_help(name, request) {
             return refuse(named, request);
         }
         let command = named.command.as_ref();

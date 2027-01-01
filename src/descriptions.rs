@@ -210,6 +210,7 @@ const GROUPS: &str = "\
 
 const SUBCOMMANDS: &str = "\
     noscript loading stale|slow||acl whoami:2\n\
+    loading stale|slow||acl help:2\n\
     noscript loading stale allow_busy|slow connection||client getname:2 id:2 no-touch:3 setinfo:4 \
         setname:3\n\
     loading stale|slow connection||client help:2\n\
@@ -228,19 +229,24 @@ const SUBCOMMANDS: &str = "\
         slots:2\n\
     admin noscript stale no_async_loading|admin slow dangerous||cluster replicate:-3\n\
     admin noscript stale|admin slow dangerous||cluster reset:-2\n\
+    loading stale|slow||commandlog help:2\n\
     admin loading stale|admin slow dangerous||commandlog get:4 len:3 reset:3\n\
     loading stale|slow connection||command count:2 getkeys:-3 help:2 info:-2\n\
     loading stale|slow||config help:2\n\
     admin noscript loading stale|admin slow dangerous||config get:-3 resetstat:2 set:-4\n\
     write noscript|write slow scripting||function delete:3 flush:-2\n\
     noscript|slow scripting||function dump:2 list:-2\n\
+    loading stale|slow scripting||function help:2\n\
     noscript allow_busy|slow scripting||function kill:2 stats:2\n\
     write denyoom noscript|write slow scripting||function load:-3 restore:-3\n\
     admin loading stale|admin slow dangerous||hotkeys get:2 reset:2\n\
     loading stale|slow||hotkeys help:2\n\
+    loading stale|slow||latency help:2\n\
     admin noscript loading stale|admin slow dangerous||latency doctor:2 histogram:-2 history:3 \
         latest:2 reset:-2\n\
+    loading stale|slow||memory help:2\n\
     readonly|read slow|RO@2|memory usage:-3\n\
+    loading stale|slow||module help:2\n\
     admin noscript|admin slow dangerous||module list:2\n\
     readonly|keyspace read slow|RO@2|object encoding:3 freq:3 idletime:3 refcount:3\n\
     loading stale|keyspace slow||object help:2\n\
@@ -248,8 +254,10 @@ const SUBCOMMANDS: &str = "\
     pubsub loading stale|pubsub slow||pubsub channels:-2 numpat:2 numsub:-2 shardchannels:-2 \
         shardnumsub:-2\n\
     noscript stale|slow scripting||script exists:-3 flush:-2 show:3\n\
+    loading stale|slow scripting||script help:2\n\
     noscript allow_busy|slow scripting||script kill:2\n\
     denyoom noscript stale|slow scripting||script load:3\n\
+    loading stale|slow||slowlog help:2\n\
     admin loading stale|admin slow dangerous||slowlog get:-2 len:2 reset:2\n\
     write denyoom|write stream slow|RW+insert@2|xgroup create:-5 createconsumer:5\n\
     write|write stream slow|RW+delete@2|xgroup delconsumer:5 destroy:4\n\
