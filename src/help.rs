@@ -26,10 +26,12 @@ SETINFO <option> <value>
     Note the library of this client. Options are LIB-NAME and LIB-VER.
 SETNAME <name>
     Name this connection.
+PAUSE <timeout> [WRITE|ALL]
+    Hold the commands of all clients, or only writes, for these milliseconds.
 TRACKING OFF
     Accept that keys are not tracked, which is always so.
 UNPAUSE
-    Accept that clients go on, which is always so.",
+    Let the clients go on that PAUSE holds.",
     ),
     (
         "COMMAND",

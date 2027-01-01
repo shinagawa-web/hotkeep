@@ -313,7 +313,7 @@ impl Group {
 
 impl Table {
     pub fn end_fields(&mut self, hash: u64, key: &[u8]) {
-        if replicas::is_following() || self.find_expired(hash, key).is_some() {
+        if replicas::leaves_ended() || self.find_expired(hash, key).is_some() {
             return;
         }
         let used = self.look_at(key).map(|item| item.used.load(Relaxed));
