@@ -20,11 +20,12 @@ use crate::replicas::Wait;
 use crate::saving::Saving;
 use crate::{
     CLOSE_LIMIT, ERROR_LIMIT, Key, SYNTAX_ERROR, Transaction, bulk, check_client_name,
-    database_count, missing, parse_number, shorten, show_text,
+    database_count, help, missing, parse_number, shorten, show_text,
 };
 
-const SUBCOMMANDS: [(&str, usize); 11] = [
+const SUBCOMMANDS: [(&str, usize); 12] = [
     ("getname", 2),
+    ("help", 2),
     ("id", 2),
     ("info", 2),
     ("kill", 3),
@@ -511,6 +512,7 @@ pub fn run(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Optio
             }
             return bulk(&name, replies);
         }
+        Ok("help") => return help::write(b"CLIENT", replies),
         Ok("id") => {
             replies.extend(format!(":{}\r\n", client.id).into_bytes());
             return Some(());
