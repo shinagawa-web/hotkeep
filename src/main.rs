@@ -3982,7 +3982,7 @@ fn read_hash(
     let find = |field: &Key| fields.and_then(|fields| fields.get_at(field, now));
     match name {
         b"HLEN" => {
-            write_integer(b':', count() as i64, replies);
+            write_integer(b':', fields.map_or(0, Hash::len) as i64, replies);
         }
         b"HEXISTS" => {
             let found = i32::from(find(&request[2]).is_some());
