@@ -721,6 +721,7 @@ pub fn check_keys(
 ) -> Option<Result<(), String>> {
     let is_asking = is_asking && (is_reading || !replicas::is_following());
     let is_reading = is_reading || commands::names_channels(name);
+    let is_reading = is_reading || name == b"EXEC" && ignores_missing;
     let mut slots = keys.iter().map(|key| find_slot(key));
     let Some(slot) = slots.next() else {
         return Some(Ok(()));
