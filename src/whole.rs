@@ -13,6 +13,7 @@ const WIDTH: u16 = 15;
 const LARGE: u16 = 16;
 const SIZE: u32 = 5;
 const SHORT_ROOM: usize = size_of::<u128>();
+const ZEROS: u64 = u64::from_ne_bytes([b'0'; 8]);
 const INSIDE: usize = 30;
 
 #[derive(Clone)]
@@ -328,7 +329,7 @@ fn fitting_width(number: i64) -> usize {
     }
 }
 
-fn count_digits(number: i64) -> usize {
+pub fn count_digits(number: i64) -> usize {
     let positive = number.unsigned_abs().max(1);
     let digits = match u32::try_from(positive) {
         Ok(short) => short.ilog10(),
@@ -338,29 +339,55 @@ fn count_digits(number: i64) -> usize {
 }
 
 #[inline(never)]
-fn write_all(numbers: impl Iterator<Item = i64>, room: usize, replies: &mut Vec<u8>) {
+pub fn write_all(numbers: impl Iterator<Item = i64>, room: usize, replies: &mut Vec<u8>) {
     let mut end = replies.len();
     replies.resize(end + room + SHORT_ROOM, 0);
     for number in numbers {
         let place = &mut replies[end..];
         end += match number {
-            0..10_000 => write_short(number as u32, place),
+            0..100_000_000 => write_short(number as u64, place),
+            100_000_000..10_000_000_000_000_000 => write_long(number as u64, place),
             _ => write_number(number, place),
         };
     }
     replies.truncate(end);
 }
 
-fn write_short(number: u32, place: &mut [u8]) -> usize {
-    let digits = [1000, 100, 10, 1].map(|unit| (number / unit % 10) as u8 + b'0');
-    let length = 1 + u8::from(number > 9) + u8::from(number > 99) + u8::from(number > 999);
-    let start = u32::from_le_bytes([b'$', length + b'0', b'\r', b'\n']);
-    let bits = 8 * u32::from(length);
-    let digits = u32::from_le_bytes(digits) >> (u32::BITS - bits);
-    let end = u128::from(u16::from_le_bytes(*b"\r\n")) << (u32::BITS + bits);
+fn write_short(number: u64, place: &mut [u8]) -> usize {
+    let digits = eight_digits(number);
+    let unused = (digits | 1 << (u64::BITS - 8)).trailing_zeros() / 8;
+    let length = 8 - unused;
+    let start = u32::from_le_bytes([b'$', length as u8 + b'0', b'\r', b'\n']);
+    let digits = (digits | ZEROS) >> (8 * unused);
+    let end = u128::from(u16::from_le_bytes(*b"\r\n")) << (u32::BITS + 8 * length);
     let text = u128::from(start) | u128::from(digits) << u32::BITS | end;
     place[..SHORT_ROOM].copy_from_slice(&text.to_le_bytes());
-    usize::from(length) + 6
+    length as usize + 6
+}
+
+fn write_long(number: u64, place: &mut [u8]) -> usize {
+    let (high, low) = (number / 100_000_000, number % 100_000_000);
+    let digits = u128::from(eight_digits(high)) | u128::from(eight_digits(low)) << u64::BITS;
+    let unused = digits.trailing_zeros() / 8;
+    let digits = (digits | u128::from(ZEROS) << u64::BITS | u128::from(ZEROS)) >> (8 * unused);
+    let length = SHORT_ROOM - unused as usize;
+    let (start, head) = if length < 10 {
+        (4, [b'$', length as u8 + b'0', b'\r', b'\n', 0])
+    } else {
+        (5, [b'$', b'1', length as u8 - 10 + b'0', b'\r', b'\n'])
+    };
+    place[..head.len()].copy_from_slice(&head);
+    place[start..][..SHORT_ROOM].copy_from_slice(&digits.to_le_bytes());
+    place[start + length..][..2].copy_from_slice(b"\r\n");
+    start + length + 2
+}
+
+fn eight_digits(number: u64) -> u64 {
+    let fours = (number / 10_000) | ((number % 10_000) << 32);
+    let hundreds = ((fours * 10_486) >> 20) & 0x7f_0000_007f;
+    let twos = hundreds | (fours - 100 * hundreds) << 16;
+    let tens = ((twos * 103) >> 10) & 0x000f_000f_000f_000f;
+    tens | (twos - 10 * tens) << 8
 }
 
 fn write_number(number: i64, place: &mut [u8]) -> usize {

@@ -70,14 +70,8 @@ fn write_group(group: &Group, bytes: &mut Vec<u8>) {
     bytes.push(kind);
     write_number(group.len() as u64, bytes);
     match group {
-        Group::List(List::Small(packed)) => {
-            packed
-                .entries(0)
-                .for_each(|value| write_bytes(value, bytes));
-        }
-        Group::List(List::Large(large)) => {
-            let values = large.values(0..large.len());
-            values.for_each(|value| write_bytes(value, bytes));
+        Group::List(list) => {
+            list.values().for_each(|value| write_bytes(&value, bytes));
         }
         Group::Set(Set::Small(packed)) => {
             packed.entries(0).for_each(|name| write_bytes(name, bytes));

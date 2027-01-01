@@ -2,13 +2,15 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::{iter, mem, slice};
 
+use crate::numbers::{Entry, FULL, Numbers};
 use crate::packed::Packed;
 use crate::run::Run;
-use crate::{Key, LIST_MEMORY, allocated, bulk};
+use crate::{Key, LIST_MEMORY, allocated, bulk, write_bulk};
 
 #[derive(Clone)]
 enum Values {
     Short(Run),
+    Whole(Numbers),
     Long(Key),
 }
 
@@ -36,6 +38,9 @@ impl Values {
         if !Run::can_hold(value) {
             return Values::Long(mem::take(value));
         }
+        if let Some(numbers) = Numbers::read(slice::from_ref(value), FULL) {
+            return Values::Whole(numbers);
+        }
         let mut run = Run::default();
         run.push(value, false);
         Values::Short(run)
@@ -44,6 +49,7 @@ impl Values {
     fn len(&self) -> usize {
         match self {
             Values::Short(run) => run.len(),
+            Values::Whole(numbers) => numbers.len(),
             Values::Long(value) => usize::from(!value.is_empty()),
         }
     }
@@ -51,28 +57,83 @@ impl Values {
     fn memory(&self) -> usize {
         match self {
             Values::Short(run) => run.memory(),
+            Values::Whole(numbers) => numbers.memory(),
             Values::Long(value) => allocated(value.len()),
         }
     }
 
-    fn get(&self, position: usize) -> &[u8] {
+    fn entries(&self, range: Range<usize>) -> impl Iterator<Item = Entry<'_>> {
+        let count = range.len();
+        let (run, numbers, long) = match self {
+            Values::Short(run) => (Some(run.entries(range.start)), None, None),
+            Values::Whole(numbers) => (None, Some(numbers.digits(range)), None),
+            Values::Long(value) => (None, None, Some(&**value)),
+        };
+        let texts = run.into_iter().flatten().chain(long).map(Entry::Text);
+        let numbers = numbers.into_iter().flatten().map(Entry::Number);
+        texts.take(count).chain(numbers)
+    }
+
+    fn get(&self, position: usize) -> Entry<'_> {
         match self {
-            Values::Short(run) => run.entry(position),
-            Values::Long(value) => value,
+            Values::Short(run) => Entry::Text(run.entry(position)),
+            Values::Whole(numbers) => Entry::Number(numbers.number(position).into()),
+            Values::Long(value) => Entry::Text(value),
         }
     }
 
-    fn entries(&self, range: Range<usize>) -> impl Iterator<Item = &[u8]> {
-        let (run, long) = match self {
-            Values::Short(run) => (Some(run.entries(range.start)), None),
-            Values::Long(value) => (None, Some(&**value)),
+    fn write(&self, range: Range<usize>, replies: &mut Vec<u8>) -> Option<()> {
+        match self {
+            Values::Short(run) => {
+                let mut entries = run.entries(range.start).take(range.len());
+                entries.try_for_each(|entry| write_bulk(entry, replies))
+            }
+            Values::Whole(numbers) => {
+                numbers.write(range, replies);
+                Some(())
+            }
+            Values::Long(value) => range.into_iter().try_for_each(|_| bulk(value, replies)),
+        }
+    }
+
+    fn write_one(&self, position: usize, replies: &mut Vec<u8>) -> Option<()> {
+        match self {
+            Values::Short(run) => bulk(run.entry(position), replies),
+            Values::Whole(numbers) => {
+                numbers.write(position..position + 1, replies);
+                Some(())
+            }
+            Values::Long(value) => bulk(value, replies),
+        }
+    }
+
+    fn put_numbers(&mut self, range: Range<usize>, added: &[&[u8]]) -> bool {
+        let Values::Whole(numbers) = self else {
+            return false;
         };
-        run.into_iter().flatten().chain(long).take(range.len())
+        let count = numbers.len() - range.len() + added.len();
+        let most = FULL.max(numbers.len());
+        let is_put = numbers.replace(range, added, most);
+        if !is_put && count <= most {
+            self.loosen();
+        }
+        is_put
+    }
+
+    fn is_text(&self) -> bool {
+        !matches!(self, Values::Whole(_))
+    }
+
+    fn loosen(&mut self) {
+        if let Values::Whole(numbers) = self {
+            *self = Values::Short(Packed::from(&*numbers).into());
+        }
     }
 
     fn find(&self, wanted: &[u8]) -> u128 {
         match self {
             Values::Short(run) => run.find(wanted),
+            Values::Whole(numbers) => numbers.find(wanted),
             Values::Long(value) => u128::from(**value == *wanted),
         }
     }
@@ -88,11 +149,18 @@ impl Values {
         match self {
             Values::Short(run) if in_front => run.drop_first(),
             Values::Short(run) => run.drop_last(),
+            Values::Whole(numbers) => {
+                let position = if in_front { 0 } else { numbers.len() - 1 };
+                numbers.remove(position..position + 1);
+            }
             Values::Long(value) => *value = Key::default(),
         }
     }
 
     fn replace(&mut self, position: usize, value: &mut Key) -> bool {
+        if self.put_numbers(position..position + 1, &[value]) {
+            return true;
+        }
         match self {
             Values::Short(run) if run.len() > 1 => run.whole().put_if_fits(position, value),
             _ => {
@@ -113,6 +181,11 @@ impl Values {
                     run.whole().remove(range.start, range.len());
                 }
             }
+            Values::Whole(numbers) => {
+                let digits = numbers.digits(range.clone());
+                taken.extend(digits.map(|digits| Key::from(&*digits)));
+                numbers.remove(range);
+            }
             Values::Long(value) => taken.push(mem::take(value)),
         }
     }
@@ -122,11 +195,21 @@ impl Values {
             Values::Short(run) if position > 0 => {
                 Values::Short(run.whole().split_off(position).into())
             }
+            Values::Whole(numbers) => Values::Whole(numbers.split_off(position)),
             _ => mem::take(self),
         }
     }
 
     fn join(&mut self, next: &mut Values) -> bool {
+        if let (Values::Whole(numbers), Values::Whole(next)) = (&mut *self, &*next)
+            && numbers.join(next)
+        {
+            return true;
+        }
+        if self.len() + next.len() <= FULL {
+            self.loosen();
+            next.loosen();
+        }
         match (self, next) {
             (Values::Short(run), Values::Short(next)) => run.whole().join(next.whole()),
             _ => false,
@@ -142,13 +225,13 @@ impl Clone for LargeList {
 
 impl From<Packed> for LargeList {
     fn from(packed: Packed) -> Self {
-        let values = Some(Values::Short(packed.into())).filter(|values| values.len() > 0);
-        LargeList::new(
-            values
-                .map(|values| Block { start: 0, values })
-                .into_iter()
-                .collect(),
-        )
+        LargeList::of(Values::Short(packed.into()))
+    }
+}
+
+impl From<Numbers> for LargeList {
+    fn from(numbers: Numbers) -> Self {
+        LargeList::of(Values::Whole(numbers))
     }
 }
 
@@ -156,8 +239,12 @@ impl From<&[&[u8]]> for LargeList {
     fn from(mut rest: &[&[u8]]) -> Self {
         let mut large = LargeList::default();
         while let [first, after @ ..] = rest {
+            let most = rest.len().min(FULL);
             let count = Run::count_fitting(rest);
-            if count == 0 {
+            if let Some(numbers) = Numbers::read(&rest[..most], FULL) {
+                large.open(Values::Whole(numbers), false);
+                rest = &rest[most..];
+            } else if count == 0 {
                 large.open(Values::Long((*first).into()), false);
                 rest = after;
             } else {
@@ -172,6 +259,12 @@ impl From<&[&[u8]]> for LargeList {
 }
 
 impl LargeList {
+    fn of(values: Values) -> Self {
+        let blocks = Some(Block { start: 0, values });
+        let blocks = blocks.filter(|block| block.values.len() > 0);
+        LargeList::new(blocks.into_iter().collect())
+    }
+
     fn new(blocks: VecDeque<Block>) -> Self {
         LargeList {
             length: blocks.iter().map(|block| block.values.len()).sum(),
@@ -188,21 +281,20 @@ impl LargeList {
         LIST_MEMORY + allocated(self.blocks.capacity() * size_of::<Block>()) + self.memory
     }
 
-    pub fn get(&self, position: usize) -> Option<&[u8]> {
-        (position < self.length).then(|| {
-            let (at, inside) = self.place(position);
-            self.blocks[at].values.get(inside)
-        })
+    pub fn get(&self, position: usize) -> Option<Entry<'_>> {
+        let is_there = position < self.length;
+        let (at, inside) = is_there.then(|| self.place(position))?;
+        Some(self.blocks[at].values.get(inside))
     }
 
-    pub fn values(&self, range: Range<usize>) -> impl Iterator<Item = &[u8]> {
+    pub fn values(&self, range: Range<usize>) -> impl Iterator<Item = Entry<'_>> {
         self.parts(range)
             .flat_map(|(_, values, range)| values.entries(range))
     }
 
     pub fn write(&self, range: Range<usize>, replies: &mut Vec<u8>) -> Option<()> {
-        self.values(range)
-            .try_for_each(|value| bulk(value, replies))
+        self.parts(range)
+            .try_for_each(|(_, values, range)| values.write(range, replies))
     }
 
     pub fn find(
@@ -249,7 +341,7 @@ impl LargeList {
         let block = &mut self.blocks[at];
         let last = block.values.len() - 1;
         let position = if in_front { 0 } else { last };
-        bulk(block.values.get(position), replies)?;
+        block.values.write_one(position, replies)?;
         let before = block.values.memory();
         block.values.drop_end(in_front);
         block.start += i64::from(in_front);
@@ -266,6 +358,9 @@ impl LargeList {
             return self.push(slice::from_mut(value), false);
         }
         let (at, inside) = self.place(position);
+        if self.put_number(at, inside, value) {
+            return self.move_starts(at + 1, 1);
+        }
         let values = &mut self.blocks[at].values;
         let before = values.memory();
         let Some(run) = values.with_room(value) else {
@@ -287,6 +382,7 @@ impl LargeList {
         if values.replace(inside, value) {
             self.memory = self.memory - before + values.memory();
         } else {
+            self.memory = self.memory - before + values.memory();
             self.rework(at, 0, |blocks| {
                 split(blocks, at, inside);
                 split(blocks, at + 1, 1);
@@ -397,15 +493,40 @@ impl LargeList {
             self.length += 1;
             return;
         }
-        let run = match &block.values {
+        if !block.values.is_text() {
+            let end = if in_front { 0 } else { block.values.len() };
+            if self.put_number(at, end, value) {
+                self.blocks[at].start -= i64::from(in_front);
+                return;
+            }
+            if self.blocks[at].values.is_text() {
+                return self.push_short(value, in_front);
+            }
+        }
+        let run = match &self.blocks[at].values {
             Values::Short(run) if in_front => Run::in_front_of(run),
             Values::Short(run) => Run::behind(run),
-            Values::Long(_) => Run::default(),
+            _ => Run::default(),
         };
         self.open_run(run, value, in_front);
     }
 
+    fn put_number(&mut self, at: usize, position: usize, value: &[u8]) -> bool {
+        let values = &mut self.blocks[at].values;
+        if values.is_text() {
+            return false;
+        }
+        let before = values.memory();
+        let is_put = values.put_numbers(position..position, &[value]);
+        self.memory = self.memory - before + values.memory();
+        self.length += usize::from(is_put);
+        is_put
+    }
+
     fn open_run(&mut self, mut run: Run, value: &[u8], in_front: bool) {
+        if let Some(numbers) = Numbers::read(&[value], FULL) {
+            return self.open(Values::Whole(numbers), in_front);
+        }
         run.push(value, in_front);
         self.open(Values::Short(run), in_front);
     }
@@ -477,7 +598,15 @@ impl LargeList {
     }
 }
 
-fn only(places: u128, range: Range<usize>) -> u128 {
+pub fn places(mut found: u128) -> impl Iterator<Item = usize> {
+    iter::from_fn(move || {
+        let place = found.trailing_zeros();
+        found &= found.wrapping_sub(1);
+        (place < u128::BITS).then_some(place as usize)
+    })
+}
+
+pub fn only(places: u128, range: Range<usize>) -> u128 {
     let unwanted = u128::BITS as usize - range.end;
     places >> range.start << range.start << unwanted >> unwanted
 }
