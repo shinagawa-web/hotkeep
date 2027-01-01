@@ -46,7 +46,7 @@ const HOT_KEYS_HELP: &str = "*3\r\n\
     +RESET: forget the counted keys\r\n";
 
 pub fn removal_time() -> i64 {
-    let removes = REMOVES_EXPIRED.load(Relaxed) && !replicas::is_following();
+    let removes = REMOVES_EXPIRED.load(Relaxed) && !replicas::leaves_ended();
     [NEVER, now()][usize::from(removes)]
 }
 

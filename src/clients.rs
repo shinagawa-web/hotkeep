@@ -20,10 +20,10 @@ use crate::replicas::Wait;
 use crate::saving::Saving;
 use crate::{
     CLOSE_LIMIT, ERROR_LIMIT, Key, SYNTAX_ERROR, Transaction, bulk, check_client_name,
-    database_count, help, missing, parse_number, shorten, show_text,
+    database_count, help, missing, parse_number, pause, shorten, show_text,
 };
 
-const SUBCOMMANDS: [(&str, usize); 12] = [
+const SUBCOMMANDS: [(&str, usize); 13] = [
     ("getname", 2),
     ("help", 2),
     ("id", 2),
@@ -32,6 +32,7 @@ const SUBCOMMANDS: [(&str, usize); 12] = [
     ("list", 2),
     ("no-evict", 3),
     ("no-touch", 3),
+    ("pause", 3),
     ("setinfo", 4),
     ("setname", 3),
     ("tracking", 3),
@@ -112,6 +113,7 @@ pub struct Client {
     pub last_reply: Option<usize>,
     pub is_refused: bool,
     pub is_sent: bool,
+    pub has_paused: bool,
     pub script_error: Vec<u8>,
 }
 
@@ -148,6 +150,7 @@ impl Client {
             last_reply: None,
             is_refused: false,
             is_sent: false,
+            has_paused: false,
             script_error: Vec::new(),
         })
     }
@@ -489,7 +492,9 @@ pub fn check(subcommand: &[u8], count: usize) -> Result<&'static str, Vec<u8>> {
     let mut known = SUBCOMMANDS.iter();
     match known.find(|(name, _)| subcommand.eq_ignore_ascii_case(name.as_bytes())) {
         Some((name, expected)) if *expected == count => Ok(name),
-        Some((name @ ("tracking" | "list" | "kill"), least)) if *least < count => Ok(name),
+        Some((name @ ("tracking" | "list" | "kill" | "pause"), least)) if *least < count => {
+            Ok(name)
+        }
         Some((name, _)) => {
             let error = format!("-ERR wrong number of arguments for 'client|{name}' command\r\n");
             Err(error.into_bytes())
@@ -543,7 +548,14 @@ pub fn run(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Optio
             [option] if option.eq_ignore_ascii_case(b"OFF") => Ok(()),
             _ => Err(SYNTAX_ERROR.into()),
         },
-        Ok("unpause") => Ok(()),
+        Ok("pause") => {
+            client.has_paused = true;
+            pause::start(&request[2..]).map_err(Into::into)
+        }
+        Ok("unpause") => {
+            pause::end();
+            Ok(())
+        }
         Ok("no-touch") => check_switch(&request[2])
             .map(|()| client.leaves_idle_time = request[2].eq_ignore_ascii_case(b"ON")),
         Ok(_) => check_switch(&request[2]),

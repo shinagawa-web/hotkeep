@@ -215,7 +215,7 @@ const SUBCOMMANDS: &str = "\
     loading stale|slow connection||client help:2\n\
     noscript loading stale|slow connection||client info:2 tracking:-3\n\
     admin noscript loading stale|admin slow dangerous connection||client kill:-3 list:-2 \
-        unpause:2\n\
+        pause:-3 unpause:2\n\
     admin noscript loading stale allow_busy|admin slow dangerous connection||client no-evict:3\n\
     admin stale no_async_loading|admin slow dangerous||cluster addslots:-3 addslotsrange:-4 \
         bumpepoch:2 cancelslotmigrations:2 delslots:-3 delslotsrange:-4 failover:-2 flushslots:2 \
