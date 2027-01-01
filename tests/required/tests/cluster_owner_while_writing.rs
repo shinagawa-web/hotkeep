@@ -80,6 +80,16 @@ impl Member {
         }
     }
 
+    fn wait_for_members(&mut self, count: usize) {
+        let deadline = Instant::now() + LONGEST_WAIT;
+        let mut nodes = String::new();
+        while nodes.matches('@').count() != count || nodes.contains("handshake") {
+            assert!(Instant::now() < deadline, "{nodes}");
+            nodes = ask(&mut self.connection, "CLUSTER NODES");
+            sleep(PAUSE);
+        }
+    }
+
     fn finish_writing(&mut self) {
         self.check("CLUSTER SETSLOT 1 STABLE", "+OK");
     }
@@ -102,7 +112,7 @@ fn a_new_owner_is_named_while_the_file_of_the_cluster_is_written() {
     let (port, bus_port) = (other.server.port(), other.bus_port);
     owner.check(&format!("CLUSTER MEET 127.0.0.1 {port} {bus_port}"), "+OK");
     for member in [&mut *owner, &mut *other] {
-        member.wait_for("CLUSTER INFO", "cluster_known_nodes:2");
+        member.wait_for_members(2);
     }
     other.finish_writing();
     block_writing(&files[1]);
