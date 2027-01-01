@@ -314,9 +314,13 @@ pub fn run(
             let changed = change_set(key, name == b"SADD", held, |set| {
                 if name == b"SADD" {
                     let before = set.len();
+                    let is_table = set.is_table_after(names);
                     let taken = set.begin(names);
                     for name in &mut names[taken..] {
                         set.add(name);
+                    }
+                    if is_table {
+                        set.become_table();
                     }
                     return set.len() - before;
                 }

@@ -1,7 +1,7 @@
 use crate::packed::Packed;
 use crate::sorted_set::SortedSet;
-use crate::whole::read_whole;
-use crate::{Group, Hash, Item, List, NEVER, Set, View};
+use crate::whole::{MOST_WHOLE, read_whole};
+use crate::{Group, Hash, Item, Key, List, NEVER, Set, View};
 
 pub const LONGEST: usize = 64;
 pub const MOST_FIELDS: usize = 512;
@@ -65,6 +65,17 @@ impl Set {
             Set::Large(large) if large.was_large => "hashtable",
             Set::Table(_) => "hashtable",
             _ => "listpack",
+        }
+    }
+
+    pub fn is_table_after(&self, added: &[Key]) -> bool {
+        added.len() > MOST_MEMBERS && (added.len() > MOST_WHOLE || !self.is_whole_with(&added[0]))
+    }
+
+    fn is_whole_with(&self, first: &[u8]) -> bool {
+        match self.len() {
+            0 => read_whole(first).is_some(),
+            _ => self.encoding() == "intset",
         }
     }
 

@@ -7,7 +7,7 @@ use crate::encodings::MOST_MEMBERS;
 use crate::packed::Packed;
 use crate::{allocated, parse_number, write_integer};
 
-const MOST_WHOLE: usize = 512;
+pub const MOST_WHOLE: usize = 512;
 const MOST_DIGITS: usize = 20;
 const END: usize = size_of::<u16>();
 const WIDTH: u16 = 15;
@@ -177,6 +177,10 @@ impl Whole {
 
     pub fn keep_text(&mut self, is_table: bool) {
         self.set_end(self.end() | HAD_TEXT | (TABLE * u16::from(is_table)));
+    }
+
+    pub fn become_table(&mut self) {
+        self.set_end(self.width() as u16 | LARGE | HAD_TEXT | TABLE);
     }
 
     fn marks(&self) -> u16 {

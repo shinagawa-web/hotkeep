@@ -1476,6 +1476,16 @@ impl Set {
         }
     }
 
+    fn become_table(&mut self) {
+        match self {
+            Set::Small(packed) | Set::Digits(packed) | Set::Table(packed) => {
+                *self = Set::Table(mem::take(packed));
+            }
+            Set::Whole(whole) => whole.become_table(),
+            Set::Large(large) => large.was_large = true,
+        }
+    }
+
     fn add(&mut self, name: &mut Key) -> bool {
         if self.begin(slice::from_ref(name)) > 0 {
             return true;
