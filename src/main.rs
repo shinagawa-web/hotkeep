@@ -144,6 +144,7 @@ const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--replicaof <host> <port>] \
     [--maxmemory-policy allkeys-lru|noeviction|volatile-lru|volatile-ttl|allkeys-lfu]";
 const REDIS_VERSION: &str = "7.2.4";
+const VALKEY_VERSION: &str = "9.2.2";
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
 const ARGUMENT_MEMORY: u64 = 56;
 const COUNT_LIMIT_BEFORE_LOGIN: i64 = 10;
