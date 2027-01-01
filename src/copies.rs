@@ -68,13 +68,9 @@ impl Copy {
         replicas::is_current(round).then_some(())?;
         replicas::send_all_away();
         for mut request in self.functions.drain(..) {
-            run(
-                b"FUNCTION",
-                &mut request,
-                client,
-                &mut held,
-                &mut Vec::new(),
-            )?;
+            let mut reply = Vec::new();
+            run(b"FUNCTION", &mut request, client, &mut held, &mut reply)?;
+            replicas::note_reply(b"FUNCTION", &reply)?;
         }
         for database in databases {
             keys::exchange(database, BESIDE + database, &mut held)?;

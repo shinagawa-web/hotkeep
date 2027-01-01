@@ -906,6 +906,9 @@ impl Transaction {
             let command = calls::find_place(&name, &request);
             run(&name, &mut request, client, &mut held, replies)?;
             calls::note(command, &request, &replies[before..], client);
+            if replicas::is_applying() {
+                replicas::note_reply(&name, &replies[before..])?;
+            }
             called.push((command, 1));
             if let Some(inner) = inner {
                 measures::show_line(client, client.database, client.address);
