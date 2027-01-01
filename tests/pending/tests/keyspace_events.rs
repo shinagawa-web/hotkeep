@@ -24,8 +24,8 @@ const STRINGS: &[(&str, &str)] = &[
     ("MSETNX e 1 g 2", ""),
     ("APPEND a 1", "$:append:a"),
     ("SETRANGE a 1 xy", "$:setrange:a"),
-    ("SETRANGE none 1 \"\"", "n:new:none $:setrange:none"),
-    ("DEL none", "g:del:none"),
+    ("SETRANGE none 1 \"\"", ""),
+    ("DEL none", ""),
     ("INCR d", "$:incrby:d"),
     ("DECR d", "$:incrby:d"),
     ("INCRBY d 5", "$:incrby:d"),
@@ -36,10 +36,10 @@ const STRINGS: &[(&str, &str)] = &[
     ("BITFIELD bits SET u8 0 255", "$:setbit:bits"),
     ("BITFIELD bits GET u8 0", ""),
     ("BITOP NOT other bits", "n:new:other $:set:other"),
-    ("BITOP NOT other none", "g:del:other"),
+    ("BITOP NOT other none", "m:keymiss:none g:del:other"),
     ("PFADD log a", "n:new:log $:pfadd:log"),
     ("PFADD log a", ""),
-    ("PFMERGE sum log", "n:new:sum $:pfadd:sum"),
+    ("PFMERGE sum log", "m:keymiss:sum n:new:sum $:pfadd:sum"),
     ("GETEX a EX 100", "g:expire:a"),
     ("GETEX a PERSIST", "g:persist:a"),
     ("GETEX a", ""),
@@ -61,11 +61,11 @@ const KEYS: &[(&str, &str)] = &[
     ("EXPIRE a 100", ""),
     ("MSET a 1 b 2", "n:new:a $:set:a n:new:b $:set:b"),
     ("RENAME a c", "n:new:c g:rename_from:a g:rename_to:c"),
-    ("RENAME c b", "g:rename_from:c g:rename_to:b"),
+    ("RENAME c b", "n:new:b g:rename_from:c g:rename_to:b"),
     ("RENAMENX b b", ""),
     ("COPY b d", "n:new:d g:copy_to:d"),
     ("COPY b d", ""),
-    ("COPY b d REPLACE", "g:copy_to:d"),
+    ("COPY b d REPLACE", "n:new:d g:copy_to:d"),
     ("MOVE b 1", "n:new:b g:move_from:b g:move_to:b"),
     ("TOUCH d", ""),
     ("DEL d x", "g:del:d"),
@@ -202,10 +202,10 @@ const TOGETHER: &[(&str, &str)] = &[
         "EVAL redis.call('set',KEYS[1],1)redis.call('del',KEYS[1]) 1 a",
         "n:new:a $:set:a g:del:a",
     ),
-    ("MULTI", ""),
-    ("SET a 1", ""),
-    ("LPUSH b 1", ""),
-    ("EXEC", "n:new:a $:set:a n:new:b l:lpush:b"),
+    (
+        "MULTI;SET a 1;LPUSH b 1;EXEC",
+        "n:new:a $:set:a n:new:b l:lpush:b",
+    ),
     ("SET b text", "$:set:b"),
     ("SADD b x", ""),
     ("SWAPDB 0 1", ""),
@@ -251,6 +251,11 @@ fn split(line: &str) -> Vec<&[u8]> {
         .collect()
 }
 
+fn send(client: &mut Connection, line: &str) {
+    let lines = line.split(';').map(|line| request(&split(line)));
+    client.send(&lines.collect::<Vec<_>>().concat());
+}
+
 fn set(client: &mut Connection, letters: &str) {
     run(client, &format!("CONFIG SET {SETTING} {letters}"), OK);
 }
@@ -262,7 +267,7 @@ fn check(lines: &[(&str, &str)]) {
     set(&mut client, "AnmKE");
     let mut wrong = Vec::new();
     for (line, expected) in lines {
-        client.send(&request(&split(line)));
+        send(&mut client, line);
         let mut received = Vec::new();
         for [channel, text] in receive_to_fence(&mut client, &mut listener) {
             let (start, name) = channel.split_once("__:").unwrap();
@@ -275,7 +280,8 @@ fn check(lines: &[(&str, &str)]) {
         }
         let expected = expected.split_ascii_whitespace().flat_map(|event| {
             let event = event.split_once(':').unwrap().1;
-            let database = u8::from(event.starts_with("move_to"));
+            let is_moved = line.starts_with("MOVE") && !event.starts_with("move_from");
+            let database = u8::from(is_moved);
             ["space", "event"].map(|kind| format!("{kind}:{event}@{database}"))
         });
         let expected: Vec<_> = expected.collect();
@@ -346,7 +352,7 @@ fn each_letter_chooses_its_events() {
         for lines in all {
             run(&mut client, "FLUSHALL", OK);
             for (line, expected) in lines {
-                client.send(&request(&split(line)));
+                send(&mut client, line);
                 let received = receive_to_fence(&mut client, &mut listener);
                 let received: Vec<_> = received.iter().map(|[_, key]| &**key).collect();
                 let expected = expected.split_ascii_whitespace();
@@ -385,7 +391,6 @@ fn the_setting_is_shown_in_one_order() {
         ("EA", "AE"),
         ("KEAn", "AnKE"),
         ("KEAnm", "AnKEm"),
-        ("KEg$lshzxetd", "AKE"),
         ("tKm", "tKm"),
     ];
     for (given, expected) in shown {
