@@ -1,11 +1,11 @@
 use std::io::Write;
-use std::mem;
+use std::{mem, slice};
 
 use crate::blocking::nothing;
 use crate::commands::split_keys;
 use crate::counts;
 use crate::keys::NO_KEY;
-use crate::large_list::find_equal;
+use crate::large_list::{find_equal, only, places};
 use crate::long_float::LongFloat;
 use crate::sets::{COUNT_OUT_OF_RANGE, check_length, choose_positions};
 use crate::sorted_set::NOT_A_FLOAT;
@@ -48,26 +48,37 @@ impl Hash {
 
 impl List {
     fn enlarge_for(&mut self, value: &Key) {
-        if let List::Small(packed) = self
-            && !packed.has_room(&[value])
-        {
+        let has_room = matches!(self, List::Small(packed) if packed.has_room(&[value]));
+        if !has_room {
             self.enlarge();
         }
     }
 
     fn replace(&mut self, position: usize, value: &mut Key) {
+        if !matches!(self, List::Large(_))
+            && self.put_numbers(position..position + 1, slice::from_ref(value))
+        {
+            return;
+        }
         self.enlarge_for(value);
-        match self {
-            List::Small(packed) => packed.replace(position..position + 1, &[value]),
-            List::Large(large) => large.replace(position, value),
+        if let List::Small(packed) = self {
+            packed.replace(position..position + 1, &[value]);
+        } else if let List::Large(large) = self {
+            large.replace(position, value);
         }
     }
 
     fn insert(&mut self, position: usize, value: &mut Key) {
+        if !matches!(self, List::Large(_))
+            && self.put_numbers(position..position, slice::from_ref(value))
+        {
+            return;
+        }
         self.enlarge_for(value);
-        match self {
-            List::Small(packed) => packed.insert(position, &[value]),
-            List::Large(large) => large.insert(position, value),
+        if let List::Small(packed) = self {
+            packed.insert(position, &[value]);
+        } else if let List::Large(large) = self {
+            large.insert(position, value);
         }
     }
 
@@ -78,6 +89,14 @@ impl List {
             List::Small(packed) => {
                 let entries = packed.entries(first).take(most);
                 (find_equal(entries, first, wanted, from_end), None)
+            }
+            List::Whole(numbers) => {
+                let found = only(numbers.find(wanted), first..first + most);
+                let mut found = places(found).collect::<Vec<_>>();
+                if from_end {
+                    found.reverse();
+                }
+                (found, None)
             }
             List::Large(large) => {
                 let found = large.find(wanted, from_end, first..first + most);
@@ -546,7 +565,7 @@ pub fn run(
                 position => match position.and_then(|position| {
                     list.get(from_start(position, list.len()).try_into().ok()?)
                 }) {
-                    Some(value) => bulk(value, replies)?,
+                    Some(value) => bulk(&value, replies)?,
                     None => missing(protocol, replies),
                 },
             }

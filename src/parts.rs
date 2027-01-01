@@ -128,8 +128,8 @@ fn stream(value: View<'_>) -> Option<&Stream> {
 fn find_new(value: View, words: &[Key], in_front: bool) -> Option<Key> {
     Some(match value.group() {
         Ok(Group::SortedSet(set)) => format!("{:e}", set.score(&words[3])?).into_bytes().into(),
-        Ok(Group::List(list)) if in_front => list.get(0)?.into(),
-        Ok(Group::List(list)) => list.get(list.len() - 1)?.into(),
+        Ok(Group::List(list)) if in_front => (&*list.get(0)?).into(),
+        Ok(Group::List(list)) => (&*list.get(list.len() - 1)?).into(),
         _ => value.hash()?.get(&words[2])?.into(),
     })
 }

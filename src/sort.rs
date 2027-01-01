@@ -2,6 +2,7 @@ use std::io::Write;
 
 use crate::commands::Shards;
 use crate::counts;
+use crate::numbers::Entry;
 use crate::sets::check_length;
 use crate::slots::may_leave_slot;
 use crate::sorted_set::{read_score, skip_spaces};
@@ -203,8 +204,15 @@ fn before_zero(text: &[u8]) -> &[u8] {
 
 fn list_elements<'a>(group: &'a Group, shown: &'a Shown) -> Outcome<Vec<&'a [u8]>> {
     Ok(match group {
-        Group::List(List::Small(packed)) => packed.entries(0).collect(),
-        Group::List(List::Large(large)) => large.values(0..large.len()).collect(),
+        Group::List(list) => {
+            let digits = || list.values().filter_map(Entry::digits).collect();
+            let mut digits = shown.get_or_init(digits).iter();
+            let texts = list.values().filter_map(|value| match value {
+                Entry::Text(text) => Some(text),
+                Entry::Number(_) => digits.next().map(|digits| &**digits),
+            });
+            texts.collect()
+        }
         Group::Set(set) => set.names(shown).collect(),
         Group::SortedSet(set) => set.in_order().map(|(name, _)| name).collect(),
         Group::Hash(_) | Group::Paths(_) | Group::Stream(_) => return Err(WRONG_TYPE),
