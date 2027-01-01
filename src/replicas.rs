@@ -38,10 +38,13 @@ const SAME_PRIMARY: &str = "+OK Already connected to specified master\r\n";
 const BAD_PORT: &str = "-ERR Invalid master port\r\n";
 const NO_WAIT: &str = "-ERR WAIT cannot be used with replica instances. \
     Writes to a replica are refused, so that there is nothing to wait for.\r\n";
+const NOT_APPLIED: &str = "not applied";
+const WITH_WHOLE_VALUES: [&[u8]; 4] = [b"SET", b"MSET", b"RESTORE", b"FUNCTION"];
 const APPLIED_TOGETHER: u64 = 4 * PIECE as u64;
 const QUEUE_LIMIT: usize = 256 * 1024 * 1024;
 const POSITION_PAUSE: Duration = Duration::from_secs(1);
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
+const COPY_AGAIN_PAUSE: Duration = Duration::from_secs(1);
 const CONFIRM_LIMIT: u64 = 16 * 1024 * 1024;
 const QUIET_PAUSE: Duration = Duration::from_millis(2);
 const LINK_LIMIT: Duration = Duration::from_secs(60);
@@ -62,6 +65,8 @@ static PASSWORD: Mutex<Option<Key>> = Mutex::new(None);
 static ASKED: Notify = Notify::const_new();
 static CAUGHT_UP: Notify = Notify::const_new();
 static IS_ASKED: AtomicBool = AtomicBool::new(false);
+static FAILED: AtomicU64 = AtomicU64::new(0);
+static SHOWN: Mutex<Vec<Key>> = Mutex::new(Vec::new());
 
 thread_local! {
     static IS_APPLYING: Cell<bool> = const { Cell::new(false) };
@@ -465,6 +470,25 @@ pub fn is_applying() -> bool {
     IS_APPLYING.get()
 }
 
+pub fn note_reply(name: &[u8], reply: &[u8]) -> Option<()> {
+    if !reply.starts_with(b"-") {
+        return Some(());
+    }
+    FAILED.fetch_add(1, Relaxed);
+    show_failed(name);
+    (!WITH_WHOLE_VALUES.contains(&name)).then_some(())
+}
+
+fn show_failed(name: &[u8]) {
+    let mut shown = hold(&SHOWN);
+    if !shown.iter().any(|other| **other == *name) {
+        shown.push(name.into());
+        let name = String::from_utf8_lossy(name);
+        let line = format!("hotkeep: the replica could not apply a command: {name}\n");
+        let _ = io::stderr().write_all(line.as_bytes());
+    }
+}
+
 pub fn field_time() -> i64 {
     if is_applying() { NEVER } else { now() }
 }
@@ -758,13 +782,14 @@ async fn tell_when_empty<T>(
     arrived: &mut Arrived,
     round: u64,
     client: &mut Client,
-) -> T {
+) -> io::Result<T> {
     loop {
         let asked = ASKED.notified();
         if IS_ASKED.load(Relaxed) && is_empty(socket) {
             sleep(QUIET_PAUSE).await;
             IS_ASKED.store(false, Relaxed);
-            arrived.apply_whole(round, client);
+            let applied = arrived.apply_whole(round, client);
+            applied.ok_or(io::Error::other(NOT_APPLIED))?;
             CAUGHT_UP.notify_waiters();
         }
         asked.await;
@@ -773,10 +798,11 @@ async fn tell_when_empty<T>(
 
 async fn keep_following(address: Address, round: u64, mut hands_over: bool) {
     loop {
-        let _ = follow_once(&address, round, &mut hands_over).await;
+        let ended = follow_once(&address, round, &mut hands_over).await;
+        let has_failed = ended.is_err_and(|error| error.to_string() == NOT_APPLIED);
         update_primary(round, |primary| primary.is_linked = false);
         CAUGHT_UP.notify_waiters();
-        sleep(RETRY_PAUSE).await;
+        sleep([RETRY_PAUSE, COPY_AGAIN_PAUSE][usize::from(has_failed)]).await;
     }
 }
 
@@ -859,9 +885,9 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
         match &*request {
             [name, position, primary_name] if **name == *b"POSITION" => {
                 let position = parse_number(position, 0..=i64::MAX).ok_or("no position")? as u64;
-                arrived.apply(round, &mut client).ok_or("not applied")?;
+                arrived.apply(round, &mut client).ok_or(NOT_APPLIED)?;
                 if let Some(copy) = copy.take() {
-                    copy.finish(round, &mut client).ok_or("not applied")?;
+                    copy.finish(round, &mut client).ok_or(NOT_APPLIED)?;
                     arrived = Arrived::new(client.database);
                 }
                 update_primary(round, |primary| {
@@ -880,12 +906,12 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
                 }
             }
             _ if let Some(copy) = &mut copy => {
-                copy.add(request, round, &mut client).ok_or("not applied")?;
+                copy.add(request, round, &mut client).ok_or(NOT_APPLIED)?;
             }
             _ => {
                 arrived
                     .take(request, round, &mut client)
-                    .ok_or("not applied")?;
+                    .ok_or(NOT_APPLIED)?;
             }
         }
     }
@@ -944,7 +970,8 @@ impl Arrived {
     }
 
     fn apply_whole(&mut self, round: u64, client: &mut Client) -> Option<()> {
-        (!self.in_multi).then(|| self.apply(round, client))?
+        let waits = self.in_multi.then_some(());
+        waits.or_else(|| self.apply(round, client))
     }
 
     pub fn apply(&mut self, round: u64, client: &mut Client) -> Option<()> {
@@ -1006,6 +1033,7 @@ pub fn describe() -> Option<String> {
     lines.push(format!("master_replid:{name}"));
     lines.push(format!("master_repl_offset:{offset}"));
     lines.push(format!("master_failover_state:{}", failover::state()));
+    lines.push(format!("hotkeep_failed_commands:{}", FAILED.load(Relaxed)));
     Some(lines.join("\r\n") + "\r\n")
 }
 
