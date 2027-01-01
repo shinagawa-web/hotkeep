@@ -183,6 +183,36 @@ pub fn restore(
     Some(())
 }
 
+fn find_listed(request: &[Key]) -> Option<&[Key]> {
+    let mut rest = &request[6..];
+    loop {
+        let (word, after) = rest.split_first()?;
+        let skipped = match &*word.to_ascii_uppercase() {
+            b"KEYS" => return Some(after),
+            b"AUTH" => 1,
+            b"AUTH2" => 2,
+            _ => 0,
+        };
+        rest = after.get(skipped..)?;
+    }
+}
+
+pub fn find_keys(request: &[Key]) -> &[Key] {
+    match find_listed(request) {
+        Some(keys) if request[3].is_empty() => keys,
+        Some(_) => &[],
+        None => &request[3..4],
+    }
+}
+
+pub fn show_keys(request: &[Key]) -> Option<&[Key]> {
+    let mut words = request[2..request.len() - 1].iter();
+    if words.any(|word| word.eq_ignore_ascii_case(b"KEYS")) {
+        return Some(find_keys(request)).filter(|keys| !keys.is_empty());
+    }
+    Some(&request[3..4])
+}
+
 pub fn read(request: &[Key]) -> Outcome<MigrateOptions<'_>> {
     let (mut keys, mut login) = (&request[3..4], &[][..]);
     let (mut copies, mut replaces) = (false, false);
