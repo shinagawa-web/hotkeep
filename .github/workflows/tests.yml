@@ -8,9 +8,10 @@ on:
 permissions:
   contents: read
 
+# On main a run that has started goes on, of those that wait only the newest is kept.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   valkey:
