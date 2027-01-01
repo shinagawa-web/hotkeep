@@ -42,6 +42,8 @@ const APPLIED_TOGETHER: u64 = 4 * PIECE as u64;
 const QUEUE_LIMIT: usize = 256 * 1024 * 1024;
 const POSITION_PAUSE: Duration = Duration::from_secs(1);
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
+const CONFIRM_LIMIT: u64 = 16 * 1024 * 1024;
+const QUIET_PAUSE: Duration = Duration::from_millis(2);
 const LINK_LIMIT: Duration = Duration::from_secs(60);
 const CATCH_UP_LIMIT: Duration = Duration::from_secs(1);
 
@@ -740,6 +742,13 @@ fn is_empty(socket: &std::net::TcpStream) -> bool {
     !socket.peek(&mut [0]).is_ok_and(|length| length > 0)
 }
 
+async fn stays_empty(socket: &std::net::TcpStream, is_behind: bool) -> bool {
+    if is_behind && is_empty(socket) {
+        sleep(QUIET_PAUSE).await;
+    }
+    is_empty(socket)
+}
+
 async fn tell_when_empty<T>(
     socket: &std::net::TcpStream,
     arrived: &mut Arrived,
@@ -749,6 +758,7 @@ async fn tell_when_empty<T>(
     loop {
         let asked = ASKED.notified();
         if IS_ASKED.load(Relaxed) && is_empty(socket) {
+            sleep(QUIET_PAUSE).await;
             IS_ASKED.store(false, Relaxed);
             arrived.apply_whole(round, client);
             CAUGHT_UP.notify_waiters();
@@ -827,6 +837,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     update_primary(round, |primary| primary.position = 0);
     let mut copy = Some(Copy::start(&mut client).await);
     let mut arrived = Arrived::new(client.database);
+    let mut last_confirmed = 0;
     loop {
         let mut request = Vec::new();
         if let Some(length) = read_buffered(input.buffer(), &mut request) {
@@ -843,7 +854,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
         }
         match &*request {
             [name, position, primary_name] if **name == *b"POSITION" => {
-                let position = parse_number(position, 0..=i64::MAX).ok_or("no position")?;
+                let position = parse_number(position, 0..=i64::MAX).ok_or("no position")? as u64;
                 arrived.apply(round, &mut client).ok_or("not applied")?;
                 if let Some(copy) = copy.take() {
                     copy.finish(round, &mut client).ok_or("not applied")?;
@@ -852,11 +863,17 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
                 update_primary(round, |primary| {
                     primary.is_linked = true;
                     primary.is_whole = true;
-                    primary.position = position as u64;
+                    primary.position = position;
                     primary.name = String::from_utf8_lossy(primary_name).into();
                 });
-                let mut confirmed = format!("{position}\r\n").into_bytes();
-                let _ = send(&mut output, &mut confirmed).await;
+                let unconfirmed = position - last_confirmed;
+                let has_read_all = input.buffer().is_empty()
+                    && stays_empty(&socket, unconfirmed > PIECE as u64).await;
+                if has_read_all || unconfirmed >= CONFIRM_LIMIT {
+                    last_confirmed = position;
+                    let mut confirmed = format!("{position}\r\n").into_bytes();
+                    let _ = send(&mut output, &mut confirmed).await;
+                }
             }
             _ if let Some(copy) = &mut copy => {
                 copy.add(request, round, &mut client).ok_or("not applied")?;
