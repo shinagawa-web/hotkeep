@@ -26,6 +26,16 @@ const SHOWN_KEYS: usize = 3;
 const SHOWN_COMMANDS: usize = 12;
 const SHOWN_LENGTH: usize = 240;
 const LEAST_ARGUMENT: i64 = -1000;
+const LARGE_ARGUMENT: i64 = 1_000_000;
+const PAST_EVERY_STRING: i64 = 1 << 32;
+const SCRIPT_CALLS: [&str; 6] = [
+    "EVAL",
+    "EVAL_RO",
+    "EVALSHA",
+    "EVALSHA_RO",
+    "FCALL",
+    "FCALL_RO",
+];
 const LIMIT: &str = "8mb";
 const SCRIPT: &str = "redis.call('INCR', KEYS[1]) return redis.call('RPUSH', KEYS[2], ARGV[1])";
 
@@ -226,23 +236,31 @@ fn any_load(random: &mut Random) -> Words {
     }
 }
 
+fn whole_number(word: &[u8]) -> Option<i64> {
+    str::from_utf8(word).ok()?.parse().ok()
+}
+
 /// A script gets the arguments that another writer has made for another script of the same name,
 /// so each of them can become the count of HRANDFIELD, SRANDMEMBER or ZRANDMEMBER. Valkey
 /// answers nobody else while it writes 9223372036854775807 fields.
 fn may_never_end(words: &Words) -> bool {
-    let names = [
-        "EVAL",
-        "EVAL_RO",
-        "EVALSHA",
-        "EVALSHA_RO",
-        "FCALL",
-        "FCALL_RO",
-    ];
-    let is_far_below = |word: &Vec<u8>| {
-        let number = str::from_utf8(word).ok().and_then(|text| text.parse().ok());
-        number.is_some_and(|number: i64| number < LEAST_ARGUMENT)
-    };
-    is_one_of(words, &names) && words.iter().any(is_far_below)
+    let is_far_below =
+        |word: &Vec<u8>| whole_number(word).is_some_and(|number| number < LEAST_ARGUMENT);
+    is_one_of(words, &SCRIPT_CALLS) && words.iter().any(is_far_below)
+}
+
+/// For the same reason the seconds of a SETEX can become the offset of a SETRANGE or SETBIT,
+/// which makes a string of up to 512 MB in each server. Later times are as good for SETEX,
+/// and no string can have such an offset.
+fn keep_strings_short(words: &mut Words) {
+    if !is_one_of(words, &SCRIPT_CALLS) {
+        return;
+    }
+    for word in words {
+        if let Some(number @ LARGE_ARGUMENT..PAST_EVERY_STRING) = whole_number(word) {
+            *word = (number + PAST_EVERY_STRING).to_string().into();
+        }
+    }
 }
 
 fn any_writes(random: &mut Random) -> Vec<Words> {
@@ -262,6 +280,7 @@ fn any_writes(random: &mut Random) -> Vec<Words> {
         let is_rare = is_one_of(words, &["FLUSHALL", "FLUSHDB", "SWAPDB"]);
         !changes_connection(words) && !may_never_end(words) && (!is_rare || random.below(20) == 0)
     });
+    commands.iter_mut().for_each(keep_strings_short);
     commands
 }
 
