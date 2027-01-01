@@ -427,9 +427,6 @@ hyperloglog: Corrupted sparse HyperLogLogs are detected: Truncated XZERO at tail
 hyperloglog: PFMERGE results with simd
 hyperloglog: PFDEBUG GETREG returns the HyperLogLog raw registers
 
-# Needs CONFIG SET maxmemory-policy
-dump: RESTORE can set LFU
-
 # Other reply: HLEN does not count fields that have expired but are not removed yet
 hashexpire: HRANDFIELD - CASE 4: does not loop forever when valid fields fewer than count
 hashexpire: MEMORY USAGE counts expired but unreaped hash fields
