@@ -166,7 +166,8 @@ fn describe_key(
         b"IDLETIME" if uses::are_counted() => item.and(Some(NO_IDLE_TIME.into())),
         b"IDLETIME" => item.map(|item| {
             let pauses = CLOCK.load(Relaxed).saturating_sub(item.used.load(Relaxed));
-            format!(":{}\r\n", (REMOVE_PAUSE * pauses).as_secs())
+            let idle = (REMOVE_PAUSE * pauses).as_secs() as i64 % uses::IDLE_TIMES;
+            format!(":{idle}\r\n")
         }),
         b"REFCOUNT" => item.and(Some(":1\r\n".into())),
         _ if uses::are_counted() => item.map(|item| {
