@@ -147,7 +147,11 @@ fn commands_that_replicas_get_wait_too() {
     }
     run(&mut first, "CLIENT PAUSE 60000 WRITE", OK);
     run(&mut second, "EVAL_RO return(1) 0", b":1\r\n");
-    run(&mut second, "SET key", b"-ERR wrong number of arguments for 'set' command\r\n");
+    run(
+        &mut second,
+        "SET key",
+        b"-ERR wrong number of arguments for 'set' command\r\n",
+    );
     run(&mut second, "CLIENT UNPAUSE", OK);
 }
 
