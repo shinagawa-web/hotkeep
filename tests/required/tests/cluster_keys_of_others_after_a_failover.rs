@@ -30,8 +30,6 @@ fn start_member() -> Member {
         &cluster_port.to_string(),
         "--cluster-require-full-coverage",
         "no",
-        "--cluster-allow-replica-migration",
-        "no",
     ];
     let mut member = Member {
         server: start_server_with(&arguments, &[]),
