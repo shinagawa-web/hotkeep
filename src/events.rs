@@ -55,13 +55,7 @@ const EVENTS: &[(&[&[u8]], u8, &str)] = &[
     (&[b"BITFIELD", b"SETBIT"], b'$', "setbit"),
     (&[b"PFADD", b"PFMERGE"], b'$', "pfadd"),
     (
-        &[
-            b"EXPIRE",
-            b"EXPIREAT",
-            b"GETEX",
-            b"PEXPIRE",
-            b"PEXPIREAT",
-        ],
+        &[b"EXPIRE", b"EXPIREAT", b"GETEX", b"PEXPIRE", b"PEXPIREAT"],
         b'g',
         "expire",
     ),
@@ -361,14 +355,10 @@ fn plan(name: &[u8], request: &[Key]) -> Plan {
         }
         (b"MOVE", [_, key, ..]) => Plan::Put(Some((key.clone(), "move_from")), "move_to"),
         (b"COPY", _) => Plan::Put(None, "copy_to"),
-        (b"SMOVE", [_, from, to, _]) => Plan::Two([
-            (from.clone(), (b's', "srem")),
-            (to.clone(), (b's', "sadd")),
-        ]),
-        (
-            b"LMOVE" | b"BLMOVE" | b"RPOPLPUSH" | b"BRPOPLPUSH",
-            [_, from, to, rest @ ..],
-        ) => {
+        (b"SMOVE", [_, from, to, _]) => {
+            Plan::Two([(from.clone(), (b's', "srem")), (to.clone(), (b's', "sadd"))])
+        }
+        (b"LMOVE" | b"BLMOVE" | b"RPOPLPUSH" | b"BRPOPLPUSH", [_, from, to, rest @ ..]) => {
             let is_named = name.ends_with(b"LMOVE");
             let ends = rest.iter().take(2 * usize::from(is_named));
             let mut ends = ends.map(|end| end.eq_ignore_ascii_case(b"RIGHT"));
@@ -431,7 +421,7 @@ impl Watch {
             Plan::Put(from, to) => {
                 for note in notes.iter().filter(|note| !note.is_removed) {
                     tell((b'n', "new"), note.database, &note.key);
-                    for (key, event) in from {
+                    if let Some((key, event)) = from {
                         tell((b'g', event), self.database, key);
                     }
                     tell((b'g', to), note.database, &note.key);
