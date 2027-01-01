@@ -183,22 +183,41 @@ impl Readers {
         }
     }
 
-    pub fn load(rest: &mut &[u8]) -> Option<Readers> {
-        let mut group = Readers {
-            last: values::read_id(rest)?,
-            read: read_optional(rest)?,
+    pub fn new(last: Id, read: Option<i64>) -> Readers {
+        Readers {
+            last,
+            read,
             ..Readers::default()
+        }
+    }
+
+    pub fn add_seen(&mut self, name: &[u8], seen: i64, active: Option<i64>) -> Option<Arc<[u8]>> {
+        let (name, is_new) = self.see(name);
+        let consumer = Consumer {
+            seen,
+            active,
+            pending: 0,
         };
+        self.consumers.insert(name.clone(), consumer);
+        is_new.then_some(name)
+    }
+
+    pub fn add_delivered(&mut self, id: Id, consumer: &Arc<[u8]>, (time, count): (i64, u64)) {
+        let pending = Pending {
+            consumer: consumer.clone(),
+            time,
+            count,
+        };
+        self.put_pending(id, pending);
+    }
+
+    pub fn load(rest: &mut &[u8]) -> Option<Readers> {
+        let mut group = Readers::new(values::read_id(rest)?, read_optional(rest)?);
         let mut names = Vec::new();
         for _ in 0..values::read_number(rest)? {
-            let (name, _) = group.see(&values::read_bytes(rest)?);
-            let consumer = Consumer {
-                seen: values::read_signed(rest)?,
-                active: read_optional(rest)?,
-                pending: 0,
-            };
-            group.consumers.insert(name.clone(), consumer);
-            names.push(name);
+            let name = values::read_bytes(rest)?;
+            let (seen, active) = (values::read_signed(rest)?, read_optional(rest)?);
+            names.push(group.add_seen(&name, seen, active)?);
         }
         for _ in 0..values::read_number(rest)? {
             let id = values::read_id(rest)?;
