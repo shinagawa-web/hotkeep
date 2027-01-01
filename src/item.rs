@@ -1,8 +1,8 @@
 use std::mem;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::AtomicU32;
 
 use crate::ends::End;
-use crate::{CLOCK, Group, KEPT_BLOCK, Key, Outcome, Value, WRONG_TYPE};
+use crate::{Group, KEPT_BLOCK, Key, Outcome, Value, WRONG_TYPE, uses};
 
 pub struct Item {
     place: Place,
@@ -91,7 +91,7 @@ impl Item {
         Item {
             place: Place::new(key, value),
             end,
-            used: AtomicU32::new(CLOCK.load(Relaxed)),
+            used: AtomicU32::new(uses::first()),
             hash,
         }
     }

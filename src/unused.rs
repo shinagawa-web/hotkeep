@@ -1,7 +1,9 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
-use crate::{ALL_KEYS, DATA, ENDING, FILLED, Filled, Item, SHARDS, choose_filled, find_table};
+use crate::{
+    ALL_KEYS, DATA, ENDING, FILLED, Filled, Item, SHARDS, choose_filled, find_table, takes_all,
+};
 
 pub const SAMPLES: usize = 5;
 const KEPT: usize = 16;
@@ -38,7 +40,7 @@ impl Pool {
     }
 
     fn fill(&mut self) {
-        let filled = [&ENDING, &FILLED][usize::from(self.policy == ALL_KEYS)];
+        let filled = [&ENDING, &FILLED][usize::from(takes_all(self.policy))];
         for (database, filled) in filled.iter().enumerate() {
             if DATA[database].get().is_some() {
                 self.look_in(database, filled);

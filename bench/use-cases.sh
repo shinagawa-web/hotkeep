@@ -6,7 +6,7 @@ usage="usage: bench/use-cases.sh full|short <hotkeep binary> <label> <base binar
 all_cases="cache-64 cache-1k cache-16k session limits-counter limits-lock limits-script hits-64-tenth hits-64-half hits-1k-tenth hits-1k-half hits-1k-change hits-1k-scan"
 servers=(hotkeep hotkeep-base valkey redis memcached)
 # Only for the cases of hits: these remove the keys that are used least often, the others those not used for longest.
-hit_servers=("${servers[@]}" valkey-lfu redis-lfu)
+hit_servers=("${servers[@]}" hotkeep-lfu valkey-lfu redis-lfu)
 
 # Every case is defined here and in all_cases. Its name up to the first dash names its group.
 #   title    what the tables say about it
@@ -211,6 +211,9 @@ start_server() {
   case "$1" in
     hotkeep) docker run "${options[@]}" -v "$binary:/hotkeep:ro" --entrypoint /hotkeep "$redis_image" --port "$port" ;;
     hotkeep-base) docker run "${options[@]}" -v "$base_binary:/hotkeep:ro" --entrypoint /hotkeep "$redis_image" --port "$port" ;;
+    hotkeep-lfu)
+      docker run "${options[@]}" -v "$binary:/hotkeep:ro" --entrypoint /hotkeep "$redis_image" --port "$port" \
+        --maxmemory-policy allkeys-lfu ;;
     valkey | valkey-lfu) docker run "${options[@]}" "$valkey_image" valkey-server "${listen[@]}" ;;
     redis | redis-lfu) docker run "${options[@]}" "$redis_image" redis-server "${listen[@]}" ;;
     memcached) docker run "${options[@]}" "$memcached_image" memcached -l 127.0.0.1 -p "$port" -m "${limit_mb:-4096}" -c 200 -t 1 ;;
@@ -298,7 +301,7 @@ measure_hits() {
     start_and_check "$name"
     note limited "$(ask "CONFIG GET maxmemory" "maxmemory $((limit_mb * 1024 * 1024))")"
     case "$name" in
-      valkey* | redis*) note policy "$(ask "CONFIG GET maxmemory-policy" "maxmemory-policy $(policy_of "$name")")" ;;
+      hotkeep-lfu | valkey* | redis*) note policy "$(ask "CONFIG GET maxmemory-policy" "maxmemory-policy $(policy_of "$name")")" ;;
     esac
     # An older version may have no memory limit. This is no error, there is nothing to measure.
     if [ "$name" = hotkeep-base ] && ! grep -qx 'limited=ok' "$run.info"; then

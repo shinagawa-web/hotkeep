@@ -31,10 +31,11 @@ use crate::script_libraries::read_raw_text;
 use crate::slots::find_slot;
 use crate::sorted_set::with_text;
 use crate::{
-    ALL_KEYS, ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, NOT_AWAITED, OUT_OF_MEMORY,
-    Outcome, POLICY, REDIS_VERSION, SHARDS, SPINS, TURN, bulk, change_texts, cluster, counted,
+    ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, NOT_AWAITED, OUT_OF_MEMORY, Outcome,
+    POLICY, REDIS_VERSION, SHARDS, SPINS, TURN, bulk, change_texts, cluster, counted,
     database_count, find_shard, functions, hash_key, is_full, keys, migrate, missing, parse_number,
-    read_buffered, replicas, script_keys, script_libraries, select, shorten, split_words, wait_for,
+    read_buffered, replicas, script_keys, script_libraries, select, shorten, split_words,
+    takes_all, wait_for,
 };
 
 const BUSY: &str =
@@ -1476,7 +1477,7 @@ impl Run<'_> {
         }
         let limit = MEMORY_LIMIT.load(Relaxed);
         let added = ENTRY_MEMORY + request.iter().map(|part| part.len()).sum::<usize>();
-        let removes = limit > 0 && POLICY.load(Relaxed) == ALL_KEYS;
+        let removes = limit > 0 && takes_all(POLICY.load(Relaxed));
         let is_full = removes && counted() + added > limit + limit / 4;
         if is_full && !SHRINKING_COMMANDS.contains(&name) {
             return Err(OUT_OF_MEMORY.trim_start_matches('-').trim_end());

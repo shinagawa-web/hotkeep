@@ -9,10 +9,10 @@ use crate::ending::Ending;
 use crate::measures::{self, SETTINGS, SPIKED, hold};
 use crate::saving::{self, After, Saving};
 use crate::{
-    ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, POLICY, SYNTAX_ERROR, Value,
-    bulk, bulks, calls, channels, commands, hash_key, keys, limits, lock_shard, missing, now,
+    ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
+    bulks, calls, channels, commands, hash_key, keys, limits, lock_shard, missing, now,
     parse_number, read_memory_limit, read_memory_policy, replicas, set_kind, shorten, show_text,
-    wrong_number,
+    uses, wrong_number,
 };
 
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
@@ -190,7 +190,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
         keys::change_memory_limit(limit, held).ok_or("")?;
     }
     if let Some(policy) = memory_policy {
-        POLICY.store(policy, Relaxed);
+        uses::follow(policy);
     }
     if let Some(password) = password {
         *hold(&PASSWORD) = password.to_vec();

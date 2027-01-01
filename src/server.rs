@@ -11,7 +11,7 @@ use crate::{
     CLOCK, ERROR_LIMIT, Item, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome, POLICY,
     POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, channels, cluster, counts,
     database_count, descriptions, functions, hash_key, lock_shard, measures, missing, operating,
-    parse_number, replicas, saving, scan, scripts, shorten, wrong_number,
+    parse_number, replicas, saving, scan, scripts, shorten, uses, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
@@ -27,6 +27,9 @@ const OTHER_SETTINGS: [&str; 8] = [
     "maxmemory-policy",
     "save",
 ];
+const NO_IDLE_TIME: &str = "-ERR An LFU maxmemory policy is selected, idle time not tracked. \
+    Please note that when switching between policies at runtime LRU and LFU data \
+    will take some time to adjust.\r\n";
 const NO_FREQUENCY: &str = "-ERR An LFU maxmemory policy is not selected, access frequency not tracked. \
     Please note that when switching between policies at runtime LRU and LFU data \
     will take some time to adjust.\r\n";
@@ -160,11 +163,16 @@ fn describe_key(
             }
             return Some(());
         }
+        b"IDLETIME" if uses::are_counted() => item.and(Some(NO_IDLE_TIME.into())),
         b"IDLETIME" => item.map(|item| {
-            let pauses = CLOCK.load(Relaxed).wrapping_sub(item.used.load(Relaxed));
+            let pauses = CLOCK.load(Relaxed).saturating_sub(item.used.load(Relaxed));
             format!(":{}\r\n", (REMOVE_PAUSE * pauses).as_secs())
         }),
         b"REFCOUNT" => item.and(Some(":1\r\n".into())),
+        _ if uses::are_counted() => item.map(|item| {
+            let count = uses::count(item.used.load(Relaxed));
+            format!(":{count}\r\n")
+        }),
         _ => item.and(Some(NO_FREQUENCY.into())),
     };
     match answer {
