@@ -475,11 +475,7 @@ fn restored_and_evicted_keys() {
     client.expect_reply(OK);
     let [channel, key] = receive(&mut listener);
     assert_eq!([&*channel, &*key], ["__keyevent@0__:restore", "key"]);
-    run(
-        &mut client,
-        "CONFIG SET maxmemory-policy allkeys-random",
-        OK,
-    );
+    run(&mut client, "CONFIG SET maxmemory-policy allkeys-lru", OK);
     run(&mut client, "CONFIG SET maxmemory 1", OK);
     client.send(&request(&[b"SET", b"other", b"value"]));
     let [channel, key] = receive(&mut listener);
