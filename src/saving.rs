@@ -8,6 +8,7 @@ use std::sync::atomic::{
     Ordering::Release,
 };
 use std::thread::sleep;
+use std::time::Instant;
 
 use tokio::task::spawn_blocking;
 
@@ -44,6 +45,7 @@ static SAVED_AT: AtomicI64 = AtomicI64::new(0);
 static SECONDS: AtomicI64 = AtomicI64::new(-1);
 static IS_SAVED: AtomicBool = AtomicBool::new(true);
 static SAVED_CHANGES: AtomicU64 = AtomicU64::new(0);
+static HELD_FOR: AtomicU64 = AtomicU64::new(0);
 static COPIED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Copy, PartialEq)]
@@ -114,6 +116,7 @@ impl Saving {
         let tries = repeat_with(hold_data);
         let mut waits = tries.take_while(|held| held.is_some() || !scripts::is_busy());
         let mut held = waits.find_map(|held| held)?;
+        let held_at = Instant::now();
         self.changes = count_changes();
         let mut piece = vec![FUNCTIONS];
         write_bytes(&functions::dump()?, &mut piece);
@@ -123,6 +126,7 @@ impl Saving {
         }
         let numbers: Vec<_> = held.tables.numbers().collect();
         drop(held);
+        HELD_FOR.store(held_at.elapsed().as_micros() as u64, Relaxed);
         for number in &numbers {
             drop(find_table(*number)?.try_lock());
         }
@@ -234,6 +238,10 @@ pub fn save_behind(
 
 pub fn last_time() -> i64 {
     SAVED_AT.load(Relaxed)
+}
+
+pub fn last_hold() -> u64 {
+    HELD_FOR.load(Relaxed)
 }
 
 pub fn describe() -> String {

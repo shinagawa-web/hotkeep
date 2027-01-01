@@ -7,8 +7,8 @@ use libc::{RUSAGE_SELF, getrusage, timeval, uname};
 
 use crate::counts::{self, shorten_size};
 use crate::{
-    DATA, Key, MEMORY_LIMIT, POLICY, POLICY_NAMES, REDIS_VERSION, blocking, calls, channels,
-    clients, cluster, database_count, limits, mode, replicas, saving, show_text,
+    DATA, Key, MEMORY_LIMIT, POLICY, POLICY_NAMES, REDIS_VERSION, VALKEY_VERSION, blocking, calls,
+    channels, clients, cluster, database_count, limits, mode, replicas, saving, show_text,
 };
 
 const DAY: u64 = 24 * 60 * 60;
@@ -57,6 +57,7 @@ fn describe_server() -> Option<String> {
     let seconds = counts::STARTED.elapsed().as_secs();
     let fields = [
         ("redis_version", REDIS_VERSION.into()),
+        ("valkey_version", VALKEY_VERSION.into()),
         ("hotkeep_version", env!("CARGO_PKG_VERSION").into()),
         ("server_mode", mode().into()),
         ("os", SYSTEM.clone()),
@@ -125,6 +126,7 @@ fn describe_stats() -> Option<String> {
         ("keyspace_misses", misses),
         ("pubsub_channels", channels),
         ("pubsub_patterns", patterns),
+        ("latest_fork_usec", saving::last_hold().to_string()),
         ("total_error_replies", errors),
     ];
     write_section("Stats", &fields)
