@@ -16,7 +16,7 @@ LIMIT = 90
 NAMES = {
     "hotkeep": "hotkeep", "hotkeep-base": "hotkeep, base", "valkey": "Valkey", "redis": "Redis", "memcached": "Memcached",
 }
-HIT_NAMES = NAMES | {"valkey-lfu": "Valkey, LFU", "redis-lfu": "Redis, LFU"}
+HIT_NAMES = NAMES | {"hotkeep-lfu": "hotkeep, LFU", "valkey-lfu": "Valkey, LFU", "redis-lfu": "Redis, LFU"}
 MEASURES = {
     "cpu_us": ("Processor time per command", "{:.2f} µs"),
     "memory_mb": ("Memory after loading", "{:,.1f} MB"),

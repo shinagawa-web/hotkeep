@@ -13,7 +13,7 @@ use crate::watch::Watching;
 use crate::{
     CLOCK, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REMOVE_PAUSE, SYNTAX_ERROR, Table,
     Value, View, bulk, bulks, cluster, commands, find_shard, hash_key, keys, lock_shard, missing,
-    now, parse_number, read_line, scripts, values,
+    now, parse_number, read_line, scripts, uses, values,
 };
 
 const BUSY: &str = "-BUSYKEY Target key name already exists.\r\n";
@@ -38,7 +38,18 @@ struct RestoreOptions {
     replaces: bool,
     is_end: bool,
     idle: Option<i64>,
-    has_frequency: bool,
+    frequency: Option<i64>,
+}
+
+impl RestoreOptions {
+    fn used(&self) -> Option<u32> {
+        if uses::are_counted() {
+            return self.frequency.map(|count| uses::with_count(count as u32));
+        }
+        let pauses = self.idle?.saturating_mul(1000) / REMOVE_PAUSE.as_millis() as i64;
+        let pauses = pauses.min(u32::MAX.into()) as u32;
+        Some(CLOCK.load(Relaxed).saturating_sub(pauses))
+    }
 }
 
 pub struct MigrateOptions<'a> {
@@ -104,13 +115,13 @@ fn read_restore(options: &[Key]) -> Outcome<RestoreOptions> {
         match &*option.to_ascii_uppercase() {
             b"REPLACE" => read.replaces = true,
             b"ABSTTL" => read.is_end = true,
-            b"IDLETIME" if !read.has_frequency => {
+            b"IDLETIME" if read.frequency.is_none() => {
                 let idle = Some(number()?).filter(|idle| *idle >= 0);
                 read.idle = Some(idle.ok_or(BAD_IDLE_TIME)?);
             }
             b"FREQ" if read.idle.is_none() => {
                 let frequency = Some(number()?).filter(|number| (0..=255).contains(number));
-                read.has_frequency = frequency.map(|_| true).ok_or(BAD_FREQUENCY)?;
+                read.frequency = Some(frequency.ok_or(BAD_FREQUENCY)?);
             }
             _ => return Err(SYNTAX_ERROR),
         }
@@ -157,12 +168,9 @@ pub fn restore(
         Ok((value, expiry)) => {
             let replaced = shard.remove(hash, key);
             shard.insert_unless_past(hash, key.clone(), value, expiry);
-            if let Some(idle) = options.idle
+            if let Some(used) = options.used()
                 && let Some(item) = shard.get(hash, key)
             {
-                let pauses = idle.saturating_mul(1000) / REMOVE_PAUSE.as_millis() as i64;
-                let pauses = pauses.min(u32::MAX.into()) as u32;
-                let used = CLOCK.load(Relaxed).saturating_sub(pauses);
                 item.used.store(used, Relaxed);
             }
             drop(shard);
