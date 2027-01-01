@@ -345,11 +345,11 @@ fn each_letter_chooses_its_events() {
     ];
     for letter in "$glshztxnm".chars() {
         let server = start_server();
-        let mut client = server.connect("client: ");
+        let [mut client, mut cleaner] = ["client: ", "cleaner: "].map(|name| server.connect(name));
         let mut listener = listen(&server);
         set(&mut client, &format!("E{letter}"));
         for lines in all {
-            run(&mut client, "FLUSHALL", OK);
+            run(&mut cleaner, "FLUSHALL", OK);
             for (line, expected) in lines {
                 send(&mut client, line);
                 let received = receive_to_fence(&mut client, &mut listener);
@@ -390,6 +390,7 @@ fn the_setting_is_shown_in_one_order() {
         ("EA", "AE"),
         ("KEAn", "AnKE"),
         ("KEAnm", "AnKEm"),
+        ("KEg$lshzxetdp", "AKE"),
         ("tKm", "tKm"),
     ];
     for (given, expected) in shown {
@@ -401,7 +402,7 @@ fn the_setting_is_shown_in_one_order() {
     client.send(&request(&[b"CONFIG", b"SET", SETTING.as_bytes(), b"Ky"]));
     client.expect_reply(
         b"-ERR CONFIG SET failed (possibly related to argument 'notify-keyspace-events') - \
-          Invalid event class character. Use 'Ag$lshzxeKEtmdn'.\r\n",
+          Invalid event class character. Use 'Ag$lshzxeKEtmdnp'.\r\n",
     );
 }
 
