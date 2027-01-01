@@ -23,7 +23,7 @@ use crate::{
     database_count, help, missing, parse_number, pause, shorten, show_text,
 };
 
-const SUBCOMMANDS: [(&str, usize); 12] = [
+const SUBCOMMANDS: [(&str, usize); 13] = [
     ("getname", 2),
     ("help", 2),
     ("id", 2),
