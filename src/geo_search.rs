@@ -1,8 +1,10 @@
 use std::io::Write;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use crate::geo::{NOT_A_UNIT, show_distance, write_place};
-use crate::places::{LATITUDE_LIMIT, cell, center, distance, read_place, read_unit};
+use crate::places::{
+    LATITUDE_LIMIT, LONGITUDE_LIMIT, beside, cell, center, distance, read_place, read_unit,
+};
 use crate::sorted_set::{self, SortedSet, read_score};
 use crate::{
     Key, Locks, NOT_A_NUMBER, SYNTAX_ERROR, bulk, commands, keys, parse_number, shorten,
@@ -12,6 +14,19 @@ use crate::{
 const HALF_TURN: f64 = 20_037_726.37;
 const COLD_LATITUDES: [f64; 2] = [66.0, 80.0];
 const MARGIN: f64 = 1e-6;
+const MOST_HALVES: u32 = 26;
+const OUTSIDE: f64 = (1u64 << (2 * MOST_HALVES)) as f64;
+const STEPS: [(i64, i64); 9] = [
+    (0, 0),
+    (0, 1),
+    (0, -1),
+    (1, 0),
+    (-1, 0),
+    (1, 1),
+    (-1, 1),
+    (1, -1),
+    (-1, -1),
+];
 
 const NOT_A_RADIUS: &str = "-ERR need numeric radius\r\n";
 const NOT_A_WIDTH: &str = "-ERR need numeric width\r\n";
@@ -25,6 +40,7 @@ const ANY_ALONE: &str = "-ERR the ANY argument requires COUNT argument\r\n";
 const STORE_WITH: &str = " is not compatible with WITHDIST, WITHHASH and WITHCOORD options\r\n";
 
 type Place = (f64, f64);
+type Steps = RangeInclusive<i64>;
 type Outcome<T> = Result<T, String>;
 
 #[derive(Default)]
@@ -200,6 +216,10 @@ impl<'a> Search<'a> {
             z += latitude.sin();
         }
         self.center = (y.atan2(x).to_degrees(), z.atan2(x.hypot(y)).to_degrees());
+        if self.center.1.abs() > LATITUDE_LIMIT {
+            let ((west, south), (east, north)) = self.bounds();
+            self.center = ((west + east) / 2.0, (south + north) / 2.0);
+        }
         self.unit = 1.0;
         Ok(rest)
     }
@@ -253,72 +273,70 @@ impl<'a> Search<'a> {
         )
     }
 
-    fn ranges(&self) -> Vec<Range<f64>> {
-        let ((west, south), (east, north)) = self.bounds();
-        let (west, east) = (west - MARGIN, east + MARGIN);
-        let south = (south - MARGIN).max(-LATITUDE_LIMIT);
-        let north = (north + MARGIN).min(LATITUDE_LIMIT);
-        let (reach, least) = match self.by {
-            b"BYBOX" => (self.reach.0.hypot(self.reach.1), 3.0),
+    fn halves(&self, (west, south): Place, (east, north): Place) -> u32 {
+        let reach = match self.by {
+            b"BYBOX" => self.reach.0.hypot(self.reach.1),
             b"BYPOLYGON" => {
                 let edges = [(west, south), (west, north), (east, south), (east, north)];
                 let reaches = edges.map(|edge| distance(self.center, edge));
-                (reaches.into_iter().fold(0.0, f64::max), 1.0)
+                reaches.into_iter().fold(0.0, f64::max)
             }
-            _ => (self.reach.0, 3.0),
+            _ => self.reach.0,
         };
         let widened = COLD_LATITUDES.map(|latitude| self.center.1.abs() > latitude);
         let widened = widened.map(u32::from).iter().sum::<u32>();
-        let halves = (HALF_TURN / reach).log2().floor().clamp(least, 25.0) as u32;
-        let halves = halves.saturating_sub(widened);
-        let middle = match self.by {
-            b"BYPOLYGON" => self.center,
-            _ => ((west + east) / 2.0, (south + north) / 2.0),
-        };
-        let is_near = |low: f64, middle: f64, high: f64, turn: f64, halves: u32| {
-            let numbers = [low, middle, high];
-            let numbers = numbers.map(|at| ((at / turn + 0.5) * f64::from(1 << halves)).floor());
-            numbers[2] <= numbers[1] + 1.0 && numbers[0] >= numbers[1] - 1.0
-        };
-        let holds_all = |halves: &u32| {
-            is_near(west, middle.0, east, 360.0, *halves)
-                && is_near(south, middle.1, north, 2.0 * LATITUDE_LIMIT, *halves)
-        };
-        let halves = (1..=halves).rev().find(holds_all).unwrap_or(1);
-        let shift = 2 * (26 - halves);
-        let turn = |longitude: f64| (longitude + 540.0).rem_euclid(360.0) - 180.0;
-        let (x, y) = (turn(middle.0), middle.1);
-        let edge = (west <= -180.0 || east >= 180.0).then_some(180.0);
-        let (west, east, edge) = (turn(west), turn(east), edge.unwrap_or(x));
-        let places = [
-            (x, y),
-            (x, north),
-            (x, south),
-            (east, y),
-            (west, y),
-            (east, north),
-            (west, north),
-            (east, south),
-            (west, south),
-            (edge, y),
-            (edge, north),
-            (edge, south),
-        ];
-        let mut cells = Vec::new();
-        for (longitude, latitude) in places {
-            let cell = cell(longitude, latitude) >> shift;
-            if !cells.contains(&cell) {
-                cells.push(cell);
+        let halves = (HALF_TURN / reach).log2().min(MOST_HALVES.into()) as u32;
+        let halves = halves.saturating_sub(widened).max(1);
+        let (longitude, latitude) = self.center;
+        let (west, east) = match self.by {
+            b"BYPOLYGON" => (west, east),
+            _ => {
+                let farthest = (latitude.abs() + north - latitude).min(90.0).to_radians();
+                let degree = distance((0.0, 0.0), (0.0, 1.0));
+                let across = self.reach.0 / degree / farthest.cos();
+                (longitude - across, longitude + across)
             }
+        };
+        let has_room = |low: f64, middle: f64, high: f64, limit: f64| {
+            let last = (1 << halves) - 1;
+            (1..last).contains(&number_of(middle, limit, halves))
+                && is_near(&steps(low, middle, high, limit, halves))
+        };
+        let fits = has_room(west, longitude, east, LONGITUDE_LIMIT)
+            && has_room(south, latitude, north, LATITUDE_LIMIT);
+        if fits { halves } else { (halves - 1).max(1) }
+    }
+
+    fn ranges(&self) -> Vec<Range<f64>> {
+        let (low, high) = self.bounds();
+        let halves = self.halves(low, high);
+        let low = (low.0 - MARGIN, (low.1 - MARGIN).max(-LATITUDE_LIMIT));
+        let last = (LONGITUDE_LIMIT - MARGIN, LATITUDE_LIMIT - MARGIN);
+        let high = (high.0 + MARGIN, (high.1 + MARGIN).min(last.1));
+        let mut ranges = ranges_around(self.center, low, high, halves);
+        let middle = (self.center.0.min(last.0), self.center.1.min(last.1));
+        let holds_all = |halves: &u32| {
+            let (columns, rows) = reach(middle, low, high, *halves);
+            is_near(&columns) && is_near(&rows)
+        };
+        let wide = (1..=halves).rev().find(holds_all).unwrap_or(1);
+        if wide < halves || middle != self.center {
+            ranges.extend(ranges_around(middle, low, high, wide));
         }
-        let ranges = cells.into_iter();
-        let ranges = ranges.map(|cell| (cell << shift) as f64..((cell + 1) << shift) as f64);
-        ranges.collect()
+        if low.0 < -LONGITUDE_LIMIT || high.0 > LONGITUDE_LIMIT || high.1 == last.1 {
+            ranges.push(OUTSIDE..f64::INFINITY);
+        }
+        ranges
     }
 
     fn find<'b>(&self, set: &'b SortedSet) -> Vec<Found<'b>> {
-        let ranges = self.ranges().into_iter();
-        let members = ranges.flat_map(|range| set.with_scores(range));
+        let ranges = self.ranges();
+        let members = ranges.iter().enumerate().flat_map(|(number, range)| {
+            let before = &ranges[..number];
+            let is_new = move |score: &f64| !before.iter().any(|range| range.contains(score));
+            let members = set.with_scores(range.clone());
+            members.filter(move |(_, score)| is_new(score))
+        });
         let found = members.filter_map(|(name, score)| {
             let place = center(score as u64);
             let distance = self.distance_inside(place)?;
@@ -380,6 +398,45 @@ impl<'a> Search<'a> {
         }
         Some(())
     }
+}
+
+fn number_of(at: f64, limit: f64, halves: u32) -> i64 {
+    ((at + limit) / (limit * 2.0) * f64::from(1 << halves)).floor() as i64
+}
+
+fn steps(low: f64, middle: f64, high: f64, limit: f64, halves: u32) -> Steps {
+    let [low, middle, high] = [low, middle, high].map(|at| number_of(at, limit, halves));
+    low - middle..=(high - middle).max(0)
+}
+
+fn is_near(steps: &Steps) -> bool {
+    *steps.start() >= -1 && *steps.end() <= 1
+}
+
+fn reach(middle: Place, low: Place, high: Place, halves: u32) -> (Steps, Steps) {
+    (
+        steps(low.0, middle.0, high.0, LONGITUDE_LIMIT, halves),
+        steps(low.1, middle.1, high.1, LATITUDE_LIMIT, halves),
+    )
+}
+
+fn ranges_around(middle: Place, low: Place, high: Place, halves: u32) -> Vec<Range<f64>> {
+    let shift = 2 * (MOST_HALVES - halves);
+    let first = cell(middle.0, middle.1) >> shift;
+    let (columns, rows) = reach(middle, low, high, halves);
+    let holds_all = is_near(&columns) && is_near(&rows);
+    let mut ranges = Vec::with_capacity(STEPS.len());
+    for (across, up) in STEPS {
+        if holds_all && !(columns.contains(&across) && rows.contains(&up)) {
+            continue;
+        }
+        let cell = beside(first, halves, across, up);
+        let range = (cell << shift) as f64..((cell + 1) << shift) as f64;
+        if !ranges.contains(&range) {
+            ranges.push(range);
+        }
+    }
+    ranges
 }
 
 fn is_free(chosen: &mut &'static [u8], option: &'static [u8]) -> bool {

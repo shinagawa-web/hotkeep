@@ -2,7 +2,7 @@ use std::f64::consts::PI;
 
 use crate::sorted_set::{NOT_A_FLOAT, read_score};
 
-const LONGITUDE_LIMIT: f64 = 180.0;
+pub const LONGITUDE_LIMIT: f64 = 180.0;
 pub const LATITUDE_LIMIT: f64 = 85.05112878;
 const CELLS: f64 = (1u64 << 26) as f64;
 const EARTH_RADIUS: f64 = 6372797.560856;
@@ -12,6 +12,14 @@ pub fn cell(longitude: f64, latitude: f64) -> u64 {
     let column = (longitude + LONGITUDE_LIMIT) / (LONGITUDE_LIMIT * 2.0) * CELLS;
     let row = (latitude + LATITUDE_LIMIT) / (LATITUDE_LIMIT * 2.0) * CELLS;
     spread(row as u64) | (spread(column as u64) << 1)
+}
+
+pub fn beside(cell: u64, halves: u32, across: i64, up: i64) -> u64 {
+    let step = |number: u64, step: i64| match step {
+        0 => number,
+        _ => number.wrapping_add_signed(step) & ((1 << halves) - 1),
+    };
+    spread(step(gather(cell), up)) | (spread(step(gather(cell >> 1), across)) << 1)
 }
 
 pub fn center(cell: u64) -> (f64, f64) {
