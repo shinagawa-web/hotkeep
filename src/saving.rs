@@ -14,7 +14,7 @@ use tokio::task::spawn_blocking;
 use crate::{
     CHANGES, Key, LOCK_PAUSE, Locks, Outcome, Result, SHARDS, SYNTAX_ERROR, TURN, Table,
     database_count, find_shard, find_table, functions, hash_key, hold, keys, now, open, scripts,
-    shard_count, values,
+    shard_count, values, wait_for,
 };
 
 const FILE: &str = "hotkeep.data";
@@ -123,9 +123,14 @@ impl Saving {
         }
         let numbers: Vec<_> = held.tables.numbers().collect();
         drop(held);
-        for number in numbers {
-            find_table(number)?.lock()?;
+        for number in &numbers {
+            drop(find_table(*number)?.try_lock());
         }
+        let mut counts = repeat_with(|| {
+            sleep(LOCK_PAUSE);
+            hold(&COPIED).len()
+        });
+        counts.find(|count| *count == numbers.len());
         self.pieces.append(&mut hold(&COPIED));
         Some(self)
     }
@@ -167,7 +172,7 @@ impl Saving {
 fn hold_data() -> Option<Locks> {
     sleep(LOCK_PAUSE);
     let mut held = Locks::new(0);
-    held.turn = TURN.lock().ok();
+    held.turn = Some(wait_for(&TURN, false)??);
     keys::lock_everything(database_count(), &mut held)?;
     Some(held)
 }
