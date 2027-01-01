@@ -94,6 +94,13 @@ impl Member {
         wait_until(|| ask(&mut self.connection, line).contains(part));
     }
 
+    fn wait_for_members(&mut self, count: usize) {
+        wait_until(|| {
+            let nodes = ask(&mut self.connection, "CLUSTER NODES");
+            nodes.matches('@').count() == count && !nodes.contains("handshake")
+        });
+    }
+
     fn finish_failover(&mut self) {
         let mut next = Instant::now() + FAILOVER_LIMIT;
         wait_until(|| {
@@ -148,7 +155,7 @@ fn create() -> [Member; 3] {
         member.check(&line, "+OK");
     }
     for member in [&mut *primary, &mut *replica, &mut *other] {
-        member.wait_for("CLUSTER INFO", "cluster_known_nodes:3");
+        member.wait_for_members(3);
         member.wait_for("CLUSTER INFO", "cluster_state:ok");
     }
     replica.check(&format!("CLUSTER REPLICATE {}", primary.id), "+OK");

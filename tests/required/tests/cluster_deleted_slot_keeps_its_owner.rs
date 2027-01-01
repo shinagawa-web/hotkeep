@@ -78,6 +78,13 @@ impl Member {
         wait_until(|| ask(&mut self.connection, line).contains(part));
     }
 
+    fn wait_for_members(&mut self, count: usize) {
+        wait_until(|| {
+            let nodes = ask(&mut self.connection, "CLUSTER NODES");
+            nodes.matches('@').count() == count && !nodes.contains("handshake")
+        });
+    }
+
     fn write_message(&mut self, epoch: u64, slots: &[usize]) -> Vec<u8> {
         let shard = ask(&mut self.connection, "CLUSTER MYSHARDID");
         let mut bytes = b"HKC4\0".to_vec();
@@ -126,7 +133,7 @@ fn join<const COUNT: usize>(slots: [&str; COUNT]) -> [Member; COUNT] {
         for id in &ids {
             member.wait_for("CLUSTER NODES", id);
         }
-        member.wait_for("CLUSTER INFO", &format!("cluster_known_nodes:{COUNT}"));
+        member.wait_for_members(COUNT);
         member.wait_for("CLUSTER INFO", &format!("cluster_size:{count}"));
         member.wait_for("CLUSTER INFO", "cluster_state:ok");
     }

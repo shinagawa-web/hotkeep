@@ -68,6 +68,13 @@ impl Member {
         wait_until(|| ask(&mut self.connection, line).contains(part));
     }
 
+    fn wait_for_members(&mut self, count: usize) {
+        wait_until(|| {
+            let nodes = ask(&mut self.connection, "CLUSTER NODES");
+            nodes.matches('@').count() == count && !nodes.contains("handshake")
+        });
+    }
+
     fn knows(&mut self, id: &str) -> bool {
         let text = ask(&mut self.connection, "CLUSTER NODES");
         text.lines().any(|line| line.starts_with(id))
@@ -92,7 +99,7 @@ fn join<const COUNT: usize>(slots: [&str; COUNT]) -> [Member; COUNT] {
         for id in &ids {
             member.wait_for("CLUSTER NODES", id);
         }
-        member.wait_for("CLUSTER INFO", &format!("cluster_known_nodes:{COUNT}"));
+        member.wait_for_members(COUNT);
         member.wait_for("CLUSTER INFO", &format!("cluster_size:{count}"));
         member.wait_for("CLUSTER INFO", "cluster_state:ok");
     }
