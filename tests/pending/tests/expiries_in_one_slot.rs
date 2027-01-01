@@ -84,11 +84,17 @@ fn many_changes_of_many_expiries() {
         match numbers.below(8) {
             0 => {
                 let was_there = times.remove(&number).is_some();
-                steps.push((format!("DEL {name}"), format!(":{}\r\n", u8::from(was_there))));
+                steps.push((
+                    format!("DEL {name}"),
+                    format!(":{}\r\n", u8::from(was_there)),
+                ));
             }
             1 => {
                 let ended = times.get_mut(&number).and_then(Option::take).is_some();
-                steps.push((format!("PERSIST {name}"), format!(":{}\r\n", u8::from(ended))));
+                steps.push((
+                    format!("PERSIST {name}"),
+                    format!(":{}\r\n", u8::from(ended)),
+                ));
             }
             2..5 => {
                 let found = times.get_mut(&number).map(|held| *held = Some(time));
@@ -111,11 +117,14 @@ fn many_changes_of_many_expiries() {
             steps.push((format!("PERSIST {}", key(*number)), String::new()));
         } else if numbers.below(2) == 0 {
             let time = soon + numbers.below(300);
-            steps.push((format!("PEXPIREAT {} {time}", key(*number)), ":1\r\n".into()));
+            steps.push((
+                format!("PEXPIREAT {} {time}", key(*number)),
+                ":1\r\n".into(),
+            ));
         }
     }
-    let ending: Vec<_> = steps.iter().filter(|(_, reply)| !reply.is_empty()).collect();
-    let ending: Vec<_> = ending.into_iter().cloned().collect();
+    let ending = steps.iter().filter(|(_, reply)| !reply.is_empty());
+    let ending: Vec<_> = ending.cloned().collect();
     assert!(ending.len() > 100, "only {} keys end", ending.len());
     for (text, _) in steps.iter().filter(|(_, reply)| reply.is_empty()) {
         connection.send(&line(text));
