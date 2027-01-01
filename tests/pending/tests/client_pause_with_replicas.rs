@@ -73,13 +73,13 @@ fn scripts_that_say_they_only_read_go_on() {
 }
 
 #[test]
-fn a_pause_with_too_many_words() {
+fn a_pause_with_more_words_holds_all() {
     let server = start_server();
-    let mut client = server.connect("client: ");
-    run(
-        &mut client,
-        "CLIENT PAUSE 60000 WRITE more",
-        b"-ERR unknown subcommand or wrong number of arguments for 'PAUSE'. Try CLIENT HELP.\r\n",
-    );
-    run(&mut client, "SET key value", OK);
+    let [mut first, mut second] = ["first: ", "second: "].map(|name| server.connect(name));
+    run(&mut first, "CLIENT PAUSE 60000 WRITE more", OK);
+    second.send(&request(&[b"GET", b"key"]));
+    let (received, _) = second.receive_for(QUIET);
+    assert!(received.is_empty(), "{}", received.escape_ascii());
+    run(&mut first, "CLIENT UNPAUSE", OK);
+    second.expect_reply(b"$-1\r\n");
 }
