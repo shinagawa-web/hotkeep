@@ -371,7 +371,9 @@ fn plan(name: &[u8], request: &[Key]) -> Plan {
 }
 
 fn find_absent(name: &[u8], request: &[Key], held: &mut Locks) -> Vec<Key> {
-    let is_told = CHOSEN.load(Relaxed) & mark(b'm') != 0 && !commands::is_script(name);
+    let is_told = CHOSEN.load(Relaxed) & mark(b'm') != 0
+        && name != b"SETRANGE"
+        && !commands::is_script(name);
     let keys = commands::find_valid_keys(name, request).filter(|_| is_told);
     let keys = keys.into_iter().flatten().filter(|key| {
         let table = lock_shard(hash_key(key), held);

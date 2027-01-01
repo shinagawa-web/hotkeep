@@ -3514,6 +3514,7 @@ async fn answer(
         && transaction.is_none()
         && !cluster::is_on()
         && !client.leaves_idle_time
+        && !events::is_on()
     {
         counts::add(COMMANDS, 1);
         let mut is_sent = false;
