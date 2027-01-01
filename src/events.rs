@@ -2,7 +2,8 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use crate::{
-    Key, Locks, SHARDS, channels, commands, copies, counts, hash_key, lock_shard, parse_number,
+    Key, Locks, NEVER, SHARDS, channels, commands, copies, counts, hash_key, lock_shard,
+    parse_number,
 };
 
 const LETTERS: &[u8] = b"g$lshzxetdpnKEm";
@@ -316,7 +317,12 @@ fn find_options<'a>(name: &[u8], request: &'a [Key]) -> &'a [Key] {
     &rest[..end]
 }
 
-fn plan_each(name: &[u8], request: &[Key]) -> Plan {
+fn has_end(key: &[u8], held: &mut Locks) -> bool {
+    let table = lock_shard(hash_key(key), held);
+    table.is_some_and(|table| table.look_at(key).is_some_and(|item| item.expiry() != NEVER))
+}
+
+fn plan_each(name: &[u8], request: &[Key], held: &mut Locks) -> Plan {
     let subcommand = request.get(1).filter(|_| name == b"XGROUP");
     let subcommand = subcommand.map(|word| word.to_ascii_uppercase());
     let Some((letter, mut event)) = find_event(subcommand.as_deref().unwrap_or(name)) else {
@@ -329,7 +335,13 @@ fn plan_each(name: &[u8], request: &[Key]) -> Plan {
     let mut then = None;
     match name {
         b"SETEX" | b"PSETEX" => then = Some((b'g', "expire")),
-        b"SET" | b"MSETEX" | b"INCREX" | b"HSETEX" => {
+        b"INCREX" => {
+            event = [event, "incrbyfloat"][usize::from(has(&[b"BYFLOAT"]))];
+            let persists = has(&[b"PERSIST"]) && has_end(&request[1], held);
+            let expire = has(&EXPIRY_WORDS).then_some((b'g', "expire"));
+            then = expire.or(persists.then_some((b'g', "persist")));
+        }
+        b"SET" | b"MSETEX" | b"HSETEX" => {
             let expire = [(b'g', "expire"), (b'h', "hexpire")][usize::from(letter == b'h')];
             then = has(&EXPIRY_WORDS).then_some(expire);
         }
@@ -348,7 +360,7 @@ fn plan_each(name: &[u8], request: &[Key]) -> Plan {
     Plan::Each(Some((letter, event)), then)
 }
 
-fn plan(name: &[u8], request: &[Key]) -> Plan {
+fn plan(name: &[u8], request: &[Key], held: &mut Locks) -> Plan {
     match (name, request) {
         (b"RENAME" | b"RENAMENX", [_, from, _]) => {
             Plan::Put(Some((from.clone(), "rename_from")), "rename_to")
@@ -366,7 +378,7 @@ fn plan(name: &[u8], request: &[Key]) -> Plan {
             let push = ["lpush", "rpush"][usize::from(ends.next().unwrap_or(false))];
             Plan::Two([(to.clone(), (b'l', push)), (from.clone(), (b'l', pop))])
         }
-        _ => plan_each(name, request),
+        _ => plan_each(name, request, held),
     }
 }
 
@@ -390,7 +402,7 @@ impl Watch {
         Some(Watch {
             absent: find_absent(name, request, held),
             reads_first: READ_FIRST.contains(&name),
-            plan: plan(name, request),
+            plan: plan(name, request, held),
             only_deletes: OF_STORED.contains(&name),
             database: held.database,
             misses: counts::own_misses(),
@@ -439,10 +451,11 @@ impl Watch {
         }
         let letter = told.map_or(b't', |(letter, _)| letter);
         let added = note.added.map(|event| (letter, event));
-        let told = added.filter(|_| letter == b'h').or(told);
-        let added = added.filter(|_| letter == b't');
+        // Fields that end at once are told in place of their new expiry, but after a new value.
+        let replaces = letter == b'h' && told != Some((b'h', "hset"));
+        let told = added.filter(|_| replaces).or(told);
+        let added = added.filter(|_| letter == b't' || letter == b'h' && !replaces);
         let is_told = !(note.is_removed && self.only_deletes);
-        let then = then.filter(|_| !note.is_removed);
         let events = told.filter(|_| is_told).into_iter().chain(then);
         let deleted = note.is_removed.then_some(DELETED);
         for told in events.chain(added).chain(deleted) {
