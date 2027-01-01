@@ -150,6 +150,8 @@ pub struct Cluster {
     unclaimed: Vec<u8>,
     taken: BTreeMap<u16, Taken>,
     dropped: BTreeMap<u16, Taken>,
+    copied: BTreeSet<u16>,
+    pub foreign: BTreeSet<u16>,
     given: BTreeMap<usize, Given>,
     epoch: u64,
     timeout: u64,
@@ -363,6 +365,8 @@ impl Cluster {
             unclaimed: NO_SLOTS.to_vec(),
             taken: BTreeMap::new(),
             dropped: BTreeMap::new(),
+            copied: BTreeSet::new(),
+            foreign: BTreeSet::new(),
             given: BTreeMap::new(),
             epoch: 0,
             timeout,
@@ -457,6 +461,8 @@ impl Cluster {
         self.open.clear();
         self.given.clear();
         self.dropped.clear();
+        self.copied.clear();
+        self.foreign.clear();
         self.held.clear();
         self.taker = None;
         self.by_hand_until = 0;
@@ -523,9 +529,28 @@ impl Cluster {
             self.set_owner(slot, Some(self.me));
             self.claimed[slot] = now;
         }
+        self.note_copied();
         self.by_hand_until = 0;
         self.election = Election::default();
         Some(())
+    }
+
+    fn note_copied(&mut self) {
+        let slots = 0..SLOTS as u16;
+        let owners = &self.owners;
+        let is_foreign = |slot: &u16| owners[usize::from(*slot)] != Some(self.me);
+        let copied = slots.filter(|slot| is_foreign(slot) & !self.open.contains_key(slot));
+        self.copied = copied.collect();
+    }
+
+    fn note_foreign(&mut self, from: Id, told: &[u8]) {
+        let (owners, open) = (&self.owners, &self.open);
+        let is_told = |slot: &u16| {
+            let is_open = open.contains_key(slot);
+            let slot = usize::from(*slot);
+            has(told, slot) & (owners[slot] == Some(from)) & !is_open
+        };
+        self.foreign.extend(self.copied.extract_if(.., is_told));
     }
 
     pub fn take_over_alone(&mut self, now: u64) -> Option<()> {
@@ -989,6 +1014,8 @@ impl Cluster {
             let is_back = is_gone & self.comes_back(slot, message, now);
             if has && (is_kept || is_free || is_newer()) {
                 lost += usize::from(owner == Some(followed));
+                let is_mine = owner == Some(self.me);
+                self.foreign.extend(is_mine.then_some(slot as u16));
                 self.set_owner(slot, Some(from));
                 self.end_import(slot, message);
                 self.claimed[slot] = now;
@@ -998,6 +1025,9 @@ impl Cluster {
             } else if is_kept {
                 self.unclaimed[slot / 8] |= 1 << (slot % 8);
             }
+        }
+        if is_direct {
+            self.note_foreign(from, told);
         }
         let is_raised = usize::from((taken.len() > asking.len()) | (back > 0));
         self.epoch = self.epoch.saturating_add(is_raised as u64);
