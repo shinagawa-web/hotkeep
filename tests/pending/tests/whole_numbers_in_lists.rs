@@ -253,6 +253,7 @@ fn encodings_sorting_and_copies() {
         run(connection, "SORT plain", &array(&["-5", "4", "30"]));
         run(connection, "COPY many copy", b":1\r\n");
         run(connection, "RPOP many", b"$6\r\n102999\r\n");
+        run(connection, "LPOP many", b"$6\r\n100000\r\n");
         expect_list(connection, b"copy", &numbers(3000));
         run(connection, "LMOVE plain other LEFT RIGHT", b"$2\r\n30\r\n");
         run(connection, "BLPOP plain 0", &array(&["plain", "-5"]));
