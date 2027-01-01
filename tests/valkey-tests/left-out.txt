@@ -413,9 +413,8 @@ introspection-2: fuzzy traffic generator covers every data type
 # Needs the event expire-cycle of LATENCY, with the setting lazyfree-lazy-expire
 latency-monitor: LATENCY of expire events are correctly collected
 
-# Needs LATENCY GRAPH or LATENCY HELP
+# Needs LATENCY GRAPH
 latency-monitor: LATENCY GRAPH can output the event graph
-latency-monitor: LATENCY HELP should not have unexpected options
 
 # Needs PFDEBUG or PFSELFTEST
 hyperloglog: HyperLogLogs are promote from sparse to dense
@@ -429,15 +428,10 @@ hyperloglog: PFDEBUG GETREG returns the HyperLogLog raw registers
 
 # Other reply: HLEN does not count fields that have expired but are not removed yet
 hashexpire: HRANDFIELD - CASE 4: does not loop forever when valid fields fewer than count
-hashexpire: MEMORY USAGE counts expired but unreaped hash fields
 hashexpire: HSET - overwrite expired field without TTL clears expiration
 hashexpire: HINCRBY - on expired field
 hashexpire: HINCRBYFLOAT - on expired field
 hashexpire: HDEL - expired field is removed without triggering expiry logic
-hashexpire: RESTORE loads expired hash fields
-
-# Runs without active expiry, which the tests about HLEN before it leave off when they fail
-hashexpire: Volatile-count header cleared when active expiry reaps last field
 
 # Reads bytes of the format of Valkey for a HyperLogLog or for DUMP
 hyperloglog: PFMERGE into a short sparse HLL does not abort when deltalen is zero
@@ -462,9 +456,6 @@ pubsub: RESP3 publish to self keeps push frame contiguous under copy avoidance
 slowlog: SLOWLOG - Certain commands are omitted that contain sensitive information
 socket-prioritization: Verify replication connection upgrade (io-threads=1)
 socket-prioritization: Verify replication connection upgrade (io-threads=4)
-
-# Needs HELP of MEMORY and other commands, only OBJECT HELP is there
-other: Coverage: HELP commands
 
 # Needs CONFIG INFO
 other: CONFIG INFO with config name - enum type
@@ -666,9 +657,6 @@ cluster/cluster-shards: CLUSTER MYSHARDID reports same shard id after cluster re
 
 # Other reply: SIGTERM ends hotkeep without waiting for the replicas, only SHUTDOWN waits
 cluster/slot-ownership: Primary lost a slot during the shutdown waiting
-
-# Needs CLUSTER HELP
-cluster/base: Coverage: CLUSTER HELP
 
 # Not run: reads what is sent to a replica of a server that it starts inside of the test
 scripting: INCRBYFLOAT: We can call scripts expanding client->argv from Lua
