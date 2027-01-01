@@ -46,7 +46,10 @@ fn wait_for_size(connection: &mut Connection, size: usize) {
     let wanted = format!(":{size}\r\n");
     loop {
         connection.send(&line("DBSIZE"));
-        let (reply, _) = connection.receive_for(PAUSE);
+        let mut reply = Vec::new();
+        while !reply.ends_with(b"\r\n") {
+            reply.extend(connection.receive_exactly(1));
+        }
         if reply == wanted.as_bytes() {
             return;
         }
