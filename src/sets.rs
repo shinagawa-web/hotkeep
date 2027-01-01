@@ -26,7 +26,9 @@ const NEGATIVE_LIMIT: &str = "-ERR LIMIT can't be negative\r\n";
 impl Set {
     fn write_at(&self, position: usize, replies: &mut Vec<u8>) -> Option<()> {
         match self {
-            Set::Small(packed) => bulk(packed.entry(position), replies),
+            Set::Small(packed) | Set::Digits(packed) | Set::Table(packed) => {
+                bulk(packed.entry(position), replies)
+            }
             Set::Whole(whole) => bulk(&whole.digits(position), replies),
             Set::Large(large) => bulk(&large.members.items[position].name, replies),
         }
@@ -34,7 +36,9 @@ impl Set {
 
     pub fn names<'a>(&'a self, shown: &'a Shown) -> Box<dyn Iterator<Item = &'a [u8]> + 'a> {
         match self {
-            Set::Small(packed) => Box::new(packed.entries(0)),
+            Set::Small(packed) | Set::Digits(packed) | Set::Table(packed) => {
+                Box::new(packed.entries(0))
+            }
             Set::Whole(whole) => {
                 let shown = shown.get_or_init(|| whole.all().collect());
                 Box::new(shown.iter().map(|name| &**name))
@@ -265,7 +269,7 @@ fn count_names(sources: &[Key], most: usize, held: &Locks) -> Outcome<usize> {
     sets.sort_by_key(|set| set.len());
     let is_shared = |name: &[u8]| sets[1..].iter().all(|set| set.contains(name));
     Ok(match sets[0] {
-        Set::Small(packed) => {
+        Set::Small(packed) | Set::Digits(packed) | Set::Table(packed) => {
             let names = packed.entries(0).filter(|name| is_shared(name));
             names.take(most).count()
         }

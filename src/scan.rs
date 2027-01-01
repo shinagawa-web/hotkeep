@@ -318,7 +318,8 @@ pub fn fields(
             .members
             .walk(from, count, |_, member| show(&member.name, b""))?;
         next = walked.0 % (1 << 32);
-    } else if let Group::Set(Set::Small(packed)) = group {
+    } else if let Group::Set(Set::Small(packed) | Set::Digits(packed) | Set::Table(packed)) = group
+    {
         packed.entries(0).try_for_each(|name| show(name, b""))?;
     } else if let Group::Set(Set::Whole(whole)) = group {
         whole.all().try_for_each(|name| show(&name, b""))?;

@@ -1,7 +1,9 @@
+use crate::packed::Packed;
 use crate::path_hashes::PathHash;
 use crate::sorted_set::SortedSet;
 use crate::stream::{Id, NewId, Stream};
 use crate::stream_groups::Readers;
+use crate::whole::read_whole;
 use crate::{Group, Hash, Key, List, NEVER, Set, Value, View};
 
 type Reader = fn(&mut &[u8]) -> Option<Value>;
@@ -14,7 +16,8 @@ const HASH: u8 = 3;
 const SORTED_SET: u8 = 4;
 const PATHS: u8 = 5;
 const STREAM: u8 = 6;
-const READERS: [Reader; 7] = [
+const SET_WITHOUT_TEXTS: u8 = 7;
+const READERS: [Reader; 8] = [
     read_text,
     read_list,
     read_set,
@@ -22,6 +25,7 @@ const READERS: [Reader; 7] = [
     read_sorted_set,
     read_paths,
     read_stream,
+    read_set_without_texts,
 ];
 const SUM_START: u64 = 0xcbf29ce484222325;
 const SUM_FACTOR: u64 = 0x9e3779b97f4a7c15;
@@ -61,6 +65,7 @@ pub fn add_up(bytes: &[u8]) -> u64 {
 fn write_group(group: &Group, bytes: &mut Vec<u8>) {
     let kind = match group {
         Group::List(_) => LIST,
+        Group::Set(set) if set.lost_texts() => SET_WITHOUT_TEXTS,
         Group::Set(_) => SET,
         Group::Hash(_) => HASH,
         Group::SortedSet(_) => SORTED_SET,
@@ -73,7 +78,7 @@ fn write_group(group: &Group, bytes: &mut Vec<u8>) {
         Group::List(list) => {
             list.values().for_each(|value| write_bytes(&value, bytes));
         }
-        Group::Set(Set::Small(packed)) => {
+        Group::Set(Set::Small(packed) | Set::Digits(packed) | Set::Table(packed)) => {
             packed.entries(0).for_each(|name| write_bytes(name, bytes));
         }
         Group::Set(Set::Whole(whole)) => {
@@ -189,8 +194,20 @@ fn read_list(rest: &mut &[u8]) -> Option<Value> {
 }
 
 fn read_set(rest: &mut &[u8]) -> Option<Value> {
-    let mut set = Set::default();
-    for _ in 0..read_count(rest)? {
+    let count = read_count(rest)?;
+    fill_set(Set::default(), count, rest)
+}
+
+fn read_set_without_texts(rest: &mut &[u8]) -> Option<Value> {
+    let count = read_count(rest)?;
+    let first = read_bytes(rest).filter(|name| read_whole(name).is_some())?;
+    let mut packed = Packed::default();
+    packed.push(&first);
+    fill_set(Set::Small(packed), count - 1, rest)
+}
+
+fn fill_set(mut set: Set, count: u64, rest: &mut &[u8]) -> Option<Value> {
+    for _ in 0..count {
         set.add(&mut read_bytes(rest)?);
     }
     Some(Value::Group(Box::new(Group::Set(set))))

@@ -391,6 +391,8 @@ struct Member {
 #[derive(Clone)]
 enum Set {
     Small(Packed),
+    Digits(Packed),
+    Table(Packed),
     Whole(Whole),
     Large(Box<LargeSet>),
 }
@@ -1377,7 +1379,7 @@ impl Default for Set {
 impl Set {
     fn len(&self) -> usize {
         match self {
-            Set::Small(packed) => packed.len(),
+            Set::Small(packed) | Set::Digits(packed) | Set::Table(packed) => packed.len(),
             Set::Whole(whole) => whole.len(),
             Set::Large(large) => large.members.items.len(),
         }
@@ -1385,7 +1387,7 @@ impl Set {
 
     fn memory(&self) -> usize {
         match self {
-            Set::Small(packed) => packed.memory(),
+            Set::Small(packed) | Set::Digits(packed) | Set::Table(packed) => packed.memory(),
             Set::Whole(whole) => whole.memory(),
             Set::Large(large) => SET_MEMORY + large.members.room() + large.memory,
         }
@@ -1393,7 +1395,9 @@ impl Set {
 
     fn contains(&self, name: &[u8]) -> bool {
         match self {
-            Set::Small(packed) => packed.find::<1>(name).is_some(),
+            Set::Small(packed) | Set::Digits(packed) | Set::Table(packed) => {
+                packed.find::<1>(name).is_some()
+            }
             Set::Whole(whole) => read_whole(name).is_some_and(|number| whole.find(number).is_ok()),
             Set::Large(large) => large.find(name).is_some(),
         }
@@ -1401,7 +1405,9 @@ impl Set {
 
     fn write(&self, kind: char, replies: &mut Vec<u8>) -> Option<()> {
         match self {
-            Set::Small(packed) => bulks(kind, packed.len(), packed.entries(0), replies),
+            Set::Small(packed) | Set::Digits(packed) | Set::Table(packed) => {
+                bulks(kind, packed.len(), packed.entries(0), replies)
+            }
             Set::Whole(whole) => whole.write(kind, replies),
             Set::Large(large) => {
                 let names = large.members.items.iter().map(|member| &member.name);
@@ -1425,9 +1431,12 @@ impl Set {
         taken
     }
 
-    fn with_texts(whole: &Whole) -> Self {
+    fn with_digits(whole: &Whole) -> Self {
         if whole.was_large() {
-            let mut large = LargeSet::default();
+            let mut large = LargeSet {
+                was_large: whole.is_table(),
+                ..LargeSet::default()
+            };
             for name in whole.all() {
                 large.add(&mut name[..].into());
             }
@@ -1435,37 +1444,61 @@ impl Set {
         }
         let mut packed = Packed::default();
         packed.insert(0, &whole.all().collect::<Vec<_>>());
-        Set::Small(packed)
+        Set::Digits(packed)
+    }
+
+    fn enlarged(packed: &Packed, was_text: bool, was_large: bool) -> Self {
+        if let Some(mut whole) = Whole::read_large(packed.entries(0)) {
+            if was_text {
+                whole.keep_text(was_large);
+            }
+            return Set::Whole(whole);
+        }
+        let mut large = LargeSet {
+            was_large,
+            ..LargeSet::default()
+        };
+        for name in packed.entries(0) {
+            large.add(&mut name.into());
+        }
+        Set::Large(Box::new(large))
+    }
+
+    fn note(&mut self, name: &[u8]) {
+        match self {
+            Set::Small(packed) | Set::Digits(packed) if name.len() > LONGEST => {
+                *self = Set::Table(mem::take(packed));
+            }
+            Set::Digits(packed) if read_whole(name).is_none() => {
+                *self = Set::Small(mem::take(packed));
+            }
+            _ => {}
+        }
     }
 
     fn add(&mut self, name: &mut Key) -> bool {
         if self.begin(slice::from_ref(name)) > 0 {
             return true;
         }
+        let was_text = !matches!(self, Set::Digits(_));
+        let was_large = matches!(self, Set::Table(_));
         match self {
             Set::Whole(whole) => {
                 if let Some(is_new) = whole.add(name) {
                     return is_new;
                 }
-                *self = Set::with_texts(whole);
+                *self = Set::with_digits(whole);
                 self.add(name)
             }
-            Set::Small(packed) => {
+            Set::Small(packed) | Set::Digits(packed) | Set::Table(packed) => {
                 let is_new = packed.find::<1>(name).is_none();
                 let added = slice::from_ref(name);
                 if is_new && packed.has_room(added) {
                     packed.insert(packed.len(), added);
+                    self.note(name);
                 } else if is_new {
-                    if let Some(whole) = Whole::read_large(packed.entries(0)) {
-                        *self = Set::Whole(whole);
-                        return self.add(name);
-                    }
-                    let mut large = LargeSet::default();
-                    for name in packed.entries(0) {
-                        large.add(&mut name.into());
-                    }
-                    large.add(name);
-                    *self = Set::Large(Box::new(large));
+                    *self = Set::enlarged(packed, was_text, was_large);
+                    return self.add(name);
                 }
                 is_new
             }
@@ -1475,7 +1508,7 @@ impl Set {
 
     fn remove(&mut self, name: &[u8]) -> Option<Key> {
         match self {
-            Set::Small(packed) => {
+            Set::Small(packed) | Set::Digits(packed) | Set::Table(packed) => {
                 packed.remove(packed.find::<1>(name)?, 1);
                 Some(Key::default())
             }
@@ -1489,7 +1522,7 @@ impl Set {
 
     fn remove_at(&mut self, position: usize) -> Key {
         match self {
-            Set::Small(packed) => {
+            Set::Small(packed) | Set::Digits(packed) | Set::Table(packed) => {
                 let name = packed.entry(position).into();
                 packed.remove(position, 1);
                 name

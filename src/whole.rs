@@ -3,6 +3,7 @@ use std::fmt::NumBuffer;
 use std::mem;
 use std::ops::{Deref, DerefMut};
 
+use crate::encodings::MOST_MEMBERS;
 use crate::packed::Packed;
 use crate::{allocated, parse_number, write_integer};
 
@@ -11,6 +12,8 @@ const MOST_DIGITS: usize = 20;
 const END: usize = size_of::<u16>();
 const WIDTH: u16 = 15;
 const LARGE: u16 = 16;
+const HAD_TEXT: u16 = 32;
+const TABLE: u16 = 64;
 const SIZE: u32 = 5;
 const SHORT_ROOM: usize = size_of::<u128>();
 const ZEROS: u64 = u64::from_ne_bytes([b'0'; 8]);
@@ -137,7 +140,7 @@ impl Whole {
         numbers.dedup();
         let width = numbers.iter().copied().map(fitting_width).max()?;
         let size = numbers.iter().copied().map(count_digits).sum();
-        let end = find_end(numbers.len(), width, size, false)?;
+        let end = find_end(numbers.len(), width, size, 0)?;
         Some((Whole(pack(&numbers, width, end)), taken))
     }
 
@@ -162,6 +165,23 @@ impl Whole {
 
     pub fn was_large(&self) -> bool {
         self.end() & LARGE > 0
+    }
+
+    pub fn had_text(&self) -> bool {
+        self.marks() & HAD_TEXT > 0
+    }
+
+    pub fn is_table(&self) -> bool {
+        self.marks() & TABLE > 0
+    }
+
+    pub fn keep_text(&mut self, is_table: bool) {
+        self.set_end(self.end() | HAD_TEXT | (TABLE * u16::from(is_table)));
+    }
+
+    fn marks(&self) -> u16 {
+        let end = self.end() & !WIDTH;
+        end * u16::from(end & LARGE > 0)
     }
 
     pub fn find(&self, wanted: i64) -> Result<usize, usize> {
@@ -209,7 +229,7 @@ impl Whole {
     fn insert(&mut self, position: usize, number: i64) -> Option<()> {
         let width = fitting_width(number).max(self.width());
         let size = self.size() + count_digits(number);
-        let end = find_end(self.len() + 1, width, size, self.was_large())?;
+        let end = find_end(self.len() + 1, width, size, self.marks())?;
         if width > self.width() {
             let mut numbers = self.numbers();
             numbers.insert(position, number);
@@ -297,9 +317,10 @@ fn read_all<const WIDTH: usize, T: Into<i64>>(
     numbers.map(|number| read(*number).into()).collect()
 }
 
-fn find_end(count: usize, width: usize, size: usize, was_large: bool) -> Option<u16> {
-    if was_large || !Packed::can_hold(count, size) {
-        return Some(LARGE | width as u16);
+fn find_end(count: usize, width: usize, size: usize, marks: u16) -> Option<u16> {
+    if marks > 0 || !Packed::can_hold(count, size) {
+        let is_table = marks & HAD_TEXT > 0 && count > MOST_MEMBERS;
+        return Some(marks | LARGE | (TABLE * u16::from(is_table)) | width as u16);
     }
     let is_smaller = room(count * width + END) <= allocated(size + count + 1);
     is_smaller.then_some((size as u16) << SIZE | width as u16)

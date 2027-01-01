@@ -36,8 +36,7 @@ impl Group {
         let (is_small, large) = match self {
             Group::Hash(hash) => (is_small_hash(hash.plain()), "hashtable"),
             Group::List(list) => (is_small_list(list), "quicklist"),
-            Group::Set(set) if is_whole(set) => return "intset",
-            Group::Set(set) => (is_small_set(set), "hashtable"),
+            Group::Set(set) => return set.encoding(),
             Group::SortedSet(set) => (is_small_sorted_set(set), "btree"),
             Group::Paths(_) => (false, "pathhash"),
             Group::Stream(_) => (false, "stream"),
@@ -57,17 +56,28 @@ fn is_small_hash(hash: &Hash) -> bool {
     }
 }
 
-fn is_whole(set: &Set) -> bool {
-    match set {
-        Set::Small(packed) => packed.entries(0).all(|name| read_whole(name).is_some()),
-        _ => matches!(set, Set::Whole(_)),
+impl Set {
+    fn encoding(&self) -> &'static str {
+        match self {
+            Set::Digits(_) => "intset",
+            Set::Whole(whole) if !whole.had_text() => "intset",
+            Set::Whole(whole) if whole.is_table() => "hashtable",
+            Set::Large(large) if large.was_large => "hashtable",
+            Set::Table(_) => "hashtable",
+            _ => "listpack",
+        }
     }
-}
 
-fn is_small_set(set: &Set) -> bool {
-    match set {
-        Set::Small(packed) => !has_long(packed),
-        _ => matches!(set, Set::Large(large) if !large.was_large),
+    pub fn lost_texts(&self) -> bool {
+        let is_whole = match self {
+            Set::Small(packed) => packed.entries(0).all(|name| read_whole(name).is_some()),
+            Set::Large(large) => {
+                let mut members = large.members.items.iter();
+                members.all(|member| read_whole(&member.name).is_some())
+            }
+            _ => matches!(self, Set::Whole(_)),
+        };
+        is_whole && self.encoding() == "listpack"
     }
 }
 
