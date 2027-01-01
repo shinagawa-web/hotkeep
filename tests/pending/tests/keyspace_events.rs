@@ -178,10 +178,7 @@ const STREAMS: &[(&str, &str)] = &[
     ("XADD a MAXLEN 1 1-2 f 1", "t:xadd:a t:xtrim:a"),
     ("XADD a 1-3 f 1", "t:xadd:a"),
     ("XGROUP CREATE a g 0", "t:xgroup-create:a"),
-    (
-        "XGROUP CREATECONSUMER a g one",
-        "t:xgroup-createconsumer:a",
-    ),
+    ("XGROUP CREATECONSUMER a g one", "t:xgroup-createconsumer:a"),
     (
         "XREADGROUP GROUP g two COUNT 1 STREAMS a >",
         "t:xgroup-createconsumer:a",
@@ -242,7 +239,9 @@ fn listen(server: &OwnServer) -> Connection {
 fn receive_to_fence(client: &mut Connection, listener: &mut Connection) -> Vec<[String; 2]> {
     client.send(&request(&[b"PUBLISH", FENCE.as_bytes(), b""]));
     let messages = std::iter::from_fn(|| Some(receive(listener)));
-    messages.take_while(|[channel, _]| channel != FENCE).collect()
+    messages
+        .take_while(|[channel, _]| channel != FENCE)
+        .collect()
 }
 
 fn split(line: &str) -> Vec<&[u8]> {
