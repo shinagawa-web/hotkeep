@@ -115,6 +115,7 @@ mod script_words;
 mod scripts;
 mod server;
 mod sets;
+mod shared_hyperloglog;
 mod slots;
 mod sort;
 mod sorted_set;

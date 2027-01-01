@@ -2,18 +2,18 @@ use std::f64::consts::LN_2;
 use std::hash::{DefaultHasher, Hasher};
 use std::mem;
 
-use crate::counts;
 use crate::{
     Item, Key, Locks, NEVER, Outcome, Value, View, WRONG_TYPE, change_stored, find_shard, hash_key,
     in_groups, lock_all, lock_shard,
 };
+use crate::{counts, shared_hyperloglog as shared};
 
 const MARK: &[u8] = b"HLL:";
 const COUNTED_BEFORE: &[u8] = b"HLL=";
 const COUNTED: &[u8] = b"HLL#";
 const COUNT_LENGTH: usize = 2 * size_of::<u64>();
-const REGISTERS: usize = 16384;
-const REGISTER_BITS: u32 = REGISTERS.ilog2();
+pub const REGISTERS: usize = 16384;
+pub const REGISTER_BITS: u32 = REGISTERS.ilog2();
 const RANK_BITS: u32 = 6;
 const RANKS: usize = 1 << RANK_BITS;
 const FIRST_BYTES: u8 = ((REGISTERS * RANKS) >> 16) as u8;
@@ -30,9 +30,9 @@ const INNER_FROM_BEFORE: &[u8] = [[0, 0x30, 0xf0]; PACKED_TOGETHER / 3].as_flatt
 const INNER_FROM_SAME: &[u8] = [[0, 0x0f, 0x0c]; PACKED_TOGETHER / 3].as_flattened();
 const PACKED_FROM_SAME: &[u8] = [[0, 0xf0, 0xc0]; PACKED_TOGETHER / 3].as_flattened();
 const PACKED_FROM_NEXT: &[u8] = [[0x03, 0x0f, 0]; PACKED_TOGETHER / 3].as_flattened();
-const NOT_VALID: &str = "-WRONGTYPE Key is not a valid HyperLogLog string value.\r\n";
+pub const NOT_VALID: &str = "-WRONGTYPE Key is not a valid HyperLogLog string value.\r\n";
 
-const DAMAGED: &str = "-INVALIDOBJ Corrupted HLL object detected\r\n";
+pub const DAMAGED: &str = "-INVALIDOBJ Corrupted HLL object detected\r\n";
 
 type Entry = [u8; 3];
 type Block = [u8; PACKED_TOGETHER];
@@ -44,7 +44,7 @@ enum Merged {
     All(Vec<u8>),
 }
 
-struct Sums {
+pub struct Sums {
     filled: f64,
     empty: u32,
     is_exact: bool,
@@ -57,6 +57,15 @@ struct Kept {
 }
 
 impl Sums {
+    pub fn new(filled: f64, empty: u32) -> Sums {
+        Sums {
+            filled,
+            empty,
+            is_exact: false,
+            is_counted: true,
+        }
+    }
+
     fn raise(&mut self, before: u8, rank: u8) {
         self.filled += weigh_rank(rank) - weigh_rank(before);
         self.empty = self.empty.wrapping_sub(u32::from(before == 0));
@@ -64,7 +73,7 @@ impl Sums {
         self.is_counted = false;
     }
 
-    fn estimate(&self) -> i64 {
+    pub fn estimate(&self) -> i64 {
         let registers = REGISTERS as f64;
         let share = f64::from(self.empty) / registers;
         let sum = self.filled + registers * weigh_empty(share);
@@ -250,6 +259,9 @@ fn keep_count(bytes: &mut Vec<u8>, sums: Sums) {
 }
 
 fn check(text: &[u8]) -> Outcome<&[u8]> {
+    if shared::is_shared(text) {
+        return shared::check(text);
+    }
     let text = without_count(text);
     let marks = [MARK, COUNTED_BEFORE, COUNTED];
     let content = marks.iter().find_map(|mark| text.strip_prefix(*mark));
@@ -282,7 +294,7 @@ fn find_place(element: &[u8]) -> (usize, u8) {
     (register as usize, rest.leading_zeros() as u8 + 1)
 }
 
-fn weigh_rank(rank: u8) -> f64 {
+pub fn weigh_rank(rank: u8) -> f64 {
     f64::from(u8::from(rank > 0)) * f64::from_bits((1023 - u64::from(rank)) << 52)
 }
 
@@ -604,6 +616,21 @@ fn weigh_empty(share: f64) -> f64 {
     sum
 }
 
+fn add_own(bytes: &mut Vec<u8>, elements: &[Key]) -> Outcome<usize> {
+    let length = check(bytes)?.len();
+    let mut kept = Kept::read(bytes);
+    let tail = bytes.split_off(length);
+    let raised = raise_each(bytes, elements, &mut kept);
+    if raised == 0 {
+        bytes.extend(tail);
+    } else if let Some(kept) = kept.filter(|kept| kept.sums.is_exact) {
+        kept.write(bytes);
+    } else {
+        bytes[..MARK.len()].copy_from_slice(MARK);
+    }
+    Ok(raised)
+}
+
 fn add(key: &mut Key, elements: &[Key], held: &mut Locks) -> Option<Outcome<bool>> {
     let hash = hash_key(key);
     let mut shard = lock_shard(hash, held)?;
@@ -618,23 +645,19 @@ fn add(key: &mut Key, elements: &[Key], held: &mut Locks) -> Option<Outcome<bool
     let Some(text) = item.text_mut() else {
         return Some(Err(WRONG_TYPE));
     };
-    let length = match check(text) {
-        Ok(checked) => checked.len(),
+    let is_shared = shared::is_shared(text);
+    let mut raised = Ok(0);
+    item.change_text(|bytes| {
+        raised = if is_shared {
+            shared::add(bytes, elements)
+        } else {
+            add_own(bytes, elements)
+        };
+    });
+    let raised = match raised {
+        Ok(raised) => raised,
         Err(error) => return Some(Err(error)),
     };
-    let mut kept = Kept::read(text);
-    let mut raised = 0;
-    item.change_text(|bytes| {
-        let tail = bytes.split_off(length);
-        raised = raise_each(bytes, elements, &mut kept);
-        if raised == 0 {
-            bytes.extend(tail);
-        } else if let Some(kept) = kept.filter(|kept| kept.sums.is_exact) {
-            kept.write(bytes);
-        } else {
-            bytes[..MARK.len()].copy_from_slice(MARK);
-        }
-    });
     change_stored(memory, item.memory());
     if raised > 0 {
         shard.mark_changes(key, raised);
@@ -659,6 +682,13 @@ fn check_all<'a>(hashes: &[u64], keys: &[Key], held: &'a Locks) -> Outcome<Vec<&
         }
     }
     Ok(texts)
+}
+
+fn count_all(texts: &[&[u8]]) -> Outcome<i64> {
+    Ok(match shared::merge(texts)? {
+        Some(ranks) => shared::estimate(&ranks),
+        None => add_up_merged(&merge_texts(texts)).estimate(),
+    })
 }
 
 fn store(key: &mut Key, merged: &[u8], held: &mut Locks) -> Option<Option<Item>> {
@@ -715,8 +745,10 @@ fn merge_in_place(hashes: &[u64], keys: &[Key], held: &mut Locks) -> Option<()> 
 }
 
 fn merge_keys(hashes: &[u64], keys: &mut [Key], held: &mut Locks) -> Option<Outcome<Option<Item>>> {
-    if let Err(error) = check_all(hashes, keys, held) {
-        return Some(Err(error));
+    match check_all(hashes, keys, held).and_then(|texts| shared::merge(&texts)) {
+        Err(error) => return Some(Err(error)),
+        Ok(Some(ranks)) => return store(&mut keys[0], &shared::pack(&ranks), held).map(Ok),
+        Ok(None) => {}
     }
     if merge_in_place(hashes, keys, held).is_some() {
         return Some(Ok(None));
@@ -738,6 +770,13 @@ fn count(key: &[u8], held: &mut Locks) -> Option<Outcome<i64>> {
     let Some(text) = item.text_mut() else {
         return Some(Err(WRONG_TYPE));
     };
+    if shared::is_shared(text) {
+        let counted = shared::count(text);
+        if let Ok((_, true)) = counted {
+            shard.mark_changed(key);
+        }
+        return Some(counted.map(|(count, _)| count));
+    }
     if let Some(count) = kept_count(text) {
         if mark_counted(text) {
             shard.mark_changed(key);
@@ -767,9 +806,9 @@ pub fn run(name: &[u8], keys: &mut [Key], held: &mut Locks, replies: &mut Vec<u8
         merged.map(|_| "+OK\r\n".to_string())
     } else {
         let hashes = lock_all(keys.iter(), held)?;
-        let merged = check_all(&hashes, keys, held).map(|texts| merge_texts(&texts));
+        let merged = check_all(&hashes, keys, held).and_then(|texts| count_all(&texts));
         held.let_go();
-        merged.map(|merged| format!(":{}\r\n", add_up_merged(&merged).estimate()))
+        merged.map(|count| format!(":{count}\r\n"))
     };
     match result {
         Ok(reply) => replies.extend(reply.as_bytes()),
