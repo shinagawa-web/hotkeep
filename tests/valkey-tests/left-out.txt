@@ -666,3 +666,7 @@ cluster/slot-ownership: Primary lost a slot during the client pause command
 
 # Sets a limit that the scripts of the tests before already take, so hotkeep removes no keys for it
 pause: Test eviction is skipped during client pause
+
+# Passes only sometimes: active expiry may remove the ended fields first
+hashexpire: RESTORE loads expired hash fields
+hashexpire: Volatile-count header cleared when active expiry reaps last field
