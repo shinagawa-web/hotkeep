@@ -49,6 +49,11 @@ const STRINGS: &[(&str, &str)] = &[
     ("GET b", ""),
     ("SET b 2 GET", "$:set:b"),
     ("DELIFEQ b 2", "g:del:b"),
+    ("MGET none b c", "m:keymiss:none m:keymiss:b"),
+    (
+        "MSETEX 1 both 1 EX 100",
+        "n:new:both $:set:both g:expire:both",
+    ),
 ];
 
 const KEYS: &[(&str, &str)] = &[
@@ -98,6 +103,10 @@ const LISTS: &[(&str, &str)] = &[
     ("RPOPLPUSH a b", "l:lpush:b l:rpop:a g:del:a"),
     ("LMPOP 1 b LEFT COUNT 1", "l:lpop:b"),
     ("BLPOP b 0", "l:lpop:b g:del:b"),
+    ("RPUSH b 1 2 3", "n:new:b l:rpush:b"),
+    ("LMOVE b b LEFT RIGHT", "l:rpush:b l:lpop:b"),
+    ("LMPOP 2 none b RIGHT", "l:rpop:b"),
+    ("DEL b", "g:del:b"),
     ("RPUSH a 1 2", "n:new:a l:rpush:a"),
     ("BRPOP a 0", "l:rpop:a"),
     ("LTRIM a 5 6", "l:ltrim:a g:del:a"),
@@ -119,6 +128,8 @@ const SETS: &[(&str, &str)] = &[
     ("SDIFFSTORE c a b", "s:sdiffstore:c"),
     ("SDIFFSTORE c a a", "g:del:c"),
     ("SREM b 2", "s:srem:b g:del:b"),
+    ("SADD b 9", "n:new:b s:sadd:b"),
+    ("SMOVE b a 9", "s:srem:b g:del:b s:sadd:a"),
 ];
 
 const SORTED_SETS: &[(&str, &str)] = &[
@@ -151,6 +162,8 @@ const SORTED_SETS: &[(&str, &str)] = &[
         "z:georadiusstore:near",
     ),
     ("BZPOPMAX near 0", "z:zpopmax:near g:del:near"),
+    ("ZADD a 1 incr 2 y", "n:new:a z:zadd:a"),
+    ("ZMPOP 1 a MAX", "z:zpopmax:a"),
 ];
 
 const HASHES: &[(&str, &str)] = &[
@@ -441,6 +454,36 @@ fn keys_that_end_by_themselves() {
     ended.sort_unstable();
     assert_eq!(ended, (0..100).collect::<Vec<_>>());
     assert!(receive_to_fence(&mut client, &mut listener).is_empty());
+}
+
+#[test]
+fn restored_and_evicted_keys() {
+    let server = start_server();
+    let mut client = server.connect("client: ");
+    let mut listener = listen(&server);
+    run(&mut client, "SET key value", OK);
+    client.send(&request(&[b"DUMP", b"key"]));
+    let mut length = Vec::new();
+    while !length.ends_with(b"\r\n") {
+        length.extend(client.receive_exactly_within(1, PATIENCE));
+    }
+    let length = str::from_utf8(&length[1..]).unwrap().trim_end();
+    let mut dump = client.receive_exactly(length.parse::<usize>().unwrap() + 2);
+    dump.truncate(dump.len() - 2);
+    set(&mut client, "EA");
+    client.send(&request(&[b"RESTORE", b"key", b"0", &dump, b"REPLACE"]));
+    client.expect_reply(OK);
+    let [channel, key] = receive(&mut listener);
+    assert_eq!([&*channel, &*key], ["__keyevent@0__:restore", "key"]);
+    run(
+        &mut client,
+        "CONFIG SET maxmemory-policy allkeys-random",
+        OK,
+    );
+    run(&mut client, "CONFIG SET maxmemory 1", OK);
+    client.send(&request(&[b"SET", b"other", b"value"]));
+    let [channel, key] = receive(&mut listener);
+    assert_eq!([&*channel, &*key], ["__keyevent@0__:evicted", "key"]);
 }
 
 #[test]
