@@ -10,14 +10,14 @@ use crate::slots::find_slot;
 use crate::{
     CLOCK, ERROR_LIMIT, Item, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome, POLICY,
     POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, channels, cluster, counts,
-    database_count, descriptions, functions, hash_key, help, lock_shard, measures, missing,
-    operating, parse_number, replicas, saving, scan, scripts, shorten, uses, wrong_number,
+    database_count, descriptions, events, functions, hash_key, help, lock_shard, measures,
+    missing, operating, parse_number, replicas, saving, scan, scripts, shorten, uses, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
 const PASSWORD_SETTINGS: [&[u8]; 2] = [b"primaryauth", b"masterauth"];
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 8] = [
+const OTHER_SETTINGS: [&str; 9] = [
     "appendonly",
     "cluster-databases",
     "databases",
@@ -25,6 +25,7 @@ const OTHER_SETTINGS: [&str; 8] = [
     "lua-time-limit",
     "maxmemory",
     "maxmemory-policy",
+    "notify-keyspace-events",
     "save",
 ];
 const NO_IDLE_TIME: &str = "-ERR An LFU maxmemory policy is selected, idle time not tracked. \
@@ -230,6 +231,7 @@ fn read_setting(name: &str) -> String {
         }
         "maxmemory" => MEMORY_LIMIT.load(Relaxed).to_string(),
         "maxmemory-policy" => POLICY_NAMES[usize::from(POLICY.load(Relaxed))].into(),
+        "notify-keyspace-events" => events::show(),
         "lua-time-limit" => measures::SETTINGS[measures::BUSY].get().to_string(),
         _ => {
             let mut measured = measures::SETTINGS.iter();

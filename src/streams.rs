@@ -5,7 +5,7 @@ use crate::blocking::{is_stream_awaited, nothing, read_milliseconds};
 use crate::stream::{Entry, Id, NewId, Rule, Stream, Trim};
 use crate::{
     Group, Key, Locks, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Table, WRONG_TYPE, bulk, change_group,
-    hash_key, lock_shard, missing, now, parse_number, server, stream_groups, wrong_number,
+    events, hash_key, lock_shard, missing, now, parse_number, server, stream_groups, wrong_number,
 };
 
 const INVALID_ID: &str = "-ERR Invalid stream ID specified as stream command argument\r\n";
@@ -318,7 +318,9 @@ fn add(
     let added = change(key, creates, held, |stream| {
         let id = stream.next_id(&wanted)?;
         stream.add(id, pairs);
-        stream.trim(&trim);
+        if stream.trim(&trim) > 0 {
+            events::add("xtrim");
+        }
         Ok((id, 1))
     })?;
     note_news(key, held);
