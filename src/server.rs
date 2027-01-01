@@ -369,7 +369,7 @@ pub fn run(
         }
         (b"PUBSUB", _, [_, _, ..]) => channels::describe(request, replies)?,
         (b"COMMAND", b"COUNT", _) => write!(replies, ":{}\r\n", NAMES.len()).ok()?,
-        (b"COMMAND", b"GETKEYS", [_, _, words @ ..]) => match commands::list_keys(words) {
+        (b"COMMAND", b"GETKEYS", [_, _, words @ ..]) => match commands::show_keys(words) {
             Ok(keys) => bulks('*', keys.len(), keys.into_iter(), replies)?,
             Err(error) => replies.extend(error.as_bytes()),
         },
