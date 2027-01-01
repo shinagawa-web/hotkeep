@@ -2995,7 +2995,12 @@ fn has_same_places(words: &[Vec<u8>], valkey: &[u8], hotkeep: &[u8]) -> bool {
     if valkey.len() > hotkeep.len() || is_inland(words) && !is_same_count {
         return false;
     }
-    if has_word(words, b"ANY") {
+    let has_any = has_word(words, b"ANY");
+    let has_order = has_word(words, b"ASC") || has_word(words, b"DESC");
+    if !has_order && (has_any || !has_word(words, b"COUNT")) {
+        return hotkeep.starts_with(&valkey);
+    }
+    if has_any {
         return true;
     }
     let is_farther = |one: &[u8], other: &[u8]| {
@@ -3007,13 +3012,12 @@ fn has_same_places(words: &[Vec<u8>], valkey: &[u8], hotkeep: &[u8]) -> bool {
         }
     };
     let has_count = has_word(words, b"COUNT");
-    let has_order = has_count || has_word(words, b"ASC") || has_word(words, b"DESC");
     let is_past_end = |place: &[u8]| {
         let last = hotkeep.last();
         has_count && last.is_some_and(|last| is_farther(place, last))
     };
     let mut pairs = hotkeep.windows(2);
-    (!has_order || pairs.all(|pair| is_farther(&pair[1], &pair[0])))
+    pairs.all(|pair| is_farther(&pair[1], &pair[0]))
         && valkey
             .iter()
             .all(|place| hotkeep.contains(place) || is_past_end(place))
