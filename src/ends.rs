@@ -64,24 +64,43 @@ impl Due {
         i64::from(self.high) << 32 | i64::from(self.low)
     }
 
+    pub fn rank(self) -> i128 {
+        i128::from(self.expiry()) << 32 | i128::from(self.position)
+    }
+
     pub fn position(self) -> usize {
         self.position as usize
     }
 }
 
-pub fn change_due(order: &mut BTreeSet<Due>, position: usize, before: i64, after: i64) {
+pub trait Order {
+    fn add(&mut self, due: Due);
+    fn leave_out(&mut self, due: Due);
+}
+
+impl Order for BTreeSet<Due> {
+    fn add(&mut self, due: Due) {
+        self.insert(due);
+    }
+
+    fn leave_out(&mut self, due: Due) {
+        self.remove(&due);
+    }
+}
+
+pub fn change_due(order: &mut impl Order, position: usize, before: i64, after: i64) {
     if before == after {
         return;
     }
     if before != NEVER {
-        order.remove(&Due::new(before, position));
+        order.leave_out(Due::new(before, position));
     }
     if after != NEVER {
-        order.insert(Due::new(after, position));
+        order.add(Due::new(after, position));
     }
 }
 
-pub fn move_due(order: &mut BTreeSet<Due>, expiry: i64, from: usize, to: usize) {
+pub fn move_due(order: &mut impl Order, expiry: i64, from: usize, to: usize) {
     change_due(order, from, expiry, NEVER);
     change_due(order, to, NEVER, expiry);
 }

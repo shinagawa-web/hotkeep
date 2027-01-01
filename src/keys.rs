@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::{mem, thread};
 
 use crate::clients::Client;
+use crate::due_blocks::DueBlocks;
 use crate::ends::Due;
 use crate::watch::count_changes;
 use crate::{
@@ -36,7 +37,7 @@ struct Found {
     bulks: Vec<u8>,
 }
 
-type Contents = (Rows<Item>, BTreeSet<Due>, BTreeSet<Due>);
+type Contents = (Rows<Item>, DueBlocks, BTreeSet<Due>);
 
 impl Table {
     fn empty(&mut self) -> Contents {
