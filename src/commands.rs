@@ -616,7 +616,7 @@ pub fn is_write(name: &[u8]) -> bool {
 }
 
 pub fn is_help(name: &[u8], request: &[Key]) -> bool {
-    name == b"XGROUP" && request.len() == 2 && request[1].eq_ignore_ascii_case(b"HELP")
+    has_subcommands(name) && request.len() == 2 && request[1].eq_ignore_ascii_case(b"HELP")
 }
 
 fn adds_data(name: &[u8], request: &[Key]) -> bool {

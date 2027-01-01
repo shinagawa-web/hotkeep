@@ -10,7 +10,7 @@ use crate::measures::{self, SETTINGS, SPIKED, hold};
 use crate::saving::{self, After, Saving};
 use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
-    bulks, calls, channels, commands, hash_key, keys, limits, lock_shard, missing, now,
+    bulks, calls, channels, commands, hash_key, help, keys, limits, lock_shard, missing, now,
     parse_number, read_memory_limit, read_memory_policy, replicas, set_kind, shorten, show_text,
     uses, wrong_number,
 };
@@ -40,10 +40,6 @@ const OTHER_SETTINGS: [&str; 4] = [
     "maxmemory-policy",
     "requirepass",
 ];
-const HOT_KEYS_HELP: &str = "*3\r\n\
-    +GET: the keys used most in the last second\r\n\
-    +HELP: these lines\r\n\
-    +RESET: forget the counted keys\r\n";
 
 pub fn removal_time() -> i64 {
     let removes = REMOVES_EXPIRED.load(Relaxed) && !replicas::is_following();
@@ -55,9 +51,10 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
     let subcommand = subcommand.unwrap_or_default();
     let lengths = match (name, &*subcommand) {
         (_, b"") if request.len() == 1 => return Ok(()),
-        (b"SLOWLOG", b"LEN" | b"RESET")
-        | (b"LATENCY", b"DOCTOR" | b"LATEST")
-        | (b"MODULE", b"LIST")
+        (b"SLOWLOG", b"HELP" | b"LEN" | b"RESET")
+        | (b"LATENCY", b"DOCTOR" | b"HELP" | b"LATEST")
+        | (b"COMMANDLOG", b"HELP")
+        | (b"MODULE", b"HELP" | b"LIST")
         | (b"HOTKEYS", b"GET" | b"HELP" | b"RESET") => 2..=2,
         (b"COMMANDLOG", b"GET") => 4..=4,
         (b"COMMANDLOG", b"LEN" | b"RESET") | (b"LATENCY", b"HISTORY") => 3..=3,
@@ -90,6 +87,7 @@ pub fn run(
     let answered = check(name, request).and_then(|()| {
         let words = &request[1..];
         match name {
+            _ if commands::is_help(name, request) => help::write(name, replies).ok_or(""),
             b"SLOWLOG" if words.len() > 2 => return Err(refuse_get(&words[0])),
             b"SLOWLOG" => slow_log(words, replies),
             b"COMMANDLOG" => command_log(words, replies),
@@ -342,7 +340,6 @@ fn histograms(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()
 
 fn hot_keys(words: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()> {
     match &*words[0].to_ascii_uppercase() {
-        b"HELP" => replies.extend(HOT_KEYS_HELP.as_bytes()),
         b"RESET" => {
             measures::forget_hot_keys(&(0..usize::MAX));
             replies.extend(b"+OK\r\n");

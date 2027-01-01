@@ -106,9 +106,10 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
             b"ADDSLOTSRANGE" | b"DELSLOTSRANGE" | b"MEET" | b"MIGRATESLOTS" | b"SETSLOT"
             | b"SLOT-STATS",
         ) => 4..=MANY,
-        (b"ACL", b"WHOAMI")
+        (b"ACL", b"HELP" | b"WHOAMI")
         | (b"COMMAND", b"COUNT")
-        | (b"COMMAND" | b"CONFIG" | b"OBJECT" | b"PUBSUB" | b"XGROUP" | b"XINFO", b"HELP")
+        | (b"COMMAND" | b"CONFIG" | b"MEMORY" | b"OBJECT" | b"PUBSUB", b"HELP")
+        | (b"FUNCTION" | b"SCRIPT" | b"XGROUP" | b"XINFO", b"HELP")
         | (b"CONFIG", b"RESETSTAT")
         | (b"PUBSUB", b"NUMPAT") => 2..=2,
         (b"COMMAND", b"INFO")
@@ -335,6 +336,11 @@ pub fn run(
     match (name, &*subcommand.unwrap_or_default(), request) {
         (b"TIME", _, [_]) => time(replies)?,
         (b"LASTSAVE", _, [_]) => write!(replies, ":{}\r\n", saving::last_time()).ok()?,
+        (b"OBJECT", b"HELP", _) => replies.extend(OBJECT_HELP.as_bytes()),
+        (b"CLUSTER", b"HELP", _) if !cluster::is_on() => {
+            replies.extend(cluster::DISABLED.as_bytes())
+        }
+        (_, b"HELP", _) if commands::is_help(name, request) => help::write(name, replies)?,
         (b"ACL", b"WHOAMI", _) => bulk(b"default", replies)?,
         (b"READONLY" | b"READWRITE", _, [_]) => replies.extend(b"+OK\r\n"),
         (b"CLUSTER", b"KEYSLOT", [_, _, key]) => write!(replies, ":{}\r\n", find_slot(key)).ok()?,
@@ -347,7 +353,6 @@ pub fn run(
             functions::manage(subcommand, request, protocol, replies)
         }
         (b"SCRIPT", subcommand, [_, _, words @ ..]) => scripts::manage(subcommand, words, replies)?,
-        (b"COMMAND" | b"CONFIG" | b"PUBSUB", b"HELP", _) => help::write(name, replies)?,
         (b"CONFIG", b"SET", [_, _, setting, password])
             if PASSWORD_SETTINGS.contains(&&*setting.to_ascii_lowercase()) =>
         {
@@ -363,7 +368,6 @@ pub fn run(
         }
         (b"CONFIG", _, [_, _, names @ ..]) => settings(names, protocol, replies)?,
         (b"MEMORY", _, [_, _, key, options @ ..]) => memory(key, options, protocol, held, replies)?,
-        (b"OBJECT", b"HELP", _) => replies.extend(OBJECT_HELP.as_bytes()),
         (b"OBJECT", subcommand, [_, _, key]) => {
             describe_key(subcommand, key, protocol, held, replies)?
         }
