@@ -236,10 +236,11 @@ def reasons(run, base, stats, environment):
         if run.get(name, "ok" if name == "settings" else "") != "ok":
             found.append(f"wrong reply: {run.get(name)}")
     before, after = run.get("keys_before", ""), run.get("keys_after", "")
-    if before != run["keys"]:
-        found.append(f"keys after loading: {before or 'unknown'} instead of {run['keys']}")
-    if not after.isdigit() or int(after) < int(run["keys"]) or (run["grows"] == "no" and after != run["keys"]):
-        found.append(f"keys at the end: {after or 'unknown'} instead of {run['keys']}")
+    stored = run["stored"]
+    if before != stored:
+        found.append(f"keys after loading: {before or 'unknown'} instead of {stored}")
+    if not after.isdigit() or int(after) < int(stored) or (run["grows"] == "no" and after != stored):
+        found.append(f"keys at the end: {after or 'unknown'} instead of {stored}")
     for part in ("load", "load_again", "warmup", "measured"):
         if part == "load_again" and f"{part}_exit" not in run:
             continue

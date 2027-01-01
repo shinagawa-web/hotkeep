@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage="usage: bench/use-cases.sh full|short <hotkeep binary> <label> <base binary> <base label> [case ...]"
 
-all_cases="cache-64 cache-1k cache-16k session limits-counter limits-lock limits-script hits-64-tenth hits-64-half hits-1k-tenth hits-1k-half hits-1k-change hits-1k-scan"
+all_cases="cache-64 cache-1k cache-16k session limits-counter limits-lock limits-script limits-multi many-mget many-pipeline ranking hits-64-tenth hits-64-half hits-1k-tenth hits-1k-half hits-1k-change hits-1k-scan"
 servers=(hotkeep hotkeep-base valkey redis memcached)
 # Only for the cases of hits: these remove the keys that are used least often, the others those not used for longest.
 hit_servers=("${servers[@]}" hotkeep-lfu valkey-lfu redis-lfu)
@@ -11,6 +11,7 @@ hit_servers=("${servers[@]}" hotkeep-lfu valkey-lfu redis-lfu)
 # Every case is defined here and in all_cases. Its name up to the first dash names its group.
 #   title    what the tables say about it
 #   keys     number of keys loaded, a multiple of the connections
+#   stored   number of keys the server then has, if the loaded ones are members of a single key
 #   prepare  commands sent to the server before anything else
 #   load     options of memtier that load the data, load_again: a second pass
 #   mix      options of memtier for the measured part
@@ -20,7 +21,8 @@ hit_servers=("${servers[@]}" hotkeep-lfu valkey-lfu redis-lfu)
 #   memcached  yes if Memcached can run it
 # The cases of hits are measured in another way, see hits_case and measure_hits.
 define_case() {
-  prepare=() load_again=() checks=() reply="" grows=no memcached=no limit_mb=""
+  prepare=() load_again=() checks=() reply="" grows=no memcached=no limit_mb="" stored=""
+  local script sha
   case "$1" in
     cache-64) cache_case 64 1000000 71 ;;
     cache-1k) cache_case 1024 500000 1033 ;;
@@ -50,14 +52,43 @@ define_case() {
       mix=(--command "SET __key__ x NX PX 1000" --command-key-pattern Z)
       checks=("SET check x NX PX 60000" "OK" "SET check x NX PX 60000" "nil" "TTL check" ":(60|59)") ;;
     limits-script)
-      local script="local n = redis.call('INCR', KEYS[1]) if n == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end return n" sha
-      sha=$(printf %s "$script" | sha1sum | cut -d' ' -f1)
+      limits_script
       title="Limits: EVALSHA of a script that counts and sets an expiry of 1 second on the first count, Zipf keys"
       keys=500000 grows=yes
       prepare=("SCRIPT LOAD \"$script\"" "$sha")
       load=(--command "EVALSHA $sha 1 held:__key__ 7200000" --command-key-pattern P)
       mix=(--command "EVALSHA $sha 1 __key__ 1000" --command-key-pattern Z)
       checks=("EVALSHA $sha 1 check 60000" ":1" "EVALSHA $sha 1 check 60000" ":2" "TTL check" ":(60|59)") ;;
+    limits-multi)
+      limits_script
+      title="Limits: the same script in a transaction: MULTI, EVALSHA and EXEC, Zipf keys"
+      keys=500000
+      prepare=("SCRIPT LOAD \"$script\"" "$sha")
+      load=(--command "EVALSHA $sha 1 __key__ 7200000" --command-key-pattern P)
+      mix=(--transaction --command MULTI --command "EVALSHA $sha 1 __key__ 7200000" --command-key-pattern Z
+        --command EXEC)
+      checks=("GET key:1" "([2-9]|[0-9]{2,})" "TTL key:1" ":7[012][0-9]{2}") ;;
+    many-mget)
+      local places
+      places=$(printf ' __key__%.0s' {1..10})
+      title="Many keys at once: values of 64 B, 9 MGET of 10 keys to 1 MSET of 10 keys, Zipf keys"
+      keys=1000000
+      load=(-d 64 --ratio 1:0 --key-pattern P:P)
+      mix=(-d 64 --command "MGET$places" --command-ratio 9 --command-key-pattern Z
+        --command "MSET${places//__key__/__key__ __data__}" --command-key-pattern Z)
+      checks=("GET key:1" "x{64}")
+      reply="Mgets 715" ;;
+    many-pipeline)
+      cache_case 64 1000000 71
+      title+=", 16 requests sent together"
+      mix+=(--pipeline 16) ;;
+    ranking)
+      title="Ranking: a sorted set, 4 ZINCRBY of Zipf members to 1 ZREVRANGE of the first 10 with their scores"
+      keys=200000 stored=1
+      load=(--command "ZINCRBY board 1 __key__" --command-key-pattern P)
+      mix=(--command "ZINCRBY board 1 __key__" --command-ratio 4 --command-key-pattern Z
+        --command "ZREVRANGE board 0 9 WITHSCORES")
+      checks=("ZCARD board" ":20000(0|)" "ZREVRANGE board 0 0" "key:[0-9]+") ;;
     hits-64-tenth) hits_case 64 1000000 50000 16 ;;
     hits-64-half) hits_case 64 1000000 50000 80 ;;
     hits-1k-tenth) hits_case 1024 300000 25000 32 ;;
@@ -70,6 +101,12 @@ define_case() {
       title+=". One request in four belongs to a job that reads every key once, its hits are not counted" ;;
     *) return 1 ;;
   esac
+}
+
+# Sets script and sha of the case that calls it.
+limits_script() {
+  script="local n = redis.call('INCR', KEYS[1]) if n == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end return n"
+  sha=$(printf %s "$script" | sha1sum | cut -d' ' -f1)
 }
 
 cache_case() {
@@ -249,7 +286,7 @@ start_and_check() {
 measure() {
   local case=$1 name=$2 round=$3 protocol=redis server_pid before after
   run=$results/$case-$name-$round
-  printf '%s\n' "case=$case" "server=$name" "round=$round" "title=$title" "keys=$keys" "grows=$grows" "reply=$reply" \
+  printf '%s\n' "case=$case" "server=$name" "round=$round" "title=$title" "keys=$keys" "stored=${stored:-$keys}" "grows=$grows" "reply=$reply" \
     > "$run.info"
   [ "$name" != memcached ] || protocol=memcache_text
   echo "$(date -u +%H:%M:%S) $case, round $round, $name" >&2
