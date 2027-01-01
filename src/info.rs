@@ -8,7 +8,7 @@ use libc::{RUSAGE_SELF, getrusage, timeval, uname};
 use crate::counts::{self, shorten_size};
 use crate::{
     DATA, Key, MEMORY_LIMIT, POLICY, POLICY_NAMES, REDIS_VERSION, blocking, calls, channels,
-    clients, cluster, database_count, limits, mode, replicas, saving, show_text,
+    clients, cluster, database_count, limits, mode, pause, replicas, saving, show_text,
 };
 
 const DAY: u64 = 24 * 60 * 60;
@@ -70,12 +70,13 @@ fn describe_server() -> Option<String> {
 }
 
 fn describe_clients() -> Option<String> {
+    let blocked = blocking::count() + pause::waiting();
     let fields = [
         ("connected_clients", clients::count().to_string()),
         ("maxclients", limits::most_clients().to_string()),
-        ("blocked_clients", blocking::count().to_string()),
+        ("blocked_clients", blocked.to_string()),
     ];
-    write_section("Clients", &fields)
+    write_section("Clients", &[&fields[..], &pause::describe()].concat())
 }
 
 fn describe_memory() -> Option<String> {

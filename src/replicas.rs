@@ -26,7 +26,7 @@ use crate::reader::Reader;
 use crate::{
     BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, View, blocking, bulk, bulks, cluster, commands, database_count, failover,
-    find_shard, functions, hash_key, hold, keys, now, operating, parse_number, random,
+    find_shard, functions, hash_key, hold, keys, now, operating, parse_number, pause, random,
     read_buffered, read_line, read_request, send, shard_count, values, write_integer,
 };
 
@@ -451,6 +451,10 @@ pub fn were_there() -> bool {
 
 pub fn position() -> u64 {
     POSITION.load(Relaxed)
+}
+
+pub fn leaves_ended() -> bool {
+    is_following() || pause::is_on()
 }
 
 pub fn is_following() -> bool {

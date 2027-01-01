@@ -101,6 +101,7 @@ mod operating;
 mod packed;
 mod parts;
 mod path_hashes;
+mod pause;
 mod places;
 mod reader;
 mod repeated;
@@ -1948,7 +1949,7 @@ impl Table {
     #[cold]
     fn remove_past(&mut self) {
         let places = mem::take(self.past.get_mut());
-        let places = places.into_iter().filter(|_| !replicas::is_following());
+        let places = places.into_iter().filter(|_| !replicas::leaves_ended());
         for position in places.map(|place| place as usize).rev() {
             let item = self.rows.items.get(position);
             if item.is_some_and(|item| !item.is_unexpired()) {
@@ -2604,7 +2605,7 @@ fn is_over_limit() -> bool {
 
 async fn make_room() {
     let mut tried = 0;
-    while is_over_limit() {
+    while is_over_limit() && !pause::is_on() {
         let policy = POLICY.load(Relaxed);
         if !can_remove(policy) {
             return;
@@ -2845,7 +2846,19 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                     if transaction.is_none() {
                         replicas::catch_up(&request).await;
                     }
-                    writing = failover::start_write(&request, transaction.as_ref()).await;
+                    writing = loop {
+                        let open = transaction.as_ref();
+                        if logged_in && pause::holds(&request, open) {
+                            send(&mut output, &mut replies).await?;
+                            client.listed.set(BLOCKED, true);
+                            Box::pin(pause::wait(&request, open)).await;
+                            client.listed.set(BLOCKED, false);
+                        }
+                        let writing = failover::start_write(&request, open).await;
+                        if !logged_in || !pause::holds(&request, open) {
+                            break writing;
+                        }
+                    };
                     position = replicas::position();
                 }
                 let before = replies.len();
@@ -2931,6 +2944,9 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 blocking::serve_ready();
             }
             drop(writing);
+            if mem::take(&mut client.has_paused) {
+                Box::pin(pause::wait_for_writes()).await;
+            }
             if let Some(tasks) = client.killed.take() {
                 Box::pin(clients::wait_for_end(tasks)).await;
             }
@@ -3335,6 +3351,7 @@ fn is_usual() -> bool {
         && !replicas::were_there()
         && !replicas::is_following()
         && !scripts::is_busy()
+        && !pause::is_on()
 }
 
 fn pass_on(name: &[u8], channel: &[u8], text: &[u8]) {
