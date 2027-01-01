@@ -13,11 +13,10 @@ use crate::watch::Watching;
 use crate::{
     CLOCK, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REMOVE_PAUSE, SYNTAX_ERROR, Table,
     Value, View, bulk, bulks, cluster, commands, find_shard, hash_key, keys, lock_shard, missing,
-    now, parse_number, read_line, scripts, uses, values,
+    now, parse_number, read_line, scripts, uses, valkey_format, values,
 };
 
 const BUSY: &str = "-BUSYKEY Target key name already exists.\r\n";
-const DAMAGED: &str = "-ERR DUMP payload version or checksum are wrong\r\n";
 const NEGATIVE_TIME: &str = "-ERR Invalid TTL value, must be >= 0\r\n";
 const TOO_LATE: &str = "-ERR invalid expire time in 'restore' command\r\n";
 const BAD_IDLE_TIME: &str = "-ERR Invalid IDLETIME value, must be >= 0\r\n";
@@ -137,7 +136,9 @@ fn read_value(time: &[u8], bytes: &[u8], is_end: bool) -> Outcome<(Value, i64)> 
         ..0 => return Err(NEGATIVE_TIME),
         _ => time.checked_add(start).ok_or(TOO_LATE)?,
     };
-    Ok((values::from_bytes(bytes).ok_or(DAMAGED)?, expiry))
+    let value = values::from_bytes(bytes);
+    let value = value.map_or_else(|| valkey_format::from_bytes(bytes), Ok)?;
+    Ok((value, expiry))
 }
 
 pub fn restore(

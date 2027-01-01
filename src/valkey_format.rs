@@ -1,0 +1,172 @@
+use crate::sorted_set::SortedSet;
+use crate::{Group, Hash, Key, LENGTH_LIMIT, List, NEVER, Outcome, Set, Value};
+
+const DAMAGED: &str = "-ERR DUMP payload version or checksum are wrong\r\n";
+const BAD_DATA: &str = "-ERR Bad data format\r\n";
+const TEXT: u8 = 0;
+const LIST: u8 = 1;
+const SET: u8 = 2;
+const HASH: u8 = 4;
+const SORTED_SET: u8 = 5;
+const POLYNOMIAL: u64 = 0xad93d23594c935a9_u64.reverse_bits();
+
+static SUMS: [u64; 256] = {
+    let mut sums = [0; 256];
+    let mut place = 0;
+    while place < 256 * 8 {
+        let byte = place / 8;
+        if place % 8 == 0 {
+            sums[byte] = byte as u64;
+        }
+        sums[byte] = (sums[byte] >> 1) ^ ((sums[byte] & 1) * POLYNOMIAL);
+        place += 1;
+    }
+    sums
+};
+
+pub fn from_bytes(bytes: &[u8]) -> Outcome<Value> {
+    let mut rest = find_content(bytes).ok_or(DAMAGED)?;
+    read_value(&mut rest).ok_or(BAD_DATA)
+}
+
+fn find_content(bytes: &[u8]) -> Option<&[u8]> {
+    let (summed, sum) = bytes.split_last_chunk()?;
+    let (content, version) = summed.split_last_chunk()?;
+    let is_known = matches!(u16::from_le_bytes(*version), 1..=11 | 80 | 81);
+    let is_whole = is_known && add_up(summed) == u64::from_le_bytes(*sum);
+    is_whole.then_some(content)
+}
+
+fn add_up(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0, |sum, byte| {
+        (sum >> 8) ^ SUMS[usize::from(sum as u8 ^ byte)]
+    })
+}
+
+fn read_value(rest: &mut &[u8]) -> Option<Value> {
+    let [kind] = read_array(rest)?;
+    if kind == TEXT {
+        return read_text(rest).map(Value::Text);
+    }
+    matches!(kind, LIST | SET | HASH | SORTED_SET).then_some(())?;
+    let count = read_length(rest).filter(|count| *count > 0)?;
+    let group = match kind {
+        LIST => read_list(count, rest)?,
+        SET => read_set(count, rest)?,
+        HASH => read_hash(count, rest)?,
+        _ => read_sorted_set(count, rest)?,
+    };
+    let has_all = group.len() as u64 == count;
+    has_all.then(|| Value::Group(Box::new(group)))
+}
+
+fn read_list(count: u64, rest: &mut &[u8]) -> Option<Group> {
+    let values = (0..count).map(|_| read_text(rest));
+    let values = values.collect::<Option<Vec<_>>>()?;
+    let values: Vec<_> = values.iter().map(|value| &**value).collect();
+    Some(Group::List(List::from_values(&values)))
+}
+
+fn read_set(count: u64, rest: &mut &[u8]) -> Option<Group> {
+    let mut set = Set::default();
+    for _ in 0..count {
+        set.add(&mut read_text(rest)?);
+    }
+    Some(Group::Set(set))
+}
+
+fn read_hash(count: u64, rest: &mut &[u8]) -> Option<Group> {
+    let mut hash = Hash::default();
+    for _ in 0..count {
+        let mut pair = [read_text(rest)?, read_text(rest)?];
+        hash.set(&mut pair, None, NEVER);
+    }
+    Some(Group::Hash(hash))
+}
+
+fn read_sorted_set(count: u64, rest: &mut &[u8]) -> Option<Group> {
+    let mut set = SortedSet::default();
+    for _ in 0..count {
+        let mut name = read_text(rest)?;
+        let score = f64::from_le_bytes(read_array(rest)?);
+        (!score.is_nan()).then_some(())?;
+        set.put(&mut name, score)?;
+    }
+    Some(Group::SortedSet(set))
+}
+
+fn read_text(rest: &mut &[u8]) -> Option<Key> {
+    let (first, mut after) = rest.split_first()?;
+    let number = match first {
+        0xc0 => i8::from_le_bytes(read_array(&mut after)?).into(),
+        0xc1 => i16::from_le_bytes(read_array(&mut after)?).into(),
+        0xc2 => i32::from_le_bytes(read_array(&mut after)?),
+        0xc3 => {
+            *rest = after;
+            return read_packed(rest);
+        }
+        _ => {
+            let length = read_length(rest)?;
+            return read_slice(length, rest).map(Key::from);
+        }
+    };
+    *rest = after;
+    Some(number.to_string().into_bytes().into())
+}
+
+fn read_length(rest: &mut &[u8]) -> Option<u64> {
+    let [first] = read_array(rest)?;
+    match first {
+        0..0x40 => Some(first.into()),
+        0x40..0x80 => {
+            let [second] = read_array(rest)?;
+            Some(u16::from_be_bytes([first & 0x3f, second]).into())
+        }
+        0x80 => Some(u32::from_be_bytes(read_array(rest)?).into()),
+        0x81 => Some(u64::from_be_bytes(read_array(rest)?)),
+        _ => None,
+    }
+}
+
+fn read_array<const LENGTH: usize>(rest: &mut &[u8]) -> Option<[u8; LENGTH]> {
+    let (array, after) = rest.split_first_chunk()?;
+    *rest = after;
+    Some(*array)
+}
+
+fn read_slice<'a>(length: u64, rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (slice, after) = rest.split_at_checked(usize::try_from(length).ok()?)?;
+    *rest = after;
+    Some(slice)
+}
+
+fn read_packed(rest: &mut &[u8]) -> Option<Key> {
+    let packed_length = read_length(rest)?;
+    let length = read_length(rest).filter(|length| *length <= LENGTH_LIMIT as u64)?;
+    let mut packed = read_slice(packed_length, rest)?;
+    let mut text = Vec::new();
+    while !packed.is_empty() && text.len() as u64 <= length {
+        unpack_part(&mut packed, &mut text)?;
+    }
+    (text.len() as u64 == length).then(|| text.into())
+}
+
+fn unpack_part(packed: &mut &[u8], text: &mut Vec<u8>) -> Option<()> {
+    let [first] = read_array(packed)?;
+    let (mut count, high) = (usize::from(first >> 5), first & 0x1f);
+    if count == 0 {
+        text.extend(read_slice(u64::from(high) + 1, packed)?);
+        return Some(());
+    }
+    if count == 7 {
+        let [more] = read_array(packed)?;
+        count += usize::from(more);
+    }
+    let [low] = read_array(packed)?;
+    let distance = usize::from(u16::from_be_bytes([high, low])) + 1;
+    let start = text.len().checked_sub(distance)?;
+    for place in start..start + count + 2 {
+        text.push(text[place]);
+    }
+    Some(())
+}

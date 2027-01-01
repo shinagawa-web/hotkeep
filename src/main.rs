@@ -128,6 +128,7 @@ mod strings;
 mod strings_with_options;
 mod unused;
 mod uses;
+mod valkey_format;
 mod values;
 mod watch;
 mod whole;
