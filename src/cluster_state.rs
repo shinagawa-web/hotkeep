@@ -26,6 +26,7 @@ const MOST_SUSPECTED: usize = 100;
 const MEETING_TIME: u64 = 1000;
 const PROOF_TIME: u64 = 3000;
 const FORGET_TIME: u64 = 60_000;
+const AWAY_TIME: u64 = 3_600_000;
 const TELL_TIME: u64 = 1000;
 const LEFT_TIME: u64 = 2000;
 const RELEASE_TIME: u64 = 1000;
@@ -162,6 +163,7 @@ pub struct Cluster {
     meeting: BTreeMap<Place, Meeting>,
     forgotten: BTreeMap<Id, u64>,
     told_to_forget: BTreeMap<Id, u64>,
+    away: BTreeMap<Id, u64>,
     left: BTreeMap<Id, u64>,
     turn: usize,
     started: u64,
@@ -377,6 +379,7 @@ impl Cluster {
             meeting: BTreeMap::new(),
             forgotten: BTreeMap::new(),
             told_to_forget: BTreeMap::new(),
+            away: BTreeMap::new(),
             left: BTreeMap::new(),
             turn: 0,
             started: now,
@@ -840,6 +843,7 @@ impl Cluster {
         let primary = self.my_primary().map(|primary| primary.id);
         let kept = [Some(self.me), primary];
         for id in ids.iter().filter(|id| !kept.contains(&Some(**id))) {
+            self.away.remove(id);
             if self.nodes.contains_key(id) {
                 self.forget(*id, now);
             }
@@ -865,6 +869,7 @@ impl Cluster {
         let ids: Vec<_> = ids.filter(|id| Some(*id) != primary).collect();
         for id in ids {
             self.remove(id);
+            self.away.insert(id, now + AWAY_TIME);
         }
     }
 
@@ -894,6 +899,7 @@ impl Cluster {
         self.meeting.clear();
         self.forgotten.clear();
         self.told_to_forget.clear();
+        self.away.clear();
         Some(())
     }
 
@@ -1163,7 +1169,8 @@ impl Cluster {
         let is_followed = met.is_some_and(|met| met.is_at(&place));
         self.meeting.retain(|met, _| !met.is_at(&place));
         let has_left = self.left.get(&from) > Some(&now);
-        let is_met = self.meeting.len() < count || message.kind == MEET && !has_left;
+        let is_back = message.kind == PING && self.away.contains_key(&from);
+        let is_met = self.meeting.len() < count || message.kind == MEET && !has_left || is_back;
         if !is_met && !self.nodes.contains_key(&from) {
             return self
                 .answer_left(&message)
@@ -1183,6 +1190,7 @@ impl Cluster {
         self.note_open(&message);
         self.close_slots();
         if is_met {
+            self.away.remove(&from);
             self.forgotten.remove(&from);
             self.told_to_forget.remove(&from);
         }
@@ -1251,6 +1259,7 @@ impl Cluster {
         self.meeting.retain(|_, meeting| meeting.until >= now);
         self.held.retain(|_, until| now < *until);
         self.told_to_forget.retain(|_, until| now < *until);
+        self.away.retain(|_, until| now < *until);
         let meeting = self.meeting.keys().map(|place| (*place, MEET));
         let mut wanted = meeting.collect::<Vec<_>>();
         let primaries = self.primaries();
