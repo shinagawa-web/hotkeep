@@ -72,6 +72,13 @@ impl Member {
         wait_until(|| ask(&mut self.connection, line).contains(part));
     }
 
+    fn wait_for_members(&mut self, count: usize) {
+        wait_until(|| {
+            let nodes = ask(&mut self.connection, "CLUSTER NODES");
+            nodes.matches('@').count() == count && !nodes.contains("handshake")
+        });
+    }
+
     fn is_primary(&mut self) -> bool {
         ask(&mut self.connection, "INFO replication").contains("role:master")
     }
@@ -91,9 +98,9 @@ fn meet(members: &mut [Member]) {
     for member in others {
         member.check(&format!("CLUSTER MEET {place}"), "+OK");
     }
-    let count = format!("cluster_known_nodes:{}", members.len());
+    let count = members.len();
     for member in members {
-        member.wait_for("CLUSTER INFO", &count);
+        member.wait_for_members(count);
         member.wait_for("CLUSTER INFO", "cluster_state:ok");
     }
 }

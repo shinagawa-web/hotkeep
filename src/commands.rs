@@ -752,6 +752,17 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Shards> {
     })
 }
 
+pub fn show_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
+    let name = request[0].to_ascii_uppercase();
+    match list_keys(request) {
+        Ok(_) | Err(WRONG_COUNT) if matches!(find(&name), Some((_, _, AfterStreams))) => {
+            let keys = streams::show_keys(&name, request).ok_or(WRONG_COUNT)?;
+            Ok(keys.iter().collect())
+        }
+        keys => keys,
+    }
+}
+
 pub fn list_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
     let name = request[0].to_ascii_uppercase();
     if name == b"EXEC" {
