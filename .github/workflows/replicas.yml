@@ -6,6 +6,11 @@ on:
     - cron: "47 18 * * *"
   push:
     branches: [main]
+    # These tests run in the workflow Tests and change nothing here.
+    paths-ignore:
+      - bench/**
+      - tests/pending/**
+      - tests/required/**
   pull_request:
     paths:
       - .github/workflows/replicas.yml

@@ -169,7 +169,7 @@ fn only_ending_keys_leave_a_full_slot() {
         .collect();
     run(
         &mut connection,
-        "CONFIG SET maxmemory-policy volatile-random",
+        "CONFIG SET maxmemory-policy volatile-lru",
         OK,
     );
     run(&mut connection, "CONFIG SET maxmemory 1gb", OK);

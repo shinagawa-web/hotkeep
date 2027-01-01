@@ -79,6 +79,13 @@ impl Member {
         wait_until(|| ask(&mut self.connection, line).contains(part));
     }
 
+    fn wait_for_members(&mut self, count: usize) {
+        wait_until(|| {
+            let nodes = ask(&mut self.connection, "CLUSTER NODES");
+            nodes.matches('@').count() == count && !nodes.contains("handshake")
+        });
+    }
+
     fn field_of(&mut self, id: &str, number: usize) -> String {
         let text = ask(&mut self.connection, "CLUSTER NODES");
         let line = text.lines().find(|line| line.starts_with(id));
@@ -128,7 +135,7 @@ fn create(ranges: [&str; 3]) -> [Member; 3] {
     }
     let ids = members.each_ref().map(|member| member.id.clone());
     for member in &mut members {
-        member.wait_for("CLUSTER INFO", "cluster_known_nodes:3");
+        member.wait_for_members(3);
         member.wait_for("CLUSTER INFO", "cluster_size:3");
         for (id, epoch) in ids.iter().zip(["1", "2", "3"]) {
             wait_until(|| member.field_of(id, 6) == epoch);

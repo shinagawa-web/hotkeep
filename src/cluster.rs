@@ -967,8 +967,10 @@ fn show_replicas(name: &[u8], replies: &mut Vec<u8>) -> Option<()> {
 
 fn count_reports(name: &[u8], replies: &mut Vec<u8>) -> Option<()> {
     let state = STATE.get()?.lock().ok()?;
-    let id = find_node(&state.cluster, name, "Unknown node");
-    let count = id.map(|id| state.cluster.count_reports(id, now() as u64));
+    let cluster = &state.cluster;
+    let id = find_node(cluster, name, "Unknown node");
+    let count = id.map(|id| cluster.count_reports(id, now() as u64));
+    let count = count.or_else(|error| cluster.find_met(name).map(|_| 0).ok_or(error));
     let reply = count.map(|count| format!(":{count}\r\n"));
     replies.extend(reply.unwrap_or_else(|error| error).into_bytes());
     Some(())
@@ -1021,7 +1023,7 @@ fn meet(cluster: &mut Cluster, words: &[Key]) -> Result<(), String> {
         port,
         bus_port: bus_port.ok_or(error())? as u16,
     };
-    cluster.meet(place, now() as u64);
+    cluster.meet(place, true, now() as u64);
     Ok(())
 }
 
