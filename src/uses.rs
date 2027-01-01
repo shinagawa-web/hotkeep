@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use crate::{CLOCK, LEAST_USED, POLICY, random};
 
+pub const IDLE_TIMES: i64 = 1 << 24;
 const FIRST: u32 = 5;
 const MOST: u32 = 255;
 const SLOWER: u32 = 10;

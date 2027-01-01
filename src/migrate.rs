@@ -46,9 +46,9 @@ impl RestoreOptions {
         if uses::are_counted() {
             return self.frequency.map(|count| uses::with_count(count as u32));
         }
-        let pauses = self.idle?.saturating_mul(1000) / REMOVE_PAUSE.as_millis() as i64;
-        let pauses = pauses.min(u32::MAX.into()) as u32;
-        Some(CLOCK.load(Relaxed).saturating_sub(pauses))
+        let idle = self.idle? % uses::IDLE_TIMES;
+        let pauses = idle * 1000 / REMOVE_PAUSE.as_millis() as i64;
+        Some(CLOCK.load(Relaxed).saturating_sub(pauses as u32))
     }
 }
 
