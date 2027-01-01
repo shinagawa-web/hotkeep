@@ -89,6 +89,7 @@ struct Given {
 struct Meeting {
     id: Id,
     until: u64,
+    is_asked: bool,
 }
 
 struct Gossip {
@@ -693,13 +694,15 @@ impl Cluster {
             .collect()
     }
 
-    pub fn meet(&mut self, place: Place, now: u64) {
+    pub fn meet(&mut self, place: Place, is_asked: bool, now: u64) {
         let until = now + self.timeout.max(MEETING_TIME);
         let meeting = || Meeting {
             id: new_id(),
             until,
+            is_asked,
         };
-        self.meeting.entry(place).or_insert_with(meeting);
+        let meeting = self.meeting.entry(place).or_insert_with(meeting);
+        meeting.is_asked |= is_asked;
     }
 
     pub fn set_epoch(&mut self, epoch: u64) -> Result<(), &'static str> {
@@ -1172,7 +1175,7 @@ impl Cluster {
                 node.reports.insert(from, now * u64::from(told.down));
                 node.unproven_until = [node.unproven_until, None][usize::from(is_proven)];
             } else if !told.down && self.forgotten.get(&told.id) < Some(&now) {
-                self.meet(told.place, now);
+                self.meet(told.place, false, now);
             }
         }
         let is_mine = message.primary == Some(self.me);
@@ -1265,10 +1268,14 @@ impl Cluster {
         !self.needs_all_slots || is_covered
     }
 
+    fn asked_meetings(&self) -> impl Iterator<Item = (&Place, &Meeting)> {
+        let meeting = self.meeting.iter();
+        meeting.filter(|(_, meeting)| meeting.is_asked)
+    }
+
     pub fn show_nodes(&self) -> String {
         let nodes = self.nodes.values().map(|node| self.show(node));
-        let meeting = self.meeting.iter();
-        let meeting = meeting.map(|(place, meeting)| {
+        let meeting = self.asked_meetings().map(|(place, meeting)| {
             format!(
                 "{} {}:{}@{} handshake - 0 0 0 disconnected\n",
                 meeting.id, place.address, place.port, place.bus_port
@@ -1329,7 +1336,7 @@ impl Cluster {
             cluster_slots_fail:{failed}\r\ncluster_known_nodes:{}\r\ncluster_size:{}\r\n\
             cluster_current_epoch:{}\r\ncluster_my_epoch:{my_epoch}\r\n",
             assigned - suspected - failed,
-            self.nodes.len(),
+            self.nodes.len() + self.asked_meetings().count(),
             self.primaries().len(),
             self.epoch,
         )
