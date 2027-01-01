@@ -133,6 +133,7 @@ mod valkey_file;
 mod valkey_format;
 mod valkey_small;
 mod valkey_streams;
+mod valkey_link;
 mod values;
 mod watch;
 mod whole;
