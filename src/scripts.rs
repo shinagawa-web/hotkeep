@@ -503,6 +503,53 @@ pub fn frozen_time() -> Option<Duration> {
     TIME.get()
 }
 
+macro_rules! mix_words {
+    ($state:ident, $words:ident, $start:literal, $constant:literal,
+        |$b:ident, $c:ident, $d:ident| $mixed:expr) => {
+        for words in $words[$start..$start + 20].as_chunks::<5>().0 {
+            mix_words!($state, words, $constant, $b, $c, $d, $mixed, 0 1 2 3 4);
+        }
+    };
+    ($state:ident, $words:ident, $constant:literal, $b:ident, $c:ident, $d:ident, $mixed:expr,
+        $($place:literal)*) => {
+        $(
+            let [a, $b, $c, $d, e] = $state;
+            let next = a.rotate_left(5).wrapping_add($mixed).wrapping_add(e);
+            let next = next.wrapping_add($constant).wrapping_add($words[$place]);
+            $state = [next, a, $b.rotate_left(30), $c, $d];
+        )*
+    };
+}
+
+macro_rules! spread_words {
+    ($words:ident, $start:ident, $($place:literal)*) => {
+        $(
+            let place = $start + $place;
+            let mixed =
+                $words[place - 3] ^ $words[place - 8] ^ $words[place - 14] ^ $words[place - 16];
+            $words[place] = mixed.rotate_left(1);
+        )*
+    };
+}
+
+fn mix_block(state: &mut [u32; 5], block: &[u8; 64]) {
+    let mut words = [0; 80];
+    for (word, bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*bytes);
+    }
+    for start in (16..80).step_by(8) {
+        spread_words!(words, start, 0 1 2 3 4 5 6 7);
+    }
+    let mut new = *state;
+    mix_words!(new, words, 0, 0x5a827999, |b, c, d| b & c | !b & d);
+    mix_words!(new, words, 20, 0x6ed9eba1, |b, c, d| b ^ c ^ d);
+    mix_words!(new, words, 40, 0x8f1bbcdc, |b, c, d| b & (c | d) | c & d);
+    mix_words!(new, words, 60, 0xca62c1d6, |b, c, d| b ^ c ^ d);
+    for (part, added) in state.iter_mut().zip(new) {
+        *part = part.wrapping_add(added);
+    }
+}
+
 pub fn sha1(text: &[u8]) -> String {
     let mut state = [
         0x67452301u32,
@@ -520,29 +567,7 @@ pub fn sha1(text: &[u8]) -> String {
     let end = padded.len() - 8;
     padded[end..].copy_from_slice(&(text.len() as u64 * 8).to_be_bytes());
     for block in padded.as_chunks::<64>().0 {
-        let mut words = [0; 80];
-        for (word, bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
-            *word = u32::from_be_bytes(*bytes);
-        }
-        for place in 16..80 {
-            let mixed = words[place - 3] ^ words[place - 8] ^ words[place - 14] ^ words[place - 16];
-            words[place] = mixed.rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = state;
-        for (place, word) in words.into_iter().enumerate() {
-            let (mixed, constant) = match place / 20 {
-                0 => (b & c | !b & d, 0x5a827999),
-                1 => (b ^ c ^ d, 0x6ed9eba1),
-                2 => (b & c | b & d | c & d, 0x8f1bbcdc),
-                _ => (b ^ c ^ d, 0xca62c1d6u32),
-            };
-            let next = a.rotate_left(5).wrapping_add(mixed).wrapping_add(e);
-            (e, d, c, b) = (d, c, b.rotate_left(30), a);
-            a = next.wrapping_add(constant).wrapping_add(word);
-        }
-        for (part, added) in state.iter_mut().zip([a, b, c, d, e]) {
-            *part = part.wrapping_add(added);
-        }
+        mix_block(&mut state, block);
     }
     let bytes = state.into_iter().flat_map(u32::to_be_bytes);
     let digits = bytes.flat_map(|byte| [byte >> 4, byte & 15]);
