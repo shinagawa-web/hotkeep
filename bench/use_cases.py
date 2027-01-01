@@ -16,6 +16,7 @@ LIMIT = 90
 NAMES = {
     "hotkeep": "hotkeep", "hotkeep-base": "hotkeep, base", "valkey": "Valkey", "redis": "Redis", "memcached": "Memcached",
 }
+HIT_NAMES = NAMES | {"valkey-lfu": "Valkey, LFU", "redis-lfu": "Redis, LFU"}
 MEASURES = {
     "cpu_us": ("Processor time per command", "{:.2f} µs"),
     "memory_mb": ("Memory after loading", "{:,.1f} MB"),
@@ -24,12 +25,14 @@ MEASURES = {
 }
 HIT_MEASURES = {
     "hits": ("Hit rate", "{:.2f} %"),
+    "late": ("In the last quarter of the time", "{:.2f} %"),
     "memory_mb": ("Memory at the end", "{:,.1f} MB"),
     "held": ("Keys held", "{:,.0f}"),
     "best": ("Best hit rate with as many keys", "{:.2f} %"),
 }
 ZIPF = 0.99
 TOGETHER = 50
+SCAN_EVERY = 4
 
 
 def print_cores():
@@ -151,17 +154,26 @@ class Cache:
 
 
 def in_time(send, keys, seconds):
-    """Sends the keys in small groups spread over the seconds. Returns the sum of the results and the seconds taken."""
-    start, total = time.monotonic(), 0
+    """Sends the keys in small groups spread over the seconds. Returns the result of each group and the seconds taken."""
+    start, results = time.monotonic(), []
     for first in range(0, len(keys), TOGETHER):
         wait = start + seconds * first / len(keys) - time.monotonic()
         if wait > 0:
             time.sleep(wait)
-        total += send(keys[first:first + TOGETHER]) or 0
-    return total, time.monotonic() - start
+        results.append(send(keys[first:first + TOGETHER]))
+    return results, time.monotonic() - start
 
 
-def measure_hits(protocol, port, result, *numbers):
+def with_scan(keys, scanned):
+    """Puts a group of scanned keys after every few groups of the others, which become fewer to keep the rate."""
+    step = TOGETHER * (SCAN_EVERY - 1)
+    mixed = []
+    for first in range(0, len(keys) // SCAN_EVERY * (SCAN_EVERY - 1), step):
+        mixed += keys[first:first + step] + list(itertools.islice(scanned, TOGETHER))
+    return mixed
+
+
+def measure_hits(protocol, port, result, pattern, *numbers):
     """Loads all keys, then sends GETs without and with counting the hits."""
     keys, size, rate, seed, load, warmup, measured = map(int, numbers)
     chosen = random.Random(seed)
@@ -172,12 +184,26 @@ def measure_hits(protocol, port, result, *numbers):
     order = sorted(range(1, keys + 1), key=lambda key: -ages[key - 1])
     sums = list(itertools.accumulate(parts))
     warm, counted = (chosen.choices(range(1, keys + 1), cum_weights=sums, k=rate * s) for s in (warmup, measured))
+    others = list(range(1, keys + 1))
+    if pattern != "plain":
+        chosen.shuffle(others)
+    if pattern == "change":
+        counted = [others[key - 1] for key in counted]
+    if pattern == "scan":
+        scanned = itertools.cycle(others)
+        warm, counted = with_scan(warm, scanned), with_scan(counted, scanned)
     with socket.create_connection(("127.0.0.1", int(port)), 10) as connection, connection.makefile("rwb", 1 << 17) as stream:
         cache = Cache(protocol, stream, size)
         times = [in_time(cache.store, order, load)[1], in_time(cache.fetch, warm, warmup)[1]]
         hits, seconds = in_time(cache.fetch, counted, measured)
+    if pattern == "scan":
+        hits = [found for number, found in enumerate(hits, 1) if number % SCAN_EVERY]
+    late = hits[len(hits) * 3 // 4:]
     Path(result).write_text(json.dumps({
-        "requests": len(counted), "hits": hits, "wrong": cache.wrong, "refused": cache.refused,
+        "requests": len(hits) * TOGETHER, "hits": sum(hits),
+        "late_requests": len(late) * TOGETHER, "late_hits": sum(late),
+        "by_time": [sum(hits[len(hits) * n // 20:len(hits) * (n + 1) // 20]) for n in range(20)],
+        "wrong": cache.wrong, "refused": cache.refused,
         "seconds": [*times, seconds], "wanted_seconds": [load, warmup, measured],
         "cores": ",".join(map(str, sorted(os.sched_getaffinity(0)))),
     }) + "\n")
@@ -253,8 +279,8 @@ def reasons_of_hits(run, result, environment):
     found = []
     if run.get("server_running") != "true":
         found.append("the server was not running at the end")
-    for name in ("settings", "limited"):
-        if run.get(name, "ok" if name == "settings" else "") != "ok":
+    for name in ("settings", "policy", "limited"):
+        if run.get(name, "" if name == "limited" else "ok") != "ok":
             found.append(f"wrong reply: {run.get(name)}")
     if run.get("client_exit") != "0" or result is None:
         return found + [f"the client ended with {run.get('client_exit')}"]
@@ -267,8 +293,8 @@ def reasons_of_hits(run, result, environment):
     if not 0 < run["held"] < int(run["keys"]):
         found.append(f"keys at the end: {run['keys_after'] or 'unknown'}, so the limit removed none of {run['keys']}")
     for role, allowed, cores in (
-        ("server", run.get("server_allowed", ""), environment["server_core"]),
-        ("load", result["cores"], environment["load_cores"]),
+        ("server", run.get("server_allowed", ""), environment["hit_cores"]),
+        ("load", result["cores"], environment["hit_cores"]),
     ):
         if expand(allowed) != expand(cores):
             found.append(f"the {role} was not kept on core {cores}")
@@ -286,6 +312,7 @@ def read_run_of_hits(run, base, environment):
     run["best"] = 100 * sum(shares(int(run["keys"]))[:run["held"]])
     if result:
         run["hits"] = 100 * result["hits"] / result["requests"]
+        run["late"] = 100 * result["late_hits"] / result["late_requests"]
         run["client"] = result
     run["reasons"] = reasons_of_hits(run, result, environment)
     return run
@@ -328,7 +355,8 @@ def print_case(case, title, summaries, rounds, notes, measures):
     print(f"\n### {case}\n\n{title}\n")
     print("| Server | " + " | ".join(label for label, _ in measures.values()) + " |")
     print("| :- |" + " -: |" * len(measures))
-    for server, name in NAMES.items():
+    names = HIT_NAMES if measures is HIT_MEASURES else NAMES
+    for server, name in names.items():
         summary = summaries.get(server, {"runs": 0})
         if not summary["runs"]:
             print(f"| {name}{notes.get(server, '')} |" + " - |" * len(measures))
@@ -344,15 +372,15 @@ def print_case(case, title, summaries, rounds, notes, measures):
                 cell += f" ({number.format(value['least'])} to {number.format(value['most'])})"
             cells.append(cell + (" \\*" if key == "speed" and summary["load_at_limit"] else ""))
         print(f"| {name} | " + " | ".join(cells) + " |")
-    others = list(NAMES)[1:]
+    others = list(names)[1:]
     if measures is HIT_MEASURES:
-        print("\n| hotkeep minus | " + " | ".join(NAMES[o] for o in others) + " |")
+        print("\n| hotkeep minus | " + " | ".join(names[o] for o in others) + " |")
         print("| :- |" + " -: |" * len(others))
         pairs = [[summaries.get(s, {}).get("hits", {}).get("median") for s in ("hotkeep", o)] for o in others]
         cells = ["-" if None in pair else f"{pair[0] - pair[1]:+.2f}" for pair in pairs]
         print("| Hit rate, percentage points | " + " | ".join(cells) + " |")
         return
-    print("\n| hotkeep divided by | " + " | ".join(NAMES[o] for o in others) + " |")
+    print("\n| hotkeep divided by | " + " | ".join(names[o] for o in others) + " |")
     print("| :- |" + " -: |" * len(others))
     for key, (label, _) in measures.items():
         cells = []
@@ -377,7 +405,7 @@ def print_tables(results):
         if not same:
             continue
         measures = HIT_MEASURES if "limit_mb" in same[0] else MEASURES
-        summaries[case] = {s: summarize([r for r in same if r["server"] == s], measures) for s in NAMES}
+        summaries[case] = {s: summarize([r for r in same if r["server"] == s], measures) for s in HIT_NAMES}
         missing = "has no memory limit" if measures is HIT_MEASURES else "does not know a command of this case"
         notes = {r["server"]: f" ({missing})" for r in same if r.get("unsupported")}
         notes |= {r["server"]: " (no run counts)" for r in same if r["reasons"]}
@@ -386,6 +414,8 @@ def print_tables(results):
     print("Lower is better for all but the requests per second, the hit rates and the keys held.")
     print("\nHit rates: each server counts its memory in its own way, so the same limit gives different memory at the end.")
     print("The best hit rate is the one of a cache that always holds the keys that are asked for most.")
+    print("LFU is allkeys-lfu with its default settings: its counts go down once a minute, so after a change of the")
+    print("popular keys it needs longer than these runs to forget the old ones.")
     print("\nRequests per second and p99 vary more than processor time and memory on shared runners.")
     print(f"\n\\* The load generator was at its limit in at least one run: a thread of it used {LIMIT} % of a core or more.")
     print("The server may be faster than this.")
