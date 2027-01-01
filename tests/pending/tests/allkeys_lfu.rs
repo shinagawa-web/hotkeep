@@ -294,7 +294,7 @@ fn keys_used_often_stay() {
     }
     set_many(&mut connection, "once", 0..HALF, SIZE);
     sleep(TICK);
-    set_many(&mut connection, "new", 0..2 * HALF, SIZE);
+    set_many(&mut connection, "new", 0..3 * HALF, SIZE);
     expect_first_gone(&mut connection, "once", "often");
 }
 
@@ -307,7 +307,7 @@ fn rule_changed_while_the_server_runs() {
         read_all(&mut connection, "often");
     }
     set_many(&mut connection, "once", 0..HALF, SIZE);
-    set_many(&mut connection, "new", 0..2 * HALF, SIZE);
+    set_many(&mut connection, "new", 0..3 * HALF, SIZE);
     expect_first_gone(&mut connection, "once", "often");
 }
 
