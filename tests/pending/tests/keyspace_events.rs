@@ -194,6 +194,15 @@ const STREAMS: &[(&str, &str)] = &[
     ("XTRIM a MAXLEN 0", ""),
 ];
 
+const PATHS: &[(&str, &str)] = &[
+    ("PHSET a x FIELDS 1 f 1", "n:new:a p:phset:a"),
+    ("PHSET a x FIELDS 1 f 1", "p:phset:a"),
+    ("PHMSET a x FIELDS 1 f 1 y FIELDS 1 g 2", "p:phmset:a"),
+    ("PHDEL a x f", "p:phdel:a"),
+    ("PHDEL a x f", ""),
+    ("PHPATHDEL a y", "p:phpathdel:a g:del:a"),
+];
+
 const TOGETHER: &[(&str, &str)] = &[
     (
         "EVAL redis.call('set',KEYS[1],1)redis.call('del',KEYS[1]) 1 a",
@@ -327,6 +336,11 @@ fn events_of_streams() {
 }
 
 #[test]
+fn events_of_path_hashes() {
+    check(PATHS);
+}
+
+#[test]
 fn events_of_scripts_and_transactions() {
     check(TOGETHER);
 }
@@ -341,9 +355,10 @@ fn each_letter_chooses_its_events() {
         SORTED_SETS,
         HASHES,
         STREAMS,
+        PATHS,
         TOGETHER,
     ];
-    for letter in "$glshztxnm".chars() {
+    for letter in "$glshztxnmp".chars() {
         let server = start_server();
         let [mut client, mut cleaner] = ["client: ", "cleaner: "].map(|name| server.connect(name));
         let mut listener = listen(&server);
