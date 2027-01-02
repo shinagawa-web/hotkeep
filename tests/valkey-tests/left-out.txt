@@ -20,7 +20,11 @@ type/zset: ZADD overflows the maximum allowed elements in a listpack - multiple
 type/zset: ZADD overflows the maximum allowed elements in a listpack - single_multiple
 type/zset: Lex range commands agree across encodings on mixed-score sets
 
+# Needs the layout of a value in the memory of Valkey
+type/string: Memory usage of embedded string value
+
 # Needs another DEBUG command that hotkeep does not have
+type/path_hash: PHPATHDEL does not copy a long shared prefix once per path
 expire: Active expiration triggers hashtable shrink
 replybufsize: verify reply buffer limits
 cluster/slot-ownership: Primary lost a slot during the manual failover pausing
