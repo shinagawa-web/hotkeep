@@ -182,7 +182,7 @@ const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--aclfile <name>] [--acl-pubsub-default allchannels|resetchannels] \
     [--user <name> <rule> ...] [--role <name> <rule> ...] \
     [--repl-ping-replica-period <seconds>] [--repl-backlog-ttl <seconds>] \
-    [--repl-backlog-size <bytes>] \
+    [--repl-backlog-size <bytes>] [--client-query-buffer-limit <bytes>] \
     [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
     volatile-random|volatile-ttl|noeviction]";
 const REDIS_VERSION: &str = "7.2.4";
@@ -2546,7 +2546,8 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
             "--repl-ping-replica-period"
             | "--repl-ping-slave-period"
             | "--repl-backlog-ttl"
-            | "--repl-backlog-size" => {
+            | "--repl-backlog-size"
+            | "--client-query-buffer-limit" => {
                 let setting = measures::find_setting(&name[2..])?;
                 setting.set(setting.read(value.as_bytes()).ok()?);
             }
@@ -2963,7 +2964,9 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             let limit = transaction
                 .as_ref()
                 .map_or(REQUEST_LIMIT, |open| open.memory_left);
-            let mut next = Box::pin(read_measured((&mut input).take(limit), logged_in));
+            let queued = transaction.as_ref().map_or(0, Transaction::memory) as usize;
+            let input = (&mut input).take(limit);
+            let mut next = Box::pin(read_measured(input, logged_in, Some(queued)));
             let read = match poll_fn(|context| Poll::Ready(next.as_mut().poll(context))).await {
                 Poll::Ready(read) => read,
                 Poll::Pending => loop {
@@ -3346,13 +3349,14 @@ async fn read_request(
     input: Take<impl AsyncBufRead + Unpin>,
     logged_in: bool,
 ) -> io::Result<Vec<Key>> {
-    let (request, _) = read_measured(input, logged_in).await?;
+    let (request, _) = read_measured(input, logged_in, None).await?;
     Ok(request)
 }
 
 async fn read_measured(
     mut input: Take<impl AsyncBufRead + Unpin>,
     logged_in: bool,
+    queued: Option<usize>,
 ) -> io::Result<(Vec<Key>, Option<usize>)> {
     if input.fill_buf().await?.first() != Some(&b'*') {
         let line = read_until(&mut input, b'\n', "too big inline request").await?;
@@ -3372,7 +3376,7 @@ async fn read_measured(
     let mut full = Vec::new();
     let mut last = Vec::new();
     for _ in 0..count {
-        let part = read_part(&mut input, logged_in).await?;
+        let part = read_part(&mut input, logged_in, queued).await?;
         if last.len() == LIST_PIECE {
             full.push(mem::take(&mut last));
         }
@@ -3392,6 +3396,7 @@ async fn read_measured(
 async fn read_part(
     input: &mut Take<impl AsyncBufRead + Unpin>,
     logged_in: bool,
+    queued: Option<usize>,
 ) -> io::Result<Key> {
     let buffer = input.fill_buf().await?;
     let mut rest = buffer;
@@ -3417,9 +3422,12 @@ async fn read_part(
     let mut part = Vec::with_capacity(length.min(PIECE * 4));
     while part.len() < length {
         let start = part.len();
-        part.resize(length.min(start + PIECE), 0);
+        let most = limits::most_unread(queued);
+        limits::check_unread(start, most)?;
+        part.resize(length.min(start + PIECE).min(most + 1), 0);
         input.read_exact(&mut part[start..]).await?;
     }
+    limits::check_unread(length + 2, limits::most_unread(queued))?;
     let part = part.into();
     read_end(input, *b"\r\n").await?;
     Ok(part)
@@ -3849,6 +3857,8 @@ async fn answer(
     }
     if let Some(open) = transaction {
         if let Some(shards) = commands::find_shards(name, request) {
+            let most = limits::most_unread(Some(open.memory() as usize));
+            limits::check_unread(measures::find_size(request), most).ok()?;
             open.add(name, request, shards)?;
             replies.extend(QUEUED);
             return Some(());

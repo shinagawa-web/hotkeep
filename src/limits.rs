@@ -10,8 +10,8 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use crate::clients::Client;
-use crate::counts::{self, REJECTED, REJECTED_PREFERRED};
-use crate::measures::{MOST_CLIENTS, RESERVED, SETTINGS, Setting, hold};
+use crate::counts::{self, REJECTED, REJECTED_PREFERRED, TOO_LONG};
+use crate::measures::{MOST_CLIENTS, MOST_UNREAD, RESERVED, SETTINGS, Setting, hold};
 use crate::{Outcome, cluster, is_same, mode, start};
 
 const OWN_FILES: i64 = 32;
@@ -95,6 +95,19 @@ pub fn has_place(all: usize, preferred: usize, is_preferred: bool) -> bool {
 
 pub fn most_clients() -> usize {
     SETTINGS[MOST_CLIENTS].get() as usize
+}
+
+pub fn most_unread(queued: Option<usize>) -> usize {
+    let most = SETTINGS[MOST_UNREAD].get() as usize;
+    queued.map_or(usize::MAX - 1, |queued| most.saturating_sub(queued))
+}
+
+pub fn check_unread(length: usize, most: usize) -> io::Result<()> {
+    if length > most {
+        counts::add(TOO_LONG, 1);
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
 }
 
 fn read_open_files() -> rlimit {

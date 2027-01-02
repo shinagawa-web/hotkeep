@@ -31,7 +31,8 @@ pub const SENT: usize = 9;
 pub const EXPIRED_FIELDS: usize = 10;
 pub const FREED_LARGE: usize = 11;
 pub const REJECTED_PREFERRED: usize = 12;
-const TOTALS: usize = 13;
+pub const TOO_LONG: usize = 13;
+const TOTALS: usize = 14;
 
 pub const KEYS: usize = 0;
 const ENDING: usize = 1;

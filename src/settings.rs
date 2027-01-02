@@ -26,10 +26,11 @@ const ALIASES: [(&str, &str); 6] = [
     ("slowlog-max-len", "commandlog-slow-execution-max-len"),
 ];
 pub const CHANNELS: [&str; 2] = ["allchannels", "resetchannels"];
-const OTHERS: [(&str, &str, &[&str]); 20] = [
+const OTHERS: [(&str, &str, &[&str]); 21] = [
     ("acl-pubsub-default", "enum", &[]),
     ("aclfile", "string", &["immutable"]),
     ("appendonly", "bool", &["deny-loading"]),
+    ("client-query-buffer-limit", "numeric", &["debug"]),
     ("cluster-allow-replica-migration", "bool", &[]),
     ("cluster-databases", "numeric", &["immutable"]),
     ("cluster-forward-requests", "bool", &[]),
@@ -62,6 +63,7 @@ fn list_names() -> Vec<&'static str> {
     let aliases = ALIASES.iter().map(|(alias, _)| *alias);
     let mut names: Vec<_> = measured.chain(others).chain(aliases).collect();
     names.sort_unstable();
+    names.dedup();
     names
 }
 
