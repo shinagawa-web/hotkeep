@@ -11,7 +11,7 @@ use std::io::{self, ErrorKind, Write};
 use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
 use std::pin::pin;
 use std::sync::atomic::{
-    AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
+    AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{Relaxed, Release, SeqCst},
 };
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, TryLockError};
@@ -45,7 +45,7 @@ use field_expiry::ExpiringHash;
 use item::{Item, View};
 use large_list::LargeList;
 use listening::{Address, Door, UnixSocket};
-use measures::{Meter, NEW_CLIENTS, hold};
+use measures::{Meter, NEW_CLIENTS, TENACITY, hold};
 use numbers::{Entry, MOST, Numbers};
 use packed::{Packed, Spot};
 use path_hashes::PathHash;
@@ -259,6 +259,8 @@ const FETCH_TOGETHER: usize = 16;
 const FETCH_AHEAD: usize = 8;
 const FETCH_LEAST: usize = 32 * 1024;
 const REMOVED_TOGETHER: usize = 16;
+const EVEN_TENACITY: i64 = 10;
+const MOST_TENACITY: i64 = 100;
 const REMOVED_IN_TURN: usize = 4;
 const REMOVE_ROUNDS: usize = 16;
 const CLOCK_START: u32 = 1 << 31;
@@ -341,6 +343,7 @@ static DUE: [[AtomicI64; SHARDS]; DATABASES] =
     [const { [const { AtomicI64::new(0) }; SHARDS] }; DATABASES];
 static GROUPS_DUE: [[AtomicI64; SHARDS / GROUP]; DATABASES] =
     [const { [const { AtomicI64::new(0) }; SHARDS / GROUP] }; DATABASES];
+static REMOVES_MORE: AtomicBool = AtomicBool::new(false);
 static DUE_TURNS: AtomicUsize = AtomicUsize::new(0);
 static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 static MEMORY_LIMIT: AtomicUsize = AtomicUsize::new(0);
@@ -2918,9 +2921,34 @@ fn is_over_limit() -> bool {
     limit > 0 && !copies::holds_data() && counted() > limit
 }
 
+fn removal_limit() -> Duration {
+    let tenacity = measures::SETTINGS[TENACITY].get();
+    let step = Duration::from_micros(50);
+    match tenacity {
+        MOST_TENACITY => Duration::MAX,
+        0..=EVEN_TENACITY => step * tenacity as u32,
+        _ => {
+            (step * EVEN_TENACITY as u32).mul_f64(1.15_f64.powi((tenacity - EVEN_TENACITY) as i32))
+        }
+    }
+}
+
 async fn make_room() {
+    if remove_for(removal_limit()).await || REMOVES_MORE.swap(true, Relaxed) {
+        return;
+    }
+    let remove_more = async {
+        while !remove_for(removal_limit()).await {
+            yield_now().await;
+        }
+        REMOVES_MORE.store(false, Relaxed);
+    };
+    tokio::spawn(remove_more);
+}
+
+async fn remove_for(limit: Duration) -> bool {
     let start = Instant::now();
-    let mut tried = 0;
+    let (mut tried, mut is_done) = (0, true);
     while is_over_limit() && !pause::is_on() {
         let policy = POLICY.load(Relaxed);
         if !can_remove(policy) {
@@ -2929,12 +2957,17 @@ async fn make_room() {
         unused::remove(policy);
         tried += 1;
         if tried % REMOVED_TOGETHER == 0 {
+            if start.elapsed() >= limit {
+                is_done = false;
+                break;
+            }
             let_others_read().await;
         }
     }
     if tried > 0 {
         measures::note_spike("eviction-cycle", start.elapsed());
     }
+    is_done
 }
 
 fn choose_filled(filled: &Filled) -> Option<usize> {
