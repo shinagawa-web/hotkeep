@@ -25,7 +25,7 @@ use crate::parts::PART_OF_GROUP;
 use crate::reader::Reader;
 use crate::{
     BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
-    Transaction, View, blocking, bulk, bulks, cluster, commands, database_count, failover,
+    Transaction, View, backlog, blocking, bulk, bulks, cluster, commands, database_count, failover,
     find_shard, functions, hash_key, hold, keys, now, operating, parse_number, pause, random,
     read_buffered, read_line, read_request, send, shard_count, valkey_copy, values, write_integer,
 };
@@ -52,10 +52,9 @@ pub const LINK_LIMIT: Duration = Duration::from_secs(60);
 const CATCH_UP_LIMIT: Duration = Duration::from_secs(1);
 
 pub static PORT: AtomicU16 = AtomicU16::new(0);
-static NAME: LazyLock<String> =
-    LazyLock::new(|| format!("{:016x}{:016x}{:08x}", random(), random(), random() as u32));
+static NAME: LazyLock<String> = LazyLock::new(new_name);
 static ARE_THERE: AtomicBool = AtomicBool::new(false);
-static WERE_THERE: AtomicBool = AtomicBool::new(false);
+pub static WERE_THERE: AtomicBool = AtomicBool::new(false);
 static POSITION: AtomicU64 = AtomicU64::new(0);
 static REPLICAS: Mutex<BTreeMap<u64, Replica>> = Mutex::new(BTreeMap::new());
 static CONFIRMED: Notify = Notify::const_new();
@@ -81,7 +80,7 @@ struct Message {
     bytes: Vec<u8>,
 }
 
-struct Replica {
+pub struct Replica {
     host: String,
     port: String,
     queue: UnboundedSender<Arc<Message>>,
@@ -405,26 +404,31 @@ impl Feed {
     }
 }
 
+pub fn new_name() -> String {
+    format!("{:016x}{:016x}{:08x}", random(), random(), random() as u32)
+}
+
 pub fn write_request(words: &[&[u8]], bytes: &mut Vec<u8>) {
     let lengths = words.iter().map(|word| word.len() + BULK_EXTRA);
     bytes.reserve(BULK_EXTRA + lengths.sum::<usize>());
     bulks('*', words.len(), words.iter(), bytes);
 }
 
-fn write_select(database: usize, bytes: &mut Vec<u8>) {
+pub fn write_select(database: usize, bytes: &mut Vec<u8>) {
     write_request(&[b"SELECT", database.to_string().as_bytes()], bytes);
 }
 
-fn change_replicas<T>(change: impl FnOnce(&mut BTreeMap<u64, Replica>) -> T) -> Option<T> {
+pub fn change_replicas<T>(change: impl FnOnce(&mut BTreeMap<u64, Replica>) -> T) -> Option<T> {
     let mut replicas = REPLICAS.lock().ok()?;
     let result = change(&mut replicas);
-    ARE_THERE.store(!replicas.is_empty(), Relaxed);
+    ARE_THERE.store(!replicas.is_empty() || backlog::is_on(), Relaxed);
     Some(result)
 }
 
 fn send_to_all(bytes: Vec<u8>, databases: Option<[usize; 2]>) {
     let length = bytes.len();
     change_replicas(|replicas| {
+        backlog::add(databases, &bytes);
         let position = POSITION.fetch_add(length as u64, Relaxed) + length as u64;
         let message = Arc::new(Message {
             position,
@@ -437,6 +441,10 @@ fn send_to_all(bytes: Vec<u8>, databases: Option<[usize; 2]>) {
             waiting <= QUEUE_LIMIT
         });
     });
+}
+
+pub fn are_connected() -> bool {
+    !hold(&REPLICAS).is_empty()
 }
 
 pub fn are_there() -> bool {
@@ -511,7 +519,10 @@ pub fn is_current(round: u64) -> bool {
 }
 
 pub fn send_all_away() {
-    drop(change_replicas(mem::take));
+    drop(change_replicas(|replicas| {
+        backlog::turn_off();
+        mem::take(replicas)
+    }));
 }
 
 pub fn publish(name: &[u8], channel: &[u8], text: &[u8]) {
