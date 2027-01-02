@@ -6,7 +6,9 @@ use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::{Range, RangeInclusive};
 use std::path;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed,
+};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::Duration;
@@ -123,6 +125,10 @@ pub static STOPS_WRITES: Switch = Switch {
     name: "stop-writes-on-bgsave-error",
     is_on: AtomicBool::new(true),
 };
+pub static GATHERS_CHANGES: Switch = Switch {
+    name: "repl-disable-tcp-nodelay",
+    is_on: AtomicBool::new(false),
+};
 pub static PROTECTS: Switch = Switch {
     name: "protected-mode",
     is_on: AtomicBool::new(true),
@@ -155,11 +161,14 @@ pub static FORWARDS: Switch = Switch {
 static OWNERS: [AtomicU8; SLOTS] = [const { AtomicU8::new(NOBODY) }; SLOTS];
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static WRITING: Mutex<()> = Mutex::new(());
+pub static LINK_MEMORY: AtomicUsize = AtomicUsize::new(0);
+static OVERFULL: AtomicU64 = AtomicU64::new(0);
 static COUNTS: [[AtomicU64; TYPES.len()]; 2] =
     [const { [const { AtomicU64::new(0) }; TYPES.len()] }; 2];
 static DROPPED: AtomicI64 = AtomicI64::new(DROPS_NOTHING);
 static CLOSES_AT_DROPS: AtomicBool = AtomicBool::new(false);
 
+pub const MEMORY_SETTING: &str = "cluster-link-sendbuf-limit";
 const NAME_SETTING: &str = "cluster-announce-hostname";
 const ADDRESS_SETTING: &str = "cluster-announce-ip";
 const V4_SETTING: &str = "cluster-announce-client-ipv4";
@@ -331,6 +340,7 @@ pub fn find_switch(name: &str) -> Option<&'static Switch> {
         &IGNORES_LIMIT,
         &STOPS_WRITES,
         &PROTECTS,
+        &GATHERS_CHANGES,
     ];
     switches.into_iter().find(|switch| switch.name == name)
 }
@@ -472,7 +482,8 @@ impl Queue {
     fn push(&mut self, letter: Typed) {
         self.bytes += letter.1.len() + LETTER_COST;
         self.letters.push_back(letter);
-        while self.bytes > LINK_BYTES && self.letters.len() > 1 {
+        let is_limited = LINK_MEMORY.load(Relaxed) > 0;
+        while !is_limited && self.bytes > LINK_BYTES && self.letters.len() > 1 {
             self.pop();
         }
     }
@@ -755,6 +766,15 @@ impl State {
             .for_each(AbortHandle::abort);
     }
 
+    fn end_overfull(&mut self) {
+        let limit = LINK_MEMORY.load(Relaxed);
+        let is_over = |link: &Link| limit > 0 && hold(&link.queue).bytes > limit;
+        for (_, link) in self.links.extract_if(.., |_, link| is_over(link)) {
+            link.task.get().into_iter().for_each(AbortHandle::abort);
+            OVERFULL.fetch_add(1, Relaxed);
+        }
+    }
+
     fn end_incoming(&self, node: Id) {
         let incoming = self.incoming.iter().filter_map(Weak::upgrade);
         let incoming = incoming.filter(|link| link.node == node);
@@ -930,6 +950,8 @@ async fn beat() {
             cluster.offset = offset;
             Some(cluster.tick(now() as u64))
         });
+        let state = STATE.get().into_iter();
+        state.for_each(|state| hold(state).end_overfull());
         slot_moves::end_silent();
         let pause = (find_timeout() / 10).clamp(1, LONGEST_BEAT);
         sleep(Duration::from_millis(pause)).await;
@@ -1135,6 +1157,7 @@ fn change_slots(slots: &[usize], held: &mut Locks) -> Option<()> {
 
 pub fn reset_counts() {
     let counts = COUNTS.iter().flatten();
+    let counts = counts.chain([&OVERFULL]);
     counts.for_each(|count| count.store(0, Relaxed));
 }
 
@@ -1149,7 +1172,8 @@ fn show_counts() -> String {
         let sum: u64 = counts.iter().sum();
         text += &format!("cluster_stats_messages_{direction}:{sum}\r\n");
     }
-    text
+    let closed = OVERFULL.load(Relaxed);
+    text + &format!("total_cluster_links_buffer_limit_exceeded:{closed}\r\n")
 }
 
 pub fn drop_messages(kind: i64) {

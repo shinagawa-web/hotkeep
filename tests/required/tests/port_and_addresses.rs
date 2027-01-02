@@ -1,6 +1,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
-use std::time::Duration;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 use support::{
     Connection, OK, array, free_port, request, run, start_cluster, start_server, start_server_with,
 };
@@ -28,6 +29,16 @@ fn set(connection: &mut Connection, words: &[&str]) -> String {
 
 fn change(connection: &mut Connection, words: &[&str]) {
     assert_eq!(set(connection, words), "+OK\r\n", "{words:?}");
+}
+
+/// A server that another test starts at this moment holds the port that was tried for a while.
+fn take_port(connection: &mut Connection, port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let words = ["port", &port.to_string()];
+    while set(connection, &words).ends_with(&format!("{NO_PORT}\r\n")) {
+        assert!(Instant::now() < deadline, "the port {port} stays taken");
+        sleep(Duration::from_millis(5));
+    }
 }
 
 fn refuse(connection: &mut Connection, words: &[&str], name: &str, reason: &str) {
@@ -82,7 +93,7 @@ fn a_new_port() {
     let before: Vec<_> = (0..32).map(|_| reach(LOOPBACK, old).unwrap()).collect();
     before.iter().for_each(ping);
     let new = free_port().unwrap();
-    change(&mut connection, &["port", &new.to_string()]);
+    take_port(&mut connection, new);
     check_closed(LOOPBACK, old);
     let after: Vec<_> = (0..64).map(|_| reach(LOOPBACK, new).unwrap()).collect();
     before.iter().chain(&after).for_each(ping);
