@@ -65,7 +65,9 @@ pub fn prepare(
     let error = error.filter(|_| cluster::FORWARDS.is_on())?;
     read_target(error.as_bytes(), client.protocol)?;
     let waits = name.starts_with(b"XREAD")
-        && request.iter().any(|word| word.eq_ignore_ascii_case(b"BLOCK"));
+        && request
+            .iter()
+            .any(|word| word.eq_ignore_ascii_case(b"BLOCK"));
     let is_kept = KEPT_HERE.contains(&name) || waits || commands::names_channels(name);
     let knows_clusters =
         client.listed.can_redirect() || client.has_asked || client.tracker.is_some();
