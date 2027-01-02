@@ -43,7 +43,8 @@ pub const TOO_SLOW: usize = 20;
 pub const FROM_PRIMARY: usize = 21;
 pub const TO_REPLICAS: usize = 22;
 pub const UNEXPECTED: usize = 23;
-const TOTALS: usize = 24;
+pub const CHECKED_PARTS: usize = 24;
+const TOTALS: usize = 25;
 
 pub const KEYS: usize = 0;
 const ENDING: usize = 1;
