@@ -295,9 +295,12 @@ pub fn forget_some() {
 
 /// Forgets clients that are gone.
 pub fn sweep() {
-    if !HAS_LEFT.swap(false, Relaxed) {
-        return;
+    if HAS_LEFT.swap(false, Relaxed) {
+        sweep_all();
     }
+}
+
+pub fn sweep_all() {
     let mut last = None::<Key>;
     loop {
         let mut read = hold(&READ);
