@@ -219,6 +219,7 @@ fn describe_stats() -> Option<String> {
         too_slow,
         from_primary,
         to_replicas,
+        unexpected,
     ] = counts::totals().map(|total| total.to_string());
     let [channels, patterns, sharded] = channels::count().map(|count| count.to_string());
     let [_, read_keys, read_pairs, prefixes] = tracking::count().map(|count| count.to_string());
@@ -261,6 +262,7 @@ fn describe_stats() -> Option<String> {
         ("tracking_total_prefixes", prefixes),
         ("latest_fork_usec", saving::last_hold().to_string()),
         ("migrate_cached_sockets", "0".into()),
+        ("unexpected_error_replies", unexpected),
         ("total_error_replies", errors),
     ];
     let refused = refusals::describe();
