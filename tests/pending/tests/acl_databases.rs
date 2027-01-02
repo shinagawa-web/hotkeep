@@ -159,6 +159,9 @@ fn a_transaction_is_checked_in_the_database_it_selects() {
 fn dryrun_names_the_database() {
     let (_server, mut connection, _) = start("~* +@all db=1");
     let asked = ask(&mut connection, &["ACL DRYRUN alice SELECT 2"]);
-    assert!(asked.contains("User alice has no permissions to access database 2"), "{asked}");
+    assert!(
+        asked.contains("User alice has no permissions to access database 2"),
+        "{asked}"
+    );
     run(&mut connection, "ACL DRYRUN alice SELECT 1", OK);
 }
