@@ -1,5 +1,5 @@
 use std::time::Duration;
-use support::{Connection, OK, OwnServer, MISSING, request, run, start_server};
+use support::{Connection, MISSING, OK, OwnServer, request, run, start_server};
 
 const LIMIT: Duration = Duration::from_secs(20);
 const PONG: &[u8] = b"+PONG\r\n";
@@ -44,7 +44,11 @@ fn list(values: &[&str]) -> String {
 fn a_user_has_the_rights_of_its_roles() {
     let (_server, mut connection, mut alice) = start("~a* +get");
     run(&mut connection, "ACL SETROLE writer ~w* +set", OK);
-    run(&mut connection, "ACL SETROLE lister ~l* &news +@list +publish", OK);
+    run(
+        &mut connection,
+        "ACL SETROLE lister ~l* &news +@list +publish",
+        OK,
+    );
     let refused = b"-NOPERM User alice has no permissions to run the 'set' command\r\n";
     run(&mut alice, "SET w1 1", refused);
     run(&mut connection, "ACL SETUSER alice role=writer,lister", OK);
@@ -52,7 +56,11 @@ fn a_user_has_the_rights_of_its_roles() {
     run(&mut alice, "RPUSH l1 1", b":1\r\n");
     run(&mut alice, "PUBLISH news 1", b":0\r\n");
     run(&mut alice, "GET a1", MISSING);
-    run(&mut alice, "SET a1 1", b"-NOPERM No permissions to access a key\r\n");
+    run(
+        &mut alice,
+        "SET a1 1",
+        b"-NOPERM No permissions to access a key\r\n",
+    );
     run(&mut connection, "ACL SETUSER alice role=lister", OK);
     run(&mut alice, "SET w1 1", refused);
     run(&mut connection, "ACL SETUSER alice resetroles", OK);
@@ -67,7 +75,11 @@ fn a_changed_role_applies_to_its_users() {
     run(&mut connection, "ACL SETUSER alice role=reader", OK);
     run(&mut alice, "GET a1", MISSING);
     run(&mut connection, "ACL SETROLE reader resetkeys ~b*", OK);
-    run(&mut alice, "GET a1", b"-NOPERM No permissions to access a key\r\n");
+    run(
+        &mut alice,
+        "GET a1",
+        b"-NOPERM No permissions to access a key\r\n",
+    );
     run(&mut alice, "GET b1", MISSING);
 }
 
@@ -100,8 +112,14 @@ fn roles_are_listed_before_users() {
         "user default on nopass ~* &* +@all",
     ]);
     assert_eq!(ask(&mut connection, &["ACL LIST"]), listed);
-    assert_eq!(ask(&mut connection, &["ACL ROLES"]), list(&["first", "second"]));
-    assert_eq!(ask(&mut connection, &["ACL USERS"]), list(&["alice", "default"]));
+    assert_eq!(
+        ask(&mut connection, &["ACL ROLES"]),
+        list(&["first", "second"])
+    );
+    assert_eq!(
+        ask(&mut connection, &["ACL USERS"]),
+        list(&["alice", "default"])
+    );
     let described = ask(&mut connection, &["ACL GETUSER alice"]);
     let roles = format!("{}{}", text("roles"), list(&["second", "first"]));
     assert!(described.ends_with(&roles), "{described}");
@@ -110,7 +128,11 @@ fn roles_are_listed_before_users() {
 #[test]
 fn getrole_describes_a_role() {
     let (_server, mut connection, _) = start("");
-    run(&mut connection, "ACL SETROLE reader ~a* &b +get (~c +set)", OK);
+    run(
+        &mut connection,
+        "ACL SETROLE reader ~a* &b +get (~c +set)",
+        OK,
+    );
     run(&mut connection, "ACL SETUSER alice role=reader", OK);
     let fields = |commands: &str, keys: &str, channels: &str| {
         let fields = [
@@ -157,7 +179,15 @@ fn a_role_in_use_cannot_be_removed() {
 #[test]
 fn wrong_roles_are_refused() {
     let (_server, mut connection, _) = start("");
-    for rule in ["on", ">secret", "nopass", "reset", "role=a", "resetroles", "nothing"] {
+    for rule in [
+        "on",
+        ">secret",
+        "nopass",
+        "reset",
+        "role=a",
+        "resetroles",
+        "nothing",
+    ] {
         let error = format!("-ERR Error in ACL SETROLE modifier '{rule}': Syntax error\r\n");
         let line = format!("ACL SETROLE role {rule}");
         run(&mut connection, &line, error.as_bytes());
@@ -175,10 +205,17 @@ fn wrong_roles_are_refused() {
         ("", "Role names can't be empty"),
         ("a,b", "Role names can't contain commas"),
         ("a'b", "Role names can't contain quotes or backslashes"),
-        ("a\tb", "Role names can only contain printable ASCII characters"),
+        (
+            "a\tb",
+            "Role names can only contain printable ASCII characters",
+        ),
     ] {
         let line = format!("ACL SETROLE {name}");
-        run(&mut connection, &line, format!("-ERR {reason}\r\n").as_bytes());
+        run(
+            &mut connection,
+            &line,
+            format!("-ERR {reason}\r\n").as_bytes(),
+        );
     }
     let error = b"-ERR Unmatched parenthesis in selector definition starting at '(~a'.\r\n";
     run(&mut connection, "ACL SETROLE role (~a", error);

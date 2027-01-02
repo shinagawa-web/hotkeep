@@ -34,17 +34,24 @@ fn read_log(connection: &mut Connection, line: &str) -> Vec<Vec<(String, String)
     let log = ask(connection, &[line]);
     let entries = log.split("*20\r\n").skip(1);
     let read = entries.map(|entry| {
-        let values = entry.split("\r\n").filter(|line| !line.starts_with('$') && *line != "");
+        let values = entry
+            .split("\r\n")
+            .filter(|line| !line.starts_with('$') && *line != "");
         let values: Vec<_> = values.map(String::from).collect();
         let pairs = values.chunks(2);
-        pairs.map(|pair| (pair[0].clone(), pair[1].clone())).collect()
+        pairs
+            .map(|pair| (pair[0].clone(), pair[1].clone()))
+            .collect()
     });
     read.collect()
 }
 
 fn field(entry: &[(String, String)], wanted: &str) -> String {
     let found = entry.iter().find(|(name, _)| name == wanted);
-    found.unwrap_or_else(|| panic!("no {wanted} in {entry:?}")).1.clone()
+    found
+        .unwrap_or_else(|| panic!("no {wanted} in {entry:?}"))
+        .1
+        .clone()
 }
 
 fn show(entry: &[(String, String)]) -> String {
@@ -97,7 +104,10 @@ fn an_entry_describes_the_client_and_the_time() {
     assert_eq!(field(entry, "object"), "d2");
     assert_eq!(field(entry, "entry-id"), ":1");
     let client = field(entry, "client-info");
-    assert!(client.contains(" user=alice ") && client.contains(" cmd=get "), "{client}");
+    assert!(
+        client.contains(" user=alice ") && client.contains(" cmd=get "),
+        "{client}"
+    );
     assert!(field(entry, "age-seconds").parse::<f64>().unwrap() < 20.0);
     let created = field(entry, "timestamp-created");
     assert!(created.len() == 14, "{created}");
@@ -122,7 +132,11 @@ fn similar_entries_are_counted_together() {
 fn transactions_and_scripts_are_named() {
     let (_server, mut connection, mut alice) = start("~a* +@all -incr");
     ask(&mut alice, &["MULTI", "INCR a1", "DISCARD"]);
-    alice.send(&request(&[b"EVAL", b"return redis.pcall('GET', 'd1')", b"0"]));
+    alice.send(&request(&[
+        b"EVAL",
+        b"return redis.pcall('GET', 'd1')",
+        b"0",
+    ]));
     alice.send(&split("PING"));
     let mut received = Vec::new();
     while !received.ends_with(PONG) {
@@ -133,7 +147,8 @@ fn transactions_and_scripts_are_named() {
     for line in ["ACL LOG RESET", "ACL SETUSER alice +incr"] {
         run(&mut connection, line, OK);
     }
-    ask(&mut alice, &["MULTI", "INCR a1"]);
+    run(&mut alice, "MULTI", OK);
+    run(&mut alice, "INCR a1", b"+QUEUED\r\n");
     run(&mut connection, "ACL SETUSER alice -incr", OK);
     ask(&mut alice, &["EXEC"]);
     expect_log(&mut connection, &[":1 command multi incr alice"]);
@@ -183,20 +198,34 @@ fn info_counts_refused_commands() {
 #[test]
 fn new_users_may_listen_to_all_channels_if_the_setting_says_so() {
     let (_server, mut connection, _) = start("");
-    run(&mut connection, "CONFIG SET acl-pubsub-default allchannels", OK);
+    run(
+        &mut connection,
+        "CONFIG SET acl-pubsub-default allchannels",
+        OK,
+    );
     for (line, shown) in [
         ("ACL SETUSER bob", "user bob off &* -@all"),
-        ("ACL SETUSER bob (+get)", "user bob off &* -@all (&* -@all +get)"),
+        (
+            "ACL SETUSER bob (+get)",
+            "user bob off &* -@all (&* -@all +get)",
+        ),
         ("ACL SETUSER bob reset", "user bob off &* -@all"),
     ] {
         run(&mut connection, line, OK);
         let listed = ask(&mut connection, &["ACL LIST"]);
         assert!(listed.contains(&format!("\r\n{shown}\r\n")), "{listed}");
     }
-    run(&mut connection, "CONFIG SET acl-pubsub-default resetchannels", OK);
+    run(
+        &mut connection,
+        "CONFIG SET acl-pubsub-default resetchannels",
+        OK,
+    );
     run(&mut connection, "ACL SETUSER bob reset", OK);
     let listed = ask(&mut connection, &["ACL LIST"]);
-    assert!(listed.contains("\r\nuser bob off resetchannels -@all\r\n"), "{listed}");
+    assert!(
+        listed.contains("\r\nuser bob off resetchannels -@all\r\n"),
+        "{listed}"
+    );
 }
 
 #[test]

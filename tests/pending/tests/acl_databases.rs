@@ -38,18 +38,37 @@ fn expect_allowed(connection: &mut Connection, lines: &[&str]) {
 }
 
 fn expect_refused(connection: &mut Connection, lines: &[&str]) {
-    lines.iter().for_each(|line| run(connection, line, NO_DATABASE));
+    lines
+        .iter()
+        .for_each(|line| run(connection, line, NO_DATABASE));
 }
 
 fn show(connection: &mut Connection) -> String {
-    ask(connection, &["ACL LIST"]).split("\r\n").nth(2).unwrap().into()
+    ask(connection, &["ACL LIST"])
+        .split("\r\n")
+        .nth(2)
+        .unwrap()
+        .into()
 }
 
 #[test]
 fn only_the_named_databases_can_be_used() {
     let (_server, _, mut alice) = start("~* +@all db=1,2");
-    expect_refused(&mut alice, &["GET key", "SET key 1", "SELECT 0", "DBSIZE", "FLUSHDB", "SCAN 0"]);
-    expect_allowed(&mut alice, &["SELECT 1", "SET key 1", "GET key", "DBSIZE", "SELECT 2"]);
+    expect_refused(
+        &mut alice,
+        &[
+            "GET key",
+            "SET key 1",
+            "SELECT 0",
+            "DBSIZE",
+            "FLUSHDB",
+            "SCAN 0",
+        ],
+    );
+    expect_allowed(
+        &mut alice,
+        &["SELECT 1", "SET key 1", "GET key", "DBSIZE", "SELECT 2"],
+    );
     expect_allowed(&mut alice, &["SET key 1", "TIME"]);
 }
 
@@ -69,7 +88,12 @@ fn commands_that_name_another_database_need_the_right_to_it() {
             "FLUSHALL",
         ],
     );
-    let moves = ["SET key 1", "COPY key other DB 2", "MOVE key 2", "SWAPDB 1 2"];
+    let moves = [
+        "SET key 1",
+        "COPY key other DB 2",
+        "MOVE key 2",
+        "SWAPDB 1 2",
+    ];
     expect_allowed(&mut alice, &moves);
 }
 
@@ -92,8 +116,14 @@ fn rules_of_databases_are_shown() {
         let line = show(&mut connection);
         assert_eq!(line, format!("user alice on nopass{shown}"));
     }
-    let described = ask(&mut connection, &["ACL SETUSER alice db=1,2", "ACL GETUSER alice"]);
-    assert!(described.contains("databases\r\n$6\r\ndb=1,2\r\n"), "{described}");
+    let described = ask(
+        &mut connection,
+        &["ACL SETUSER alice db=1,2", "ACL GETUSER alice"],
+    );
+    assert!(
+        described.contains("databases\r\n$6\r\ndb=1,2\r\n"),
+        "{described}"
+    );
 }
 
 #[test]
