@@ -108,6 +108,7 @@ settings! {
     "replica-announce-port" => 0, 0..=65_535;
     "repl-timeout" => 60, 1..=0x7fff_ffff;
     "cluster-manual-failover-timeout" => 5000, 1..=0x7fff_ffff;
+    "cluster-replica-validity-factor" => 10, 0..=0x7fff_ffff;
 }
 const LATENCY: usize = 6;
 const TOP: usize = 7;
@@ -140,6 +141,7 @@ pub const PRIORITY: usize = 33;
 pub const REPLICA_PORT: usize = 34;
 pub const LINK_TIME: usize = 35;
 pub const BY_HAND_TIME: usize = 36;
+pub const VALIDITY: usize = 37;
 
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];

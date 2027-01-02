@@ -61,6 +61,7 @@ const OTHER_SETTINGS: &[&str] = &[
     limits::OUTPUT,
     "cluster-require-full-coverage",
     "cluster-slave-no-failover",
+    "cluster-slave-validity-factor",
     "cluster-slot-stats-enabled",
     "import-mode",
     calls::TRACKING,
