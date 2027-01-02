@@ -42,8 +42,10 @@ impl Replica {
     }
 
     fn read_line(&mut self) -> String {
+        let deadline = Instant::now() + PATIENCE;
         let mut line = String::new();
         while line.trim_end().is_empty() {
+            assert!(Instant::now() < deadline, "no line comes");
             line.clear();
             assert!(self.stream.read_line(&mut line).unwrap() > 0, "closed");
         }
@@ -111,14 +113,26 @@ impl Replica {
                 self.offset += word.len();
                 words.push(word[..word.len() - 2].escape_ascii().to_string());
             }
-            if words[0] != "PING" && words[0] != "REPLCONF" {
+            if !words[0].eq_ignore_ascii_case("PING") && words[0] != "REPLCONF" {
                 return words.join(" ");
             }
         }
     }
 
-    fn wait_until_online(&self, connection: &mut Connection) {
+    // Valkey starts the stream at the first offset that comes when the copy has ended for it.
+    fn wait_until_online(&mut self, connection: &mut Connection) {
         wait_until(|| ask_text(connection, "INFO replication").contains("state=online"));
+        if is_valkey(connection) {
+            self.confirm();
+        }
+    }
+
+    fn read_to_end(&mut self) {
+        let deadline = Instant::now() + PATIENCE;
+        let mut bytes = vec![0; LARGE];
+        while self.stream.read(&mut bytes).is_ok_and(|count| count > 0) {
+            assert!(Instant::now() < deadline, "the link does not end");
+        }
     }
 
     fn expect(&mut self, changes: &[&str]) {
@@ -166,19 +180,22 @@ fn run_all(connection: &mut Connection, lines: &[&str]) {
     }
 }
 
+// Valkey gives on the line itself.
 fn expect_changes(steps: &[(&str, &[&str])]) {
     let server = start_server();
     let mut connection = server.connect("");
-    if is_valkey(&mut connection) {
-        return;
-    }
+    let is_valkey = is_valkey(&mut connection);
     let (mut replica, _) = Replica::copy(&server);
     replica.wait_until_online(&mut connection);
     run_all(&mut connection, &["SET first 1"]);
     replica.expect(&["SELECT 0", "SET first 1"]);
     for (line, changes) in steps {
         run_all(&mut connection, &[line]);
-        replica.expect(changes);
+        if is_valkey {
+            replica.expect(&[line]);
+        } else {
+            replica.expect(changes);
+        }
     }
 }
 
@@ -212,9 +229,11 @@ fn a_transaction_is_in_multi_and_exec() {
         changes.push(replica.read_change());
     }
     let place = |name: &str| changes.iter().position(|change| change.starts_with(name));
-    assert_eq!(place("SELECT 0"), Some(0), "{changes:?}");
+    // Valkey selects the database inside the transaction.
+    let select = usize::from(is_valkey(&mut connection));
+    assert_eq!(place("SELECT 0"), Some(select), "{changes:?}");
     assert!(
-        place("MULTI").is_some() && place("MULTI") < place("EXEC"),
+        place("MULTI") == Some(1 - select) && place("MULTI") < place("EXEC"),
         "{changes:?}"
     );
     assert_eq!(place("EXEC"), Some(changes.len() - 2), "{changes:?}");
@@ -261,6 +280,21 @@ fn groups_of_streams() {
     run_all(&mut connection, &["XCLAIM s g b 0 2-1 TIME 5 RETRYCOUNT 7"]);
     run_all(&mut connection, &["XCLAIM s g b 0 2-1 TIME 6 RETRYCOUNT 8"]);
     if is_valkey {
+        replica.expect(&["MULTI", "SELECT 0"]);
+        for id in ["1-1", "2-1"] {
+            let claim = replica.read_change();
+            assert!(
+                claim.starts_with(&format!("XCLAIM s g a 0 {id} TIME ")),
+                "{claim}"
+            );
+            let end = format!(" RETRYCOUNT 1 FORCE JUSTID LASTID {id}");
+            assert!(claim.ends_with(&end), "{claim}");
+        }
+        replica.expect(&["XGROUP SETID s g 2-1 ENTRIESREAD 2", "EXEC", "XACK s g 1-1"]);
+        for start in ["TIME 5 RETRYCOUNT 7", "TIME 6 RETRYCOUNT 8"] {
+            let claim = format!("XCLAIM s g b 0 2-1 {start} FORCE JUSTID LASTID 2-1");
+            replica.expect(&[&claim]);
+        }
         return;
     }
     replica.expect(&["SELECT 0", "MULTI", "XGROUP CREATECONSUMER s g a"]);
@@ -279,9 +313,7 @@ fn groups_of_streams() {
 fn functions() {
     let server = start_server();
     let mut connection = server.connect("");
-    if is_valkey(&mut connection) {
-        return;
-    }
+    let is_valkey = is_valkey(&mut connection);
     let (mut replica, _) = Replica::copy(&server);
     replica.wait_until_online(&mut connection);
     let text = b"#!lua name=lib\nredis.register_function('f', function() return 1 end)";
@@ -289,11 +321,18 @@ fn functions() {
     connection.expect_reply(&bulk(b"lib"));
     run_all(&mut connection, &["FUNCTION DELETE lib"]);
     let load = format!("FUNCTION LOAD {}", text.escape_ascii());
+    if is_valkey {
+        replica.expect(&["SELECT 0", &load, "FUNCTION DELETE lib"]);
+        return;
+    }
     replica.expect(&["MULTI", "FUNCTION FLUSH", &load, "EXEC", "FUNCTION FLUSH"]);
 }
 
 #[test]
 fn hashes_with_paths_are_removed() {
+    if is_valkey(&mut start_server().connect("")) {
+        return;
+    }
     expect_changes(&[
         ("PHSET p a/b FIELDS 1 f 1", &["DEL p"]),
         ("COPY p q", &["DEL q"]),
@@ -380,6 +419,7 @@ fn two_replicas_have_the_same_offsets() {
         let text = ask_text(&mut connection, "INFO replication");
         text.matches("state=online").count() == 2
     });
+    second.wait_until_online(&mut connection);
     assert_eq!(first.id, second.id);
     run_all(&mut connection, &["SELECT 1", "SET b 2", "SET last 1"]);
     for replica in [&mut first, &mut second] {
@@ -441,7 +481,7 @@ fn a_replica_that_reads_too_slowly_is_dropped() {
     };
     assert!((0..200).all(|_| is_kept_after_write()), "dropped too early");
     wait_until(|| !is_kept_after_write());
-    let _ = replica.stream.read_to_end(&mut Vec::new());
+    replica.read_to_end();
 }
 
 #[test]
@@ -488,7 +528,10 @@ fn replconf_with_wrong_words() {
     let server = start_server();
     let mut connection = server.connect("");
     for (line, start) in [
-        ("REPLCONF", "-ERR "),
+        (
+            "REPLCONF",
+            ["-ERR ", "+OK"][usize::from(is_valkey(&mut connection))],
+        ),
         ("REPLCONF capa", "-ERR syntax error"),
         ("REPLCONF capa eof capa", "-ERR syntax error"),
         ("REPLCONF nothing 1", "-ERR Unrecognized REPLCONF option"),
@@ -566,7 +609,7 @@ fn a_change_of_all_keys_during_the_copy_ends_the_link() {
     let mut start = vec![0; 2 * LARGE];
     replica.stream.read_exact(&mut start).unwrap();
     run_all(&mut connection, &["FLUSHALL", "SET after 1"]);
-    let _ = replica.stream.read_to_end(&mut Vec::new());
+    replica.read_to_end();
     wait_until(|| ask_text(&mut connection, "INFO replication").contains("connected_slaves:0"));
     let (_, file) = Replica::copy(&server);
     assert!(file.len() < LARGE);
@@ -580,7 +623,7 @@ fn a_replica_of_valkey_cannot_take_over_by_failover() {
     if is_valkey(&mut connection) {
         return;
     }
-    let (replica, _) = Replica::copy(&server);
+    let (mut replica, _) = Replica::copy(&server);
     replica.wait_until_online(&mut connection);
     let reply = b"-ERR FAILOVER requires connected replicas.\r\n";
     run(&mut connection, "FAILOVER", reply);
@@ -589,7 +632,12 @@ fn a_replica_of_valkey_cannot_take_over_by_failover() {
 #[test]
 fn a_ping_comes_without_changes_and_counts_in_the_offset() {
     let server = start_server();
+    let mut connection = server.connect("");
+    if is_valkey(&mut connection) {
+        run(&mut connection, "CONFIG SET repl-ping-replica-period 1", OK);
+    }
     let (mut first, _) = Replica::copy(&server);
+    first.wait_until_online(&mut connection);
     let ping = request(&[b"PING"]);
     let mut bytes = vec![0; ping.len()];
     first.stream.read_exact(&mut bytes).unwrap();

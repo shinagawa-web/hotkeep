@@ -40,8 +40,10 @@ impl Replica {
     }
 
     fn read_line(&mut self) -> String {
+        let deadline = Instant::now() + PATIENCE;
         let mut line = String::new();
         while line.trim_end().is_empty() {
+            assert!(Instant::now() < deadline, "no line comes");
             line.clear();
             assert!(self.stream.read_line(&mut line).unwrap() > 0, "closed");
         }
@@ -109,14 +111,18 @@ impl Replica {
                 self.offset += word.len();
                 words.push(word[..word.len() - 2].escape_ascii().to_string());
             }
-            if words[0] != "PING" && words[0] != "REPLCONF" {
+            if !words[0].eq_ignore_ascii_case("PING") && words[0] != "REPLCONF" {
                 return words.join(" ");
             }
         }
     }
 
-    fn wait_until_online(&self, connection: &mut Connection) {
+    // Valkey starts the stream at the first offset that comes when the copy has ended for it.
+    fn wait_until_online(&mut self, connection: &mut Connection) {
         wait_until(|| ask_text(connection, "INFO replication").contains("state=online"));
+        if is_valkey(connection) {
+            self.confirm();
+        }
     }
 }
 
@@ -132,6 +138,10 @@ fn ask_text(connection: &mut Connection, line: &str) -> String {
         .parse()
         .unwrap();
     String::from_utf8(connection.receive_exactly(length + 2)).unwrap()
+}
+
+fn is_valkey(connection: &mut Connection) -> bool {
+    ask_text(connection, "INFO server").contains("server_name:valkey")
 }
 
 fn wait_until(mut is_done: impl FnMut() -> bool) {
@@ -157,7 +167,7 @@ fn run_all(connection: &mut Connection, lines: &[&str]) {
 fn start() -> (OwnServer, Connection, Replica) {
     let server = start_server();
     let mut connection = server.connect("");
-    let (replica, _) = Replica::copy(&server);
+    let (mut replica, _) = Replica::copy(&server);
     replica.wait_until_online(&mut connection);
     (server, connection, replica)
 }

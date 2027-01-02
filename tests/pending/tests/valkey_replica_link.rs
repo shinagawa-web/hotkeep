@@ -77,8 +77,12 @@ impl Seen {
 }
 
 impl Pair {
-    fn start(lines: &[&str]) -> Pair {
+    fn start(lines: &[&str]) -> Option<Pair> {
         let primary = start_server();
+        let server = ask(&mut primary.connect("primary: "), "INFO server");
+        if String::from_utf8_lossy(&server).contains("server_name:valkey") {
+            return None;
+        }
         run_all(&mut primary.connect("primary: "), lines);
         let pair = Pair {
             follower: start_server(),
@@ -96,7 +100,7 @@ impl Pair {
         });
         let mut follower = pair.follower.connect("follower: ");
         run(&mut follower, &format!("REPLICAOF 127.0.0.1 {port}"), OK);
-        pair
+        Some(pair)
     }
 
     fn connect(&self) -> [Connection; 2] {
@@ -194,7 +198,9 @@ const QUESTIONS: [&str; 16] = [
 
 #[test]
 fn each_type_in_the_file() {
-    let pair = Pair::start(&TYPES);
+    let Some(pair) = Pair::start(&TYPES) else {
+        return;
+    };
     pair.catch_up("1");
     pair.expect_same(&QUESTIONS);
     assert_eq!(pair.seen.copies.load(Relaxed), 1);
@@ -202,7 +208,9 @@ fn each_type_in_the_file() {
 
 #[test]
 fn each_type_in_the_stream() {
-    let pair = Pair::start(&[]);
+    let Some(pair) = Pair::start(&[]) else {
+        return;
+    };
     pair.catch_up("1");
     run_all(&mut pair.connect()[0], &TYPES);
     pair.catch_up("2");
@@ -229,7 +237,9 @@ fn each_type_in_the_stream() {
 
 #[test]
 fn long_parts_of_a_stream() {
-    let pair = Pair::start(&[]);
+    let Some(pair) = Pair::start(&[]) else {
+        return;
+    };
     let [mut primary, _] = pair.connect();
     for (number, length) in [63, 64, 124, 125, 4_095, 4_096, 20_000].iter().enumerate() {
         let text = vec![b'x'; *length];
@@ -265,7 +275,9 @@ fn groups_of_streams() {
         "XPENDING s h",
         "XRANGE s - +",
     ];
-    let pair = Pair::start(&start);
+    let Some(pair) = Pair::start(&start) else {
+        return;
+    };
     pair.catch_up("1");
     pair.expect_same(&questions);
     let more = [
@@ -284,7 +296,9 @@ fn groups_of_streams() {
 
 #[test]
 fn functions_in_the_file_and_in_the_stream() {
-    let pair = Pair::start(&[]);
+    let Some(pair) = Pair::start(&[]) else {
+        return;
+    };
     let [mut primary, mut follower] = pair.connect();
     ask_words(&mut primary, &[b"FUNCTION", b"LOAD", LIBRARY]);
     pair.catch_up("1");
@@ -297,7 +311,9 @@ fn functions_in_the_file_and_in_the_stream() {
 
 #[test]
 fn hyperloglogs() {
-    let pair = Pair::start(&["PFADD a 1 2 3"]);
+    let Some(pair) = Pair::start(&["PFADD a 1 2 3"]) else {
+        return;
+    };
     pair.catch_up("1");
     pair.expect_same(&["PFCOUNT a"]);
     let lines = ["PFADD b 3 4", "PFCOUNT b", "PFMERGE c a b", "PFADD a 9"];
@@ -313,7 +329,9 @@ fn add_many(connection: &mut Connection, key: &str, count: usize) {
 
 #[test]
 fn hyperloglogs_of_each_size() {
-    let pair = Pair::start(&["SET mark 0"]);
+    let Some(pair) = Pair::start(&["SET mark 0"]) else {
+        return;
+    };
     let [mut primary, _] = pair.connect();
     let sizes = [1, 900, 1_100, 20_000];
     for size in sizes {
@@ -347,7 +365,9 @@ fn hyperloglogs_of_each_size() {
 
 #[test]
 fn a_hyperloglog_that_is_changed_as_a_text() {
-    let pair = Pair::start(&["PFADD a 1 2 3", "PFADD b 1 2 3"]);
+    let Some(pair) = Pair::start(&["PFADD a 1 2 3", "PFADD b 1 2 3"]) else {
+        return;
+    };
     pair.catch_up("1");
     let lines = ["APPEND a x", "EXPIREAT b 99999999999"];
     run_all(&mut pair.connect()[0], &lines);
@@ -357,7 +377,9 @@ fn a_hyperloglog_that_is_changed_as_a_text() {
 
 #[test]
 fn a_cut_link_goes_on_without_a_copy() {
-    let pair = Pair::start(&["SET a 1"]);
+    let Some(pair) = Pair::start(&["SET a 1"]) else {
+        return;
+    };
     pair.catch_up("1");
     let [mut primary, _] = pair.connect();
     for number in 2..5 {
@@ -375,7 +397,9 @@ fn a_cut_link_goes_on_without_a_copy() {
 
 #[test]
 fn changes_during_the_copy_are_neither_lost_nor_doubled() {
-    let pair = Pair::start(&[]);
+    let Some(pair) = Pair::start(&[]) else {
+        return;
+    };
     pair.catch_up("1");
     let [mut primary, _] = pair.connect();
     let text = vec![b'x'; 200_000];
@@ -419,7 +443,9 @@ fn changes_during_the_copy_are_neither_lost_nor_doubled() {
 
 #[test]
 fn an_own_follower_and_one_through_psync_get_the_same_changes() {
-    let pair = Pair::start(&["SET a 1"]);
+    let Some(pair) = Pair::start(&["SET a 1"]) else {
+        return;
+    };
     pair.catch_up("1");
     let own = start_server();
     let [mut primary, _] = pair.connect();

@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use support::{Connection, OK, OwnServer, request, run, start_server};
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -40,8 +40,10 @@ impl Replica {
     }
 
     fn read_line(&mut self) -> String {
+        let deadline = Instant::now() + PATIENCE;
         let mut line = String::new();
         while line.trim_end().is_empty() {
+            assert!(Instant::now() < deadline, "no line comes");
             line.clear();
             assert!(self.stream.read_line(&mut line).unwrap() > 0, "closed");
         }
@@ -141,6 +143,59 @@ fn expect_parts(file: &[u8], start: &[u8], parts: &[Vec<u8>]) {
     assert_eq!(content.len(), start.len() + length);
 }
 
+// The file of Valkey has more fields, and the members of a group are in any order.
+fn expect_entries(file: &[u8], parts: &[Vec<u8>]) {
+    let (content, end) = file.split_at(file.len() - 8);
+    assert_eq!(end, sum(content).to_le_bytes());
+    assert!(content.starts_with(&START[..9]));
+    assert!(content.ends_with(b"\xff"));
+    let sorted = |bytes: &[u8]| {
+        let mut bytes = bytes.to_vec();
+        bytes.sort();
+        bytes
+    };
+    for (database, part) in parts.iter().enumerate() {
+        let is_late = u8::from(part[0] == 0xfc);
+        let head = [0xfe, database as u8, 0xfb, 1, is_late];
+        let place = content.windows(5).position(|found| found == head).unwrap();
+        let entry = &content[place + 5..];
+        if part[0] == 1 {
+            assert!(entry.starts_with(b"\x12\x01k"));
+            continue;
+        }
+        let entry = &entry[..part.len()];
+        assert_eq!(entry[0], part[0], "{}", entry.escape_ascii());
+        let shown = format!("{}: {}", part.escape_ascii(), entry.escape_ascii());
+        assert!(sorted(entry) == sorted(part), "{shown}");
+    }
+}
+
+fn expect_keys(connection: &mut Connection, file: &[u8], parts: &[Vec<u8>]) {
+    if is_valkey(connection) {
+        expect_entries(file, parts);
+    } else {
+        expect_parts(file, START, parts);
+    }
+}
+
+// Valkey writes small groups and long texts in a shorter form, until it is told not to.
+fn start_plain() -> (OwnServer, Connection) {
+    let server = start_server();
+    let mut connection = server.connect("");
+    if is_valkey(&mut connection) {
+        for name in [
+            "hash-max-listpack-entries 0",
+            "set-max-listpack-entries 0",
+            "set-max-intset-entries 0",
+            "zset-max-listpack-entries 0",
+            "rdbcompression no",
+        ] {
+            run(&mut connection, &format!("CONFIG SET {name}"), OK);
+        }
+    }
+    (server, connection)
+}
+
 fn put(connection: &mut Connection, database: usize, words: &[&[u8]]) {
     run(connection, &format!("SELECT {database}"), OK);
     connection.send(&[request(words), request(&[b"PING"])].concat());
@@ -157,17 +212,13 @@ fn put_line(connection: &mut Connection, database: usize, line: &str) {
 }
 
 fn expect_file(lines: &[(&str, &[u8])]) {
-    let server = start_server();
-    let mut connection = server.connect("");
-    if is_valkey(&mut connection) {
-        return;
-    }
+    let (server, mut connection) = start_plain();
     for (database, (line, _)) in lines.iter().enumerate() {
         put_line(&mut connection, database, line);
     }
     let parts: Vec<_> = lines.iter().map(|(_, part)| part.to_vec()).collect();
     let (_, file) = Replica::copy(&server);
-    expect_parts(&file, START, &parts);
+    expect_keys(&mut connection, &file, &parts);
 }
 
 #[test]
@@ -179,7 +230,9 @@ fn an_empty_file_with_a_mark_and_with_a_length() {
         replica.start_copy();
         let file = replica.read_file();
         assert!(file.starts_with(b"VALKEY"));
-        if !is_valkey {
+        if is_valkey {
+            expect_entries(&file, &[]);
+        } else {
             expect_parts(&file, START, &[]);
         }
     }
@@ -203,7 +256,10 @@ fn a_file_with_a_length_is_the_same_as_one_with_a_mark() {
     replica.start_copy();
     let counted = replica.read_file();
     replica.confirm();
-    if !is_valkey {
+    if is_valkey {
+        expect_entries(&marked, &[]);
+        expect_entries(&counted, &[]);
+    } else {
         assert!(marked == counted);
     }
 }
@@ -226,18 +282,14 @@ fn texts() {
 
 #[test]
 fn long_texts() {
-    let server = start_server();
-    let mut connection = server.connect("");
-    if is_valkey(&mut connection) {
-        return;
-    }
+    let (server, mut connection) = start_plain();
     let texts = [63, 64, 16_383, 16_384].map(|length| vec![b'x'; length]);
     for (database, text) in texts.iter().enumerate() {
         put(&mut connection, database, &[b"SET", b"k", text]);
     }
     let parts = texts.map(|text| [&b"\0\x01k"[..], &sized(&text)].concat());
     let (_, file) = Replica::copy(&server);
-    expect_parts(&file, START, &parts);
+    expect_keys(&mut connection, &file, &parts);
 }
 
 #[test]
@@ -256,11 +308,7 @@ fn groups() {
 
 #[test]
 fn a_hash_with_an_expiring_field() {
-    let server = start_server();
-    let mut connection = server.connect("");
-    if is_valkey(&mut connection) {
-        return;
-    }
+    let (server, mut connection) = start_plain();
     put_line(&mut connection, 0, "HSET k f v g w");
     put_line(
         &mut connection,
@@ -273,16 +321,12 @@ fn a_hash_with_an_expiring_field() {
     let first = [b"\x01f\x01v", &late[..]].concat();
     let second = [b"\x01g\x01w", &without[..]].concat();
     let part = [b"\x16\x01k\x02", &first[..], &second].concat();
-    expect_parts(&file, START, &[part]);
+    expect_keys(&mut connection, &file, &[part]);
 }
 
 #[test]
 fn large_groups_are_whole() {
-    let server = start_server();
-    let mut connection = server.connect("");
-    if is_valkey(&mut connection) {
-        return;
-    }
+    let (server, mut connection) = start_plain();
     let names: Vec<_> = (0..1_000)
         .map(|number| format!("member:{number}"))
         .collect();
@@ -317,32 +361,36 @@ fn a_stream_with_entries_of_other_names() {
     pack[0] = pack.len() as u8;
     pack[4] = 17;
     let id = b"\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x01";
-    let length = [&[0x80, 0, 0, 0][..], &[pack.len() as u8]].concat();
+    let (server, mut connection) = start_plain();
+    let mut length = [&[0x80, 0, 0, 0][..], &[pack.len() as u8]].concat();
+    if is_valkey(&mut connection) {
+        length.drain(..4);
+    }
     let end = b"\x02\x02\x02\x01\x01\0\0\x02\0";
     let part = [&b"\x15\x01k\x01\x10"[..], id, &length, &pack, end].concat();
-    let server = start_server();
-    let mut connection = server.connect("");
-    if is_valkey(&mut connection) {
-        return;
-    }
     put_line(&mut connection, 0, "XADD k 1-1 f v");
     put_line(&mut connection, 0, "XADD k 2-2 g 5");
     let (_, file) = Replica::copy(&server);
-    expect_parts(&file, START, &[part]);
+    expect_keys(&mut connection, &file, &[part]);
 }
 
 #[test]
 fn functions_come_before_the_keys() {
-    let server = start_server();
-    let mut connection = server.connect("");
+    let (server, mut connection) = start_plain();
     let text = b"#!lua name=lib\nredis.register_function('f', function() return 1 end)";
     put(&mut connection, 0, &[b"FUNCTION", b"LOAD", text]);
     put_line(&mut connection, 0, "SET k v");
     let is_valkey = is_valkey(&mut connection);
     let (_, file) = Replica::copy(&server);
-    if !is_valkey {
+    let key = b"\0\x01k\x01v".to_vec();
+    if is_valkey {
+        let library = [b"\xf5", &sized(text)[..]].concat();
+        let place = |part: &[u8]| file.windows(part.len()).position(|found| found == part);
+        assert!(place(&library).unwrap() < place(&key).unwrap());
+        expect_entries(&file, &[key]);
+    } else {
         let start = [START, b"\xf5", &sized(text)].concat();
-        expect_parts(&file, &start, &[b"\0\x01k\x01v".to_vec()]);
+        expect_parts(&file, &start, &[key]);
     }
 }
 
@@ -361,15 +409,16 @@ fn a_hash_with_paths_is_left_out() {
 
 #[test]
 fn the_file_names_the_database_of_the_stream() {
-    let server = start_server();
-    let mut connection = server.connect("");
-    if is_valkey(&mut connection) {
-        return;
-    }
+    let (server, mut connection) = start_plain();
     let _first = Replica::copy(&server);
     put_line(&mut connection, 3, "SET k v");
     let (replica, file) = Replica::copy(&server);
     assert!(replica.offset > 0);
+    if is_valkey(&mut connection) {
+        let field = b"\x0erepl-stream-db\xc0\x03";
+        assert!(file.windows(field.len()).any(|part| part == field));
+        return;
+    }
     let start = [&START[..START.len() - 1], b"\x03"].concat();
     assert!(file.starts_with(&start), "{}", file.escape_ascii());
 }

@@ -41,8 +41,10 @@ impl Replica {
     }
 
     fn read_line(&mut self) -> String {
+        let deadline = Instant::now() + PATIENCE;
         let mut line = String::new();
         while line.trim_end().is_empty() {
+            assert!(Instant::now() < deadline, "no line comes");
             line.clear();
             assert!(self.stream.read_line(&mut line).unwrap() > 0, "closed");
         }
@@ -115,14 +117,35 @@ impl Replica {
         loop {
             assert!(Instant::now() < deadline, "no change comes");
             let change = self.read_request();
-            if !change.starts_with("PING") && !change.starts_with("REPLCONF") {
+            if !is_ping(&change) && !change.starts_with("REPLCONF") {
                 return change;
             }
         }
     }
 
-    fn wait_until_online(&self, connection: &mut Connection) {
+    fn read_until(&mut self, start: &str) {
+        let deadline = Instant::now() + PATIENCE;
+        while !self.read_request().starts_with(start) {
+            assert!(Instant::now() < deadline, "{start} does not come");
+        }
+    }
+
+    // A ping can come between the last change and the question for the offset.
+    fn expect_offset(&mut self, offset: &str) {
+        let offset: usize = offset.parse().unwrap();
+        while self.offset < offset {
+            let change = self.read_request();
+            assert!(is_ping(&change), "{change}");
+        }
+        assert_eq!(self.offset, offset);
+    }
+
+    // Valkey starts the stream at the first offset that comes when the copy has ended for it.
+    fn wait_until_online(&mut self, connection: &mut Connection) {
         wait_until(|| ask_text(connection, "INFO replication").contains("state=online"));
+        if is_valkey(connection) {
+            self.confirm();
+        }
     }
 }
 
@@ -138,6 +161,16 @@ fn ask_text(connection: &mut Connection, line: &str) -> String {
         .parse()
         .unwrap();
     String::from_utf8(connection.receive_exactly(length + 2)).unwrap()
+}
+
+fn is_ping(change: &str) -> bool {
+    change
+        .get(..4)
+        .is_some_and(|name| name.eq_ignore_ascii_case("PING"))
+}
+
+fn is_valkey(connection: &mut Connection) -> bool {
+    ask_text(connection, "INFO server").contains("server_name:valkey")
 }
 
 fn wait_until(mut is_done: impl FnMut() -> bool) {
@@ -160,10 +193,15 @@ fn run_all(connection: &mut Connection, lines: &[&str]) {
     }
 }
 
+fn read_offset(text: &str) -> &str {
+    let (_, rest) = text.split_once("master_repl_offset:").unwrap();
+    rest.lines().next().unwrap()
+}
+
 fn start() -> (OwnServer, Connection, Replica) {
     let server = start_server();
     let mut connection = server.connect("");
-    let (replica, _) = Replica::copy(&server);
+    let (mut replica, _) = Replica::copy(&server);
     replica.wait_until_online(&mut connection);
     (server, connection, replica)
 }
@@ -176,8 +214,7 @@ fn info_has_the_id_and_the_offset_of_the_stream() {
     let text = ask_text(&mut connection, "INFO replication");
     let id = format!("master_replid:{}\r\n", replica.id);
     assert!(text.contains(&id), "{id}{text}");
-    let offset = format!("master_repl_offset:{}\r\n", replica.offset);
-    assert!(text.contains(&offset), "{offset}{text}");
+    replica.expect_offset(read_offset(&text));
 }
 
 #[test]
@@ -197,14 +234,19 @@ fn role_has_the_offset_of_the_stream() {
     run_all(&mut connection, &["SET a 1"]);
     while replica.read_change() != "SET a 1" {}
     connection.send(&request(&[b"ROLE"]));
-    let head = format!("*3\r\n$6\r\nmaster\r\n:{}\r\n*1\r\n", replica.offset);
-    connection.expect_reply(head.as_bytes());
+    connection.expect_reply(b"*3\r\n$6\r\nmaster\r\n:");
+    let mut offset = String::new();
+    while !offset.ends_with("\r\n") {
+        offset.push(connection.receive_exactly(1)[0].into());
+    }
+    connection.expect_reply(b"*1\r\n");
+    replica.expect_offset(offset.trim_end());
 }
 
 #[test]
 fn a_replica_of_hotkeep_beside_it_keeps_the_own_id() {
     let (server, mut connection, replica) = start();
-    if ask_text(&mut connection, "INFO server").contains("server_name:valkey") {
+    if is_valkey(&mut connection) {
         return;
     }
     let follower = start_server();
@@ -227,13 +269,9 @@ fn wait_asks_for_the_offset() {
     run_all(&mut connection, &["SET a 1"]);
     while replica.read_change() != "SET a 1" {}
     connection.send(&request(&[b"WAIT", b"1", b"0"]));
-    while replica.read_request() != "REPLCONF GETACK *" {}
+    replica.read_until("REPLCONF GETACK *");
     replica.confirm();
     connection.expect_reply(b":1\r\n");
-}
-
-fn is_valkey(connection: &mut Connection) -> bool {
-    ask_text(connection, "INFO server").contains("server_name:valkey")
 }
 
 fn set_large(connection: &mut Connection, key: &str, length: usize) {
@@ -252,13 +290,15 @@ fn start_large() -> (OwnServer, Connection) {
 }
 
 fn find_places(file: &[u8]) -> Vec<(usize, char)> {
-    let keys = ('a'..='w').map(|key| {
-        let entry = [1, key as u8, 0xc0, 1];
-        let place = file.windows(entry.len()).position(|part| part == entry);
-        (place.unwrap(), key)
-    });
-    let mut places: Vec<_> = keys.collect();
-    places.sort();
+    let mut places = Vec::new();
+    for (place, part) in file.windows(4).enumerate() {
+        if part[2] == 0xc0 && matches!(part, [1, b'a'..=b'w', _, 1]) {
+            places.push((place, part[1].into()));
+        }
+    }
+    let mut keys: Vec<char> = places.iter().map(|(_, key)| *key).collect();
+    keys.sort();
+    assert!(keys.into_iter().eq('a'..='w'));
     places
 }
 
@@ -295,12 +335,11 @@ fn a_short_filler_waits_for_a_ping() {
     let change = replica.read_change();
     let change = [change, replica.read_change()].join(" ");
     assert_eq!(change, format!("SELECT 0 MSET {first} 2"));
-    while !replica.read_request().starts_with("PING 0") {}
+    replica.read_until("PING 0");
     run_all(&mut connection, &["SET end 1"]);
     assert_eq!(replica.read_change(), "SET end 1");
     let text = ask_text(&mut connection, "INFO replication");
-    let offset = format!("master_repl_offset:{}\r\n", replica.offset);
-    assert!(text.contains(&offset), "{offset}{text}");
+    replica.expect_offset(read_offset(&text));
 }
 
 #[test]
@@ -336,7 +375,10 @@ fn a_server_that_follows_ends_the_link() {
     let primary = start_server();
     let line = format!("REPLICAOF 127.0.0.1 {}", primary.port());
     run(&mut connection, &line, b"+OK\r\n");
-    replica.stream.read_to_end(&mut Vec::new()).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while replica.stream.read(&mut [0; 1024]).unwrap() > 0 {
+        assert!(Instant::now() < deadline, "the link does not end");
+    }
     wait_until(|| ask_text(&mut connection, "INFO replication").contains("link_status:up"));
     let text = ask_text(&mut connection, "INFO replication");
     assert!(!text.contains(&replica.id), "{text}");
