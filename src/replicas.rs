@@ -24,7 +24,7 @@ use crate::blocking::Caller;
 use crate::clients::{Client, PRIMARY as FROM_PRIMARY, Queued, REPLICA, is_first_end};
 use crate::copies::Copy;
 use crate::counts::{self, Input, TOO_SLOW, WHOLE_SYNCS};
-use crate::measures::{FEWEST_REPLICAS, MOST_LAG, SETTINGS};
+use crate::measures::{FEWEST_REPLICAS, MOST_LAG, PRIORITY, SETTINGS};
 use crate::parts::PART_OF_GROUP;
 use crate::reader::Reader;
 use crate::writer::Writer;
@@ -420,6 +420,7 @@ impl Primary {
         if !is_linked {
             lines.push(format!("master_link_down_since_seconds:{seconds}"));
         }
+        lines.push(format!("slave_priority:{}", SETTINGS[PRIORITY].get()));
         lines.push("slave_read_only:1".into());
         lines
     }
