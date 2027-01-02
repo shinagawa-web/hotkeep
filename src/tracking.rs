@@ -169,16 +169,13 @@ fn find_tracker(id: u64) -> Option<Arc<Tracker>> {
 
 #[inline(always)]
 pub fn note_change(table: usize, key: &[u8]) {
-    if is_on() {
-        tell_change(table, key);
+    if is_on() && !copies::is_beside(table / SHARDS) {
+        tell_change(key);
     }
 }
 
 #[cold]
-fn tell_change(table: usize, key: &[u8]) {
-    if copies::is_beside(table / SHARDS) {
-        return;
-    }
+fn tell_change(key: &[u8]) {
     let served = SERVED.get();
     let own = served.flatten();
     let readers = hold(&READ).take(key);
@@ -221,10 +218,9 @@ fn note_prefixes(key: &[u8], own: Option<u64>) {
 fn tell_changed() {
     for (prefix, keys) in CHANGED.take() {
         let clients = hold(&PREFIXES).get(&prefix).cloned().unwrap_or_default();
-        for id in clients {
-            let Some(tracker) = find_tracker(id) else {
-                continue;
-            };
+        let found = clients.into_iter();
+        let found = found.filter_map(|id| Some((id, find_tracker(id)?)));
+        for (id, tracker) in found {
             let skips_own = tracker.options.skips_own;
             let told = keys.iter().filter(|(_, by)| !skips_own || **by != Some(id));
             let told: Vec<_> = told.map(|(key, _)| key).collect();
