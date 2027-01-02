@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display};
 use std::iter;
@@ -64,6 +65,7 @@ pub struct Seen {
     pub port: u16,
     pub v4: Option<Ipv4Addr>,
     pub v6: Option<Ipv6Addr>,
+    pub priority: u32,
 }
 
 pub struct Node {
@@ -226,7 +228,8 @@ impl Seen {
         bytes.extend(SEEN_START);
         bytes.extend(self.port.to_be_bytes());
         bytes.extend(self.v4.unwrap_or(Ipv4Addr::UNSPECIFIED).octets());
-        bytes.extend([0; 6]);
+        bytes.extend(self.priority.to_be_bytes());
+        bytes.extend([0; 2]);
         bytes.extend(SEEN_V6_START);
         bytes.extend(self.v6.unwrap_or(Ipv6Addr::UNSPECIFIED).octets());
     }
@@ -237,6 +240,7 @@ impl Seen {
             self.port = take(&mut rest).map_or(0, u16::from_be_bytes);
             let address = take::<4>(&mut rest).map(Ipv4Addr::from);
             self.v4 = address.filter(|address| !address.is_unspecified());
+            self.priority = take(&mut rest).map_or(0, u32::from_be_bytes);
         } else if take(&mut rest) == Some(SEEN_V6_START) {
             let address = take::<16>(&mut rest).map(Ipv6Addr::from);
             self.v6 = address.filter(|address| !address.is_unspecified());
@@ -1313,9 +1317,11 @@ impl Cluster {
         }
         is_wanted.then_some(())?;
         if self.election.start == 0 {
-            let mine = (self.offset, self.me);
+            let priority = self.find_seen(self.me).priority;
+            let mine = (self.offset, Reverse(priority), self.me);
             let better = self.replicas_of(id).filter(|node| !node.stays_replica);
-            let rank = better.filter(|node| (node.offset, node.id) > mine).count() as u64;
+            let places = better.map(|node| (node.offset, Reverse(node.seen.priority), node.id));
+            let rank = places.filter(|place| *place > mine).count() as u64;
             let pause = ELECTION_PAUSE + u64::from(self.me.0[0]) + rank * RANK_PAUSE;
             self.election.start = now + pause * u64::from(!is_ready);
         }
