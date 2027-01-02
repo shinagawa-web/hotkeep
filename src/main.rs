@@ -8,7 +8,6 @@ use std::future::{pending, poll_fn};
 use std::hash::{BuildHasher, Hasher};
 use std::hint::{black_box, spin_loop};
 use std::io::{self, ErrorKind, Write};
-use std::net::IpAddr;
 use std::num::NonZeroU16;
 use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
 use std::pin::pin;
@@ -38,6 +37,7 @@ use commands::Kind::{
 };
 use commands::Shards;
 use conditions::Condition;
+use config_file::Line;
 use counts::{COMMANDS, CONNECTIONS, EVICTED, EXPIRED, FREED_LARGE, SENT};
 use due_blocks::DueBlocks;
 use encodings::{LONGEST, MOST_FIELDS, MOST_MEMBERS};
@@ -45,6 +45,7 @@ use ends::{Due, End, change_due, move_due};
 use field_expiry::ExpiringHash;
 use item::{Item, View};
 use large_list::LargeList;
+use listening::Address;
 use measures::{Meter, hold};
 use numbers::{Entry, MOST, Numbers};
 use packed::{Packed, Spot};
@@ -106,6 +107,7 @@ mod large_list;
 mod large_whole;
 mod latency_graph;
 mod lcs;
+mod left_out;
 mod limits;
 mod listening;
 mod lists;
@@ -180,6 +182,7 @@ type Key = Box<[u8]>;
 type Filled = [AtomicU64; SHARDS / 64];
 type Outcome<T> = std::result::Result<T, &'static str>;
 
+const ARGUMENTS: &str = "the arguments";
 const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <address> ...] \
     [--protected-mode yes|no] \
     [--cluster-enabled yes|no] [--cluster-port <port>] [--cluster-config-file <name>] \
@@ -2501,7 +2504,7 @@ fn main() -> Result<()> {
     }
     user_file::load_first()?;
     renamed::start();
-    let is_safe = users::needs_login() || addresses.iter().all(IpAddr::is_loopback);
+    let is_safe = users::needs_login() || addresses.iter().all(Address::is_loopback);
     is_safe.then_some(()).ok_or(PASSWORD_NEEDED)?;
     replicas::PORT.store(port.get(), Relaxed);
     let settings = arguments.is_cluster.then_some(arguments.settings);
@@ -2525,7 +2528,7 @@ fn main() -> Result<()> {
     }
     let handles = workers.iter().map(|runtime| runtime.handle().clone());
     scripts::WORKERS.get_or_init(|| handles.collect());
-    listening::open(&addresses, port.get())?;
+    listening::open(addresses, port.get())?;
     let entered = workers[0].enter();
     ending::end_on_signal()?;
     if let Some([host, port]) = primary {
@@ -2541,7 +2544,7 @@ fn main() -> Result<()> {
 
 struct Arguments {
     port: Option<NonZeroU16>,
-    addresses: Vec<IpAddr>,
+    addresses: Vec<Address>,
     is_cluster: bool,
     allows_debug: bool,
     settings: cluster::Settings,
@@ -2557,7 +2560,7 @@ impl Arguments {
     fn new() -> Arguments {
         Arguments {
             port: None,
-            addresses: vec![listening::LOOPBACK],
+            addresses: vec![Address::loopback()],
             is_cluster: false,
             allows_debug: false,
             settings: cluster::Settings {
@@ -2570,66 +2573,70 @@ impl Arguments {
     }
 
     fn change(&mut self, name: &str, value: &[u8]) {
-        let known = |pair: &[Key]| settings::find_name(&String::from_utf8_lossy(&pair[0])) == name;
-        if let Some(place) = self.changes.chunks(2).position(known) {
-            self.changes.drain(place * 2..place * 2 + 2);
-        }
         self.changes.extend([name.as_bytes().into(), value.into()]);
     }
 
-    fn read(&mut self, words: &[Vec<u8>]) -> Option<()> {
-        let (name, values) = words.split_first()?;
-        let name = str::from_utf8(name).ok()?.to_lowercase();
+    fn read(&mut self, name: &str, values: &[Vec<u8>]) -> Option<bool> {
         let value = values.first().filter(|_| values.len() == 1);
         if name == "save" {
-            return saving::add_points(values);
+            return saving::add_points(values).map(|()| true);
         }
-        if operating::is_changeable(&name) {
-            self.change(settings::find_name(&name), value?);
-            return Some(());
-        }
-        if value.is_some_and(|value| config_file::is_fixed(&name, value)) {
-            return Some(());
+        if operating::is_changeable(settings::find_name(name)) {
+            self.change(settings::find_name(name), value?);
+            return Some(true);
         }
         let values = values
             .iter()
             .map(|value| String::from_utf8(value.clone()).ok());
         let values: Vec<_> = values.collect::<Option<_>>()?;
-        match name.as_str() {
+        match name {
             "bind" => {
-                let addresses = values.iter().map(|value| value.parse().ok());
-                self.addresses = addresses.collect::<Option<_>>()?;
-                return Some(());
+                self.addresses = listening::read_addresses(&values.join(" "))?;
+                return Some(true);
             }
             "user" | "role" => {
                 let values = values.iter().map(String::as_str);
-                user_file::give([name.as_str()].into_iter().chain(values));
-                return Some(());
+                user_file::give([name].into_iter().chain(values));
+                return Some(true);
             }
-            "replicaof" => {
-                self.primary = Some(values.try_into().ok()?);
-                return Some(());
+            "replicaof" | "slaveof" => {
+                let primary: [String; 2] = values.try_into().ok()?;
+                let is_nobody = primary.join(" ").eq_ignore_ascii_case("no one");
+                self.primary = (!is_nobody).then_some(primary);
+                return Some(true);
             }
             "rename-command" => {
                 let [from, to]: &[String; 2] = values.as_slice().try_into().ok()?;
-                return renamed::rename(from, to);
+                return renamed::rename(from, to).map(|()| true);
             }
             _ => {}
         }
-        let value = values.first().filter(|_| values.len() == 1)?;
+        let value = values.first().filter(|_| values.len() == 1);
         let settings = &mut self.settings;
-        match name.as_str() {
-            "port" => self.port = Some(value.parse().ok()?),
-            "dir" => env::set_current_dir(value).ok()?,
-            "dbfilename" => saving::name_file(value)?,
-            "aclfile" => user_file::PATH.set(value.clone()).ok()?,
-            "cluster-port" => settings.bus_port = Some(value.parse().ok()?),
-            "cluster-config-file" => settings.file = value.clone(),
-            "cluster-enabled" => self.is_cluster = is_yes(value)?,
-            "enable-debug-command" => self.allows_debug = is_yes(value)?,
-            _ => return None,
+        match name {
+            "port" => self.port = Some(value?.parse().ok()?),
+            "dir" => env::set_current_dir(value?).ok()?,
+            "dbfilename" => saving::name_file(value?)?,
+            "aclfile" => user_file::PATH.set(value?.clone()).ok()?,
+            "cluster-port" => settings.bus_port = Some(value?.parse().ok()?),
+            "cluster-config-file" => settings.file = value?.clone(),
+            "cluster-enabled" => self.is_cluster = is_yes(value?)?,
+            "enable-debug-command" => self.allows_debug = is_yes(value?)?,
+            _ => return Some(false),
         }
-        Some(())
+        Some(true)
+    }
+
+    fn read_line(&mut self, line: &Line) -> std::result::Result<(), String> {
+        let name = String::from_utf8_lossy(&line.words[0]).to_lowercase();
+        let values = &line.words[1..];
+        if left_out::read(&name, values, &line.place)? {
+            return Ok(());
+        }
+        let error = || format!("wrong value for {name}");
+        let is_known = self.read(&name, values).ok_or_else(error)?;
+        let error = || format!("hotkeep has no setting {name}");
+        is_known.then_some(()).ok_or_else(error)
     }
 }
 
@@ -2637,20 +2644,21 @@ fn read_arguments(words: &[Vec<u8>]) -> Result<Arguments> {
     let mut arguments = Arguments::new();
     let is_name = |word: &Vec<u8>| word.starts_with(b"--");
     let file = words.first().filter(|word| !is_name(word));
-    if let Some(path) = file {
-        for line in config_file::read(&String::from_utf8_lossy(path))? {
-            let error = || format!("wrong setting in {}", line.place);
-            arguments.read(&line.words).ok_or_else(error)?;
-        }
-    }
+    let path = file.map(|path| String::from_utf8_lossy(path));
+    let lines = path.map(|path| config_file::read(&path)).transpose()?;
+    let mut lines = lines.unwrap_or_default();
     for words in words[usize::from(file.is_some())..].chunk_by(|_, word| !is_name(word)) {
         let mut words = words.to_vec();
         words[0] = words[0].strip_prefix(b"--").ok_or(USAGE)?.to_vec();
-        arguments.read(&words).ok_or(USAGE)?;
+        let place = ARGUMENTS.into();
+        config_file::add_argument(Line { words, place }, &mut lines)?;
     }
-    (!arguments.addresses.is_empty())
-        .then_some(())
-        .ok_or(USAGE)?;
+    for line in config_file::keep_last(lines) {
+        let usage = [String::new(), format!("; {USAGE}")];
+        let usage = &usage[usize::from(line.place == ARGUMENTS)];
+        let read = arguments.read_line(&line);
+        read.map_err(|reason| format!("wrong setting in {}: {reason}{usage}", line.place))?;
+    }
     Ok(arguments)
 }
 

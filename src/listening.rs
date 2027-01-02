@@ -1,9 +1,11 @@
-use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering::Relaxed;
 use std::{io, mem};
 
+use socket2::{Domain, Socket, Type};
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 
@@ -13,11 +15,16 @@ use crate::scripts::WORKERS;
 use crate::{accept, cluster, parse_number, users};
 
 pub const SETTINGS: [&str; 2] = ["bind", "port"];
-pub const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const SPECIAL: [(&str, IpAddr); 2] = [
+    ("*", IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+    ("::*", IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+];
+const NO_SUCH_FAMILY: i32 = libc::EAFNOSUPPORT;
 const NO_NUMBER: &str = "argument couldn't be parsed into an integer";
 const OUT_OF_RANGE: &str = "argument must be between 0 and 65535 inclusive";
 const NO_PORT: &str = "Unable to listen on this port. Check server logs.";
 const NO_ADDRESS: &str = "Failed to bind to specified addresses.";
+const NOWHERE: &str = "none of the addresses to listen on is there";
 const PORT_STAYS: &str = "the port cannot change in a cluster";
 const PASSWORD_NEEDED: &str = "set a password to listen on an address that is not loopback";
 
@@ -35,7 +42,15 @@ pub const DENIED: &str = "-DENIED Running in protected mode because protected mo
     accepting connections from the outside.\r\n";
 
 static OPEN: Mutex<Vec<Listener>> = Mutex::new(Vec::new());
+static SHOWN: Mutex<Vec<Address>> = Mutex::new(Vec::new());
 static TURN: Mutex<()> = Mutex::new(());
+
+#[derive(Clone)]
+pub struct Address {
+    text: String,
+    own: IpAddr,
+    is_optional: bool,
+}
 
 struct Listener {
     place: SocketAddr,
@@ -46,15 +61,55 @@ struct Listener {
 
 #[derive(Default)]
 pub struct Change {
-    addresses: Option<Vec<IpAddr>>,
+    addresses: Option<Vec<Address>>,
     port: Option<u16>,
     first: String,
 }
 
+impl Address {
+    pub fn loopback() -> Address {
+        let own = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        Address {
+            text: own.to_string(),
+            own,
+            is_optional: false,
+        }
+    }
+
+    fn read(text: &str) -> Option<Address> {
+        let name = text.strip_prefix('-');
+        let is_optional = name.is_some();
+        let name = name.unwrap_or(text);
+        let special = SPECIAL.iter().find(|(known, _)| *known == name);
+        let own = special.map(|(_, own)| *own).or_else(|| name.parse().ok())?;
+        Some(Address {
+            text: text.into(),
+            own,
+            is_optional,
+        })
+    }
+
+    pub fn is_loopback(&self) -> bool {
+        self.own.is_loopback()
+    }
+
+    fn open(&self, port: u16) -> io::Result<Option<Listener>> {
+        match Listener::open((self.own, port).into()) {
+            Err(error) if self.is_optional && is_away(&error) => Ok(None),
+            opened => opened.map(Some),
+        }
+    }
+}
+
 impl Listener {
     fn open(place: SocketAddr) -> io::Result<Listener> {
-        let own = TcpListener::bind(place)?;
+        let own = Socket::new(Domain::for_address(place), Type::STREAM, None)?;
+        let _ = own.set_only_v6(place.is_ipv6());
+        own.set_reuse_address(true)?;
+        own.bind(&place.into())?;
+        own.listen(i32::MAX)?;
         own.set_nonblocking(true)?;
+        let own = TcpListener::from(own);
         let mut waiting = Vec::new();
         for worker in WORKERS.get().into_iter().flatten() {
             let _entered = worker.enter();
@@ -81,12 +136,23 @@ impl Listener {
     }
 }
 
-pub fn open(addresses: &[IpAddr], port: u16) -> crate::Result<()> {
-    for address in addresses {
-        let opened = Listener::open((*address, port).into());
-        let opened = opened.map_err(|error| format!("cannot listen on {address}: {error}"))?;
-        hold(&OPEN).push(opened);
+fn is_away(error: &io::Error) -> bool {
+    error.kind() == ErrorKind::AddrNotAvailable || error.raw_os_error() == Some(NO_SUCH_FAMILY)
+}
+
+pub fn read_addresses(text: &str) -> Option<Vec<Address>> {
+    text.split(' ').map(Address::read).collect()
+}
+
+pub fn open(addresses: Vec<Address>, port: u16) -> crate::Result<()> {
+    for address in &addresses {
+        let opened = address.open(port);
+        let error = |error| format!("cannot listen on {}: {error}", address.text);
+        hold(&OPEN).extend(opened.map_err(error)?);
     }
+    let is_open = !hold(&OPEN).is_empty();
+    is_open.then_some(()).ok_or(NOWHERE)?;
+    *hold(&SHOWN) = addresses;
     Ok(())
 }
 
@@ -99,16 +165,19 @@ pub fn denies(address: IpAddr) -> bool {
 }
 
 pub fn show_addresses() -> String {
-    let open = hold(&OPEN);
-    let shown = open.iter().map(|listener| listener.place.ip().to_string());
+    let shown = hold(&SHOWN);
+    let shown = shown.iter().map(|address| &*address.text);
     shown.collect::<Vec<_>>().join(" ")
 }
 
-fn replace(wanted: &[SocketAddr]) -> io::Result<()> {
+fn replace(addresses: &[Address], port: u16) -> io::Result<()> {
+    let place_of = |address: &Address| SocketAddr::from((address.own, port));
+    let wanted = &*addresses.iter().map(place_of).collect::<Vec<_>>();
     let mut open = hold(&OPEN);
     let before: Vec<_> = open.iter().map(|listener| listener.place).collect();
-    let added = wanted.iter().filter(|place| !before.contains(place));
-    let added: Vec<_> = added.copied().collect();
+    let added = addresses.iter().zip(wanted);
+    let added = added.filter(|(_, place)| !before.contains(place));
+    let added: Vec<_> = added.collect();
     let (mut kept, mut left): (Vec<_>, Vec<_>) = mem::take(&mut *open)
         .into_iter()
         .partition(|listener| wanted.contains(&listener.place));
@@ -117,11 +186,22 @@ fn replace(wanted: &[SocketAddr]) -> io::Result<()> {
     let overlaps = gone
         .iter()
         .any(|place| wanted.iter().any(|new| new.port() == place.port()))
-        && gone.iter().chain(&added).any(is_every);
+        && gone
+            .iter()
+            .chain(added.iter().map(|(_, place)| *place))
+            .any(is_every);
     if overlaps {
         left.drain(..).for_each(Listener::close);
     }
-    let opened: io::Result<Vec<_>> = added.into_iter().map(Listener::open).collect();
+    let opened = added
+        .iter()
+        .filter_map(|(new, _)| new.open(port).transpose());
+    let opened = opened.collect::<io::Result<Vec<_>>>().and_then(|opened| {
+        let is_open = !kept.is_empty() || !opened.is_empty();
+        is_open
+            .then_some(opened)
+            .ok_or(ErrorKind::AddrNotAvailable.into())
+    });
     let is_changed = opened.as_ref().map(drop);
     let is_changed = is_changed.map_err(|error| error.kind().into());
     let order = [&before, wanted][usize::from(is_changed.is_ok())];
@@ -152,11 +232,11 @@ impl Change {
             self.port = Some(port).filter(|port| *port > 0);
             return self.port.map(drop).ok_or(NO_PORT);
         }
-        let words = str::from_utf8(value).or(Err(NO_ADDRESS))?.split(' ');
-        let addresses = words.map(str::parse).collect::<Result<Vec<_>, _>>();
-        let addresses: Vec<IpAddr> = addresses.or(Err(NO_ADDRESS))?;
-        let mut places = addresses.iter().enumerate();
-        let is_twice = places.any(|(place, address)| addresses[..place].contains(address));
+        let words = str::from_utf8(value).or(Err(NO_ADDRESS))?;
+        let addresses = read_addresses(words).ok_or(NO_ADDRESS)?;
+        let places: Vec<_> = addresses.iter().map(|address| address.own).collect();
+        let mut numbered = places.iter().enumerate();
+        let is_twice = numbered.any(|(place, address)| places[..place].contains(address));
         (!is_twice).then_some(()).ok_or(NO_ADDRESS)?;
         self.addresses = Some(addresses);
         Ok(())
@@ -168,16 +248,15 @@ impl Change {
         }
         let mut addresses = self.addresses.iter().flatten();
         let has_password = password.map_or_else(users::needs_login, |text| !text.is_empty());
-        let is_safe = has_password || addresses.all(IpAddr::is_loopback);
+        let is_safe = has_password || addresses.all(Address::is_loopback);
         let error = || ("bind".into(), PASSWORD_NEEDED);
         is_safe.then_some(()).ok_or_else(error)?;
         let _turn = hold(&TURN);
         let port = self.port.unwrap_or(PORT.load(Relaxed));
-        let old = || hold(&OPEN).iter().map(|one| one.place.ip()).collect();
-        let addresses = self.addresses.unwrap_or_else(old);
-        let wanted = addresses.into_iter().map(|address| (address, port).into());
+        let addresses = self.addresses.unwrap_or_else(|| hold(&SHOWN).clone());
         let reason = [NO_ADDRESS, NO_PORT][usize::from(self.first == "port")];
-        replace(&wanted.collect::<Vec<_>>()).or(Err((self.first, reason)))?;
+        replace(&addresses, port).or(Err((self.first, reason)))?;
+        *hold(&SHOWN) = addresses;
         PORT.store(port, Relaxed);
         Ok(())
     }

@@ -85,6 +85,7 @@ version = "0.2.0"
 dependencies = [
  "libc",
  "mlua",
+ "socket2",
  "tikv-jemalloc-ctl",
  "tikv-jemalloc-sys",
  "tikv-jemallocator",

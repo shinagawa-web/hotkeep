@@ -1,5 +1,7 @@
+use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::{self, ErrorKind, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf, absolute};
 use std::sync::atomic::Ordering::Relaxed;
@@ -8,8 +10,8 @@ use std::{fs, process};
 
 use crate::measures::{SETTINGS, hold};
 use crate::{
-    MEMORY_LIMIT, PASSWORD, operating, random, replicas, saving, server, settings, slot_stats,
-    valkey_format, zone,
+    MEMORY_LIMIT, PASSWORD, operating, random, replicas, saving, scan, server, settings,
+    slot_stats, valkey_format, zone,
 };
 
 const NO_FILE: &str = "-ERR The server is running without a config file\r\n";
@@ -46,6 +48,8 @@ const ESCAPES: [(u8, u8); 5] = [
     (b'a', 7),
 ];
 const MOST_INCLUDED: usize = 16;
+const WILD: &[u8] = b"*?[";
+const REPEATED: [&str; 4] = ["rename-command", "role", "save", "user"];
 
 static FILE: OnceLock<File> = OnceLock::new();
 static TURN: Mutex<()> = Mutex::new(());
@@ -122,19 +126,84 @@ fn read_lines(path: &Path, depth: usize, lines: &mut Vec<Line>) -> crate::Result
         }
         let place = format!("line {} of {shown}", number + 1);
         let words = split(line).ok_or(format!("unbalanced quotes in {place}"))?;
-        match &*words {
-            [name, other] if name.eq_ignore_ascii_case(b"include") => {
-                let is_deep = depth == MOST_INCLUDED;
-                (!is_deep)
-                    .then_some(())
-                    .ok_or(format!("too many files at {place}"))?;
-                let other = String::from_utf8_lossy(other);
-                read_lines(Path::new(&*other), depth + 1, lines)?;
-            }
-            _ => lines.push(Line { words, place }),
-        }
+        add(Line { words, place }, depth, lines)?;
     }
     Ok(())
+}
+
+fn is_wild(part: &[u8]) -> bool {
+    part.iter().any(|byte| WILD.contains(byte))
+}
+
+fn list_files(place: &Path, pattern: &[u8]) -> Vec<PathBuf> {
+    let mut wanted = pattern.to_vec();
+    let starts = pattern.windows(2).enumerate();
+    let starts = starts.filter(|(_, pair)| *pair == b"[!");
+    starts.for_each(|(start, _)| wanted[start + 1] = b'^');
+    let files = fs::read_dir(place).into_iter().flatten().flatten();
+    let found = files.filter(|file| {
+        let name = file.file_name();
+        let name = name.as_bytes();
+        name.starts_with(b".") == pattern.starts_with(b".") && scan::matches(&wanted, name)
+    });
+    found.map(|file| file.path()).collect()
+}
+
+fn find_files(path: &Path) -> crate::Result<Vec<PathBuf>> {
+    if !is_wild(path.as_os_str().as_bytes()) {
+        return Ok(vec![path.into()]);
+    }
+    let mut found = vec![PathBuf::new()];
+    for part in absolute(path)?.components() {
+        let part = part.as_os_str();
+        if is_wild(part.as_bytes()) {
+            let places = found.iter();
+            let files = places.flat_map(|place| list_files(place, part.as_bytes()));
+            found = files.collect();
+        } else {
+            found.iter_mut().for_each(|place| place.push(part));
+        }
+    }
+    found.retain(|place| place.exists());
+    found.sort();
+    Ok(found)
+}
+
+fn add(line: Line, depth: usize, lines: &mut Vec<Line>) -> crate::Result<()> {
+    match &*line.words {
+        [name, others @ ..] if name.eq_ignore_ascii_case(b"include") => {
+            let [other] = others else {
+                return Err(format!("include needs one file at {}", line.place).into());
+            };
+            let is_deep = depth == MOST_INCLUDED;
+            let error = || format!("too many files at {}", line.place);
+            (!is_deep).then_some(()).ok_or_else(error)?;
+            for path in find_files(Path::new(OsStr::from_bytes(other)))? {
+                read_lines(&path, depth + 1, lines)?;
+            }
+        }
+        _ => lines.push(line),
+    }
+    Ok(())
+}
+
+pub fn add_argument(line: Line, lines: &mut Vec<Line>) -> crate::Result<()> {
+    add(line, 0, lines)
+}
+
+pub fn keep_last(lines: Vec<Line>) -> Vec<Line> {
+    let mut seen = Vec::new();
+    let mut kept = Vec::new();
+    for line in lines.into_iter().rev() {
+        let name = String::from_utf8_lossy(&line.words[0]).to_lowercase();
+        let name = settings::find_name(&name).replace("slave-", "replica-");
+        if REPEATED.contains(&&*name) || !seen.contains(&name) {
+            seen.push(name);
+            kept.push(line);
+        }
+    }
+    kept.reverse();
+    kept
 }
 
 pub fn read(path: &str) -> crate::Result<Vec<Line>> {
