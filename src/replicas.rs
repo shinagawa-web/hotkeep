@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use std::{future::poll_fn, mem};
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::net::tcp::WriteHalf;
 use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
@@ -936,6 +937,10 @@ pub fn has_whole(replies: &mut Vec<u8>) -> Option<bool> {
     Some(is_whole)
 }
 
+pub fn choose_packets(stream: &TcpStream) {
+    let _ = stream.set_nodelay(!cluster::GATHERS_CHANGES.is_on());
+}
+
 pub async fn feed(
     place: &[Key],
     client: &Client,
@@ -948,6 +953,7 @@ pub async fn feed(
         .map(|host| String::from_utf8_lossy(host).into());
     let host = announced.unwrap_or(host);
     client.listed.set(REPLICA, true);
+    choose_packets(input.socket().as_ref());
     let feed = Feed::new(client.id, host, &place[0], client.task.clone());
     counts::add(WHOLE_SYNCS, 1);
     client.listed.note_messages(&feed.waiting);

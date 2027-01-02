@@ -84,7 +84,6 @@ const UNUSED: &[&str] = &[
     "rdma-completion-vector",
     "rdma-rx-size",
     "repl-compression",
-    "repl-disable-tcp-nodelay",
     "repl-diskless-load",
     "repl-diskless-sync",
     "repl-diskless-sync-delay",

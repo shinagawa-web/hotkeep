@@ -15,7 +15,9 @@ use crate::clients::{Client, Queued, REPLICA, is_first_end};
 use crate::commands::{self, Shards};
 use crate::counts::{self, REFUSED_SYNCS, SHORT_SYNCS, WHOLE_SYNCS};
 use crate::reader::Reader;
-use crate::replicas::{CONFIRMED, end_when_silent, first_of, new_name, show_once, write_request};
+use crate::replicas::{
+    CONFIRMED, choose_packets, end_when_silent, first_of, new_name, show_once, write_request,
+};
 use crate::valkey_format::add_up;
 use crate::valkey_writer::{find_kind, write_content, write_length, write_text};
 use crate::{
@@ -265,6 +267,9 @@ pub async fn feed(
     counts::add([WHOLE_SYNCS, SHORT_SYNCS][usize::from(next.is_some())], 1);
     let feed = Feed::new(client.id, &state);
     client.listed.note_messages(&hold(&feed.merge).waiting);
+    if next.is_none() {
+        choose_packets(input.socket().as_ref());
+    }
     let writing = async {
         let Some(next) = next else {
             return feed
