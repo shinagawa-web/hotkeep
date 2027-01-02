@@ -47,10 +47,9 @@ pub fn restore(request: &mut [Key]) {
 
 #[cold]
 fn restore_with(names: &Names, request: &mut [Key]) {
-    let Some(name) = request.first_mut() else {
-        return;
-    };
-    if let Some(command) = names.get(&name.to_ascii_uppercase()) {
+    let first = request.first_mut();
+    let found = first.map(|name| (names.get(&name.to_ascii_uppercase()), name));
+    if let Some((Some(command), name)) = found {
         let gone = || [&**name, b"\0"].concat().into();
         *name = command.clone().unwrap_or_else(gone);
     }

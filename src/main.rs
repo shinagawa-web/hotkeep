@@ -2534,9 +2534,7 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
             continue;
         }
         if name == "--rename-command" {
-            let [from, to] = values else {
-                return None;
-            };
+            let [from, to]: &[String; 2] = values.try_into().ok()?;
             renamed::rename(from, to)?;
             continue;
         }
