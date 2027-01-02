@@ -140,7 +140,7 @@ pub struct Arrived {
     changes: Transaction,
     shards: Vec<usize>,
     memory: u64,
-    in_multi: bool,
+    pub in_multi: bool,
 }
 
 impl Changes {
@@ -687,6 +687,9 @@ fn replace_primary(address: Option<Address>, hands_over: bool, keeps_position: b
         .as_ref()
         .map_or(0, |_| LAST_ROUND.fetch_add(1, Relaxed) + 1);
     ROUND.store(round, Relaxed);
+    if round == 0 {
+        valkey_copy::forget();
+    }
     *primary = address.map(|(host, port)| Primary {
         task: tokio::spawn(keep_following((host.clone(), port), round, hands_over)).abort_handle(),
         host,
@@ -900,6 +903,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
 }
 
 pub fn note_start(round: u64) {
+    valkey_copy::forget();
     update_primary(round, |primary| primary.position = 0);
 }
 
@@ -978,7 +982,11 @@ impl Arrived {
         }
     }
 
-    fn is_full(&self) -> bool {
+    pub fn database(&self) -> usize {
+        self.changes.database
+    }
+
+    pub fn is_full(&self) -> bool {
         !self.in_multi && self.memory >= APPLIED_TOGETHER
     }
 
@@ -990,7 +998,7 @@ impl Arrived {
         Some(())
     }
 
-    fn add(&mut self, request: Vec<Key>) -> Option<()> {
+    pub fn add(&mut self, request: Vec<Key>) -> Option<()> {
         match &*request {
             [name] if **name == *b"MULTI" => self.in_multi = true,
             [name] if **name == *b"EXEC" => self.in_multi = false,

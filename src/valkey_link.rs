@@ -64,8 +64,10 @@ pub fn is_accepted(step: &[&[u8]], line: &[u8]) -> bool {
     line.starts_with(b"+") || (step == [b"PING"] && line.starts_with(b"-NOAUTH"))
 }
 
-pub fn write_psync(bytes: &mut Vec<u8>) {
-    write_request(&[b"PSYNC", b"?", b"-1"], bytes);
+pub fn write_psync(known: Option<(&Id, u64)>, bytes: &mut Vec<u8>) {
+    let next = known.map_or("-1".into(), |(_, offset)| (offset + 1).to_string());
+    let id = known.map_or(&b"?"[..], |(id, _)| id);
+    write_request(&[b"PSYNC", id, next.as_bytes()], bytes);
 }
 
 pub fn write_confirmed(offset: u64, bytes: &mut Vec<u8>) {
