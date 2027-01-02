@@ -40,6 +40,7 @@ const PLAIN: &[&str] = &[
     ending::SIGNALS[0],
     ending::SIGNALS[1],
     "repl-disable-tcp-nodelay",
+    "lazyfree-lazy-user-flush",
     "stop-writes-on-bgsave-error",
     "unixsocketperm",
     valkey_format::SETTING,

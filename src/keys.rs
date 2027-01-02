@@ -930,8 +930,10 @@ pub fn remove_all(
         held.note(&words.collect::<Vec<_>>());
     }
     let is_at_once = options
-        .iter()
-        .any(|option| option.eq_ignore_ascii_case(b"SYNC"));
+        .first()
+        .map_or(!cluster::FLUSHES_LATER.is_on(), |option| {
+            option.eq_ignore_ascii_case(b"SYNC")
+        });
     let removed = empty_tables(numbers, held);
     let freed: usize = removed.iter().map(|contents| contents.0.items.len()).sum();
     counts::add(FREED_LARGE, u64::from(!is_at_once) * freed as u64);
