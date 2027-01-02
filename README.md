@@ -8,6 +8,18 @@ With any address that is not loopback it starts only if the environment variable
 `SAVE`, `BGSAVE` and `SHUTDOWN SAVE` write the data to the file `hotkeep.data` in the directory where hotkeep was started, and it is loaded at the next start; without one of these commands nothing is saved.
 The shards are copied to memory one after the other while other clients go on, so that a saved file is not one moment for all keys, and keys changed together by one `EXEC` may be saved apart.
 
+## Use a cluster through one address
+
+In a cluster, a server answers `MOVED` for a key that another server has, and the client asks there.
+With `--cluster-forward-requests yes`, or `CONFIG SET cluster-forward-requests yes`, it asks the other server itself and hands the reply back, so that clients that do not know clusters can use any of the servers.
+This is slower than asking the right server.
+
+- Commands without a key, such as `DBSIZE`, `SCAN`, `KEYS` and `FLUSHALL`, still see only the server that the client is connected to.
+- The keys of one request must still be in one slot.
+- `MULTI`, `WATCH`, commands that wait, such as `BLPOP`, and the channels of `SSUBSCRIBE` are still answered with `MOVED`, as are scripts, functions and `SORT` of users that do not have all rights.
+- A connection that has sent `CLIENT CAPA redirect` or uses `CLIENT TRACKING` gets `MOVED` as before.
+- The servers log in to each other with `primaryuser` and `primaryauth`, or with `PASSWORD`.
+
 ## Move from a running Valkey
 
 hotkeep can be a replica of a running Valkey, so that clients go on writing there while the data is copied.

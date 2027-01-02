@@ -30,6 +30,18 @@ const KEPT_HERE: [&[u8]; 10] = [
     b"MIGRATE",
     b"WATCH",
 ];
+/// Commands whose rights are also checked while they run, which the other server does for its own
+/// user and not for the client.
+const CHECKED_INSIDE: [&[u8]; 8] = [
+    b"EVAL",
+    b"EVALSHA",
+    b"EVALSHA_RO",
+    b"EVAL_RO",
+    b"FCALL",
+    b"FCALL_RO",
+    b"SORT",
+    b"SORT_RO",
+];
 
 type Link = BufReader<TcpStream>;
 /// The address of a server and the version of the protocol.
@@ -71,7 +83,8 @@ pub fn prepare(
     let is_kept = KEPT_HERE.contains(&name) || waits || commands::names_channels(name);
     let knows_clusters =
         client.listed.can_redirect() || client.has_asked || client.tracker.is_some();
-    if is_kept || knows_clusters {
+    let needs_user = !client.is_unlimited && CHECKED_INSIDE.contains(&name);
+    if is_kept || knows_clusters || needs_user {
         return None;
     }
     let words: Vec<_> = request.iter().map(|word| &**word).collect();

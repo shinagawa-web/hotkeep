@@ -20,6 +20,9 @@ const VOTE: u8 = 6;
 pub const HOLD: u8 = 7;
 const READY: u8 = 8;
 const LET_GO: u8 = 9;
+pub const PUBLISHED: usize = 4;
+pub const PUBLISHED_IN_SHARD: usize = 10;
+const TYPES: [usize; 10] = [1, 0, 2, 7, 5, 5, 6, 8, 0, 0];
 const LEAST_GOSSIP: usize = 3;
 const LONGEST_SILENCE: u64 = 1000;
 const MOST_SUSPECTED: usize = 100;
@@ -106,7 +109,7 @@ struct Gossip {
 pub struct Message {
     pub kind: u8,
     pub from: Id,
-    place: Place,
+    pub place: Place,
     primary: Option<Id>,
     shard: Id,
     offset: u64,
@@ -174,6 +177,12 @@ pub struct Cluster {
     turn: usize,
     started: u64,
     ticked: u64,
+}
+
+impl Letter {
+    pub fn find_type(&self) -> usize {
+        find_type(self.bytes[START.len()])
+    }
 }
 
 impl Node {
@@ -330,6 +339,10 @@ impl Message {
         message.forgotten = iter::from_fn(|| take(&mut rest).map(Id)).collect();
         Some(message)
     }
+}
+
+pub fn find_type(kind: u8) -> usize {
+    TYPES.get(usize::from(kind)).copied().unwrap_or_default()
 }
 
 fn split_name(bytes: &[u8]) -> Option<(&[u8], Option<String>)> {
@@ -1254,7 +1267,10 @@ impl Cluster {
         let place = message.place;
         let met = self.met_primary().map(|(place, _)| *place);
         let is_followed = met.is_some_and(|met| met.is_at(&place));
-        let meeting = self.meeting.extract_if(.., |met, _| met.is_at(&place));
+        let is_answer = message.kind != PING || self.nodes.contains_key(&from);
+        let meeting = self
+            .meeting
+            .extract_if(.., |met, _| is_answer && met.is_at(&place));
         let ended: Vec<_> = meeting.map(|(_, meeting)| meeting.id).collect();
         let has_left = self.left.get(&from) > Some(&now);
         let is_back = message.kind == PING && self.away.contains_key(&from);

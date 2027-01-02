@@ -15,19 +15,24 @@ const LARGEST: u64 = u64::MAX / 4;
 
 type Pending = BTreeMap<Id, (i64, u64)>;
 
-pub fn read_stream(rest: &mut &[u8]) -> Option<Group> {
+pub fn read_stream(is_old: bool, rest: &mut &[u8]) -> Option<Group> {
     let mut stream = Stream::default();
     for _ in 0..read_length(rest)? {
         read_node(&mut stream, rest)?;
     }
     let length = stream.length as u64;
     (read_length(rest)? == length).then_some(())?;
-    let [last, _, deleted] = [read_id(rest)?, read_id(rest)?, read_id(rest)?];
-    stream.last = stream.last.max(last);
-    stream.deleted = deleted;
-    stream.added = read_length(rest)?.clamp(length, LARGEST);
+    stream.last = stream.last.max(read_id(rest)?);
+    stream.added = length;
+    if !is_old {
+        read_id(rest)?;
+        stream.deleted = read_id(rest)?;
+        stream.added = read_length(rest)?.clamp(length, LARGEST);
+    }
     for _ in 0..read_length(rest)? {
-        let replaced = stream.groups.insert(read_text(rest)?, read_readers(rest)?);
+        let name = read_text(rest)?;
+        let readers = read_readers(is_old, &stream, rest)?;
+        let replaced = stream.groups.insert(name, readers);
         replaced.is_none().then_some(())?;
     }
     Some(Group::Stream(Box::new(stream)))
@@ -99,9 +104,14 @@ fn take_count(parts: &mut Entries) -> Option<u64> {
     take_number(parts)?.try_into().ok()
 }
 
-fn read_readers(rest: &mut &[u8]) -> Option<Readers> {
+fn read_readers(is_old: bool, stream: &Stream, rest: &mut &[u8]) -> Option<Readers> {
     let last = read_id(rest)?;
-    let mut readers = Readers::new(last, known(read_length(rest)? as i64));
+    let read = if is_old {
+        stream.position(last)
+    } else {
+        known(read_length(rest)? as i64)
+    };
+    let mut readers = Readers::new(last, read);
     let mut pending = Pending::new();
     for _ in 0..read_length(rest)? {
         let id = read_whole_id(rest)?;
@@ -109,15 +119,21 @@ fn read_readers(rest: &mut &[u8]) -> Option<Readers> {
         pending.insert(id, delivered).is_none().then_some(())?;
     }
     for _ in 0..read_length(rest)? {
-        read_consumer(&mut readers, &mut pending, rest)?;
+        read_consumer(is_old, &mut readers, &mut pending, rest)?;
     }
     pending.is_empty().then_some(readers)
 }
 
-fn read_consumer(readers: &mut Readers, pending: &mut Pending, rest: &mut &[u8]) -> Option<()> {
+fn read_consumer(
+    is_old: bool,
+    readers: &mut Readers,
+    pending: &mut Pending,
+    rest: &mut &[u8],
+) -> Option<()> {
     let name = read_text(rest)?;
-    let (seen, active) = (read_time(rest)?.max(0), known(read_time(rest)?));
-    let name = readers.add_seen(&name, seen, active)?;
+    let seen = read_time(rest)?;
+    let active = if is_old { seen } else { read_time(rest)? };
+    let name = readers.add_seen(&name, seen.max(0), known(active))?;
     for _ in 0..read_length(rest)? {
         let id = read_whole_id(rest)?;
         readers.add_delivered(id, &name, pending.remove(&id)?);

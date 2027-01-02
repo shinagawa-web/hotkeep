@@ -40,9 +40,6 @@ dump: RESTORE should not store key that are already expired, with REPLACE will p
 expire: All TTL in commands are propagated as absolute timestamp in replication stream
 scripting: SPOP: We can call scripts rewriting client->argv from Lua
 
-# Needs a field of INFO that hotkeep does not have
-lazyfree: lazy free a stream with all types of metadata
-
 # Reads the append only file of Valkey
 type/stream: XADD/XTRIM strip redundant LIMIT when rewriting for propagation
 type/stream: XADD/XTRIM strip every repeated LIMIT when rewriting for propagation
@@ -64,11 +61,9 @@ functions: FUNCTION - lazy free of restored-over functions does not touch a recr
 functions: FUNCTION RESTORE applies the load timeout
 expire: SET - use KEEPTTL option, TTL should not be removed after loadaof
 expire: GETEX use of PERSIST option should remove TTL after loadaof
-introspection: CONFIG sanity
 introspection: CONFIG SET with multiple args
 introspection: CONFIG SET rollback on set error
 introspection: CONFIG SET rollback on apply error
-introspection: CONFIG SET set immutable
 introspection: CONFIG GET hidden configs
 introspection: CONFIG GET multiple args
 cluster/cluster-shards: Test the replica reports a loading state while it's loading
@@ -80,13 +75,6 @@ cluster/replica-in-sync: Replica in loading state is hidden
 
 # Other reply: hotkeep does not let a script call MIGRATE
 commandlog: COMMANDLOG slow - Redaction is applied to commands executed from scripts
-
-# Needs an address of IPv6 in start-as-valkey.sh
-introspection: CLIENT KILL with IPv6 filter
-
-# Needs an address of IPv6 in start-as-valkey.sh, or the sizes of buffers in CLIENT LIST and CLIENT INFO
-introspection: CLIENT LIST with IPv6 filter
-introspection: CLIENT LIST with IPv6 negative filter
 
 # Needs PFDEBUG or PFSELFTEST
 hyperloglog: HyperLogLogs are promote from sparse to dense
