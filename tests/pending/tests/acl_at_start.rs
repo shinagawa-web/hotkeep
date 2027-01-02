@@ -1,7 +1,7 @@
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use support::{Connection, MISSING, OK, bulk, free_port, launch_server, request, run};
 use support::start_server_with;
+use support::{Connection, MISSING, OK, bulk, free_port, launch_server, request, run};
 
 const LIMIT: Duration = Duration::from_secs(20);
 const PAUSE: Duration = Duration::from_millis(20);
@@ -41,8 +41,21 @@ fn expect_no_start(arguments: &[&str], error: &str) {
 #[test]
 fn users_and_roles_are_given_at_the_start() {
     let arguments = [
-        "--role", "reader", "~a*", "+get", "--user", "alice", "on", "nopass", "role=reader",
-        "--user", "bob", "on", ">secret", "(~b*", "+set)",
+        "--role",
+        "reader",
+        "~a*",
+        "+get",
+        "--user",
+        "alice",
+        "on",
+        "nopass",
+        "role=reader",
+        "--user",
+        "bob",
+        "on",
+        ">secret",
+        "(~b*",
+        "+set)",
     ];
     let server = start_server_with(&arguments, &[]);
     let mut connection = server.connect("default: ");
