@@ -13,7 +13,7 @@ use crate::commands::{self, Shards};
 use crate::counts::add_to_command;
 use crate::{
     Key, NAME_LIMIT, QUEUED, REPLIES_LIMIT, channels, parse_number, random, read_memory_limit,
-    settings, slot_stats,
+    replicas, settings, slot_stats,
 };
 
 pub const MONITORED: u8 = 1;
@@ -69,7 +69,7 @@ macro_rules! settings {
     };
 }
 
-pub static SETTINGS: [Setting; 19] = settings! {
+pub static SETTINGS: [Setting; 21] = settings! {
     "commandlog-execution-slower-than" => 10_000, -1..=i64::MAX;
     "commandlog-request-larger-than" => 1 << 20, -1..=i64::MAX;
     "commandlog-reply-larger-than" => 1 << 20, -1..=i64::MAX;
@@ -88,6 +88,8 @@ pub static SETTINGS: [Setting; 19] = settings! {
     "repl-ping-replica-period" => 10, 1..=0x7fff_ffff;
     "repl-backlog-ttl" => 3600, 0..=i64::MAX;
     "repl-backlog-size" => 10 << 20, 1..=i64::MAX;
+    "min-replicas-to-write" => 0, 0..=0x7fff_ffff;
+    "min-replicas-max-lag" => 10, 0..=0x7fff_ffff;
     "cluster-slot-migration-log-max-len" => 1000, 0..=i64::MAX;
 };
 const LATENCY: usize = 6;
@@ -102,7 +104,9 @@ pub const LOG_LENGTH: usize = 14;
 pub const PING_PERIOD: usize = 15;
 pub const BACKLOG_TIME: usize = 16;
 pub const BACKLOG_SIZE: usize = 17;
-pub const MOVES_KEPT: usize = 18;
+pub const FEWEST_REPLICAS: usize = 18;
+pub const MOST_LAG: usize = 19;
+pub const MOVES_KEPT: usize = 20;
 
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];
@@ -251,6 +255,7 @@ impl Setting {
             forget_hot_keys(&(0..usize::MAX));
         }
         shorten_logs();
+        replicas::note_settings();
     }
 }
 

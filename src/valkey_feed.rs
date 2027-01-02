@@ -19,7 +19,7 @@ use crate::valkey_format::add_up;
 use crate::valkey_writer::{find_kind, write_content, write_length, write_text};
 use crate::{
     Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table, database_count,
-    find_shard, find_table, functions, hash_key, hold, keys, parse_number, read_buffered,
+    find_shard, find_table, functions, hash_key, hold, keys, now, parse_number, read_buffered,
     read_request, send, shard_count, writer, wrong_number,
 };
 
@@ -63,6 +63,7 @@ pub struct Follower {
     pub host: String,
     pub port: String,
     pub offset: u64,
+    heard: i64,
     pub is_copied: bool,
 }
 
@@ -148,6 +149,12 @@ pub fn count_confirmed(offset: u64) -> usize {
     let followers = hold(&FOLLOWERS);
     let has_all = |follower: &&Follower| follower.is_copied && follower.offset >= offset;
     followers.values().filter(has_all).count()
+}
+
+pub fn count_good(first: i64) -> usize {
+    let followers = hold(&FOLLOWERS);
+    let is_good = |follower: &&Follower| follower.is_copied && follower.heard >= first;
+    followers.values().filter(is_good).count()
 }
 
 impl Announced {
@@ -239,6 +246,7 @@ pub async fn feed(
         host: announced.host.clone().unwrap_or(host),
         port: announced.port.clone().unwrap_or_else(|| "0".into()),
         offset: 0,
+        heard: 0,
         is_copied: false,
     };
     hold(&FOLLOWERS).insert(client.id, follower);
@@ -285,7 +293,7 @@ impl Feed {
                 && word.eq_ignore_ascii_case(b"ACK")
             {
                 let offset = parse_number(offset, 0..=i64::MAX).ok_or(ErrorKind::InvalidData)?;
-                self.update(|follower| follower.offset = offset as u64);
+                self.update(|follower| (follower.offset, follower.heard) = (offset as u64, now()));
                 self.confirmed.notify_one();
                 CONFIRMED.notify_waiters();
             }
