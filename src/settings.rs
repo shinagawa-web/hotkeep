@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use crate::measures::SETTINGS;
 use crate::server::is_wanted;
 use crate::{
-    Key, bulk, bulks, calls, cluster, ending, limits, log_file, order, pid_file, source,
+    Key, bulk, bulks, calls, cluster, ending, limits, log_file, lzf, order, pid_file, source,
     valkey_format, write_integer, zone,
 };
 
@@ -89,6 +89,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("proto-max-bulk-len", "numeric", &["debug"]),
     (valkey_format::SETTING, "enum", &[]),
     (valkey_format::SUMS_SETTING, "bool", &["immutable"]),
+    (lzf::SETTING, "enum", &[]),
     ("replica-announce-ip", "string", &[]),
     ("replica-announced", "bool", &[]),
     ("replica-ignore-maxmemory", "bool", &[]),
@@ -162,6 +163,7 @@ fn describe(shown: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
         "cluster-replica-no-failover" => &cluster::FAILOVERS,
         log_file::LEVEL => log_file::LEVELS,
         valkey_format::SETTING => &valkey_format::CHECKS,
+        lzf::SETTING => &lzf::CHOICES,
         "shutdown-on-sigint" | "shutdown-on-sigterm" => &ending::CHOICES,
         _ => &POLICIES,
     };

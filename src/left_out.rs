@@ -71,7 +71,6 @@ const UNUSED: &[&str] = &[
     "propagation-error-behavior",
     "rdb-del-sync-files",
     "rdb-save-incremental-fsync",
-    "rdbcompression",
     "rdma-bind",
     "rdma-completion-vector",
     "rdma-rx-size",

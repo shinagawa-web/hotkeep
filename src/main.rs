@@ -113,6 +113,7 @@ mod lists;
 mod log_file;
 mod long_float;
 mod lua_patterns;
+mod lzf;
 mod measures;
 mod memory_reports;
 mod migrate;

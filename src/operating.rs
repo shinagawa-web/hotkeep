@@ -14,10 +14,10 @@ use crate::valkey_format::SKIPS_SUMS;
 use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
     bulks, calls, channels, cluster, commands, config_file, digests, events, hash_key, help,
-    importing, keys, latency_graph, limits, listening, lock_shard, log_file, missing, now, order,
-    parse_number, pid_file, read_memory_limit, read_memory_policy, replicas, set_kind, settings,
-    shorten, show_text, slot_stats, source, tracking, users, uses, valkey_format, wrong_number,
-    zone,
+    importing, keys, latency_graph, limits, listening, lock_shard, log_file, lzf, missing, now,
+    order, parse_number, pid_file, read_memory_limit, read_memory_policy, replicas, set_kind,
+    settings, shorten, show_text, slot_stats, source, tracking, users, uses, valkey_format,
+    wrong_number, zone,
 };
 
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
@@ -85,6 +85,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "priority-subnets",
     "protected-mode",
     valkey_format::SETTING,
+    lzf::SETTING,
     "repl-ping-slave-period",
     "replica-announced",
     "replica-ignore-maxmemory",
@@ -280,6 +281,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     let (mut counts_slots, mut is_relaxed, mut named) = (None, None, None);
     let (mut is_timed, mut percentiles, mut level) = (None, None, None);
     let (mut origin, mut link_memory, mut locale) = (None, None, None);
+    let mut packing = None;
     let mut listeners = listening::Change::default();
     let mut endings = Vec::new();
     for pair in pairs.chunks(2) {
@@ -429,6 +431,13 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
             is_relaxed = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
             continue;
         }
+        if name == lzf::SETTING
+            && let Some(value) = value
+        {
+            let read = lzf::read_choice(value);
+            packing = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
+            continue;
+        }
         if let Some(reason) = find_kept(&name) {
             let is_same = value.is_some_and(|value| config_file::is_fixed(&name, value));
             is_same
@@ -537,6 +546,9 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     }
     if let Some(is_relaxed) = is_relaxed {
         valkey_format::relax(is_relaxed);
+    }
+    if let Some(packing) = packing {
+        lzf::choose(packing);
     }
     if let Some(password) = password {
         *hold(&PASSWORD) = password.to_vec();
