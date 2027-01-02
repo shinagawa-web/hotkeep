@@ -160,7 +160,11 @@ fn connections_follow_the_loaded_users() {
     run(&mut connection, "PUBLISH other 1", b":1\r\n");
     kept.expect_reply(b"*3\r\n$7\r\nmessage\r\n$5\r\nother\r\n$1\r\n1\r\n");
     run(&mut alice, "SET a1 1", OK);
-    run(&mut alice, "SET b1 1", b"-NOPERM No permissions to access a key\r\n");
+    run(
+        &mut alice,
+        "SET b1 1",
+        b"-NOPERM No permissions to access a key\r\n",
+    );
 }
 
 #[test]
@@ -170,15 +174,30 @@ fn a_wrong_file_changes_nothing() {
     let before = list(&mut connection);
     let path = users.path();
     for (text, error) in [
-        ("user", format!("{path}:1 should start with user keyword followed by the username. ")),
-        ("users bob", format!("{path}:1 should start with user or role keyword. ")),
-        ("\nrole", format!("{path}:2: role line requires a role name. ")),
+        (
+            "user",
+            format!("{path}:1 should start with user keyword followed by the username. "),
+        ),
+        (
+            "users bob",
+            format!("{path}:1 should start with user or role keyword. "),
+        ),
+        (
+            "\nrole",
+            format!("{path}:2: role line requires a role name. "),
+        ),
         (
             "role a,b",
             format!("{path}:1: invalid role name 'a,b': Role names can't contain commas. "),
         ),
-        ("role a\nrole a", "WARNING: Duplicate role 'a' found on line 2. ".into()),
-        ("user a\nuser a", "WARNING: Duplicate user 'a' found on line 2. ".into()),
+        (
+            "role a\nrole a",
+            "WARNING: Duplicate role 'a' found on line 2. ".into(),
+        ),
+        (
+            "user a\nuser a",
+            "WARNING: Duplicate user 'a' found on line 2. ".into(),
+        ),
         (
             "role a on",
             format!("{path}:1: Error in ACL SETROLE modifier 'on': Syntax error. "),
@@ -194,15 +213,16 @@ fn a_wrong_file_changes_nothing() {
         ("user a wrong db=a", format!("{path}:1: Syntax error. ")),
         (
             "user a role=b\nuser b nothing",
-            format!(
-                "{path}:1: The specified ACL role does not exist. {path}:2: Syntax error. "
-            ),
+            format!("{path}:1: The specified ACL role does not exist. {path}:2: Syntax error. "),
         ),
         (
             "user a\tb on",
             format!("'{path}:1: username 'a\tb' contains invalid characters. "),
         ),
-        ("user a (+get", format!("{path}:1: Unmatched parenthesis in selector definition.")),
+        (
+            "user a (+get",
+            format!("{path}:1: Unmatched parenthesis in selector definition."),
+        ),
     ] {
         users.write(text);
         let error = format!("-ERR {error}{UNCHANGED}\r\n");
@@ -217,10 +237,17 @@ fn a_missing_file_is_an_error() {
     let (_server, mut connection) = users.start();
     fs::remove_file(&users.0).unwrap();
     let reason = "No such file or directory";
-    let error = format!("-ERR Error loading ACLs, opening file '{}': {reason}\r\n", users.path());
+    let error = format!(
+        "-ERR Error loading ACLs, opening file '{}': {reason}\r\n",
+        users.path()
+    );
     run(&mut connection, "ACL LOAD", error.as_bytes());
     run(&mut connection, "ACL SAVE", OK);
-    assert!(fs::read_to_string(&users.0).unwrap().starts_with("user alice on nopass "));
+    assert!(
+        fs::read_to_string(&users.0)
+            .unwrap()
+            .starts_with("user alice on nopass ")
+    );
 }
 
 #[test]
@@ -245,7 +272,11 @@ fn without_a_file_users_are_not_saved() {
     for line in ["ACL LOAD", "ACL SAVE"] {
         run(&mut connection, line, error);
     }
-    run(&mut connection, "CONFIG GET aclfile", b"*2\r\n$7\r\naclfile\r\n$0\r\n\r\n");
+    run(
+        &mut connection,
+        "CONFIG GET aclfile",
+        b"*2\r\n$7\r\naclfile\r\n$0\r\n\r\n",
+    );
     let error = b"-ERR CONFIG SET failed (possibly related to argument 'aclfile') - can't set \
         immutable config\r\n";
     run(&mut connection, "CONFIG SET aclfile users", error);
