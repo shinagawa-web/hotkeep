@@ -114,7 +114,7 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
         | (b"FUNCTION" | b"SCRIPT" | b"XGROUP" | b"XINFO", b"HELP")
         | (b"CONFIG", b"RESETSTAT")
         | (b"PUBSUB", b"NUMPAT") => 2..=2,
-        (b"COMMAND", b"INFO")
+        (b"COMMAND", b"INFO" | b"LIST")
         | (b"FUNCTION", b"LIST")
         | (b"PUBSUB", b"CHANNELS" | b"NUMSUB" | b"SHARDCHANNELS" | b"SHARDNUMSUB") => 2..=MANY,
         (b"SCRIPT", b"KILL") | (b"FUNCTION", b"DUMP" | b"KILL" | b"STATS") => 2..=2,
@@ -309,6 +309,28 @@ fn describe_commands(
     Some(())
 }
 
+fn find_names(filter: &[Key]) -> Outcome<Vec<&'static str>> {
+    let names = descriptions::list_names();
+    let (by, kind, wanted) = match filter {
+        [] => return Ok(names.map(|(name, _)| name).collect()),
+        [by, kind, wanted] => (by, kind, wanted.to_ascii_lowercase()),
+        _ => return Err(SYNTAX_ERROR),
+    };
+    let has_category = |categories: &str| {
+        let mut categories = categories.split(' ');
+        categories.any(|category| category.as_bytes() == wanted)
+    };
+    let is_wanted: &dyn Fn(&str, &str) -> bool =
+        match (&*by.to_ascii_uppercase(), &*kind.to_ascii_uppercase()) {
+            (b"FILTERBY", b"ACLCAT") => &|_, categories| has_category(categories),
+            (b"FILTERBY", b"PATTERN") => &|name, _| scan::matches(&wanted, name.as_bytes()),
+            (b"FILTERBY", b"MODULE") => return Ok(Vec::new()),
+            _ => return Err(SYNTAX_ERROR),
+        };
+    let found = names.filter(|(name, [_, categories, _])| is_wanted(name, categories));
+    Ok(found.map(|(name, _)| name).collect())
+}
+
 fn describe_all(protocol: i64, replies: &mut Vec<u8>) {
     let described = &DESCRIBED[usize::from(protocol == 3)];
     let all = described.get_or_init(|| {
@@ -369,6 +391,10 @@ pub fn run(
         (b"COMMAND", b"COUNT", _) => write!(replies, ":{}\r\n", NAMES.len()).ok()?,
         (b"COMMAND", b"GETKEYS", [_, _, words @ ..]) => match commands::show_keys(words) {
             Ok(keys) => bulks('*', keys.len(), keys.into_iter(), replies)?,
+            Err(error) => replies.extend(error.as_bytes()),
+        },
+        (b"COMMAND", b"LIST", [_, _, filter @ ..]) => match find_names(filter) {
+            Ok(names) => bulks('*', names.len(), names.into_iter(), replies)?,
             Err(error) => replies.extend(error.as_bytes()),
         },
         (b"COMMAND", _, [_, _, names @ ..]) if !names.is_empty() => {
