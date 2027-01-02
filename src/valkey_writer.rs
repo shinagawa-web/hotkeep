@@ -1,6 +1,6 @@
 use crate::stream::{Block, Entry, Id, Stream};
 use crate::stream_groups::{Pending, Readers};
-use crate::valkey_format::add_up_after;
+use crate::valkey_format::add_up;
 use crate::whole::read_whole;
 use crate::{Group, Hash, NEVER, Outcome, Set, View};
 
@@ -36,7 +36,7 @@ pub fn write_dump(value: View, bytes: &mut Vec<u8>) -> Outcome<()> {
     bytes.push(find_kind(value)?);
     write_content(value, bytes)?;
     bytes.extend(VERSION.to_le_bytes());
-    let sum = add_up_after(0, &bytes[start..]);
+    let sum = add_up(0, &bytes[start..]);
     bytes.extend(sum.to_le_bytes());
     Ok(())
 }

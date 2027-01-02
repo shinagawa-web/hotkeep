@@ -16,7 +16,7 @@ use crate::clients::{Client, REPLICA};
 use crate::commands::{self, Shards};
 use crate::reader::Reader;
 use crate::replicas::{CONFIRMED, first_of, new_name, show_once, write_request};
-use crate::valkey_format::add_up_after;
+use crate::valkey_format::add_up;
 use crate::valkey_writer::{find_kind, write_content, write_length, write_text};
 use crate::{
     Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table, database_count,
@@ -603,7 +603,7 @@ impl Writer {
     }
 
     fn add_up(&mut self) {
-        self.sum = add_up_after(self.sum, &self.bytes[self.summed..]);
+        self.sum = add_up(self.sum, &self.bytes[self.summed..]);
         self.summed = self.bytes.len();
     }
 
