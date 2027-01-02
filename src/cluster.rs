@@ -1628,10 +1628,8 @@ fn show_shards(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Optio
             let (id, address) = (node.id.to_string(), node.place.show_address());
             let port = node.place.port;
             let role = ["master", "replica"][usize::from(node.primary.is_some())];
-            let health = match node.failed {
-                true => "fail",
-                false => ["online", "loading"][usize::from(is_loading(cluster, node))],
-            };
+            let state = usize::from(is_loading(cluster, node)) + 2 * usize::from(node.failed);
+            let health = ["online", "loading", "fail", "fail"][state];
             bulks_alone(&["id", &id], replies)?;
             write!(replies, "$4\r\nport\r\n:{port}\r\n").ok()?;
             let endpoint = find_endpoint(node.place, &node.name).unwrap_or_default();
