@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::ops::{Range, RangeInclusive};
 use std::path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -129,6 +129,7 @@ struct State {
     is_removing: bool,
     waiting: VecDeque<(u64, Letter)>,
     links: BTreeMap<(IpAddr, u16), Arc<Link>>,
+    incoming: Vec<Weak<Incoming>>,
     runtime: Handle,
 }
 
@@ -143,6 +144,21 @@ struct Link {
     queue: Mutex<Queue>,
     news: Notify,
     is_open: AtomicBool,
+    created: AtomicU64,
+}
+
+pub struct Incoming {
+    node: Id,
+    created: u64,
+}
+
+struct ShownLink {
+    direction: &'static str,
+    node: Id,
+    created: u64,
+    events: &'static str,
+    allocated: usize,
+    used: usize,
 }
 
 impl Queue {
@@ -179,6 +195,31 @@ impl Link {
             self.news.notified().await;
         }
     }
+
+    fn show(&self, node: Id) -> ShownLink {
+        let queue = hold(&self.queue);
+        ShownLink {
+            direction: "to",
+            node,
+            created: self.created.load(Relaxed),
+            events: ["w", ""][usize::from(queue.letters.is_empty())],
+            allocated: queue.bytes,
+            used: queue.bytes - queue.letters.len() * LETTER_COST,
+        }
+    }
+}
+
+impl Incoming {
+    fn show(&self) -> ShownLink {
+        ShownLink {
+            direction: "from",
+            node: self.node,
+            created: self.created,
+            events: "r",
+            allocated: 0,
+            used: 0,
+        }
+    }
 }
 
 impl State {
@@ -199,6 +240,30 @@ impl State {
     fn is_linked(&self, place: &Place) -> bool {
         let link = self.links.get(&(place.address, place.port));
         link.is_some_and(|link| link.is_open.load(Relaxed))
+    }
+
+    fn note_incoming(&mut self, node: Id, link: &mut Option<Arc<Incoming>>) {
+        if link.as_ref().is_none_or(|link| link.node != node) {
+            let created = link.as_ref().map_or(now() as u64, |link| link.created);
+            let new = Arc::new(Incoming { node, created });
+            self.incoming.push(Arc::downgrade(&new));
+            *link = Some(new);
+            self.incoming.retain(|link| link.strong_count() > 0);
+        }
+    }
+
+    fn shown_links(&self) -> Vec<ShownLink> {
+        let incoming: Vec<_> = self.incoming.iter().filter_map(Weak::upgrade).collect();
+        let places = self.cluster.known_places();
+        let links = places.flat_map(|(id, place)| {
+            let link = self.links.get(&(place.address, place.port));
+            let link =
+                link.filter(|link| link.is_open.load(Relaxed) && Arc::strong_count(link) > 1);
+            let from = incoming.iter().filter(move |link| link.node == id);
+            let to = link.map(|link| link.show(id));
+            to.into_iter().chain(from.map(|link| link.show()))
+        });
+        links.collect()
     }
 
     fn drop_old(&mut self) {
@@ -350,6 +415,7 @@ async fn carry(address: (IpAddr, u16), link: Arc<Link>) {
         if stream.is_none() {
             let opened = timeout(LINK_LIMIT, connect(address)).await;
             stream = opened.ok().and_then(Result::ok);
+            link.created.store(now() as u64, Relaxed);
         }
         let Some(open) = stream.take() else {
             *hold(&link.queue) = Queue::default();
@@ -429,6 +495,7 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
         is_removing: false,
         waiting: VecDeque::new(),
         links: BTreeMap::new(),
+        incoming: Vec::new(),
         runtime: runtime.handle().clone(),
     };
     state.renew();
@@ -500,6 +567,31 @@ fn write_changes() -> Option<()> {
     written.ok()?;
     state.saved = next;
     state.follow()
+}
+
+fn write_at_once() -> Option<io::Result<()>> {
+    let _writing = hold(&WRITING);
+    let state = hold(STATE.get()?);
+    let (file, bytes) = (state.file.clone(), state.next.bytes.clone());
+    drop(state);
+    let written = write_file(&file, &bytes);
+    if written.is_ok() {
+        hold(STATE.get()?).saved.bytes = bytes;
+    }
+    Some(written)
+}
+
+fn save_file(replies: &mut Vec<u8>) -> Option<()> {
+    let reply = write_at_once()?.map_or_else(
+        |error| {
+            let error = error.to_string();
+            let reason = error.split(" (os error").next().unwrap_or_default();
+            format!("-ERR error saving the cluster node config: {reason}\r\n")
+        },
+        |()| "+OK\r\n".into(),
+    );
+    replies.extend(reply.into_bytes());
+    Some(())
 }
 
 fn show_place(place: Place) -> (String, u16) {
@@ -632,11 +724,12 @@ fn change_slots(slots: &[usize], held: &mut Locks) -> Option<()> {
     Some(())
 }
 
-pub fn receive(words: &[Key], stream: &TcpStream) -> Option<()> {
+pub fn receive(words: &[Key], stream: &TcpStream, link: &mut Option<Arc<Incoming>>) -> Option<()> {
     match words {
         [bytes] => {
             let message = Message::read_letter(bytes)?;
             let (from, is_hold) = (message.from, message.kind == HOLD);
+            hold(STATE.get()?).note_incoming(from, link);
             let here = stream.local_addr().ok()?.ip().to_canonical();
             let there = stream.peer_addr().ok()?.ip().to_canonical();
             let offset = replicas::find_offset();
@@ -1116,6 +1209,21 @@ fn show_shards(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Optio
     Some(())
 }
 
+fn show_links(links: &[ShownLink], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+    write_integer(b'*', links.len() as i64, replies);
+    for link in links {
+        replies.extend(map(protocol, 6).into_bytes());
+        bulks_alone(&["direction", link.direction], replies)?;
+        bulks_alone(&["node", &link.node.to_string(), "create-time"], replies)?;
+        write_integer(b':', link.created as i64, replies);
+        bulks_alone(&["events", link.events, "send-buffer-allocated"], replies)?;
+        write_integer(b':', link.allocated as i64, replies);
+        bulks_alone(&["send-buffer-used"], replies)?;
+        write_integer(b':', link.used as i64, replies);
+    }
+    Some(())
+}
+
 fn show(subcommand: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let state = STATE.get()?.lock().ok()?;
     let cluster = &state.cluster;
@@ -1125,6 +1233,7 @@ fn show(subcommand: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
             protocol,
             replies,
         ),
+        b"LINKS" => show_links(&state.shown_links(), protocol, replies),
         b"MYID" => bulk(cluster.me.to_string().as_bytes(), replies),
         b"MYSHARDID" => {
             let me = cluster.nodes.get(&cluster.me)?;
@@ -1207,9 +1316,12 @@ pub fn run(
             }
             replies.extend(reply.into_bytes());
         }
-        (b"INFO" | b"MYID" | b"MYSHARDID" | b"NODES" | b"SHARDS" | b"SLOTS", _, true) => {
-            show(subcommand, protocol, replies)?
-        }
+        (
+            b"INFO" | b"LINKS" | b"MYID" | b"MYSHARDID" | b"NODES" | b"SHARDS" | b"SLOTS",
+            _,
+            true,
+        ) => show(subcommand, protocol, replies)?,
+        (b"SAVECONFIG", _, true) => save_file(replies)?,
         (b"REPLICAS" | b"SLAVES", [name], true) => show_replicas(name, replies)?,
         (b"COUNT-FAILURE-REPORTS", [name], true) => count_reports(name, replies)?,
         (b"COUNTKEYSINSLOT", [slot], true) => match read_slot(slot, BAD_SLOT) {
