@@ -15,8 +15,8 @@ use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
     bulks, calls, channels, cluster, commands, config_file, digests, events, hash_key, help,
     importing, keys, latency_graph, limits, listening, lock_shard, missing, now, parse_number,
-    read_memory_limit, read_memory_policy, replicas, set_kind, shorten, show_text, slot_stats,
-    tracking, users, uses, valkey_format, wrong_number, zone,
+    read_memory_limit, read_memory_policy, replicas, set_kind, settings, shorten, show_text,
+    slot_stats, tracking, users, uses, valkey_format, wrong_number, zone,
 };
 
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
@@ -75,8 +75,10 @@ const OTHER_SETTINGS: &[&str] = &[
     "protected-mode",
     valkey_format::SETTING,
     "repl-ping-slave-period",
+    "replica-serve-stale-data",
     "requirepass",
     "save",
+    "slave-serve-stale-data",
     "slowlog-log-slower-than",
     "slowlog-max-len",
     "stop-writes-on-bgsave-error",
@@ -346,7 +348,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
             password = value;
             continue;
         }
-        if let Some(switch) = cluster::find_switch(&name)
+        if let Some(switch) = cluster::find_switch(settings::find_name(&name))
             && let Some(value) = value
         {
             let read = cluster::read_switch(value);

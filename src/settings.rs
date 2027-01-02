@@ -14,13 +14,14 @@ const POLICIES: [&str; 8] = [
     "allkeys-random",
     "noeviction",
 ];
-const ALIASES: [(&str, &str); 9] = [
+const ALIASES: [(&str, &str); 10] = [
     ("lua-time-limit", "busy-reply-threshold"),
     ("masterauth", "primaryauth"),
     ("masteruser", "primaryuser"),
     ("min-slaves-max-lag", "min-replicas-max-lag"),
     ("min-slaves-to-write", "min-replicas-to-write"),
     ("repl-ping-slave-period", "repl-ping-replica-period"),
+    ("slave-serve-stale-data", "replica-serve-stale-data"),
     ("slaveof", "replicaof"),
     (
         "slowlog-log-slower-than",
@@ -60,6 +61,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("priority-subnets", "string", &[]),
     ("protected-mode", "bool", &[]),
     (valkey_format::SETTING, "enum", &[]),
+    ("replica-serve-stale-data", "bool", &[]),
     ("replicaof", "special", &["immutable", "multi-arg"]),
     ("requirepass", "string", &["sensitive"]),
     ("save", "special", &["multi-arg"]),

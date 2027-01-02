@@ -195,6 +195,7 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--repl-ping-replica-period <seconds>] [--repl-backlog-ttl <seconds>] \
     [--repl-backlog-size <bytes>] \
     [--min-replicas-to-write <number>] [--min-replicas-max-lag <seconds>] \
+    [--replica-serve-stale-data yes|no] \
     [--lfu-decay-time <minutes>] \
     [--shutdown-timeout <seconds>] [--stop-writes-on-bgsave-error yes|no] \
     [--client-query-buffer-limit <bytes>] \
@@ -938,6 +939,9 @@ impl Transaction {
         let [compared, used] = errors;
         let full = self.is_refused().then(|| EXEC_OUT_OF_MEMORY.into());
         let refusal = replicas::find_refusal().filter(|_| self.changes_data());
+        let mut requests = self.requests.iter();
+        let stale = requests.find_map(|(name, words)| replicas::find_stale_refusal(name, words));
+        let refusal = refusal.or(stale);
         let refusal = refusal.map(|error| {
             let reason = error.trim_start_matches('-');
             format!("-EXECABORT Transaction discarded because of: {reason}")
@@ -3929,7 +3933,8 @@ async fn answer(
     let is_write = || commands::is_valid_write(name, request) || scripts::is_write(name, request);
     let is_ping = |refusal| refusal == saving::NOT_KEPT && name == b"PING";
     let refusal = replicas::find_refusal();
-    if let Some(refusal) = refusal.filter(|refusal| is_write() || is_ping(*refusal)) {
+    let refusal = refusal.filter(|refusal| is_write() || is_ping(*refusal));
+    if let Some(refusal) = refusal.or_else(|| replicas::find_stale_refusal(name, request)) {
         if let Some(open) = transaction {
             open.failed = true;
         }
