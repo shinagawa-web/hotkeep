@@ -614,8 +614,12 @@ impl State {
         state * u8::from(owner.is_some())
     }
 
+    fn find_primary(&self) -> Option<Id> {
+        self.cluster.my_primary().map(|primary| primary.id)
+    }
+
     fn find_states(&self, is_stopped: bool, is_holding: bool) -> Vec<u8> {
-        let primary = self.cluster.my_primary().map(|primary| primary.id);
+        let primary = self.find_primary();
         let highest = [u8::MAX, STOPPED][usize::from(is_stopped)];
         let states = (0..SLOTS).map(|slot| self.find_state(slot, primary, is_holding));
         states.map(|state| state.min(highest)).collect()
@@ -1338,8 +1342,7 @@ fn find_server(slot: usize) -> Option<u8> {
 
 fn find_state_when_down(slot: usize) -> Option<u8> {
     let state = STATE.get()?.lock().ok()?;
-    let primary = state.cluster.my_primary().map(|primary| primary.id);
-    Some(state.find_state(slot, primary, state.is_holding()))
+    Some(state.find_state(slot, state.find_primary(), state.is_holding()))
 }
 
 pub fn is_down_for(key: Option<&Key>) -> bool {
