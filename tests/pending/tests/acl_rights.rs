@@ -1,3 +1,4 @@
+use std::time::Duration;
 use support::{Connection, OK, OwnServer, request, run, start_server};
 
 const PONG: &[u8] = b"+PONG\r\n";
@@ -5,6 +6,7 @@ const QUEUED: &[u8] = b"+QUEUED\r\n";
 const MISSING: &[u8] = b"$-1\r\n";
 const NO_KEY: &[u8] = b"-NOPERM No permissions to access a key\r\n";
 const NO_CHANNEL: &[u8] = b"-NOPERM No permissions to access a channel\r\n";
+const LIMIT: Duration = Duration::from_secs(20);
 
 fn split(line: &str) -> Vec<u8> {
     let words: Vec<_> = line.split(' ').map(str::as_bytes).collect();
@@ -54,8 +56,16 @@ fn expect_no_keys(connection: &mut Connection, lines: &[&str]) {
 fn expect_allowed(connection: &mut Connection, lines: &[&str]) {
     for line in lines {
         let reply = ask(connection, &[line]);
-        assert!(!reply.contains("NOPERM") && !reply.contains("denied"), "{line}: {reply}");
+        assert!(
+            !reply.contains("NOPERM") && !reply.contains("denied"),
+            "{line}: {reply}"
+        );
     }
+}
+
+fn expect_closed(connection: &mut Connection) {
+    let (received, is_closed) = connection.receive_for(LIMIT);
+    assert!(received.is_empty() && is_closed, "{received:?}");
 }
 
 #[test]
@@ -72,7 +82,10 @@ fn only_allowed_commands_run() {
 fn an_unknown_command_or_a_wrong_count_is_told_before_the_right() {
     let (_server, _, mut alice) = start("");
     let unknown = ask(&mut alice, &["NOTHING a"]);
-    assert!(unknown.starts_with("-ERR unknown command 'NOTHING'"), "{unknown}");
+    assert!(
+        unknown.starts_with("-ERR unknown command 'NOTHING'"),
+        "{unknown}"
+    );
     let error = b"-ERR wrong number of arguments for 'get' command\r\n";
     run(&mut alice, "GET", error);
     expect_no_command(&mut alice, "GET key", "get");
@@ -85,7 +98,7 @@ fn some_commands_are_always_allowed() {
     run(&mut alice, "RESET", b"+RESET\r\n");
     run(&mut alice, "AUTH alice again", OK);
     run(&mut alice, "QUIT", OK);
-    alice.expect_closed();
+    expect_closed(&mut alice);
 }
 
 #[test]
@@ -107,7 +120,10 @@ fn a_first_argument_can_be_allowed_alone() {
 #[test]
 fn only_keys_of_the_patterns_can_be_used() {
     let (_server, _, mut alice) = start("~a* ~[bc]? +@all");
-    expect_allowed(&mut alice, &["SET a1 1", "MGET a1 b1 c2", "DBSIZE", "KEYS *"]);
+    expect_allowed(
+        &mut alice,
+        &["SET a1 1", "MGET a1 b1 c2", "DBSIZE", "KEYS *"],
+    );
     expect_no_keys(
         &mut alice,
         &[
@@ -135,11 +151,27 @@ fn reading_and_writing_are_different_rights() {
     let (_server, _, mut alice) = start("%R~r* %W~w* +@all");
     expect_allowed(
         &mut alice,
-        &["GET r1", "SET w1 1", "COPY r1 w2", "DEL w1", "EXISTS r1", "EXISTS w1", "TYPE w1"],
+        &[
+            "GET r1",
+            "SET w1 1",
+            "COPY r1 w2",
+            "DEL w1",
+            "EXISTS r1",
+            "EXISTS w1",
+            "TYPE w1",
+        ],
     );
     expect_no_keys(
         &mut alice,
-        &["GET w1", "SET r1 1", "COPY w1 w2", "SET w1 1 GET", "GETDEL w1", "INCR w1", "DEL r1"],
+        &[
+            "GET w1",
+            "SET r1 1",
+            "COPY w1 w2",
+            "SET w1 1 GET",
+            "GETDEL w1",
+            "INCR w1",
+            "DEL r1",
+        ],
     );
 }
 
@@ -156,9 +188,8 @@ fn sort_reads_other_keys_only_with_the_right_to_all() {
     expect_allowed(&mut alice, &["RPUSH a1 2 1", "SORT a1", "SORT a1 STORE a2"]);
     expect_no_keys(&mut alice, &["SORT a1 STORE d1"]);
     for (option, line) in [("BY", "SORT a1 BY w_*"), ("GET", "SORT_RO a1 GET v_*")] {
-        let error = format!(
-            "-ERR {option} option of SORT denied due to insufficient ACL permissions.\r\n"
-        );
+        let error =
+            format!("-ERR {option} option of SORT denied due to insufficient ACL permissions.\r\n");
         run(&mut alice, line, error.as_bytes());
     }
     run(&mut connection, "ACL SETUSER alice %R~*", OK);
@@ -211,8 +242,12 @@ fn a_listener_that_loses_a_channel_is_disconnected() {
     let mut other = log_in(&server);
     let subscribed = b"*3\r\n$9\r\nsubscribe\r\n$4\r\nmore\r\n:1\r\n";
     run(&mut other, "SUBSCRIBE more", subscribed);
-    run(&mut connection, "ACL SETUSER alice resetchannels &news*", OK);
-    other.expect_closed();
+    run(
+        &mut connection,
+        "ACL SETUSER alice resetchannels &news*",
+        OK,
+    );
+    expect_closed(&mut other);
     run(&mut connection, "PUBLISH news1 a", b":1\r\n");
     alice.expect_reply(b"*3\r\n$7\r\nmessage\r\n$5\r\nnews1\r\n$1\r\na\r\n");
 }
@@ -234,7 +269,11 @@ fn the_user_default_can_be_limited_too() {
     run(&mut connection, "ACL SETUSER default -set", OK);
     let error = b"-NOPERM User default has no permissions to run the 'set' command\r\n";
     run(&mut other, "SET key value", error);
-    run(&mut connection, "ACL SETUSER default +set resetkeys ~a*", OK);
+    run(
+        &mut connection,
+        "ACL SETUSER default +set resetkeys ~a*",
+        OK,
+    );
     run(&mut other, "SET key value", NO_KEY);
     run(&mut other, "MGET a1 key", NO_KEY);
     run(&mut other, "SET a1 value", OK);
@@ -261,7 +300,13 @@ fn a_refused_command_spoils_a_transaction() {
 fn rights_are_checked_again_when_a_transaction_runs() {
     let (_server, mut connection, mut alice) = start("~* &* +@all");
     run(&mut alice, "MULTI", OK);
-    for line in ["SET a1 1", "SET d1 1", "INCR a1", "PUBLISH other a", "GET a1"] {
+    for line in [
+        "SET a1 1",
+        "SET d1 1",
+        "INCR a1",
+        "PUBLISH other a",
+        "GET a1",
+    ] {
         run(&mut alice, line, QUEUED);
     }
     let rules = "ACL SETUSER alice resetkeys ~a* resetchannels -incr";
@@ -300,26 +345,44 @@ fn a_script_has_the_rights_of_its_caller() {
     let done = eval("return redis.call('SET', KEYS[1], 1)", &["a1"]);
     assert!(done.starts_with("+OK"), "{done}");
     let refused = eval("return 1", &["d1"]);
-    assert!(refused.starts_with("-NOPERM No permissions to access a key"), "{refused}");
+    assert!(
+        refused.starts_with("-NOPERM No permissions to access a key"),
+        "{refused}"
+    );
     for (script, reason) in [
-        ("return redis.call('GET', 'd1')", "No permissions to access a key"),
-        ("return redis.call('PUBLISH', 'other', 1)", "No permissions to access a channel"),
+        (
+            "return redis.call('GET', 'd1')",
+            "No permissions to access a key",
+        ),
+        (
+            "return redis.call('PUBLISH', 'other', 1)",
+            "No permissions to access a channel",
+        ),
         (
             "return redis.call('INCR', 'a1')",
             "User alice has no permissions to run the 'incr' command",
         ),
     ] {
         let refused = eval(script, &[]);
-        assert!(refused.starts_with("-ERR ACL failure in script: "), "{refused}");
+        assert!(
+            refused.starts_with("-ERR ACL failure in script: "),
+            "{refused}"
+        );
         assert!(refused.contains(reason), "{refused}");
     }
     let caught = eval("return redis.pcall('GET', 'd1')['err']", &[]);
     assert!(caught.contains("ACL failure in script"), "{caught}");
     let checked = "return {redis.acl_check_cmd('GET', 'a1'), redis.acl_check_cmd('GET', 'd1'), 1}";
     let checked = eval(checked, &[]);
-    assert!(checked.starts_with("*3\r\n:1\r\n$-1\r\n:1\r\n"), "{checked}");
+    assert!(
+        checked.starts_with("*3\r\n:1\r\n$-1\r\n:1\r\n"),
+        "{checked}"
+    );
     let unknown = eval("return redis.acl_check_cmd('NOTHING')", &[]);
-    assert!(unknown.contains("Invalid command passed to server.acl_check_cmd()"), "{unknown}");
+    assert!(
+        unknown.contains("Invalid command passed to server.acl_check_cmd()"),
+        "{unknown}"
+    );
 }
 
 #[test]
@@ -327,14 +390,27 @@ fn dryrun_tells_whether_a_user_may_run_a_command() {
     let (_server, mut connection, _) = start("~a* &news +@all -set");
     for (line, reply) in [
         ("GET a1", "+OK"),
-        ("GET d1", "User alice has no permissions to access the 'd1' key"),
-        ("SET a1 1", "User alice has no permissions to run the 'set' command"),
-        ("PUBLISH other 1", "User alice has no permissions to access the 'other' channel"),
+        (
+            "GET d1",
+            "User alice has no permissions to access the 'd1' key",
+        ),
+        (
+            "SET a1 1",
+            "User alice has no permissions to run the 'set' command",
+        ),
+        (
+            "PUBLISH other 1",
+            "User alice has no permissions to access the 'other' channel",
+        ),
         ("NOTHING", "-ERR Command 'NOTHING' not found"),
         ("GET", "-ERR wrong number of arguments for 'get' command"),
     ] {
         let asked = ask(&mut connection, &[&format!("ACL DRYRUN alice {line}")]);
-        assert_eq!(asked.trim_end().rsplit("\r\n").next(), Some(reply), "{line}");
+        assert_eq!(
+            asked.trim_end().rsplit("\r\n").next(),
+            Some(reply),
+            "{line}"
+        );
     }
     let error = b"-ERR User 'bob' not found\r\n";
     run(&mut connection, "ACL DRYRUN bob GET a1", error);

@@ -1,10 +1,11 @@
+use std::time::Duration;
 use support::{Connection, OK, OwnServer, request, run, start_server};
 
 const PONG: &[u8] = b"+PONG\r\n";
-const WRONG: &str =
-    "-WRONGPASS invalid username-password pair or user is disabled.\r\n";
+const WRONG: &str = "-WRONGPASS invalid username-password pair or user is disabled.\r\n";
 const SECRET: &str = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b";
 const OTHER: &str = "d9298a10d1b0735837dc4bd85dac641b0f3cef27a47e5d53a54f2f3f5b2fcffa";
+const LIMIT: Duration = Duration::from_secs(20);
 
 fn split(line: &str) -> Vec<u8> {
     let words: Vec<_> = line.split(' ').map(str::as_bytes).collect();
@@ -58,6 +59,11 @@ fn expect_refused(rule: &str, reason: &str) {
     run(&mut connection, "ACL USERS", list(&["default"]).as_bytes());
 }
 
+fn expect_closed(connection: &mut Connection) {
+    let (received, is_closed) = connection.receive_for(LIMIT);
+    assert!(received.is_empty() && is_closed, "{received:?}");
+}
+
 #[test]
 fn a_connection_starts_as_the_user_default() {
     let (_server, mut connection) = start();
@@ -92,7 +98,10 @@ fn a_later_rule_replaces_an_earlier_one_for_the_same_command() {
         "+config|get +config|set +config",
         "off resetchannels -@all +config",
     );
-    expect_rules("+@all -config +config|get", "off resetchannels +@all -config +config|get");
+    expect_rules(
+        "+@all -config +config|get",
+        "off resetchannels +@all -config +config|get",
+    );
     expect_rules("+get +set nocommands", "off resetchannels -@all");
     expect_rules("+select|0", "off resetchannels -@all +select|0");
 }
@@ -101,17 +110,29 @@ fn a_later_rule_replaces_an_earlier_one_for_the_same_command() {
 fn keys_channels_and_passwords_can_be_taken_back() {
     expect_rules("~a ~b resetkeys ~c", "off ~c resetchannels -@all");
     expect_rules("&a &b resetchannels &c", "off resetchannels &c -@all");
-    expect_rules(">secret >other <secret", &format!("off #{OTHER} resetchannels -@all"));
+    expect_rules(
+        ">secret >other <secret",
+        &format!("off #{OTHER} resetchannels -@all"),
+    );
     expect_rules(&format!(">secret !{SECRET}"), "off resetchannels -@all");
     expect_rules(">secret resetpass", "off resetchannels -@all");
-    expect_rules("on >secret allkeys allchannels +get reset", "off resetchannels -@all");
+    expect_rules(
+        "on >secret allkeys allchannels +get reset",
+        "off resetchannels -@all",
+    );
 }
 
 #[test]
 fn passwords_are_shown_as_their_hash_only() {
     expect_rules(">secret", &format!("off #{SECRET} resetchannels -@all"));
-    expect_rules(&format!("#{SECRET}"), &format!("off #{SECRET} resetchannels -@all"));
-    expect_rules("nopass >secret", &format!("off #{SECRET} resetchannels -@all"));
+    expect_rules(
+        &format!("#{SECRET}"),
+        &format!("off #{SECRET} resetchannels -@all"),
+    );
+    expect_rules(
+        "nopass >secret",
+        &format!("off #{SECRET} resetchannels -@all"),
+    );
     expect_rules(">secret nopass", "off nopass resetchannels -@all");
 }
 
@@ -134,8 +155,14 @@ fn a_wrong_rule_changes_nothing() {
     expect_refused("%~a", "Syntax error");
     expect_refused("%X~a", "Syntax error");
     expect_refused("+get|", "Syntax error");
-    expect_refused("+config|get|a", "Allowing first-arg of a subcommand is not supported");
-    expect_refused("<absent", "The password you are trying to remove from the user does not exist");
+    expect_refused(
+        "+config|get|a",
+        "Allowing first-arg of a subcommand is not supported",
+    );
+    expect_refused(
+        "<absent",
+        "The password you are trying to remove from the user does not exist",
+    );
     let hash = "The password hash must be exactly 64 characters and contain only lowercase \
                 hexadecimal characters";
     expect_refused("#abc", hash);
@@ -209,7 +236,10 @@ fn getuser_describes_a_user() {
     let described = ask(&mut connection, &["HELLO 3", "ACL GETUSER alice"]);
     let start = format!("%8\r\n{}~1\r\n{}", text("flags"), text("on"));
     assert!(described.contains(&start), "{described}");
-    assert!(described.contains(&format!("*1\r\n%4\r\n{}", selector.concat())), "{described}");
+    assert!(
+        described.contains(&format!("*1\r\n%4\r\n{}", selector.concat())),
+        "{described}"
+    );
 }
 
 #[test]
@@ -223,7 +253,11 @@ fn a_user_logs_in_with_any_of_its_passwords() {
         run(&mut alice, "ACL WHOAMI", b"$5\r\nalice\r\n");
     }
     let mut alice = server.connect("alice: ");
-    for line in ["AUTH alice wrong", "AUTH bob secret", &format!("AUTH alice {SECRET}")] {
+    for line in [
+        "AUTH alice wrong",
+        "AUTH bob secret",
+        &format!("AUTH alice {SECRET}"),
+    ] {
         run(&mut alice, line, WRONG.as_bytes());
     }
     run(&mut alice, "ACL WHOAMI", b"$7\r\ndefault\r\n");
@@ -245,7 +279,11 @@ fn a_user_that_is_off_cannot_log_in_but_stays_logged_in() {
 #[test]
 fn hello_logs_a_user_in() {
     let (server, mut connection) = start();
-    run(&mut connection, "ACL SETUSER alice on >secret +@connection +acl", OK);
+    run(
+        &mut connection,
+        "ACL SETUSER alice on >secret +@connection +acl",
+        OK,
+    );
     let mut alice = server.connect("alice: ");
     run(&mut alice, "HELLO 3 AUTH alice wrong", WRONG.as_bytes());
     let greeted = ask(&mut alice, &["HELLO 3 AUTH alice secret SETNAME here"]);
@@ -268,7 +306,7 @@ fn a_removed_user_is_disconnected() {
     run(&mut connection, "ACL DELUSER alice default", error);
     run(&mut alice, "PING", PONG);
     run(&mut connection, "ACL DELUSER alice bob carol", b":2\r\n");
-    alice.expect_closed();
+    expect_closed(&mut alice);
     run(&mut connection, "ACL USERS", list(&["default"]).as_bytes());
 }
 
@@ -279,7 +317,7 @@ fn a_connection_that_removes_its_own_user_gets_the_reply() {
     let mut alice = server.connect("alice: ");
     run(&mut alice, "AUTH alice anything", OK);
     run(&mut alice, "ACL DELUSER alice", b":1\r\n");
-    alice.expect_closed();
+    expect_closed(&mut alice);
 }
 
 #[test]
@@ -289,7 +327,11 @@ fn the_password_of_default_is_the_setting_requirepass() {
     let listed = list(&[&format!("user default on #{SECRET} ~* &* +@all")]);
     run(&mut connection, "ACL LIST", listed.as_bytes());
     let mut other = server.connect("other: ");
-    run(&mut other, "GET key", b"-NOAUTH Authentication required.\r\n");
+    run(
+        &mut other,
+        "GET key",
+        b"-NOAUTH Authentication required.\r\n",
+    );
     run(&mut other, "AUTH default secret", OK);
     run(&mut other, "AUTH secret", OK);
     run(&mut connection, "CONFIG SET requirepass ", OK);
@@ -303,12 +345,20 @@ fn a_password_set_for_default_is_asked_of_new_connections() {
     run(&mut connection, "ACL SETUSER default >secret", OK);
     run(&mut connection, "PING", PONG);
     let mut other = server.connect("other: ");
-    run(&mut other, "GET key", b"-NOAUTH Authentication required.\r\n");
+    run(
+        &mut other,
+        "GET key",
+        b"-NOAUTH Authentication required.\r\n",
+    );
     run(&mut other, "AUTH secret", OK);
     run(&mut other, "GET key", b"$-1\r\n");
     run(&mut connection, "ACL SETUSER default off", OK);
     let mut third = server.connect("third: ");
-    run(&mut third, "GET key", b"-NOAUTH Authentication required.\r\n");
+    run(
+        &mut third,
+        "GET key",
+        b"-NOAUTH Authentication required.\r\n",
+    );
     run(&mut third, "AUTH secret", WRONG.as_bytes());
 }
 
@@ -316,11 +366,24 @@ fn a_password_set_for_default_is_asked_of_new_connections() {
 fn cat_lists_categories_and_their_commands() {
     let (_server, mut connection) = start();
     let categories = ask(&mut connection, &["ACL CAT"]);
-    for name in ["keyspace", "read", "sortedset", "pubsub", "dangerous", "scripting"] {
+    for name in [
+        "keyspace",
+        "read",
+        "sortedset",
+        "pubsub",
+        "dangerous",
+        "scripting",
+    ] {
         assert!(categories.contains(&text(name)), "{categories}");
     }
     let commands = ask(&mut connection, &["ACL CAT Scripting"]);
-    for name in ["eval", "evalsha_ro", "script|load", "fcall", "function|stats"] {
+    for name in [
+        "eval",
+        "evalsha_ro",
+        "script|load",
+        "fcall",
+        "function|stats",
+    ] {
         assert!(commands.contains(&text(name)), "{commands}");
     }
     assert!(!commands.contains(&text("get")), "{commands}");
@@ -341,7 +404,11 @@ fn genpass_makes_passwords_of_the_asked_length() {
         let (start, password) = first.trim_end().split_once("\r\n").unwrap();
         assert_eq!(start, format!("${length}"));
         assert_eq!(password.len(), length);
-        assert!(password.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(
+            password
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        );
         assert!(length < 8 || first != second);
     }
     let error = "-ERR ACL GENPASS argument must be the number of bits for the output password, a \
@@ -359,7 +426,11 @@ fn rules_and_passwords_do_not_show_in_the_slow_log() {
     run(&mut connection, "CONFIG SET slowlog-log-slower-than 0", OK);
     ask(
         &mut connection,
-        &["ACL SETUSER alice on >hidden", "ACL GETUSER alice", "ACL DELUSER alice"],
+        &[
+            "ACL SETUSER alice on >hidden",
+            "ACL GETUSER alice",
+            "ACL DELUSER alice",
+        ],
     );
     let log = ask(&mut connection, &["SLOWLOG GET -1"]);
     for name in ["SETUSER", "GETUSER", "DELUSER"] {
@@ -381,5 +452,5 @@ fn clients_are_listed_and_ended_by_user() {
     let error = b"-ERR No such user 'bob'\r\n";
     run(&mut connection, "CLIENT KILL USER bob", error);
     run(&mut connection, "CLIENT KILL USER alice", b":1\r\n");
-    alice.expect_closed();
+    expect_closed(&mut alice);
 }
