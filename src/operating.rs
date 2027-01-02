@@ -13,10 +13,10 @@ use crate::saving::{self, After, Saving};
 use crate::valkey_format::SKIPS_SUMS;
 use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
-    bulks, calls, channels, cluster, commands, digests, events, hash_key, help, importing, keys,
-    latency_graph, limits, lock_shard, missing, now, parse_number, read_memory_limit,
-    read_memory_policy, replicas, set_kind, shorten, show_text, slot_stats, tracking, users, uses,
-    valkey_format, wrong_number, zone,
+    bulks, calls, channels, cluster, commands, config_file, digests, events, hash_key, help,
+    importing, keys, latency_graph, limits, lock_shard, missing, now, parse_number,
+    read_memory_limit, read_memory_policy, replicas, set_kind, shorten, show_text, slot_stats,
+    tracking, users, uses, valkey_format, wrong_number, zone,
 };
 
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
@@ -77,12 +77,23 @@ const OTHER_SETTINGS: &[&str] = &[
     "slowlog-max-len",
 ];
 
-pub const FIXED_SETTINGS: [&str; 4] = ["appendonly", "cluster-databases", "databases", "save"];
+pub const FIXED_SETTINGS: [&str; 5] = [
+    "appendonly",
+    "cluster-databases",
+    "daemonize",
+    "databases",
+    "save",
+];
+const KEPT_SETTINGS: [(&str, &str); 2] = [
+    ("appendonly", "argument must be 'no'"),
+    ("save", "Invalid save parameters"),
+];
 const IMMUTABLE: &str = "can't set immutable config";
 const PROTECTED: &str = "can't set protected config";
 const REFUSED_SETTINGS: &[(&str, &str)] = &[
     ("aclfile", IMMUTABLE),
     ("cluster-databases", IMMUTABLE),
+    ("daemonize", IMMUTABLE),
     ("databases", IMMUTABLE),
     ("dir", PROTECTED),
 ];
@@ -191,6 +202,11 @@ fn refuse_setting(name: &str, reason: &str) -> String {
     format!("{start} '{name}') - {reason}\r\n")
 }
 
+fn find_kept(name: &str) -> Option<&'static str> {
+    let mut kept = KEPT_SETTINGS.iter();
+    kept.find_map(|(known, reason)| (*known == name).then_some(*reason))
+}
+
 fn refuse_repeats(pairs: &[Key]) -> Result<(), String> {
     let is_even = pairs.len().is_multiple_of(2);
     is_even.then_some(()).ok_or(SYNTAX_ERROR)?;
@@ -202,7 +218,7 @@ fn refuse_repeats(pairs: &[Key]) -> Result<(), String> {
         if let Some((_, reason)) = refused.find(|(known, _)| *known == name) {
             return Err(refuse_setting(&shown, reason));
         }
-        if !is_changeable(&name) {
+        if !is_changeable(&name) && find_kept(&name).is_none() {
             return Err(unknown_setting(&pair[0]));
         }
         let error = refuse_setting(&shown, "duplicate parameter");
@@ -296,6 +312,13 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
         {
             let read = valkey_format::read_check(value);
             is_relaxed = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
+            continue;
+        }
+        if let Some(reason) = find_kept(&name) {
+            let is_same = value.is_some_and(|value| config_file::is_fixed(&name, value));
+            is_same
+                .then_some(())
+                .ok_or(format!("{start}{reason}\r\n"))?;
             continue;
         }
         if name == "requirepass" {
