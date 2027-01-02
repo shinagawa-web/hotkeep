@@ -210,6 +210,12 @@ fn of_database(database: usize) -> [i64; OF_DATABASE] {
     sums(place(database, 0)).map(|sum| sum as i64)
 }
 
+/// The keys of a database, and those of them that end.
+pub fn count_keys(database: usize) -> [usize; 2] {
+    let [keys, ending, ..] = of_database(database);
+    [keys, ending].map(|count| count.max(0) as usize)
+}
+
 pub fn has_ends(database: usize) -> bool {
     [ENDING, WITH_ENDING_FIELDS]
         .iter()

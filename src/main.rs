@@ -109,6 +109,7 @@ mod lists;
 mod long_float;
 mod lua_patterns;
 mod measures;
+mod memory_reports;
 mod migrate;
 mod numbers;
 mod operating;
@@ -2455,6 +2456,7 @@ fn main() -> Result<()> {
     let links = links.transpose()?;
     slot_stats::switch(slot_stats::is_on());
     open(0);
+    memory_reports::note_start();
     saving::load()?;
     cluster::remove_unowned();
     let mut listeners = Vec::new();
@@ -2678,6 +2680,10 @@ fn remove_expired() -> ! {
     loop {
         let time = start.elapsed().as_millis() / REMOVE_PAUSE.as_millis();
         CLOCK.store(CLOCK_START.wrapping_add(time as u32), Relaxed);
+        if operating::IS_PAUSED.load(Relaxed) {
+            thread::sleep(REMOVE_PAUSE);
+            continue;
+        }
         copies::free_left();
         tracking::sweep();
         if !remove_due(operating::removal_time()) {
