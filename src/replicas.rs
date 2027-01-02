@@ -30,9 +30,9 @@ use crate::writer::Writer;
 use crate::{
     BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, View, backlog, blocking, bulk, bulks, cluster, commands, database_count, failover,
-    find_shard, functions, hash_key, hold, importing, keys, now, operating, parse_number, pause,
-    random, read_buffered, read_line, read_request, send, shard_count, valkey_copy, valkey_feed,
-    valkey_words, values, write_integer,
+    find_shard, functions, hash_key, hold, importing, keys, measures, now, operating, parse_number,
+    pause, random, read_buffered, read_line, read_request, send, shard_count, slot_stats,
+    valkey_copy, valkey_feed, valkey_words, values, write_integer,
 };
 
 pub const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
@@ -145,6 +145,7 @@ pub struct Changes {
     texts: Vec<u8>,
     text_count: usize,
     for_valkey: Vec<Part>,
+    slot: usize,
 }
 
 struct Part {
@@ -292,6 +293,7 @@ impl Changes {
     }
 
     pub fn collect(&mut self, table: &mut Table) {
+        self.slot = table.number % SHARDS;
         self.collect_ended(table);
         if table.dirty.is_empty() {
             return;
@@ -346,7 +348,10 @@ impl Changes {
                 self.join();
             }
             self.count = 0;
-            send_to_all(mem::take(&mut self.bytes), for_valkey, databases);
+            let sent = send_to_all(mem::take(&mut self.bytes), for_valkey, databases);
+            if measures::counts_slots() {
+                slot_stats::add(slot_stats::SENT, self.slot, sent as u64);
+            }
         }
     }
 }
@@ -562,11 +567,18 @@ pub fn change_replicas<T>(change: impl FnOnce(&mut BTreeMap<u64, Replica>) -> T)
     Some(result)
 }
 
-fn send_to_all(bytes: Vec<u8>, for_valkey: Option<Vec<u8>>, databases: Option<[usize; 2]>) {
+fn send_to_all(
+    bytes: Vec<u8>,
+    for_valkey: Option<Vec<u8>>,
+    databases: Option<[usize; 2]>,
+) -> usize {
     let length = bytes.len();
-    change_replicas(|replicas| {
+    let sent = change_replicas(|replicas| {
+        let mut sent = 0;
         if backlog::is_on() {
-            backlog::add(databases, for_valkey.as_ref().unwrap_or(&bytes));
+            let bytes = for_valkey.as_ref().unwrap_or(&bytes);
+            backlog::add(databases, bytes);
+            sent = bytes.len() * valkey_feed::count_followers();
         }
         let position = POSITION.fetch_add(length as u64, Relaxed) + length as u64;
         let message = Arc::new(Message {
@@ -579,7 +591,9 @@ fn send_to_all(bytes: Vec<u8>, for_valkey: Option<Vec<u8>>, databases: Option<[u
             let _ = replica.queue.send(message.clone());
             waiting <= QUEUE_LIMIT
         });
+        sent + length * replicas.len()
     });
+    sent.unwrap_or_default()
 }
 
 pub fn are_connected() -> bool {

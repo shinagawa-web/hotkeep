@@ -11,12 +11,15 @@ use crate::calls;
 use crate::clients::{self, Client};
 use crate::commands::{self, Shards};
 use crate::counts::add_to_command;
-use crate::{Key, NAME_LIMIT, PASSWORD, REPLIES_LIMIT, channels, parse_number, random};
+use crate::{
+    Key, NAME_LIMIT, PASSWORD, QUEUED, REPLIES_LIMIT, channels, parse_number, random, slot_stats,
+};
 
 pub const MONITORED: u8 = 1;
 pub const ALL_TIMED: u8 = 2;
 pub const HOT_KEYS: u8 = 4;
 pub const ASLEEP: u8 = 8;
+pub const SLOTS_COUNTED: u8 = 16;
 
 const SHOWN_ARGUMENTS: usize = 32;
 const SHOWN_LENGTH: usize = 128;
@@ -27,6 +30,8 @@ const BUCKETS: usize = 32;
 const KNOWN_LIMIT: usize = 32;
 const BUFFER: i64 = 8192;
 const LENGTH_LINE: usize = 8;
+const MISSING_LENGTH: usize = b"*-1\r\n".len();
+const MULTI: &[u8] = b"*1\r\n$5\r\nMULTI\r\n";
 const KEYS_REFUSED: &[u8] = b"-ERR Replica can't interact with the keyspace\r\n";
 
 static FLAGS: AtomicU8 = AtomicU8::new(0);
@@ -135,12 +140,21 @@ struct Watched {
     is_kept: bool,
     is_valid: bool,
     was_open: bool,
+    place: Option<Place>,
+}
+
+#[derive(Clone, Copy)]
+struct Place {
+    slot: Option<usize>,
+    length: usize,
+    is_exec: bool,
 }
 
 pub struct Inner {
     started: Instant,
     size: usize,
     arguments: Option<Vec<Key>>,
+    slot: Option<Option<usize>>,
 }
 
 struct Counted {
@@ -174,6 +188,8 @@ pub struct Meter {
     known: Vec<Counted>,
     kept: Kept,
     watched: Option<Watched>,
+    length: Option<usize>,
+    before_wait: Option<Duration>,
 }
 
 impl Setting {
@@ -225,6 +241,10 @@ pub fn change_flag(flag: u8, is_on: bool) {
 
 pub fn is_monitored() -> bool {
     FLAGS.load(Relaxed) & MONITORED != 0
+}
+
+pub fn counts_slots() -> bool {
+    FLAGS.load(Relaxed) & SLOTS_COUNTED != 0
 }
 
 pub fn sleep_for_all(time: Duration) {
@@ -445,7 +465,8 @@ pub fn watch_inner(
     client: &mut Client,
 ) -> Option<Inner> {
     let is_small = LARGE.load(Relaxed) as u64 >= size.max(BUFFER as usize) as u64;
-    let is_plain = FLAGS.load(Relaxed) == 0 && is_small;
+    let flags = FLAGS.load(Relaxed);
+    let is_plain = flags == 0 && is_small;
     if is_plain && (is_quick(name) || is_quick_inside(name)) {
         return None;
     }
@@ -455,6 +476,7 @@ pub fn watch_inner(
     Some(Inner {
         arguments: (!is_plain || commands::is_write(name)).then(|| trim(name, request)),
         size,
+        slot: (flags & SLOTS_COUNTED != 0).then(|| slot_stats::find_used(name, request)),
         started: Instant::now(),
     })
 }
@@ -533,6 +555,14 @@ fn shorten_word(word: &[u8]) -> u64 {
 }
 
 impl Inner {
+    pub fn note_slot(&self, reply: usize, in_one_slot: bool) {
+        if let Some(Some(slot)) = self.slot {
+            slot_stats::add(slot_stats::SENT, slot, reply as u64);
+        }
+        let used = self.slot.map(|slot| slot.filter(|_| in_one_slot));
+        slot_stats::choose(used);
+    }
+
     pub fn note(self, name: &[u8], request: &[Key], client: &Client, reply: usize) {
         let spent = self.started.elapsed().as_micros() as u64;
         let values = [spent, self.size as u64, reply as u64];
@@ -573,6 +603,11 @@ impl Meter {
 
     pub fn pause(&mut self) {
         self.started = None;
+    }
+
+    pub fn expect_length(&mut self, (request, length): (Vec<Key>, Option<usize>)) -> Vec<Key> {
+        self.length = length;
+        request
     }
 
     pub fn expect_long(&mut self) {
@@ -708,6 +743,7 @@ impl Meter {
                 is_kept: !known.is_unchanged,
                 is_valid: known.lengths.contains(&request.len()),
                 was_open,
+                place: None,
             };
         }
         let found = find_name(&request[0]);
@@ -722,6 +758,7 @@ impl Meter {
             is_kept: true,
             is_valid: commands::find(name).is_some_and(|found| found.1.contains(&request.len())),
             was_open,
+            place: None,
         }
     }
 
@@ -733,7 +770,8 @@ impl Meter {
         client: &mut Client,
         replies: &mut Vec<u8>,
     ) -> bool {
-        let watched = self.recognize(request, was_open, client);
+        let mut watched = self.recognize(request, was_open, client);
+        let length = self.length.take();
         let name = &watched.name.0[..watched.name.1];
         if watched.is_kept {
             self.kept.keep(request);
@@ -752,6 +790,14 @@ impl Meter {
                 client.is_refused = true;
                 self.watched = Some(watched);
                 return true;
+            }
+            if flags & SLOTS_COUNTED != 0 {
+                slot_stats::choose(None);
+                watched.place = Some(Place {
+                    slot: slot_stats::find_used(name, request),
+                    length: length.unwrap_or_else(|| slot_stats::find_length(request)),
+                    is_exec: name == b"EXEC",
+                });
             }
             if flags & MONITORED != 0 {
                 client.line = prepare_line(name, request);
@@ -790,6 +836,7 @@ impl Meter {
         }
         show_line(client, client.database, client.address);
         if client.waiting.is_some() {
+            self.before_wait = self.started.map(|started| started.elapsed());
             self.pause();
             return;
         }
@@ -798,6 +845,16 @@ impl Meter {
         let now = Instant::now();
         let spent = now - self.started.unwrap_or(now);
         self.begin(now, client);
+        let place = watched.as_ref().and_then(|watched| watched.place);
+        if let Some(place) = place {
+            self.note_slot(
+                place,
+                spent,
+                reply * usize::from(!client.is_silent()),
+                is_queued,
+            );
+        }
+        self.before_wait = None;
         self.note_times(watched.as_ref(), spent, client);
         note_spike("command", spent);
         let size = watched.as_ref().map_or(0, |watched| watched.size);
@@ -810,6 +867,24 @@ impl Meter {
             let name = watched.map_or_else(|| self.known[self.place].name, |watched| watched.name);
             let name = &name.0[..name.1];
             log(client, name, values, &self.kept.trim(name));
+        }
+    }
+
+    fn note_slot(&self, place: Place, spent: Duration, reply: usize, is_queued: bool) {
+        let slot = slot_stats::take_chosen().unwrap_or(place.slot);
+        let Some(slot) = slot else {
+            return;
+        };
+        if is_queued {
+            let received = place.length * usize::from(reply == QUEUED.len());
+            slot_stats::add_request(slot, Duration::ZERO, received, 0);
+        } else if let Some(before) = self.before_wait {
+            let is_served = usize::from(reply > MISSING_LENGTH);
+            let (received, sent) = (place.length * is_served, reply * is_served);
+            slot_stats::add_request(slot, before + spent, received, sent);
+        } else if !self.is_left_out {
+            let received = place.length + MULTI.len() * usize::from(place.is_exec);
+            slot_stats::add_request(slot, spent, received, reply);
         }
     }
 
