@@ -8,8 +8,8 @@ use libc::{RUSAGE_SELF, getrusage, timeval, uname};
 use crate::counts::{self, shorten_size};
 use crate::{
     DATA, Key, MEMORY_LIMIT, POLICY, POLICY_NAMES, REDIS_VERSION, VALKEY_VERSION, blocking, calls,
-    channels, clients, cluster, counted, database_count, functions, limits, mode, pause, refusals,
-    replicas, saving, scripts, show_text, tracking,
+    channels, clients, cluster, config_file, counted, database_count, functions, limits, mode,
+    pause, refusals, replicas, saving, scripts, show_text, tracking,
 };
 
 const DAY: u64 = 24 * 60 * 60;
@@ -82,6 +82,7 @@ fn describe_server() -> Option<String> {
         ("process_id", process::id().to_string()),
         ("run_id", RUN_ID.clone()),
         ("tcp_port", replicas::PORT.load(Relaxed).to_string()),
+        ("config_file", config_file::show_path()),
         ("uptime_in_seconds", seconds.to_string()),
         ("uptime_in_days", (seconds / DAY).to_string()),
     ];

@@ -86,6 +86,7 @@ dependencies = [
  "libc",
  "mlua",
  "tikv-jemalloc-ctl",
+ "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "tokio",
 ]

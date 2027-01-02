@@ -17,6 +17,7 @@ const LEAST_SIZE: usize = 16 * 1024;
 const FIRST_ROOM: usize = 10 * 1024 * 1024;
 const LIMIT: usize = 256 * 1024 * 1024;
 const SECOND: Duration = Duration::from_secs(1);
+const MULTI: &[u8] = b"*1\r\n$5\r\nMULTI\r\n";
 
 static IS_ON: AtomicBool = AtomicBool::new(false);
 static BACKLOG: Mutex<Option<Backlog>> = Mutex::new(None);
@@ -96,6 +97,13 @@ impl Backlog {
     }
 }
 
+pub fn memory() -> usize {
+    let backlog = hold(&BACKLOG);
+    backlog
+        .as_ref()
+        .map_or(0, |backlog| backlog.kept.capacity())
+}
+
 fn find_size() -> usize {
     (SETTINGS[BACKLOG_SIZE].get() as usize).max(LEAST_SIZE)
 }
@@ -123,9 +131,13 @@ pub fn turn_off() {
     CHANGED.notify_waiters();
 }
 
-pub fn add(databases: Option<[usize; 2]>, bytes: &[u8]) {
+pub fn add(databases: Option<[usize; 2]>, mut bytes: &[u8]) {
     if let Some(backlog) = &mut *hold(&BACKLOG) {
         if let Some([first, last]) = databases {
+            if let Some(rest) = bytes.strip_prefix(MULTI) {
+                backlog.push(MULTI);
+                bytes = rest;
+            }
             backlog.select(first);
             backlog.database = Some(last);
         }

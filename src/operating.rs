@@ -22,6 +22,7 @@ use crate::{
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
 static REMOVES_EXPIRED: AtomicBool = AtomicBool::new(true);
 static IN_SCRIPTS: AtomicBool = AtomicBool::new(false);
+pub static IS_PAUSED: AtomicBool = AtomicBool::new(false);
 pub static FREES_LATER: AtomicBool = AtomicBool::new(true);
 
 const MANY: usize = usize::MAX;
@@ -72,6 +73,7 @@ const OTHER_SETTINGS: [&str; 20] = [
     "slowlog-max-len",
 ];
 
+pub const FIXED_SETTINGS: [&str; 4] = ["appendonly", "cluster-databases", "databases", "save"];
 const IMMUTABLE: &str = "can't set immutable config";
 const PROTECTED: &str = "can't set protected config";
 const REFUSED_SETTINGS: [(&str, &str); 4] = [
@@ -164,6 +166,12 @@ pub fn run(
     Some(())
 }
 
+pub fn is_changeable(name: &str) -> bool {
+    SETTINGS.iter().any(|setting| setting.name == name)
+        || cluster::TEXT_SETTINGS.contains(&name)
+        || OTHER_SETTINGS.contains(&name)
+}
+
 fn unknown_setting(name: &[u8]) -> String {
     format!(
         "-ERR Unknown option or number of arguments for CONFIG SET - '{}'\r\n",
@@ -187,9 +195,7 @@ fn refuse_repeats(pairs: &[Key]) -> Result<(), String> {
         if let Some((_, reason)) = refused.find(|(known, _)| *known == name) {
             return Err(refuse_setting(&shown, reason));
         }
-        let is_measured = SETTINGS.iter().any(|setting| setting.name == name);
-        let is_text = cluster::TEXT_SETTINGS.contains(&&*name);
-        if !is_measured && !is_text && !OTHER_SETTINGS.contains(&&*name) {
+        if !is_changeable(&name) {
             return Err(unknown_setting(&pair[0]));
         }
         let error = refuse_setting(&shown, "duplicate parameter");
@@ -585,6 +591,11 @@ fn debug(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) 
     let subcommand = words[0].to_ascii_uppercase();
     match (&*subcommand, &words[1..]) {
         (b"DIGEST", []) => return digests::show_all(held, replies),
+        (b"SWEEP-TRACKING-TABLE", []) => {
+            tracking::sweep_all();
+            replies.extend(b"+OK\r\n");
+            return Ok(());
+        }
         (b"DIGEST-VALUE", keys) => return digests::show(keys, held, replies),
         (b"REPLICATE", request @ [_, ..]) => {
             replicate(request, held)?;
@@ -607,6 +618,7 @@ fn debug(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) 
             let time = Duration::try_from_secs_f64(seconds.unwrap_or_default());
             measures::sleep_for_all(time.unwrap_or_default());
         }
+        b"PAUSE-CRON" => IS_PAUSED.store(**word != *b"0", Relaxed),
         b"SET-DISABLE-DENY-SCRIPTS" => IN_SCRIPTS.store(**word != *b"0", Relaxed),
         b"SET-SKIP-CHECKSUM-VALIDATION" => SKIPS_SUMS.store(**word != *b"0", Relaxed),
         b"POPULATE" => populate(word, &words[2..], held)?,
