@@ -1,5 +1,7 @@
+use std::error::Error;
 use std::io::{self, ErrorKind};
 use std::pin::pin;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -11,8 +13,8 @@ use crate::clients::Client;
 use crate::copies::Copy;
 use crate::counts::Input;
 use crate::replicas::{
-    Arrived, LINK_LIMIT, Link, NOT_APPLIED, POSITION_PAUSE, ask_line, first_of, note_start,
-    note_whole, show_failed, show_once, tell_when_empty,
+    Arrived, LINK_LIMIT, Link, NOT_APPLIED, POSITION_PAUSE, ask_line, first_of, is_current,
+    note_start, note_whole, show_failed, show_once, tell_when_empty,
 };
 use crate::valkey_file::{FileReader, Found};
 use crate::valkey_link::{
@@ -20,12 +22,26 @@ use crate::valkey_link::{
     write_psync,
 };
 use crate::{
-    Key, REQUEST_LIMIT, Result, database_count, functions, open, parse_number, read_buffered,
+    Key, REQUEST_LIMIT, Result, database_count, functions, hold, open, parse_number, read_buffered,
     read_request, send,
 };
 
 const CUT: &str = "the file ends too early";
 const STREAM_DATABASE: &[u8] = b"repl-stream-db";
+
+static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct Kept {
+    id: Id,
+    offset: u64,
+    database: usize,
+}
+
+enum Start {
+    Whole(Id, u64),
+    GoesOn(Kept),
+}
 
 struct Loading {
     copy: Copy,
@@ -40,14 +56,51 @@ struct Following<'a> {
     socket: std::net::TcpStream,
     client: Client,
     round: u64,
-    id: Id,
+    kept: Kept,
     place: Place,
     arrived: Arrived,
     confirmed: Instant,
 }
 
 pub async fn follow(mut link: Link<'_>, port: &str) -> Result<()> {
-    let (id, offset) = ask_copy(&mut link, port).await?;
+    let (kept, confirmed) = match ask_start(&mut link, port).await? {
+        Start::Whole(id, offset) => (take_copy(&mut link, id, offset).await?, 0),
+        Start::GoesOn(kept) => (kept.clone(), kept.offset),
+    };
+    link.client.database = kept.database;
+    let mut following = Following {
+        input: link.input,
+        output: link.output,
+        socket: link.socket,
+        client: link.client,
+        round: link.round,
+        place: Place::new(kept.offset),
+        arrived: Arrived::new(kept.database),
+        kept,
+        confirmed: Instant::now(),
+    };
+    let ended = following.run(confirmed).await;
+    if !ended.as_ref().is_err_and(|error| is_cut(&**error)) {
+        change_kept(link.round, None);
+    }
+    ended
+}
+
+pub fn forget() {
+    *hold(&KEPT) = None;
+}
+
+fn change_kept(round: u64, next: Option<Kept>) -> Option<()> {
+    let mut kept = hold(&KEPT);
+    is_current(round).then(|| *kept = next)
+}
+
+fn is_cut(error: &(dyn Error + Send + Sync + 'static)) -> bool {
+    let error = error.downcast_ref::<io::Error>();
+    error.is_some_and(|error| error.kind() != ErrorKind::InvalidData)
+}
+
+async fn take_copy(link: &mut Link<'_>, id: Id, offset: u64) -> Result<Kept> {
     note_start(link.round);
     let mut loading = Loading {
         copy: Copy::start(&mut link.client).await,
@@ -57,32 +110,29 @@ pub async fn follow(mut link: Link<'_>, port: &str) -> Result<()> {
     };
     loading.read(&mut link.input).await?;
     let database = loading.finish(link.round, &mut link.client)?;
-    note_whole(link.round, offset, &id);
-    let mut following = Following {
-        input: link.input,
-        output: link.output,
-        socket: link.socket,
-        client: link.client,
-        round: link.round,
+    Ok(Kept {
         id,
-        place: Place::new(offset),
-        arrived: Arrived::new(database),
-        confirmed: Instant::now(),
-    };
-    following.confirm(0).await?;
-    following.run().await
+        offset,
+        database,
+    })
 }
 
-async fn ask_copy(link: &mut Link<'_>, port: &str) -> Result<(Id, u64)> {
+async fn ask_start(link: &mut Link<'_>, port: &str) -> Result<Start> {
     for step in list_steps(port) {
         let line = ask_line(&step, &mut link.input, &mut link.output).await?;
         is_accepted(&step, &line).then_some(()).ok_or("refused")?;
     }
+    let kept = hold(&KEPT).clone();
+    let known = kept.as_ref().map(|kept| (&kept.id, kept.offset));
     let mut request = Vec::new();
-    write_psync(&mut request);
+    write_psync(known, &mut request);
     send(&mut link.output, &mut request).await?;
-    match read_answer(&read_line(&mut link.input).await?)? {
-        Answer::Whole(id, offset) => Ok((id, offset)),
+    match (read_answer(&read_line(&mut link.input).await?)?, kept) {
+        (Answer::Whole(id, offset), _) => Ok(Start::Whole(id, offset)),
+        (Answer::GoesOn(id), Some(kept)) => Ok(Start::GoesOn(Kept {
+            id: id.unwrap_or(kept.id),
+            ..kept
+        })),
         _ => Err("refused".into()),
     }
 }
@@ -182,13 +232,14 @@ impl Loading {
         added.ok_or(NOT_APPLIED)?;
         self.copy.finish(round, client).ok_or(NOT_APPLIED)?;
         open(self.database);
-        client.database = self.database;
         Ok(self.database)
     }
 }
 
 impl Following<'_> {
-    async fn run(&mut self) -> Result<()> {
+    async fn run(&mut self, confirmed: u64) -> Result<()> {
+        self.note()?;
+        self.confirm(confirmed).await?;
         loop {
             let mut request = Vec::new();
             if let Some(length) = read_buffered(self.input.buffer(), &mut request) {
@@ -201,13 +252,14 @@ impl Following<'_> {
             self.take(request).await?;
             if self.confirmed.elapsed() >= POSITION_PAUSE {
                 self.apply()?;
-                self.confirm(self.place.whole()).await?;
+                self.confirm(self.kept.offset).await?;
             }
         }
     }
 
     async fn wait(&mut self) -> Result<Vec<Key>> {
-        timeout(LINK_LIMIT, self.wait_and_confirm()).await?
+        let waiting = timeout(LINK_LIMIT, self.wait_and_confirm());
+        waiting.await.map_err(io::Error::from)?
     }
 
     async fn wait_and_confirm(&mut self) -> Result<Vec<Key>> {
@@ -219,7 +271,7 @@ impl Following<'_> {
             if let Ok(request) = timeout(pause, first_of(next.as_mut(), telling)).await {
                 return Ok(request?);
             }
-            write_offset(&mut self.output, self.place.whole()).await?;
+            write_offset(&mut self.output, self.kept.offset).await?;
             self.confirmed = Instant::now();
         }
     }
@@ -235,17 +287,31 @@ impl Following<'_> {
             return Ok(());
         }
         let name = request[0].clone();
-        let taken = self.arrived.take(request, self.round, &mut self.client);
-        taken.ok_or_else(|| {
+        self.arrived.add(request).ok_or_else(|| {
             show_failed(&name);
-            NOT_APPLIED.into()
-        })
+            NOT_APPLIED
+        })?;
+        if self.arrived.is_full() {
+            self.apply()?;
+        }
+        Ok(())
     }
 
     fn apply(&mut self) -> Result<()> {
-        let applied = self.arrived.apply_whole(self.round, &mut self.client);
+        if self.arrived.in_multi {
+            return Ok(());
+        }
+        change_kept(self.round, None).ok_or(NOT_APPLIED)?;
+        let applied = self.arrived.apply(self.round, &mut self.client);
         applied.ok_or(NOT_APPLIED)?;
-        note_whole(self.round, self.place.whole(), &self.id);
+        self.kept.offset = self.place.whole();
+        self.kept.database = self.arrived.database();
+        self.note()
+    }
+
+    fn note(&self) -> Result<()> {
+        change_kept(self.round, Some(self.kept.clone())).ok_or(NOT_APPLIED)?;
+        note_whole(self.round, self.kept.offset, &self.kept.id);
         Ok(())
     }
 
