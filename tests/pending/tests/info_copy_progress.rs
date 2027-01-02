@@ -212,7 +212,8 @@ fn a_copy_of_unknown_length() {
     let port = servers[0].port();
     run(replica, &format!("REPLICAOF 127.0.0.1 {port}"), OK);
     let is_partly = |text: &str| {
-        text.contains("loading_loaded_bytes:") && number(text, "loading_loaded_bytes") > 0
+        let is_copying = text.contains("loading_loaded_bytes:") && text.contains("master_sync_perc");
+        is_copying && number(text, "loading_loaded_bytes") > 0
     };
     let text = wait_for(replica, is_partly);
     assert_eq!(number(&text, "loading_total_bytes"), 0);
