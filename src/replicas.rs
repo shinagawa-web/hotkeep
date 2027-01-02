@@ -977,6 +977,12 @@ pub fn follow_in_cluster(address: Option<Address>, is_same_shard: bool) -> Optio
         .or_else(|| replace_primary(address, false, is_same_shard))
 }
 
+pub fn find_followed() -> Option<Address> {
+    let primary = hold(&PRIMARY);
+    let primary = primary.as_ref().filter(|_| !cluster::is_on())?;
+    Some((primary.host.clone(), primary.port))
+}
+
 pub fn find_redirect() -> Option<String> {
     let primary = hold(&PRIMARY);
     let Primary { host, port, .. } = primary.as_ref()?;

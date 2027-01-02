@@ -14,7 +14,7 @@ use crate::valkey_format::SKIPS_SUMS;
 use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
     bulks, calls, channels, cluster, commands, config_file, digests, events, hash_key, help,
-    importing, keys, latency_graph, limits, lock_shard, missing, now, parse_number,
+    importing, keys, latency_graph, limits, listening, lock_shard, missing, now, parse_number,
     read_memory_limit, read_memory_policy, replicas, set_kind, shorten, show_text, slot_stats,
     tracking, users, uses, valkey_format, wrong_number, zone,
 };
@@ -98,6 +98,8 @@ const REFUSED_SETTINGS: &[(&str, &str)] = &[
     ("daemonize", IMMUTABLE),
     ("databases", IMMUTABLE),
     ("dir", PROTECTED),
+    ("replicaof", IMMUTABLE),
+    ("slaveof", IMMUTABLE),
 ];
 
 pub fn removal_time() -> i64 {
@@ -220,7 +222,8 @@ fn refuse_repeats(pairs: &[Key]) -> Result<(), String> {
         if let Some((_, reason)) = refused.find(|(known, _)| *known == name) {
             return Err(refuse_setting(&shown, reason));
         }
-        if !is_changeable(&name) && find_kept(&name).is_none() {
+        let is_known = is_changeable(&name) || listening::SETTINGS.contains(&&*name);
+        if !is_known && find_kept(&name).is_none() {
             return Err(unknown_setting(&pair[0]));
         }
         let error = refuse_setting(&shown, "duplicate parameter");
@@ -244,6 +247,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     let (mut frees_later, mut deletes_later) = (None, None);
     let (mut switches, mut texts) = (Vec::new(), Vec::new());
     let (mut counts_slots, mut is_relaxed, mut named) = (None, None, None);
+    let mut listeners = listening::Change::default();
     for pair in pairs.chunks(2) {
         let name = String::from_utf8_lossy(&pair[0]).to_lowercase();
         let value = pair.get(1);
@@ -312,6 +316,13 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
             starts_with_channels = Some(is_known.then_some(takes_all).ok_or(error)?);
             continue;
         }
+        if listening::SETTINGS.contains(&&*name)
+            && let Some(value) = value
+        {
+            let read = listeners.read(&name, value);
+            read.map_err(|error| format!("{start}{error}\r\n"))?;
+            continue;
+        }
         if name == zone::SETTING {
             named = value;
             continue;
@@ -366,6 +377,9 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     {
         limits::check(setting, *count)?;
     }
+    listeners
+        .make(password.map(|password| &**password))
+        .map_err(|(name, reason)| refuse_setting(&name, reason))?;
     if let Some(limit) = memory_limit {
         keys::change_memory_limit(limit, held).ok_or("")?;
     }

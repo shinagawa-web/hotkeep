@@ -11,9 +11,9 @@ use crate::{
     CLOCK, ERROR_LIMIT, Item, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome, POLICY,
     POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, channels, cluster, config_file,
     counts, database_count, descriptions, documents, events, functions, hash_key, help, importing,
-    limits, lock_shard, measures, memory_reports, missing, operating, parse_number, replicas,
-    saving, scan, scripts, settings, shorten, slot_commands, slot_stats, user_file, users, uses,
-    valkey_format, wrong_number, zone,
+    limits, listening, lock_shard, measures, memory_reports, missing, operating, parse_number,
+    replicas, saving, scan, scripts, settings, shorten, slot_commands, slot_stats, user_file,
+    users, uses, valkey_format, wrong_number, zone,
 };
 
 const MANY: usize = usize::MAX;
@@ -23,6 +23,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "aclfile",
     "appendonly",
     zone::SETTING,
+    "bind",
     "cluster-allow-replica-migration",
     "cluster-announce-hostname",
     "cluster-databases",
@@ -43,11 +44,14 @@ const OTHER_SETTINGS: &[&str] = &[
     "min-slaves-max-lag",
     "min-slaves-to-write",
     "notify-keyspace-events",
+    "port",
     "primaryuser",
     "priority-subnets",
     valkey_format::SETTING,
     "repl-ping-slave-period",
+    "replicaof",
     "save",
+    "slaveof",
     "slowlog-log-slower-than",
     "slowlog-max-len",
 ];
@@ -249,6 +253,7 @@ fn memory(
 pub fn read_setting(name: &str) -> String {
     match name {
         "appendonly" | "daemonize" => "no".into(),
+        "bind" => listening::show_addresses(),
         "cluster-allow-replica-migration" => cluster::JOINS_TAKERS.show(),
         "cluster-announce-hostname" => cluster::show_name(),
         "cluster-databases" => "1".into(),
@@ -270,10 +275,15 @@ pub fn read_setting(name: &str) -> String {
             let takes_all = users::STARTS_WITH_CHANNELS.load(Relaxed);
             ["resetchannels", "allchannels"][usize::from(takes_all)].into()
         }
+        "replicaof" | "slaveof" => {
+            let primary = replicas::find_followed();
+            primary.map_or_else(String::new, |(host, port)| format!("{host} {port}"))
+        }
         slot_stats::SETTING => ["no", "yes"][usize::from(slot_stats::is_on())].into(),
         "import-mode" => ["no", "yes"][usize::from(importing::is_on())].into(),
         "notify-keyspace-events" => events::show(),
         "maxmemory-clients" => limits::show_client_memory(),
+        "port" => replicas::PORT.load(Relaxed).to_string(),
         "priority-subnets" => limits::show_preferred(),
         zone::SETTING => zone::show(),
         valkey_format::SETTING => valkey_format::show_check(),

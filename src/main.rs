@@ -8,7 +8,7 @@ use std::future::{pending, poll_fn};
 use std::hash::{BuildHasher, Hasher};
 use std::hint::{black_box, spin_loop};
 use std::io::{self, ErrorKind, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::net::IpAddr;
 use std::num::NonZeroU16;
 use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
 use std::pin::pin;
@@ -107,6 +107,7 @@ mod large_whole;
 mod latency_graph;
 mod lcs;
 mod limits;
+mod listening;
 mod lists;
 mod long_float;
 mod lua_patterns;
@@ -2508,16 +2509,7 @@ fn main() -> Result<()> {
     memory_reports::note_start();
     saving::load()?;
     cluster::remove_unowned();
-    let mut listeners = Vec::new();
-    for address in addresses {
-        let listener = TcpListener::bind((address, port.get()))
-            .map_err(|error| format!("cannot listen on {address}: {error}"))?;
-        listener.set_nonblocking(true)?;
-        listeners.push(listener);
-    }
-
     let mut workers = Vec::new();
-    let mut accepting = Vec::new();
     for _ in 0..thread::available_parallelism()?.get() {
         let runtime = Builder::new_multi_thread()
             .worker_threads(1)
@@ -2526,24 +2518,17 @@ fn main() -> Result<()> {
             .event_interval(128)
             .max_io_events_per_tick(64)
             .build()?;
-        for listener in &listeners {
-            let listener = listener.try_clone()?;
-            let listener =
-                runtime.block_on(async { tokio::net::TcpListener::from_std(listener) })?;
-            accepting.push((runtime.handle().clone(), listener));
-        }
         workers.push(runtime);
     }
     let handles = workers.iter().map(|runtime| runtime.handle().clone());
     scripts::WORKERS.get_or_init(|| handles.collect());
+    listening::open(&addresses, port.get())?;
     if let Some([host, port]) = primary {
         let entered = workers[0].enter();
         replicas::follow_from_start(&host, &port)?;
         drop(entered);
     }
-    for (runtime, listener) in accepting {
-        runtime.spawn(accept(listener));
-    }
+    listening::start();
     workers[0].spawn(ending::end_on_signal());
     if let Some(links) = links {
         thread::spawn(move || links.block_on(pending::<()>()));
@@ -2569,7 +2554,7 @@ impl Arguments {
     fn new() -> Arguments {
         Arguments {
             port: None,
-            addresses: vec![IpAddr::from(Ipv4Addr::LOCALHOST)],
+            addresses: vec![listening::LOOPBACK],
             is_cluster: false,
             allows_debug: false,
             settings: cluster::Settings {
