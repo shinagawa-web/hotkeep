@@ -43,7 +43,6 @@ type/list: Command being unblocked cause another command to get unblocked execut
 
 # Needs another setting of Valkey that hotkeep does not have
 other: Same dataset digest if saving/reloading as AOF?
-functions: FUNCTION - lazy free of restored-over functions does not touch a recreated Lua state
 functions: FUNCTION RESTORE applies the load timeout
 expire: SET - use KEEPTTL option, TTL should not be removed after loadaof
 expire: GETEX use of PERSIST option should remove TTL after loadaof
@@ -53,21 +52,9 @@ cluster/consistency-check: Slave expired keys is loaded when restarted: appendon
 cluster/diskless-load-swapdb: Main db not affected when fail to diskless load
 cluster/replica-in-sync: Replica in loading state is hidden
 
-# Needs PFDEBUG or PFSELFTEST
-hyperloglog: HyperLogLogs are promote from sparse to dense
-hyperloglog: Change hll-sparse-max-bytes
-hyperloglog: Hyperloglog promote to dense well in different hll-sparse-max-bytes
-hyperloglog: HyperLogLog self test passes
-hyperloglog: HyperLogLog sparse encoding stress test
-hyperloglog: Corrupted sparse HyperLogLogs are detected: Truncated XZERO at tail
-hyperloglog: PFMERGE results with simd
-hyperloglog: PFDEBUG GETREG returns the HyperLogLog raw registers
-
 # Reads bytes of the format of Valkey for a HyperLogLog or for DUMP
 type/path_hash: RESTORE rejects malformed path hash payloads without destabilizing the server
 hyperloglog: PFADD propagates elements applied before a corrupted sparse HLL error
-hyperloglog: PFADD / PFCOUNT cache invalidation works
-hyperloglog: Corrupted dense HyperLogLogs are detected: Wrong length
 
 # Needs the field qbuf of CLIENT LIST
 querybuf: query buffer resized correctly when not idle
