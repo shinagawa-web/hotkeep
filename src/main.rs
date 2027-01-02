@@ -168,6 +168,8 @@ type Outcome<T> = std::result::Result<T, &'static str>;
 const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--cluster-enabled yes|no] [--cluster-port <port>] [--cluster-config-file <name>] \
     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
+    [--cluster-announce-hostname <name>] \
+    [--cluster-preferred-endpoint-type ip|hostname|unknown-endpoint] \
     [--cluster-allow-replica-migration yes|no] [--cluster-slot-stats-enabled yes|no] \
     [--enable-debug-command yes|no] \
     [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \
@@ -2515,6 +2517,9 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
             }
             "--maxmemory-policy" => {
                 POLICY.store(read_memory_policy(value.as_bytes()).ok()?, Relaxed);
+            }
+            "--cluster-announce-hostname" | "--cluster-preferred-endpoint-type" => {
+                cluster::set_text(cluster::read_text(&name[2..], value.as_bytes()).ok()?);
             }
             "--cluster-config-file" => settings.file = value.clone(),
             "--repl-ping-replica-period"

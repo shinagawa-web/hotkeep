@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use crate::measures::SETTINGS;
 use crate::server::is_wanted;
-use crate::{Key, bulk, bulks, write_integer};
+use crate::{Key, bulk, bulks, cluster, write_integer};
 
 const POLICIES: [&str; 8] = [
     "volatile-lru",
@@ -25,10 +25,12 @@ const ALIASES: [(&str, &str); 6] = [
     ),
     ("slowlog-max-len", "commandlog-slow-execution-max-len"),
 ];
-const OTHERS: [(&str, &str, &[&str]); 17] = [
+const OTHERS: [(&str, &str, &[&str]); 19] = [
     ("appendonly", "bool", &["deny-loading"]),
     ("cluster-allow-replica-migration", "bool", &[]),
+    ("cluster-announce-hostname", "string", &[]),
     ("cluster-databases", "numeric", &["immutable"]),
+    ("cluster-preferred-endpoint-type", "enum", &[]),
     ("cluster-require-full-coverage", "bool", &[]),
     ("cluster-slot-stats-enabled", "bool", &[]),
     ("databases", "numeric", &["immutable"]),
@@ -84,6 +86,9 @@ fn describe(shown: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
         _ => None,
     });
     let values: Option<(&str, Vec<Cow<str>>)> = match kind {
+        "enum" if name == cluster::TEXT_SETTINGS[1] => {
+            Some(("values", cluster::ENDPOINTS.map(Cow::from).into()))
+        }
         "enum" => Some(("values", POLICIES.map(Cow::from).into())),
         "numeric" => Some(("range", find_range(name).map(Cow::from).into())),
         _ => None,

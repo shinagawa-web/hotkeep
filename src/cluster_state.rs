@@ -36,6 +36,8 @@ const BY_HAND_TIME: u64 = 5000;
 const ASK_AGAIN_PAUSE: u64 = 100;
 const ELECTION_PAUSE: u64 = 500;
 const RANK_PAUSE: u64 = 1000;
+const NAME_PART: usize = 20;
+const NAME_LEFT_OUT: u8 = 255;
 const NO_SLOTS: [u8; SLOTS / 8] = [0; SLOTS / 8];
 const EPOCH_WITH_OTHERS: &str = "-ERR The user can assign a config epoch only when the node \
     does not know any other node.\r\n";
@@ -66,6 +68,8 @@ pub struct Node {
     answered: u64,
     unproven_until: Option<u64>,
     reports: BTreeMap<Id, u64>,
+    pub name: String,
+    reads_names: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -113,6 +117,8 @@ pub struct Message {
     open: BTreeMap<u16, Open>,
     gossip: Vec<Gossip>,
     forgotten: Vec<Id>,
+    name: Option<String>,
+    reads_names: bool,
 }
 
 pub struct Letter {
@@ -237,6 +243,8 @@ impl Message {
             open: BTreeMap::new(),
             gossip: Vec::new(),
             forgotten: Vec::new(),
+            name: None,
+            reads_names: false,
         }
     }
 
@@ -292,6 +300,8 @@ impl Message {
             open: BTreeMap::new(),
             gossip: Vec::new(),
             forgotten: Vec::new(),
+            name: None,
+            reads_names: false,
         };
         for _ in 0..u16::from_be_bytes(take(rest)?) {
             let slot = u16::from_be_bytes(take(rest)?);
@@ -313,9 +323,31 @@ impl Message {
 
     pub fn read_letter(mut rest: &[u8]) -> Option<Message> {
         let mut message = Message::read(&mut rest)?;
+        message.reads_names = rest.len() % NAME_PART == 1;
+        if message.reads_names {
+            (rest, message.name) = split_name(rest)?;
+        }
         message.forgotten = iter::from_fn(|| take(&mut rest).map(Id)).collect();
         Some(message)
     }
+}
+
+fn split_name(bytes: &[u8]) -> Option<(&[u8], Option<String>)> {
+    let (parts, rest) = bytes.split_last()?;
+    if *parts == NAME_LEFT_OUT {
+        return Some((rest, None));
+    }
+    let start = rest.len().checked_sub(usize::from(*parts) * NAME_PART)?;
+    let (rest, name) = rest.split_at(start);
+    let name = String::from_utf8_lossy(name);
+    Some((rest, Some(name.trim_end_matches('\0').into())))
+}
+
+fn write_name(name: &str, bytes: &mut Vec<u8>) {
+    let parts = name.len().div_ceil(NAME_PART);
+    bytes.extend(name.as_bytes());
+    bytes.resize(bytes.len() + parts * NAME_PART - name.len(), 0);
+    bytes.push(parts as u8);
 }
 
 fn find_ranges(owners: &[Option<Id>]) -> Ranges {
@@ -434,6 +466,10 @@ impl Cluster {
     pub fn find_place(&self, id: Id) -> Option<Place> {
         let mut known = self.known_places();
         known.find_map(|(known, place)| (known == id).then_some(place))
+    }
+
+    pub fn name_of(&self, id: Id) -> &str {
+        self.nodes.get(&id).map_or("", |node| &node.name)
     }
 
     pub fn is_primary(&self, id: Id) -> bool {
@@ -709,6 +745,12 @@ impl Cluster {
         self.turn += 1;
         let mut bytes = message.write();
         bytes.extend(self.told_to_forget.keys().flat_map(|id| id.0));
+        let mut nodes = self.nodes.values();
+        if nodes.any(|node| node.reads_names && node.place.is_at(&place)) {
+            write_name(self.name_of(self.me), &mut bytes);
+        } else {
+            bytes.push(NAME_LEFT_OUT);
+        }
         Some(Letter { place, bytes })
     }
 
@@ -990,6 +1032,8 @@ impl Cluster {
             answered: now * u64::from(is_direct),
             unproven_until: Some(unproven_until),
             reports: BTreeMap::new(),
+            name: String::new(),
+            reads_names: false,
         });
         (is_direct | (message.epoch > node.epoch)).then_some(())?;
         let is_same_role = node.primary == message.primary;
@@ -999,6 +1043,10 @@ impl Cluster {
         node.shard = message.shard;
         if is_direct {
             node.place = message.place;
+            node.reads_names = message.reads_names;
+            let none = (!message.reads_names).then(String::new);
+            let name = message.name.clone().or(none);
+            node.name = name.unwrap_or(mem::take(&mut node.name));
             node.offset = message.offset;
             node.seen = now;
             node.suspected = false;
@@ -1388,11 +1436,13 @@ impl Cluster {
         let down = usize::from(node.suspected) + usize::from(node.failed);
         let role = ["master", "slave"][usize::from(node.primary.is_some())];
         format!(
-            "{} {}:{}@{} {}{}{} {} {} {} {} {}{}{}\n",
+            "{} {}:{}@{}{}{} {}{}{} {} {} {} {} {}{}{}\n",
             node.id,
             node.place.show_address(),
             node.place.port,
             node.place.bus_port,
+            [",", ""][usize::from(node.name.is_empty())],
+            node.name,
             ["", "myself,"][is_me],
             [role, "handshake"][usize::from(node.unproven_until.is_some())],
             ["", ",fail?", ",fail"][down],
