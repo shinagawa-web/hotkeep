@@ -54,6 +54,7 @@ const WRONG_CHANNELS: &str = "argument(s) must be one of the following: allchann
 const OTHER_SETTINGS: &[&str] = &[
     "acl-pubsub-default",
     zone::SETTING,
+    "cluster-allow-pubsubshard-when-down",
     "cluster-allow-reads-when-down",
     "cluster-allow-replica-migration",
     "cluster-forward-requests",
