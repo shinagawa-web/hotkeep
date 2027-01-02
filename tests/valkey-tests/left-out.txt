@@ -114,6 +114,7 @@ type/stream-cgroups: Loading from legacy (Redis <= v7.0.x, rdb_ver < 11) persist
 
 # Uses the value or the setting of a test that is left out
 cluster/cluster-shards: Verify information about the shards
+expire: Import mode should forbid active expiration
 
 # Checks the address of an object in memory
 type/incr: INCR can modify objects in-place
@@ -141,16 +142,6 @@ cluster/consistency-check: Slave expired keys is loaded when restarted: appendon
 cluster/consistency-check: Slave expired keys is loaded when restarted: appendonly=yes
 cluster/diskless-load-swapdb: Main db not affected when fail to diskless load
 cluster/replica-in-sync: Replica in loading state is hidden
-
-# Needs the setting import-mode
-expire: import-source can be closed when import-mode is off
-expire: Import mode should forbid active expiration
-expire: Import mode should forbid lazy expiration
-expire: Client can visit expired key in import-source state
-expire: Negative ttl will not cause server to crash when import mode is on
-expire: RESET clears the import-source flag
-expire: RESET drops import-source expiration semantics
-hashexpire: Zero is a valid ttl in HFE
 
 # Other reply: hotkeep does not let a script call MIGRATE
 commandlog: COMMANDLOG slow - Redaction is applied to commands executed from scripts
