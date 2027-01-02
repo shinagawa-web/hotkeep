@@ -46,8 +46,7 @@ impl Texts {
         }
         let mut words = match name {
             b"SET" => leave_out_get(request)?,
-            b"MSETEX" if replicas::are_copied() => request.to_vec(),
-            b"SETNX" => request.to_vec(),
+            b"MSETEX" | b"SETNX" => request.to_vec(),
             _ if COUNTING.contains(&name) => request.to_vec(),
             _ => return None,
         };
@@ -58,6 +57,7 @@ impl Texts {
             .map(place)
             .collect();
         lock(keys.iter().map(|(number, _)| *number), held)?;
+        (name != b"MSETEX" || replicas::are_copied()).then_some(())?;
         let is_known = |(number, key): &(usize, Key)| can_repeat(held, *number, key);
         keys.iter().all(is_known).then_some(())?;
         held.is_noted_later = true;
