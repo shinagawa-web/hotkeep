@@ -6,7 +6,7 @@ use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{future::poll_fn, mem};
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -102,13 +102,23 @@ struct Feed {
     database: usize,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Connect,
+    Connecting,
+    Handshake,
+    Sync,
+    Connected,
+}
+
 struct Primary {
     host: String,
     port: u16,
     round: u64,
     name: String,
     position: u64,
-    is_linked: bool,
+    state: State,
+    changed: Option<Instant>,
     is_whole: bool,
     task: AbortHandle,
 }
@@ -273,7 +283,40 @@ impl Drop for Replica {
 
 impl Primary {
     fn is_linked(&self) -> bool {
-        self.is_linked
+        self.state == State::Connected
+    }
+
+    fn end_link(&mut self) {
+        if self.is_linked() {
+            self.changed = Some(Instant::now());
+        }
+        self.state = State::Connect;
+    }
+
+    fn describe(&self) -> Vec<String> {
+        let is_linked = self.is_linked();
+        let link = ["down", "up"][usize::from(is_linked)];
+        let seconds = self
+            .changed
+            .map(|changed| changed.elapsed().as_secs() as i64);
+        let seconds = seconds.unwrap_or(-1);
+        let heard = if is_linked { seconds } else { -1 };
+        let is_copying = u8::from(self.state == State::Sync);
+        let mut lines = vec![
+            "role:slave".into(),
+            format!("master_host:{}", self.host),
+            format!("master_port:{}", self.port),
+            format!("master_link_status:{link}"),
+            format!("master_last_io_seconds_ago:{heard}"),
+            format!("master_sync_in_progress:{is_copying}"),
+            format!("slave_read_repl_offset:{}", self.position),
+            format!("slave_repl_offset:{}", self.position),
+        ];
+        if !is_linked {
+            lines.push(format!("master_link_down_since_seconds:{seconds}"));
+        }
+        lines.push("slave_read_only:1".into());
+        lines
     }
 }
 
@@ -697,9 +740,11 @@ pub fn change_primary(address: Option<Address>, hands_over: bool) -> Option<()> 
 fn replace_primary(address: Option<Address>, hands_over: bool, keeps_position: bool) -> Option<()> {
     let mut primary = PRIMARY.lock().ok()?;
     let whole = primary.as_ref().filter(|primary| primary.is_whole);
-    let kept = whole.filter(|_| keeps_position);
+    let kept = whole.filter(|_| keeps_position || address.is_none());
     let (is_whole, position) = (kept.is_some(), kept.map_or(0, |primary| primary.position));
-    POSITION.fetch_max(position, Relaxed);
+    if POSITION.fetch_max(position, Relaxed) < position {
+        send_to_all(Vec::new(), None);
+    }
     let round = address
         .as_ref()
         .map_or(0, |_| LAST_ROUND.fetch_add(1, Relaxed) + 1);
@@ -714,7 +759,8 @@ fn replace_primary(address: Option<Address>, hands_over: bool, keeps_position: b
         round,
         name: NAME.clone(),
         position,
-        is_linked: false,
+        state: State::Connect,
+        changed: None,
         is_whole,
     });
     if round > 0 {
@@ -833,7 +879,7 @@ async fn keep_following(address: Address, round: u64, mut hands_over: bool) {
     loop {
         let ended = follow_once(&address, round, &mut hands_over).await;
         let has_failed = ended.is_err_and(|error| error.to_string() == NOT_APPLIED);
-        update_primary(round, |primary| primary.is_linked = false);
+        update_primary(round, Primary::end_link);
         CAUGHT_UP.notify_waiters();
         sleep([RETRY_PAUSE, COPY_AGAIN_PAUSE][usize::from(has_failed)]).await;
     }
@@ -880,7 +926,9 @@ async fn check_target(
 }
 
 async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) -> Result<()> {
+    update_primary(round, |primary| primary.state = State::Connecting);
     let mut stream = timeout(LINK_LIMIT, TcpStream::connect((&**host, *port))).await??;
+    update_primary(round, |primary| primary.state = State::Handshake);
     stream.set_nodelay(true)?;
     let address = stream.peer_addr()?;
     let login = list_login();
@@ -920,12 +968,16 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
 
 pub fn note_start(round: u64) {
     valkey_copy::forget();
-    update_primary(round, |primary| primary.position = 0);
+    update_primary(round, |primary| {
+        primary.state = State::Sync;
+        primary.position = 0;
+    });
 }
 
 pub fn note_whole(round: u64, position: u64, name: &[u8]) {
     update_primary(round, |primary| {
-        primary.is_linked = true;
+        primary.state = State::Connected;
+        primary.changed = Some(Instant::now());
         primary.is_whole = true;
         primary.position = position;
         primary.name = String::from_utf8_lossy(name).into();
@@ -1083,15 +1135,7 @@ pub fn describe() -> Option<String> {
         Some(primary) => {
             name.clone_from(&primary.name);
             offset = primary.position;
-            let link = ["down", "up"][usize::from(primary.is_linked())];
-            lines.extend([
-                "role:slave".into(),
-                format!("master_host:{}", primary.host),
-                format!("master_port:{}", primary.port),
-                format!("master_link_status:{link}"),
-                format!("slave_repl_offset:{}", primary.position),
-                "slave_read_only:1".into(),
-            ]);
+            lines.extend(primary.describe());
         }
         None => lines.push("role:master".into()),
     }
@@ -1114,12 +1158,14 @@ pub fn describe() -> Option<String> {
 
 pub fn describe_role(replies: &mut Vec<u8>) -> Option<()> {
     if let Some(primary) = &*PRIMARY.lock().ok()? {
-        let state = ["connect", "connected"][usize::from(primary.is_linked())];
+        let states = ["connect", "connecting", "handshake", "sync", "connected"];
+        let state = states[primary.state as usize];
+        let offset = primary.is_linked().then_some(primary.position as i64);
         replies.extend(b"*5\r\n$5\r\nslave\r\n");
         bulk(primary.host.as_bytes(), replies)?;
         write!(replies, ":{}\r\n", primary.port).ok()?;
         bulk(state.as_bytes(), replies)?;
-        return write!(replies, ":{}\r\n", primary.position).ok();
+        return write!(replies, ":{}\r\n", offset.unwrap_or(-1)).ok();
     }
     let position = POSITION.load(Relaxed);
     let replicas = REPLICAS.lock().ok()?;
