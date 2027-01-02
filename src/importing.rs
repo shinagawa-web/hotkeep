@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll};
 
 use crate::clients::{Client, IMPORTING, Listed};
-use crate::{NEVER, SYNTAX_ERROR, now};
+use crate::{NEVER, SYNTAX_ERROR, now, replicas};
 
 const NOT_ON: &str = "-ERR Server is not in import mode\r\n";
 
@@ -49,7 +49,8 @@ pub fn sees_ended() -> bool {
 }
 
 pub fn removal_time() -> i64 {
-    if is_on() { NEVER } else { now() }
+    let leaves = is_on() || replicas::is_applying();
+    if leaves { NEVER } else { now() }
 }
 
 pub fn set_source(client: &Client, is_source: bool) {
