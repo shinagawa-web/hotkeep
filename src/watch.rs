@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::{
-    CHANGES, Key, Locks, NEVER, REQUEST_LIMIT, SHARDS, Table, copies, events, find_shard,
-    find_table, hash_key, lock_table, now, replicas, scripts,
+    CHANGES, Key, Locks, REQUEST_LIMIT, SHARDS, Table, copies, events, find_shard, find_table,
+    hash_key, lock_table, now, replicas, scripts,
 };
 
 const WATCH_MEMORY: u64 = 256;
@@ -38,15 +38,9 @@ impl Watching {
             }
             let mut table = table?;
             let start = now();
-            table.end_fields(hash, key);
-            let ended = table.find_expired(hash, key);
-            let ended = ended.filter(|position| table.rows.items[*position].is_unexpired());
-            let ended = ended.filter(|_| !replicas::leaves_ended());
-            let removed = ended.map(|position| table.remove_at(position));
             let marks = table.watched.entry(key.clone()).or_default();
             marks.push((self.changed.clone(), start));
             drop(table);
-            drop(removed);
             self.keys.insert(watched);
         }
         Some(())
@@ -65,14 +59,13 @@ impl Watching {
         for (number, key) in mem::take(&mut self.keys) {
             let hash = hash_key(&key);
             let mut table = lock_table(number, held)?;
-            table.end_fields(hash, &key);
             let position = table.find_expired(hash, &key);
             let expiry = position.map(|position| table.rows.items[position].expiry());
             if let Some(marks) = table.watched.get_mut(&key) {
                 let mut own = marks
                     .iter()
                     .filter(|(mark, _)| Arc::ptr_eq(mark, &self.changed));
-                let is_new = |start| expiry.is_some_and(|expiry| expiry == NEVER || expiry > start);
+                let is_new = |start| expiry.is_some_and(|expiry| expiry > start);
                 expired |= own.any(|(_, start)| is_new(*start));
                 marks.retain(|(mark, _)| !Arc::ptr_eq(mark, &self.changed));
                 if marks.is_empty() {
@@ -98,7 +91,7 @@ impl Drop for Watching {
 impl Table {
     pub fn find_expired(&self, hash: u64, key: &[u8]) -> Option<usize> {
         let position = self.find(hash, key)?;
-        (!self.rows.items[position].is_present()).then_some(position)
+        (!self.rows.items[position].is_unexpired()).then_some(position)
     }
 
     pub fn note_dirty(&mut self, key: &[u8]) {
@@ -110,12 +103,6 @@ impl Table {
     pub fn note_ended(&mut self, key: &[u8], fields: Vec<Key>) {
         if replicas::are_there() && !copies::is_beside(self.number / SHARDS) {
             self.ended.push((key.into(), fields));
-        }
-    }
-
-    pub fn note_replaced(&mut self, found: Option<usize>, key: &[u8]) {
-        if found.is_some_and(|position| self.rows.items[position].value().has_ended()) {
-            self.note_ended(key, Vec::new());
         }
     }
 
