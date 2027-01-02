@@ -633,9 +633,7 @@ fn a_replica_of_valkey_cannot_take_over_by_failover() {
 fn a_ping_comes_without_changes_and_counts_in_the_offset() {
     let server = start_server();
     let mut connection = server.connect("");
-    if is_valkey(&mut connection) {
-        run(&mut connection, "CONFIG SET repl-ping-replica-period 1", OK);
-    }
+    run(&mut connection, "CONFIG SET repl-ping-replica-period 1", OK);
     let (mut first, _) = Replica::copy(&server);
     first.wait_until_online(&mut connection);
     let ping = request(&[b"PING"]);
