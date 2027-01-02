@@ -1,11 +1,12 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{io, mem};
 
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::task::JoinHandle;
+use tokio::runtime::Builder;
+use tokio::task::{JoinHandle, block_in_place};
 use tokio::time::{sleep, timeout};
 
 use crate::counts;
@@ -86,6 +87,7 @@ struct Batch {
 pub struct Target {
     stream: BufReader<TcpStream>,
     limit: Duration,
+    end: Option<Instant>,
 }
 
 pub fn is_holding(name: &[u8]) -> bool {
@@ -320,16 +322,7 @@ impl Migration {
     }
 
     async fn send(mut self) -> Result<(), Vec<u8>> {
-        let limit = self.limit;
-        let stream = within(limit, TcpStream::connect(&self.address), NOT_WRITTEN).await?;
-        let stream = BufReader::new(stream);
-        let mut target = Target { stream, limit };
-        for words in &self.greeting {
-            let mut request = Vec::new();
-            bulks('*', words.len(), words.iter(), &mut request);
-            target.write(&request).await?;
-            target.read_reply().await??;
-        }
+        let mut target = self.greet(None).await?;
         let mut refused = Ok(());
         while !self.keys.is_empty() {
             let (requests, mut batch) = self.next_requests().await?;
@@ -338,6 +331,105 @@ impl Migration {
             refused = refused.and(answered?);
         }
         refused
+    }
+
+    async fn greet(&self, end: Option<Instant>) -> Result<Target, Vec<u8>> {
+        let limit = self.limit;
+        let stream = within(limit, TcpStream::connect(&self.address), NOT_WRITTEN).await?;
+        let stream = BufReader::new(stream);
+        let mut target = Target { stream, limit, end };
+        for words in &self.greeting {
+            let mut request = Vec::new();
+            bulks('*', words.len(), words.iter(), &mut request);
+            target.write(&request).await?;
+            target.read_reply().await??;
+        }
+        Ok(target)
+    }
+
+    pub fn run_in_script(mut self, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+        let keys = mem::take(&mut self.keys);
+        for (key, tries) in keys {
+            let hash = hash_key(&key);
+            if lock_shard(hash, held)?.get(hash, &key).is_some() {
+                self.keys.push_back((key, tries));
+            }
+        }
+        if self.keys.is_empty() {
+            replies.extend(b"+NOKEY\r\n");
+            return Some(());
+        }
+        let error = block_in_place(|| {
+            let runtime = Builder::new_current_thread().enable_all().build().ok()?;
+            let sent = runtime.block_on(self.send_held(held));
+            runtime.shutdown_background();
+            Some(sent.err())
+        })?;
+        replies.extend(error.unwrap_or(b"+OK\r\n".into()));
+        Some(())
+    }
+
+    async fn send_held(&mut self, held: &mut Locks) -> Result<(), Vec<u8>> {
+        let mut target = self.greet(Instant::now().checked_add(self.limit)).await?;
+        let mut refused = Ok(());
+        while !self.keys.is_empty() {
+            let (requests, sent) = self.read_held(held);
+            let is_own_form = !self.is_for_valkey;
+            target.write(&requests).await?;
+            for key in sent {
+                let reply = target.read_restored().await?;
+                if is_own_form && reply.as_ref().is_err_and(|error| is_unread(error)) {
+                    self.is_for_valkey = true;
+                    self.keys.push_back((key, 0));
+                } else if reply.is_err() {
+                    refused = refused.and(reply);
+                } else if !self.copies {
+                    remove_held(&key, held);
+                }
+            }
+        }
+        refused
+    }
+
+    fn read_held(&mut self, held: &mut Locks) -> (Vec<u8>, Vec<Key>) {
+        let (to_bytes, mut requests, mut sent) = (self.form(), Vec::new(), Vec::new());
+        while requests.len() < PIECE
+            && let Some((key, _)) = self.keys.pop_front()
+        {
+            let hash = hash_key(&key);
+            let shard = lock_shard(hash, held);
+            let found = shard.as_ref().and_then(|shard| shard.get(hash, &key));
+            if let Some(item) = found {
+                let bytes = to_bytes(item.value());
+                self.add_restore(&key, item.expiry(), &bytes, self.replaces, &mut requests);
+                sent.push(key);
+            }
+        }
+        (requests, sent)
+    }
+
+    fn form(&self) -> fn(View) -> Vec<u8> {
+        match self.is_for_valkey {
+            true => to_valkey,
+            false => values::to_bytes,
+        }
+    }
+
+    fn add_restore(
+        &self,
+        key: &[u8],
+        expiry: i64,
+        bytes: &[u8],
+        replaces: bool,
+        requests: &mut Vec<u8>,
+    ) {
+        let expiry = expiry.max(0).to_string();
+        let words = [b"RESTORE", key, expiry.as_bytes(), bytes, b"ABSTTL"];
+        let words = words.into_iter().chain(replaces.then_some(&b"REPLACE"[..]));
+        if cluster::is_on() {
+            bulks('*', 1, [b"ASKING"].iter(), requests);
+        }
+        bulks('*', words.clone().count(), words, requests);
     }
 
     async fn finish(
@@ -349,10 +441,7 @@ impl Migration {
         let (mut refused, is_own_form) = (Ok(()), !self.is_for_valkey);
         target.write(requests).await?;
         for sent in &mut batch.sent {
-            if cluster::is_on() {
-                let _ = target.read_reply().await?;
-            }
-            let reply = target.read_reply().await?;
+            let reply = target.read_restored().await?;
             if is_own_form && reply.as_ref().is_err_and(|error| is_unread(error)) {
                 self.is_for_valkey = true;
                 self.keys.push_back((sent.key.clone(), sent.tries));
@@ -369,10 +458,7 @@ impl Migration {
 
     async fn next_requests(&mut self) -> Outcome<(Vec<u8>, Batch)> {
         let (from, sent) = (self.from, Vec::new());
-        let to_bytes = match self.is_for_valkey {
-            true => to_valkey,
-            false => values::to_bytes,
-        };
+        let to_bytes = self.form();
         let (mut requests, mut batch) = (Vec::new(), Batch { from, sent });
         while requests.len() < PIECE
             && let Some((key, tries)) = self.keys.pop_front()
@@ -387,14 +473,8 @@ impl Migration {
                 continue;
             }
             let (bytes, expiry) = found.unwrap_or(gone);
-            let expiry = expiry.max(0).to_string();
-            let words = [b"RESTORE", &*key, expiry.as_bytes(), &bytes, b"ABSTTL"];
-            let replace = (self.replaces || tries > 0).then_some(&b"REPLACE"[..]);
-            let words = words.into_iter().chain(replace);
-            if cluster::is_on() {
-                bulks('*', 1, [b"ASKING"].iter(), &mut requests);
-            }
-            bulks('*', words.clone().count(), words, &mut requests);
+            let replaces = self.replaces || tries > 0;
+            self.add_restore(&key, expiry, &bytes, replaces, &mut requests);
             batch.sent.push(Sent {
                 key,
                 tries,
@@ -458,7 +538,11 @@ impl Target {
             format!("Unable to connect to target node: {reason}")
         })?;
         let stream = BufReader::new(stream);
-        let mut target = Target { stream, limit };
+        let mut target = Target {
+            stream,
+            limit,
+            end: None,
+        };
         let login = cluster::build_login();
         target.ask(&login, usize::from(!login.is_empty())).await?;
         Ok(target)
@@ -478,15 +562,28 @@ impl Target {
         self.read_reply().await.ok()
     }
 
+    fn time_left(&self) -> Duration {
+        let end = self.end.map(|end| end.duration_since(Instant::now()));
+        end.unwrap_or(self.limit)
+    }
+
+    async fn read_restored(&mut self) -> Outcome<Result<(), Vec<u8>>> {
+        if cluster::is_on() {
+            let _ = self.read_reply().await?;
+        }
+        self.read_reply().await
+    }
+
     async fn write(&mut self, bytes: &[u8]) -> Outcome<()> {
         for piece in bytes.chunks(PIECE) {
-            within(self.limit, self.stream.write_all(piece), NOT_WRITTEN).await?;
+            within(self.time_left(), self.stream.write_all(piece), NOT_WRITTEN).await?;
         }
         Ok(())
     }
 
     async fn read_reply(&mut self) -> Outcome<Result<(), Vec<u8>>> {
-        let line = within(self.limit, read_line(&mut self.stream, ""), NOT_ANSWERED).await?;
+        let limit = self.time_left();
+        let line = within(limit, read_line(&mut self.stream, ""), NOT_ANSWERED).await?;
         let error = line.strip_prefix(b"-");
         let error = error.map(|error| [TARGET_ERROR, error, b"\r\n"].concat());
         Ok(error.map_or(Ok(()), Err))
@@ -547,6 +644,14 @@ fn stay(database: usize, key: &[u8]) -> Option<bool> {
     let mut held = Locks::new(database);
     let mut shard = lock_shard(hash_key(key), &mut held)?;
     Some(shard.leaving.remove(key))
+}
+
+fn remove_held(key: &Key, held: &mut Locks) {
+    let hash = hash_key(key);
+    let removed = lock_shard(hash, held).and_then(|mut shard| shard.remove(hash, key));
+    if removed.is_some() {
+        events::tell(events::DELETED, held.database, key);
+    }
 }
 
 fn remove(database: usize, sent: &mut Sent) -> Option<bool> {
