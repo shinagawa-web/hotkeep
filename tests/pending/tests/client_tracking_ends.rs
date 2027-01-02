@@ -123,8 +123,13 @@ fn the_choice_of_reads_cannot_be_switched() {
 fn the_state_is_shown_with_the_second_protocol() {
     let (_server, mut other, _) = start("");
     for (line, flags, redirect, prefixes) in [
-        ("PING", &["off"][..], "-1", &[][..]),
-        ("CLIENT TRACKING ON BCAST PREFIX a", &["on", "bcast"], "0", &["a"]),
+        ("CLIENT TRACKING OFF", &["off"][..], "-1", &[][..]),
+        (
+            "CLIENT TRACKING ON BCAST PREFIX a",
+            &["on", "bcast"],
+            "0",
+            &["a"],
+        ),
     ] {
         ask(&mut other, &[line]);
         let expected = format!(
