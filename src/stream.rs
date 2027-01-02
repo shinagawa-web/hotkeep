@@ -53,7 +53,7 @@ pub struct Stream {
 
 #[derive(Clone)]
 pub struct Block {
-    first: Id,
+    pub first: Id,
     names: Key,
     bytes: Vec<u8>,
     starts: Vec<u16>,
@@ -131,6 +131,10 @@ impl Entry<'_> {
         Texts(self.texts).flat_map(move |text| names.next().into_iter().chain([text]))
     }
 
+    pub fn values_of_shared_names(&self) -> Option<impl Iterator<Item = &[u8]>> {
+        (!self.names.is_empty()).then_some(Texts(self.texts))
+    }
+
     pub fn write(&self, replies: &mut Vec<u8>) -> Option<()> {
         let count = Texts(self.names).count() + Texts(self.texts).count();
         replies.extend(b"*2\r\n");
@@ -190,7 +194,11 @@ impl Block {
         Entry { id, names, texts }
     }
 
-    fn entries(&self, first: usize) -> impl DoubleEndedIterator<Item = Entry<'_>> {
+    pub fn names(&self) -> impl Iterator<Item = &[u8]> {
+        Texts(&self.names)
+    }
+
+    pub fn entries(&self, first: usize) -> impl DoubleEndedIterator<Item = Entry<'_>> {
         (first..self.starts.len()).map(|place| self.entry(place))
     }
 
