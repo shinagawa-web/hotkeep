@@ -191,7 +191,7 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--repl-ping-replica-period <seconds>] [--repl-backlog-ttl <seconds>] \
     [--repl-backlog-size <bytes>] \
     [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
-    volatile-random|volatile-ttl|noeviction]";
+    volatile-random|volatile-ttl|noeviction] [--notify-keyspace-events <letters>]";
 const REDIS_VERSION: &str = "7.2.4";
 const VALKEY_VERSION: &str = "9.2.2";
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
