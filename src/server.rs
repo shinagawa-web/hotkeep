@@ -11,10 +11,10 @@ use crate::{
     CLOCK, ERROR_LIMIT, Item, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome, POLICY,
     POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, calls, channels, cluster,
     config_file, counts, database_count, descriptions, documents, ending, events, functions,
-    hash_key, help, importing, limits, listening, lock_shard, log_file, measures, memory_reports,
-    missing, operating, order, parse_number, pid_file, replicas, saving, scan, scripts, settings,
-    shorten, slot_commands, slot_stats, source, user_file, users, uses, valkey_format,
-    wrong_number, zone,
+    hash_key, help, importing, limits, listening, lock_shard, log_file, lzf, measures,
+    memory_reports, missing, operating, order, parse_number, pid_file, replicas, saving, scan,
+    scripts, settings, shorten, slot_commands, slot_stats, source, user_file, users, uses,
+    valkey_format, wrong_number, zone,
 };
 
 const MANY: usize = usize::MAX;
@@ -68,6 +68,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "protected-mode",
     valkey_format::SETTING,
     valkey_format::SUMS_SETTING,
+    lzf::SETTING,
     "repl-ping-slave-period",
     "replica-announce-ip",
     "replica-announced",
@@ -362,6 +363,7 @@ pub fn read_setting(name: &str) -> String {
         zone::SETTING => zone::show(),
         valkey_format::SUMS_SETTING => operating::show_switch(&valkey_format::WRITES_SUMS),
         valkey_format::SETTING => valkey_format::show_check(),
+        lzf::SETTING => lzf::show(),
         _ => {
             let found = measures::find_setting(name);
             found.map_or_else(String::new, |setting| setting.get().to_string())

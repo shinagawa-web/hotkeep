@@ -1,4 +1,5 @@
 use crate::hyperloglog::for_valkey;
+use crate::lzf::write_packed;
 use crate::stream::{Block, Entry, Id, Stream};
 use crate::stream_groups::{Pending, Readers};
 use crate::valkey_format::add_up;
@@ -22,7 +23,6 @@ const ID_LENGTH: u8 = 16;
 const SAME_NAMES: i64 = 2;
 const PARTS_WITH_SAME_NAMES: usize = 3;
 const PARTS_WITH_OWN_NAMES: usize = 4;
-const LENGTH_ROOM: usize = 4;
 const HEADER: usize = 6;
 const END: u8 = 0xff;
 const MOST_IN_ONE_BYTE: usize = 127;
@@ -135,7 +135,8 @@ fn write_time(time: Option<i64>, bytes: &mut Vec<u8>) {
 }
 
 pub fn write_text(text: &[u8], bytes: &mut Vec<u8>) {
-    if text.len() > LONGEST_NUMBER || !write_whole(text, bytes) {
+    let is_whole = text.len() <= LONGEST_NUMBER && write_whole(text, bytes);
+    if !is_whole && !write_packed(text, bytes) {
         write_length(text.len() as u64, bytes);
         bytes.extend(text);
     }
@@ -204,17 +205,22 @@ fn write_whole_id(id: Id, bytes: &mut Vec<u8>) {
 fn write_node(block: &Block, bytes: &mut Vec<u8>) -> Outcome<()> {
     bytes.push(ID_LENGTH);
     write_whole_id(block.first, bytes);
-    bytes.push(0x80);
-    let start = bytes.len() + LENGTH_ROOM;
-    bytes.extend([0; LENGTH_ROOM + HEADER]);
-    let mut listpack = Listpack { bytes, count: 0 };
+    let mut content = vec![0; HEADER];
+    let mut listpack = Listpack {
+        bytes: &mut content,
+        count: 0,
+    };
     listpack.add_block(block);
     let count = u16::try_from(listpack.count).unwrap_or(u16::MAX);
-    bytes.push(END);
-    let size = u32::try_from(bytes.len() - start).map_err(|_| TOO_LARGE)?;
-    bytes[start - LENGTH_ROOM..start].copy_from_slice(&size.to_be_bytes());
-    bytes[start..start + 4].copy_from_slice(&size.to_le_bytes());
-    bytes[start + 4..start + HEADER].copy_from_slice(&count.to_le_bytes());
+    content.push(END);
+    let size = u32::try_from(content.len()).map_err(|_| TOO_LARGE)?;
+    content[..4].copy_from_slice(&size.to_le_bytes());
+    content[4..HEADER].copy_from_slice(&count.to_le_bytes());
+    if !write_packed(&content, bytes) {
+        bytes.push(0x80);
+        bytes.extend(size.to_be_bytes());
+        bytes.extend(content);
+    }
     Ok(())
 }
 

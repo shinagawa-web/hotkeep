@@ -10,8 +10,9 @@ use std::{fs, process};
 
 use crate::measures::{SETTINGS, hold};
 use crate::{
-    MEMORY_LIMIT, PASSWORD, calls, cluster, ending, limits, log_file, operating, order, pid_file,
-    random, replicas, saving, scan, server, settings, slot_stats, source, valkey_format, zone,
+    MEMORY_LIMIT, PASSWORD, calls, cluster, ending, limits, log_file, lzf, operating, order,
+    pid_file, random, replicas, saving, scan, server, settings, slot_stats, source, valkey_format,
+    zone,
 };
 
 const LONGEST: &str = "proto-max-bulk-len";
@@ -47,6 +48,7 @@ const PLAIN: &[&str] = &[
     "unixsocketperm",
     valkey_format::SETTING,
     valkey_format::SUMS_SETTING,
+    lzf::SETTING,
 ];
 const QUOTED: &[&str] = &[
     zone::SETTING,
