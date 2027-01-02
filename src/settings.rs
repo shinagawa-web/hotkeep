@@ -14,10 +14,11 @@ const POLICIES: [&str; 8] = [
     "allkeys-random",
     "noeviction",
 ];
-const ALIASES: [(&str, &str); 5] = [
+const ALIASES: [(&str, &str); 6] = [
     ("lua-time-limit", "busy-reply-threshold"),
     ("masterauth", "primaryauth"),
     ("masteruser", "primaryuser"),
+    ("repl-ping-slave-period", "repl-ping-replica-period"),
     (
         "slowlog-log-slower-than",
         "commandlog-execution-slower-than",

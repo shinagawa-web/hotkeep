@@ -15,8 +15,8 @@ use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
     bulks, calls, channels, cluster, commands, digests, events, hash_key, help, importing, keys,
     latency_graph, limits, lock_shard, missing, now, parse_number, read_memory_limit,
-    read_memory_policy, replicas, set_kind, settings, shorten, show_text, slot_stats, tracking,
-    uses, wrong_number,
+    read_memory_policy, replicas, set_kind, shorten, show_text, slot_stats, tracking, uses,
+    wrong_number,
 };
 
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
@@ -48,7 +48,7 @@ const AFTER_ATTRIBUTE: &str = "$39\r\nSome real reply following the attribute\r\
 const WITH_PUSH: &str = "$40\r\nSome real reply following the push reply\r\n\
     >2\r\n$16\r\nserver-cpu-usage\r\n:42\r\n";
 const BIG_NUMBER: &str = "1234567999999999999999999999999999999";
-const OTHER_SETTINGS: [&str; 17] = [
+const OTHER_SETTINGS: [&str; 18] = [
     "cluster-allow-replica-migration",
     "cluster-require-full-coverage",
     "cluster-slot-stats-enabled",
@@ -63,6 +63,7 @@ const OTHER_SETTINGS: [&str; 17] = [
     "primaryauth",
     "primaryuser",
     "priority-subnets",
+    "repl-ping-slave-period",
     "requirepass",
     "slowlog-log-slower-than",
     "slowlog-max-len",
@@ -275,8 +276,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
             logins.push((name, value));
             continue;
         }
-        let measured = settings::find_name(&name);
-        let found = SETTINGS.iter().find(|setting| setting.name == measured);
+        let found = measures::find_setting(&name);
         let (setting, value) = found.zip(value).ok_or(unknown_setting(&pair[0]))?;
         let read = setting.read(value);
         let read = read.map_err(|error| format!("{start}{error}\r\n"))?;
