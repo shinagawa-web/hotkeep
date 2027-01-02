@@ -37,7 +37,7 @@ use commands::Kind::{
 };
 use commands::Shards;
 use conditions::Condition;
-use counts::{COMMANDS, CONNECTIONS, EVICTED, EXPIRED, SENT};
+use counts::{COMMANDS, CONNECTIONS, EVICTED, EXPIRED, FREED_LARGE, SENT};
 use due_blocks::DueBlocks;
 use encodings::{LONGEST, MOST_FIELDS, MOST_MEMBERS};
 use ends::{Due, End, change_due, move_due};
@@ -1617,6 +1617,14 @@ impl Item {
         }
     }
 
+    fn note_freed(&self) {
+        if let View::Group(group) = self.value()
+            && group.is_freed_slowly()
+        {
+            counts::add(FREED_LARGE, 1);
+        }
+    }
+
     fn is_over(&self) -> bool {
         !self.is_unexpired() || self.value().has_ended()
     }
@@ -2000,6 +2008,7 @@ impl Table {
                 change_stored(replaced.memory(), self.rows.items[position].memory());
             }
             counts::add(EXPIRED, u64::from(!replaced.is_unexpired()));
+            replaced.note_freed();
             return Some(replaced);
         }
         if is_limited {
@@ -2103,7 +2112,15 @@ impl Table {
         let position = self.find(hash, key)?;
         self.note_removed_stream(position, key);
         let is_unexpired = self.rows.items[position].is_unexpired();
-        Some(self.take_out(position, is_unexpired))
+        let removed = self.take_out(position, is_unexpired);
+        removed.note_freed();
+        Some(removed)
+    }
+
+    fn remove_moved(&mut self, hash: u64, key: &[u8]) -> Option<Item> {
+        let position = self.find(hash, key)?;
+        self.note_removed_stream(position, key);
+        Some(self.take_out(position, true))
     }
 
     fn note_removed_stream(&mut self, position: usize, key: &[u8]) {
@@ -2127,7 +2144,9 @@ impl Table {
 
     fn remove_known(&mut self, position: usize, is_unexpired: bool) -> Item {
         counts::add(EXPIRED, u64::from(!is_unexpired));
-        self.take_out(position, is_unexpired)
+        let removed = self.take_out(position, is_unexpired);
+        removed.note_freed();
+        removed
     }
 
     fn take_out(&mut self, position: usize, is_unexpired: bool) -> Item {

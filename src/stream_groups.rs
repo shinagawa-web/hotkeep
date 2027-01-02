@@ -132,9 +132,16 @@ impl Stream {
         Some((self.added as i64).wrapping_sub(read))
     }
 
+    fn count_pending(&self) -> usize {
+        self.groups.values().map(|group| group.pending.len()).sum()
+    }
+
     fn count_parts(&self) -> usize {
-        let pending = self.groups.values().map(|group| group.pending.len());
-        self.length + pending.sum::<usize>()
+        self.length + self.count_pending()
+    }
+
+    pub fn count_freed_parts(&self) -> usize {
+        self.blocks.len() + self.groups.len() + self.count_pending()
     }
 
     fn delete(&mut self, id: Id, references: &References) -> i64 {

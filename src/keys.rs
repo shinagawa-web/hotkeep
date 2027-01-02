@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::{mem, thread};
 
 use crate::clients::Client;
+use crate::counts::{self, FREED_LARGE};
 use crate::due_blocks::DueBlocks;
 use crate::ends::Due;
 use crate::watch::count_changes;
@@ -17,7 +18,7 @@ use crate::{
     let_others_run, lock_shard, lock_table, missing, now, parse_number, random, room, run_noted,
     scan, select, shard_count, shorten, wait_for,
 };
-use crate::{commands, copies, counts, measures, operating, replicas, scripts};
+use crate::{commands, copies, measures, operating, replicas, scripts};
 
 pub const NO_KEY: &str = "-ERR no such key\r\n";
 const NO_SWAP: &str = "-ERR SWAPDB is not allowed in cluster mode\r\n";
@@ -618,7 +619,7 @@ fn put(
     }
     let expiry = item.expiry();
     let value = if moves {
-        shard.remove(old, from)?.into_value()
+        shard.remove_moved(old, from)?.into_value()
     } else {
         item.value().to_value()
     };
@@ -896,6 +897,9 @@ pub fn remove_all(
         lock_opened(databases, held)?;
         held.note(&[name]);
     }
+    let is_at_once = options
+        .iter()
+        .any(|option| option.eq_ignore_ascii_case(b"SYNC"));
     let mut removed = Vec::new();
     let tables = held.tables.values_mut();
     let tables = tables.filter(|table| numbers.contains(&table.number));
@@ -906,7 +910,9 @@ pub fn remove_all(
         }
         let contents = table.empty();
         table.forget_counts(&contents);
-        table.count_changes(contents.0.items.len() as i64);
+        let count = contents.0.items.len();
+        table.count_changes(count as i64);
+        counts::add(FREED_LARGE, u64::from(!is_at_once) * count as u64);
         removed.push(contents);
     }
     held.let_go();
