@@ -87,9 +87,12 @@ pub fn removal_time() -> i64 {
     [NEVER, now()][usize::from(removes)]
 }
 
+fn loads_again(word: &Key) -> bool {
+    word.eq_ignore_ascii_case(b"RELOAD") || word.eq_ignore_ascii_case(b"LOADAOF")
+}
+
 pub fn is_open_to_scripts(name: &[u8], request: &[Key]) -> bool {
-    let is_reload = |word: &Key| word.eq_ignore_ascii_case(b"RELOAD");
-    name == b"DEBUG" && !request.iter().any(is_reload) && IN_SCRIPTS.load(Relaxed)
+    name == b"DEBUG" && !request.iter().any(loads_again) && IN_SCRIPTS.load(Relaxed)
 }
 
 pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
@@ -357,7 +360,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
 pub fn takes_all(name: &[u8], request: &[Key]) -> bool {
     let is_limit = |pair: &[Key]| pair[0].eq_ignore_ascii_case(b"maxmemory");
     let is_named = |name: &[u8]| request[1].eq_ignore_ascii_case(name);
-    name == b"DEBUG" && (is_named(b"DIGEST") || is_named(b"RELOAD"))
+    name == b"DEBUG" && (is_named(b"DIGEST") || loads_again(&request[1]))
         || name == b"CONFIG"
             && request[1].eq_ignore_ascii_case(b"SET")
             && request[2..].chunks(2).any(is_limit)
@@ -597,8 +600,9 @@ fn debug(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) 
             replies.extend(b"+OK\r\n");
             return Ok(());
         }
-        (b"RELOAD", options) => {
-            saving::reload(options, held)?;
+        (b"RELOAD" | b"LOADAOF", options) => {
+            let count = options.len() * usize::from(subcommand == b"RELOAD");
+            saving::reload(&options[..count], held)?;
             replies.extend(b"+OK\r\n");
             return Ok(());
         }
