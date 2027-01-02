@@ -46,7 +46,7 @@ static HOT: Mutex<Hot> = Mutex::new(Hot {
     counts: BTreeMap::new(),
     last: Vec::new(),
 });
-pub static SPIKED: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
+pub static SPIKED: Mutex<BTreeMap<&str, VecDeque<Spike>>> = Mutex::new(BTreeMap::new());
 
 thread_local! {
     static KNOWN_TIMES: RefCell<BTreeMap<usize, Arc<Times>>> = const { RefCell::new(BTreeMap::new()) };
@@ -87,6 +87,7 @@ pub const RESERVED: usize = 11;
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];
 pub type Histogram = [u64; BUCKETS];
+pub type Spike = (u64, u64);
 type HotKey = (usize, Key);
 
 pub struct Setting {
@@ -794,7 +795,7 @@ impl Meter {
         let spent = now - self.started.unwrap_or(now);
         self.begin(now, client);
         self.note_times(watched.as_ref(), spent, client);
-        note_spike(spent);
+        note_spike("command", spent);
         let size = watched.as_ref().map_or(0, |watched| watched.size);
         let values = [spent.as_micros() as u64, size as u64, reply as u64];
         let is_shown = !is_queued && watched.as_ref().is_none_or(|watched| watched.is_valid);
@@ -890,10 +891,21 @@ fn log(client: &Client, name: &[u8], values: [u64; 3], arguments: &[Key]) {
     drop(logs);
     shorten_logs();
 }
-fn note_spike(spent: Duration) {
+pub fn time_event<T>(event: &'static str, action: impl FnOnce() -> T) -> T {
+    if SETTINGS[LATENCY].get() == 0 {
+        return action();
+    }
+    let start = Instant::now();
+    let result = action();
+    note_spike(event, start.elapsed());
+    result
+}
+
+pub fn note_spike(event: &'static str, spent: Duration) {
     let (millis, limit) = (spent.as_millis() as u64, SETTINGS[LATENCY].get() as u64);
     if limit > 0 && millis >= limit {
-        let mut spikes = hold(&SPIKED);
+        let mut spiked = hold(&SPIKED);
+        let spikes = spiked.entry(event).or_default();
         spikes.push_back((time().as_secs(), millis));
         let extra = spikes.len().saturating_sub(SPIKES);
         spikes.drain(..extra);

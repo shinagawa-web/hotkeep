@@ -17,12 +17,13 @@ use crate::{
 
 const MANY: usize = usize::MAX;
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 15] = [
+const OTHER_SETTINGS: [&str; 16] = [
     "appendonly",
     "cluster-databases",
     "databases",
     "dir",
     "import-mode",
+    "lazyfree-lazy-expire",
     "lua-time-limit",
     "masteruser",
     "maxmemory",
@@ -229,6 +230,7 @@ fn read_setting(name: &str) -> String {
             let directory = env::current_dir().unwrap_or_default();
             directory.to_string_lossy().into()
         }
+        "lazyfree-lazy-expire" => operating::show_switch(&operating::FREES_LATER),
         "masteruser" | "primaryuser" => replicas::show_user(),
         "maxmemory" => MEMORY_LIMIT.load(Relaxed).to_string(),
         "maxmemory-policy" => POLICY_NAMES[usize::from(POLICY.load(Relaxed))].into(),

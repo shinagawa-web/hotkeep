@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
+use crate::measures::time_event;
 use crate::{
     ALL_KEYS, DATA, ENDING, FILLED, Filled, Item, SHARDS, choose_filled, find_table, takes_all,
 };
@@ -77,10 +78,9 @@ impl Pool {
 }
 
 pub fn remove(policy: u8) {
-    let removed = POOL.with_borrow_mut(|pool| {
+    POOL.with_borrow_mut(|pool| {
         pool.follow(policy);
         pool.fill();
-        pool.remove_best()
+        time_event("eviction-del", || drop(pool.remove_best()))
     });
-    drop(removed);
 }
