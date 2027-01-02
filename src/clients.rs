@@ -81,6 +81,10 @@ pub const UNSENT: usize = 7;
 pub const RECEIVED: usize = 8;
 pub const SENT: usize = 9;
 const CALLS: usize = 10;
+const PEAK: usize = 11;
+const PEAK_START: usize = 12;
+const PEAK_SECONDS: usize = 5;
+const REPLY_BUFFER: usize = 16384;
 const KNOWN_FLAGS: &[u8] = b"bcdehirtuxABEHIMNOPRSTU";
 const END_PAUSE: Duration = Duration::from_millis(1);
 const NO_CLIENT: &str = "-ERR No such client\r\n";
@@ -114,8 +118,8 @@ pub struct Listed {
     is_killed: AtomicBool,
     is_protected: AtomicBool,
     can_redirect: AtomicBool,
-    sizes: [AtomicUsize; 11],
-    messages: Mutex<Weak<AtomicUsize>>,
+    sizes: [AtomicUsize; 13],
+    messages: Mutex<Weak<[AtomicUsize; 2]>>,
     redirection: AtomicI64,
     pub inbox: Mutex<Inbox>,
     is_offered: AtomicBool,
@@ -432,6 +436,22 @@ impl Listed {
         }
     }
 
+    pub fn note_replies(&self, length: usize) {
+        let now = self.last_use.load(Relaxed) as usize;
+        let is_over = now >= self.size(PEAK_START) + PEAK_SECONDS;
+        if is_over {
+            self.note(PEAK_START, now);
+        }
+        if is_over || length > self.size(PEAK) {
+            self.note(PEAK, length);
+        }
+    }
+
+    fn peak(&self) -> usize {
+        let is_over = self.age() as usize >= self.size(PEAK_START) + PEAK_SECONDS;
+        self.size(PEAK) * usize::from(!is_over)
+    }
+
     pub fn add_calls(&self, count: usize) {
         self.note(CALLS, self.size(CALLS) + count);
     }
@@ -440,7 +460,7 @@ impl Listed {
         self.note(WORDS, request.iter().map(|word| word.len()).sum());
     }
 
-    pub fn note_messages(&self, waiting: &Arc<AtomicUsize>) {
+    pub fn note_messages(&self, waiting: &Arc<[AtomicUsize; 2]>) {
         *hold(&self.messages) = Arc::downgrade(waiting);
     }
 
@@ -549,24 +569,43 @@ impl Listed {
         kind.map_or("normal", |(_, kind)| kind)
     }
 
-    fn find_sizes(&self) -> [usize; 8] {
+    fn find_sizes(&self) -> [usize; 9] {
         let sizes = [UNREAD, FREE, WORDS, QUEUED_MEMORY, UNSENT, ROOM];
         let [unread, free, words, queued, unsent, room] = sizes.map(|size| self.size(size));
         let room = room.max(unsent);
         let messages = hold(&self.messages).upgrade();
-        let messages = messages.map_or(0, |waiting| waiting.load(Relaxed));
+        let [count, messages] = messages.map_or([0; 2], |waiting| {
+            waiting.each_ref().map(|part| part.load(Relaxed))
+        });
+        let more = unsent.saturating_sub(REPLY_BUFFER);
+        let parts = count + usize::from(more > 0);
         let kept = self.size(WATCHED_MEMORY) + self.size(NAMES_MEMORY);
         let own = size_of::<Client>() + size_of::<Listed>();
         let total = own + unread + free + words + queued + kept + room + messages;
-        [unread, free, words, queued, unsent, room, messages, total]
+        let (unsent, room) = (unsent - more, room - more);
+        let outside = messages + more;
+        [
+            unread, free, words, queued, unsent, room, parts, outside, total,
+        ]
     }
 
     fn describe_sizes(&self) -> String {
-        let [unread, free, words, queued, unsent, room, messages, total] = self.find_sizes();
+        let [
+            unread,
+            free,
+            words,
+            queued,
+            unsent,
+            room,
+            parts,
+            outside,
+            total,
+        ] = self.find_sizes();
+        let peak = self.peak();
         let events = ["r", "rw"][usize::from(unsent > 0)];
         format!(
-            "qbuf={unread} qbuf-free={free} argv-mem={words} multi-mem={queued} rbs={room} rbp=0 \
-             obl={unsent} oll=0 omem={messages} tot-mem={total} events={events}"
+            "qbuf={unread} qbuf-free={free} argv-mem={words} multi-mem={queued} rbs={room} \
+             rbp={peak} obl={unsent} oll={parts} omem={outside} tot-mem={total} events={events}"
         )
     }
 

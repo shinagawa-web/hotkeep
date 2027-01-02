@@ -105,6 +105,7 @@ impl AsyncRead for Reader<'_> {
             let before = buffer.filled().len();
             let read = Pin::new(&mut self.input).poll_read(context, buffer);
             self.note_received(buffer.filled().len() - before);
+            self.listed.note(FREE, buffer.remaining());
             return read;
         }
         let filled = ready!(self.as_mut().poll_fill_buf(context))?;
