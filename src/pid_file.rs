@@ -1,6 +1,8 @@
 use std::sync::OnceLock;
 use std::{fs, process};
 
+use crate::log_file;
+
 pub const SETTING: &str = "pidfile";
 
 pub static PATH: OnceLock<String> = OnceLock::new();
@@ -13,7 +15,8 @@ pub fn write() {
     let path = show();
     let written = (!path.is_empty()).then(|| fs::write(&path, format!("{}\n", process::id())));
     if let Some(Err(error)) = written {
-        eprintln!("cannot write the number of the process to {path}: {error}");
+        let line = format!("cannot write the number of the process to {path}: {error}");
+        log_file::write(&line);
     }
 }
 

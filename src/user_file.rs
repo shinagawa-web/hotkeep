@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::users::{self, DEFAULT, Known, UNKNOWN, User};
-use crate::{Key, hold, now};
+use crate::{Key, hold, log_file, now};
 
 const NO_FILE: &str = "-ERR This instance is not configured to use an ACL file. You may want to \
     specify users via the ACL SETUSER command and then issue a CONFIG REWRITE (assuming you have \
@@ -189,7 +189,7 @@ fn write(path: &str) -> io::Result<()> {
 pub fn save() -> Result<(), Vec<u8>> {
     let path = find_path().ok_or(NO_FILE)?;
     write(path).map_err(|error| {
-        eprintln!("cannot save the users in {path}: {error}");
+        log_file::write(&format!("cannot save the users in {path}: {error}"));
         NOT_SAVED.into()
     })
 }
