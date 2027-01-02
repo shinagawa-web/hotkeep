@@ -16,7 +16,7 @@ use crate::{
     bulks, calls, channels, cluster, commands, config_file, digests, events, hash_key, help,
     importing, keys, latency_graph, limits, listening, lock_shard, missing, now, parse_number,
     read_memory_limit, read_memory_policy, replicas, set_kind, settings, shorten, show_text,
-    slot_stats, tracking, users, uses, valkey_format, wrong_number, zone,
+    slot_stats, source, tracking, users, uses, valkey_format, wrong_number, zone,
 };
 
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
@@ -95,6 +95,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "slave-serve-stale-data",
     "slowlog-log-slower-than",
     "slowlog-max-len",
+    source::SETTING,
     "stop-writes-on-bgsave-error",
 ];
 
@@ -263,6 +264,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     let (mut switches, mut texts) = (Vec::new(), Vec::new());
     let (mut counts_slots, mut is_relaxed, mut named) = (None, None, None);
     let (mut is_timed, mut percentiles) = (None, None);
+    let mut origin = None;
     let mut listeners = listening::Change::default();
     let mut endings = Vec::new();
     for pair in pairs.chunks(2) {
@@ -381,6 +383,10 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
             named = value;
             continue;
         }
+        if name == source::SETTING {
+            origin = value;
+            continue;
+        }
         if name == valkey_format::SETTING
             && let Some(value) = value
         {
@@ -473,6 +479,9 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     }
     if let Some(is_on) = counts_slots {
         slot_stats::switch(is_on);
+    }
+    if let Some(origin) = origin {
+        source::change(origin);
     }
     if let Some(zone) = named {
         zone::change(zone);

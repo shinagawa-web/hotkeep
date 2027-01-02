@@ -11,7 +11,7 @@ use std::{fs, process};
 use crate::measures::{SETTINGS, hold};
 use crate::{
     MEMORY_LIMIT, PASSWORD, calls, ending, limits, operating, random, replicas, saving, scan,
-    server, settings, slot_stats, valkey_format, zone,
+    server, settings, slot_stats, source, valkey_format, zone,
 };
 
 const NO_FILE: &str = "-ERR The server is running without a config file\r\n";
@@ -48,6 +48,7 @@ const QUOTED: &[&str] = &[
     "notify-keyspace-events",
     "priority-subnets",
     "replica-announce-ip",
+    source::SETTING,
     "unixsocket",
     "unixsocketgroup",
 ];

@@ -27,7 +27,7 @@ use crate::slots::{SLOTS, find_slot};
 use crate::{
     Key, Locks, NOT_A_NUMBER, Outcome, SHARDS, SYNTAX_ERROR, blocking, bulk, bulks, channels,
     commands, hash_key, keys, lock_shard, migrate, missing, now, parse_number, random, replicas,
-    scripts, show_text, slot_moves, slot_stats, write_integer,
+    scripts, show_text, slot_moves, slot_stats, source, write_integer,
 };
 
 pub const MESSAGE: &[u8] = b"HOTKEEPMESSAGE";
@@ -766,7 +766,7 @@ pub fn build_login() -> Vec<u8> {
 }
 
 async fn connect(address: (IpAddr, u16)) -> io::Result<TcpStream> {
-    let mut stream = TcpStream::connect(address).await?;
+    let mut stream = source::connect(address).await?;
     stream.set_nodelay(true)?;
     stream.write_all(&build_login()).await?;
     Ok(stream)

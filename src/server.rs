@@ -13,7 +13,7 @@ use crate::{
     config_file, counts, database_count, descriptions, documents, ending, events, functions,
     hash_key, help, importing, limits, listening, lock_shard, measures, memory_reports, missing,
     operating, parse_number, replicas, saving, scan, scripts, settings, shorten, slot_commands,
-    slot_stats, user_file, users, uses, valkey_format, wrong_number, zone,
+    slot_stats, source, user_file, users, uses, valkey_format, wrong_number, zone,
 };
 
 const MANY: usize = usize::MAX;
@@ -78,6 +78,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "slowlog-log-slower-than",
     "slowlog-max-len",
     "stop-writes-on-bgsave-error",
+    source::SETTING,
     "unixsocket",
     "unixsocketgroup",
     "unixsocketperm",
@@ -331,6 +332,7 @@ pub fn read_setting(name: &str) -> String {
         "shutdown-on-sigint" | "shutdown-on-sigterm" => ending::show_choice(name),
         "stop-writes-on-bgsave-error" => cluster::STOPS_WRITES.show(),
         "unixsocket" | "unixsocketgroup" | "unixsocketperm" => listening::show_unix_socket(name),
+        source::SETTING => source::show(),
         zone::SETTING => zone::show(),
         valkey_format::SETTING => valkey_format::show_check(),
         _ => {

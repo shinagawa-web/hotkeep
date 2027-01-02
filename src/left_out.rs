@@ -143,7 +143,6 @@ const UNUSED: &[&str] = &[
     "zset-max-ziplist-value",
 ];
 const ONLY: &[(&str, &[&str])] = &[
-    ("bind-source-addr", &[""]),
     ("cluster-allow-reads-when-down", &["no"]),
     ("cluster-announce-client-ipv4", &[""]),
     ("cluster-announce-client-ipv6", &[""]),

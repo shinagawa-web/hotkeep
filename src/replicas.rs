@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use std::{future::poll_fn, mem};
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::net::TcpStream;
 use tokio::net::tcp::WriteHalf;
 use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
@@ -33,7 +32,8 @@ use crate::{
     Transaction, View, backlog, blocking, bulk, bulks, cluster, commands, database_count, failover,
     find_shard, functions, hash_key, hold, importing, keys, limits, make_room, measures, now,
     operating, parse_number, pause, random, read_buffered, read_line, read_request, room, saving,
-    send, shard_count, slot_stats, valkey_copy, valkey_feed, valkey_words, values, write_integer,
+    send, shard_count, slot_stats, source, valkey_copy, valkey_feed, valkey_words, values,
+    write_integer,
 };
 
 const REPLICAS_THERE: u8 = 1;
@@ -1261,7 +1261,7 @@ async fn check_target(
 
 async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) -> Result<()> {
     update_primary(round, |primary| primary.state = State::Connecting);
-    let mut stream = timeout(link_limit(), TcpStream::connect((&**host, *port))).await??;
+    let mut stream = timeout(link_limit(), source::connect((&**host, *port))).await??;
     update_primary(round, |primary| primary.state = State::Handshake);
     stream.set_nodelay(true)?;
     let address = stream.peer_addr()?;
