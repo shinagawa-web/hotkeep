@@ -83,11 +83,7 @@ pub fn break_tie(rank: i64, policy: u8) -> i64 {
 }
 
 pub fn without_tie(rank: i64, policy: u8) -> i64 {
-    if has_ties(policy) {
-        rank & !TIES
-    } else {
-        rank
-    }
+    if has_ties(policy) { rank & !TIES } else { rank }
 }
 
 fn time() -> u32 {
