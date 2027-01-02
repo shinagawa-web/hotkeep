@@ -68,7 +68,8 @@ fn ended_keys_stay_while_the_work_by_itself_is_paused() {
     sleep(Duration::from_millis(300));
     run(&mut connection, "SET key 1 PX 50", OK);
     sleep(Duration::from_millis(700));
-    run(&mut connection, "DBSIZE", b":1\r\n");
+    let info = ask(&mut connection, "INFO stats");
+    assert!(info.contains("\r\nexpired_keys:0\r\n"), "{info}");
     run(&mut connection, "DEBUG PAUSE-CRON 0", OK);
-    wait_for(&mut connection, "DBSIZE", ":0\r\n");
+    wait_for(&mut connection, "INFO stats", "\r\nexpired_keys:1\r\n");
 }
