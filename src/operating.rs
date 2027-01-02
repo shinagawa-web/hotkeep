@@ -63,6 +63,14 @@ const OTHER_SETTINGS: [&str; 14] = [
     "slowlog-max-len",
 ];
 
+const IMMUTABLE: &str = "can't set immutable config";
+const PROTECTED: &str = "can't set protected config";
+const REFUSED_SETTINGS: [(&str, &str); 3] = [
+    ("cluster-databases", IMMUTABLE),
+    ("databases", IMMUTABLE),
+    ("dir", PROTECTED),
+];
+
 pub fn removal_time() -> i64 {
     let removes = REMOVES_EXPIRED.load(Relaxed) && !replicas::leaves_ended();
     [NEVER, now()][usize::from(removes)]
@@ -153,6 +161,11 @@ fn unknown_setting(name: &[u8]) -> String {
     )
 }
 
+fn refuse_setting(name: &str, reason: &str) -> String {
+    let start = "-ERR CONFIG SET failed (possibly related to argument";
+    format!("{start} '{name}') - {reason}\r\n")
+}
+
 fn refuse_repeats(pairs: &[Key]) -> Result<(), String> {
     let is_even = pairs.len().is_multiple_of(2);
     is_even.then_some(()).ok_or(SYNTAX_ERROR)?;
@@ -160,12 +173,15 @@ fn refuse_repeats(pairs: &[Key]) -> Result<(), String> {
     for pair in pairs.chunks(2) {
         let shown = String::from_utf8_lossy(&pair[0]);
         let name = shown.to_lowercase();
+        let mut refused = REFUSED_SETTINGS.iter();
+        if let Some((_, reason)) = refused.find(|(known, _)| *known == name) {
+            return Err(refuse_setting(&shown, reason));
+        }
         let is_measured = SETTINGS.iter().any(|setting| setting.name == name);
         if !is_measured && !OTHER_SETTINGS.contains(&&*name) {
             return Err(unknown_setting(&pair[0]));
         }
-        let start = "-ERR CONFIG SET failed (possibly related to argument";
-        let error = format!("{start} '{shown}') - duplicate parameter\r\n");
+        let error = refuse_setting(&shown, "duplicate parameter");
         let is_new = !before.contains(&name);
         is_new.then_some(()).ok_or(error)?;
         before.push(name);
