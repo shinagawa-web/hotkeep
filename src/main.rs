@@ -30,7 +30,7 @@ use tokio::task::block_in_place;
 use tokio::time::{sleep, timeout};
 
 use blocking::{ROLE_CHANGED, Waiter};
-use clients::{BLOCKED, Client, MONITOR, READING, ROOM};
+use clients::{BLOCKED, Client, EXEMPT, MONITOR, READING, ROOM};
 use commands::Kind::{
     Blocking, Hashes, Lists, Nearby, Operating, Places, Scripts, Server, Sets, SortedSets, Streams,
     Strings,
@@ -183,6 +183,7 @@ const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--user <name> <rule> ...] [--role <name> <rule> ...] \
     [--repl-ping-replica-period <seconds>] [--repl-backlog-ttl <seconds>] \
     [--repl-backlog-size <bytes>] [--client-query-buffer-limit <bytes>] \
+    [--maxmemory-clients <bytes>|<percent>%] \
     [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
     volatile-random|volatile-ttl|noeviction]";
 const REDIS_VERSION: &str = "7.2.4";
@@ -2547,7 +2548,8 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
             | "--repl-ping-slave-period"
             | "--repl-backlog-ttl"
             | "--repl-backlog-size"
-            | "--client-query-buffer-limit" => {
+            | "--client-query-buffer-limit"
+            | "--maxmemory-clients" => {
                 let setting = measures::find_setting(&name[2..])?;
                 setting.set(setting.read(value.as_bytes()).ok()?);
             }
@@ -2670,6 +2672,7 @@ fn remove_expired() -> ! {
         CLOCK.store(CLOCK_START.wrapping_add(time as u32), Relaxed);
         copies::free_left();
         tracking::sweep();
+        clients::evict();
         if !remove_due(operating::removal_time()) {
             counts::sample_rate();
             counts::note_peak(&mut seen);
@@ -3754,6 +3757,7 @@ async fn answer(
         client.is_reading = false;
         client.listed.set(READING, false);
         client.leaves_idle_time = false;
+        client.listed.set(EXEMPT, false);
         tracking::stop(client);
         importing::set_source(client, false);
         client.reset_replying();

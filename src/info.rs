@@ -179,6 +179,7 @@ fn describe_stats() -> Option<String> {
         _,
         rejected_preferred,
         too_long,
+        evicted_clients,
     ] = counts::totals().map(|total| total.to_string());
     let [channels, patterns] = channels::count().map(|count| count.to_string());
     let [_, read_keys, read_pairs, prefixes] = tracking::count().map(|count| count.to_string());
@@ -193,6 +194,7 @@ fn describe_stats() -> Option<String> {
         ("expired_keys", expired),
         ("expired_fields", expired_fields),
         ("evicted_keys", evicted),
+        ("evicted_clients", evicted_clients),
         ("client_query_buffer_limit_disconnections", too_long),
         ("keyspace_hits", hits),
         ("keyspace_misses", misses),

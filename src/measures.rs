@@ -12,8 +12,8 @@ use crate::clients::{self, Client};
 use crate::commands::{self, Shards};
 use crate::counts::add_to_command;
 use crate::{
-    Key, NAME_LIMIT, QUEUED, REPLIES_LIMIT, channels, parse_number, random, read_memory_limit,
-    settings, slot_stats,
+    Key, NAME_LIMIT, QUEUED, REPLIES_LIMIT, channels, limits, parse_number, random,
+    read_memory_limit, settings, slot_stats,
 };
 
 pub const MONITORED: u8 = 1;
@@ -69,7 +69,7 @@ macro_rules! settings {
     };
 }
 
-pub static SETTINGS: [Setting; 19] = settings! {
+pub static SETTINGS: [Setting; 20] = settings! {
     "commandlog-execution-slower-than" => 10_000, -1..=i64::MAX;
     "commandlog-request-larger-than" => 1 << 20, -1..=i64::MAX;
     "commandlog-reply-larger-than" => 1 << 20, -1..=i64::MAX;
@@ -89,6 +89,7 @@ pub static SETTINGS: [Setting; 19] = settings! {
     "repl-backlog-ttl" => 3600, 0..=i64::MAX;
     "repl-backlog-size" => 10 << 20, 1..=i64::MAX;
     "client-query-buffer-limit" => 1 << 30, 1_048_576..=i64::MAX;
+    "maxmemory-clients" => 0, -100..=i64::MAX;
 };
 const LATENCY: usize = 6;
 const TOP: usize = 7;
@@ -103,6 +104,7 @@ pub const PING_PERIOD: usize = 15;
 pub const BACKLOG_TIME: usize = 16;
 pub const BACKLOG_SIZE: usize = 17;
 pub const MOST_UNREAD: usize = 18;
+pub const CLIENT_MEMORY: usize = 19;
 
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];
@@ -218,6 +220,9 @@ impl Setting {
     }
 
     pub fn read(&self, text: &[u8]) -> Result<i64, String> {
+        if self.name == SETTINGS[CLIENT_MEMORY].name {
+            return Ok(limits::read_client_memory(text)?);
+        }
         let (least, most) = (self.least, self.most);
         let number = self.read_number(text)?;
         i64::try_from(number)
