@@ -1,6 +1,6 @@
 use std::fs;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use support::{Connection, OK, OwnServer, array, request, run, start_server, start_server_with};
 
 const NAME: &str = "tcp-keepalive";
@@ -8,6 +8,7 @@ const PONG: &[u8] = b"+PONG\r\n";
 const OPEN: &str = "01";
 const KEPT_ALIVE: &str = "02";
 const NONE: &str = "00";
+const LONGEST_WAIT: Duration = Duration::from_secs(5);
 
 fn set_time(connection: &mut Connection, seconds: &str) {
     run(connection, &format!("CONFIG SET {NAME} {seconds}"), OK);
@@ -19,11 +20,14 @@ fn expect_time(connection: &mut Connection, seconds: &str) {
 }
 
 /// The seconds until each connection is asked if it is still there, the shortest first.
-fn times(server: &OwnServer) -> Vec<Option<u64>> {
+fn times(server: &OwnServer, count: usize) -> Vec<Option<u64>> {
+    let deadline = Instant::now() + LONGEST_WAIT;
     loop {
-        if let Some(times) = quiet_times(server) {
+        let times = quiet_times(server);
+        if let Some(times) = times.filter(|times| times.len() == count) {
             return times;
         }
+        assert!(Instant::now() < deadline, "not {count} connections");
         sleep(Duration::from_millis(10));
     }
 }
@@ -57,7 +61,7 @@ fn connections_are_kept_alive_from_the_start() {
     let server = start_server();
     let connection = &mut server.connect("");
     expect_time(connection, "300");
-    let [time] = times(&server)[..] else {
+    let [time] = times(&server, 1)[..] else {
         panic!("not one connection");
     };
     expect_about(time, 300);
@@ -72,7 +76,7 @@ fn a_new_time_counts_for_new_connections() {
     expect_time(first, "40");
     let second = &mut server.connect("second: ");
     run(second, "PING", PONG);
-    let [short, long] = times(&server)[..] else {
+    let [short, long] = times(&server, 2)[..] else {
         panic!("not two connections");
     };
     expect_about(short, 40);
@@ -84,7 +88,7 @@ fn without_a_time_no_connection_is_kept_alive() {
     let server = start_server_with(&["--tcp-keepalive", "0"], &[]);
     let connection = &mut server.connect("");
     expect_time(connection, "0");
-    assert_eq!(times(&server), [None]);
+    assert_eq!(times(&server, 1), [None]);
 }
 
 #[test]
