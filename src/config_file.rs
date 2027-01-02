@@ -9,7 +9,7 @@ use std::{fs, process};
 use crate::measures::{SETTINGS, hold};
 use crate::{
     MEMORY_LIMIT, PASSWORD, operating, random, replicas, server, settings, slot_stats,
-    valkey_format,
+    valkey_format, zone,
 };
 
 const NO_FILE: &str = "-ERR The server is running without a config file\r\n";
@@ -25,7 +25,8 @@ const PLAIN: [&str; 9] = [
     "lazyfree-lazy-expire",
     valkey_format::SETTING,
 ];
-const QUOTED: [&str; 3] = [
+const QUOTED: [&str; 4] = [
+    zone::SETTING,
     "cluster-announce-hostname",
     "notify-keyspace-events",
     "priority-subnets",
