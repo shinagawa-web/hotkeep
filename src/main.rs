@@ -122,6 +122,7 @@ mod pause;
 mod places;
 mod reader;
 mod refusals;
+mod renamed;
 mod repeated;
 mod replicas;
 mod rights;
@@ -186,6 +187,7 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \
     [--aclfile <name>] [--acl-pubsub-default allchannels|resetchannels] \
     [--user <name> <rule> ...] [--role <name> <rule> ...] \
+    [--rename-command <name> <new name>] \
     [--repl-ping-replica-period <seconds>] [--repl-backlog-ttl <seconds>] \
     [--repl-backlog-size <bytes>] \
     [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
@@ -2453,6 +2455,7 @@ fn main() -> Result<()> {
         *hold(&PASSWORD) = password;
     }
     user_file::load_first()?;
+    renamed::start();
     let is_safe = users::needs_login() || addresses.iter().all(IpAddr::is_loopback);
     is_safe.then_some(()).ok_or(PASSWORD_NEEDED)?;
     replicas::PORT.store(port.get(), Relaxed);
@@ -2574,6 +2577,10 @@ impl Arguments {
             "replicaof" => {
                 self.primary = Some(values.try_into().ok()?);
                 return Some(());
+            }
+            "rename-command" => {
+                let [from, to]: &[String; 2] = values.as_slice().try_into().ok()?;
+                return renamed::rename(from, to);
             }
             _ => {}
         }
@@ -3022,6 +3029,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             };
             read.map(|read| request = meter.expect_length(read))
         };
+        renamed::restore(&mut request);
         client.follow_users();
         let mut writing = None;
         let mut is_plain = false;
