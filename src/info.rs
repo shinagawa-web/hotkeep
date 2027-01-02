@@ -100,6 +100,10 @@ fn describe_clients() -> Option<String> {
     let [keys, for_groups] = blocking::awaited_keys();
     let fields = [
         ("connected_clients", clients::count().to_string()),
+        (
+            "connected_priority_clients",
+            clients::count_preferred().to_string(),
+        ),
         ("maxclients", limits::most_clients().to_string()),
         ("blocked_clients", blocked.to_string()),
         ("total_blocking_keys", keys.to_string()),
@@ -145,6 +149,7 @@ fn describe_stats() -> Option<String> {
         sent,
         expired_fields,
         _,
+        rejected_preferred,
     ] = counts::totals().map(|total| total.to_string());
     let [channels, patterns] = channels::count().map(|count| count.to_string());
     let fields = [
@@ -154,6 +159,7 @@ fn describe_stats() -> Option<String> {
         ("total_net_input_bytes", received),
         ("total_net_output_bytes", sent),
         ("rejected_connections", rejected),
+        ("rejected_priority_connections", rejected_preferred),
         ("expired_keys", expired),
         ("expired_fields", expired_fields),
         ("evicted_keys", evicted),

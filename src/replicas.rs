@@ -943,7 +943,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     stream.set_nodelay(true)?;
     let address = stream.peer_addr()?;
     let login = list_login();
-    let client = Client::new(&stream, address, usize::MAX).ok_or("refused")?;
+    let client = Client::new(&stream, address, true).ok_or("refused")?;
     client.listed.set(FROM_PRIMARY, true);
     let socket = std::net::TcpStream::from(stream.as_fd().try_clone_to_owned()?);
     let (input, mut output) = stream.split();

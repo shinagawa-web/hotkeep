@@ -42,7 +42,7 @@ const AFTER_ATTRIBUTE: &str = "$39\r\nSome real reply following the attribute\r\
 const WITH_PUSH: &str = "$40\r\nSome real reply following the push reply\r\n\
     >2\r\n$16\r\nserver-cpu-usage\r\n:42\r\n";
 const BIG_NUMBER: &str = "1234567999999999999999999999999999999";
-const OTHER_SETTINGS: [&str; 9] = [
+const OTHER_SETTINGS: [&str; 10] = [
     "lua-time-limit",
     "masterauth",
     "masteruser",
@@ -51,6 +51,7 @@ const OTHER_SETTINGS: [&str; 9] = [
     "notify-keyspace-events",
     "primaryauth",
     "primaryuser",
+    "priority-subnets",
     "requirepass",
 ];
 
@@ -168,7 +169,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     refuse_repeats(pairs)?;
     let mut changes = Vec::new();
     let (mut password, mut memory_limit, mut memory_policy) = (None, None, None);
-    let (mut chosen, mut logins) = (None, Vec::new());
+    let (mut chosen, mut preferred, mut logins) = (None, None, Vec::new());
     for pair in pairs.chunks(2) {
         let mut name = String::from_utf8_lossy(&pair[0]).to_lowercase();
         let value = pair.get(1);
@@ -194,6 +195,13 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
         {
             let read = events::read(value);
             chosen = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
+            continue;
+        }
+        if name == "priority-subnets"
+            && let Some(value) = value
+        {
+            let read = limits::read_preferred(value);
+            preferred = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
             continue;
         }
         if name == "requirepass" {
@@ -226,6 +234,9 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     }
     if let Some(chosen) = chosen {
         events::choose(chosen);
+    }
+    if let Some(preferred) = preferred {
+        limits::prefer(preferred);
     }
     if let Some(password) = password {
         *hold(&PASSWORD) = password.to_vec();

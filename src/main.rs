@@ -2806,7 +2806,7 @@ fn find_shard(hash: u64) -> usize {
 async fn accept(listener: tokio::net::TcpListener) {
     loop {
         if let Ok((stream, address)) = listener.accept().await {
-            match Client::new(&stream, address, limits::most_clients()) {
+            match Client::new(&stream, address, false) {
                 Some(client) => start(stream, client),
                 None => drop(tokio::spawn(limits::refuse(stream, address))),
             }

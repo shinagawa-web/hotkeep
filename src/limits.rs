@@ -1,5 +1,6 @@
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use libc::{RLIMIT_NOFILE, getrlimit, rlimit, setrlimit};
@@ -9,9 +10,9 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use crate::clients::Client;
-use crate::counts::{self, REJECTED};
-use crate::measures::{MOST_CLIENTS, SETTINGS, Setting, hold};
-use crate::{PASSWORD, cluster, is_same, mode, start};
+use crate::counts::{self, REJECTED, REJECTED_PREFERRED};
+use crate::measures::{MOST_CLIENTS, RESERVED, SETTINGS, Setting, hold};
+use crate::{Outcome, PASSWORD, cluster, is_same, mode, start};
 
 const OWN_FILES: i64 = 32;
 const TOO_MANY: &str = "-ERR max number of clients reached\r\n";
@@ -19,8 +20,78 @@ const TOO_MANY_WITH_LINKS: &str = "-ERR max number of clients + cluster connecti
 const LINK: &[u8] = b"$14\r\nHOTKEEP";
 const LINK_START: usize = 128;
 const LOOK_LIMIT: Duration = Duration::from_millis(100);
+const WRONG_SUBNET: &str = "Invalid IP address or CIDR subnet in priority-subnets";
 
 static LOOKS: Semaphore = Semaphore::const_new(16);
+static PREFERRED: Mutex<Preferred> = Mutex::new(Preferred {
+    text: String::new(),
+    subnets: Vec::new(),
+});
+
+#[derive(Clone, Copy)]
+struct Subnet {
+    start: (u128, bool),
+    mask: u128,
+}
+
+pub struct Preferred {
+    text: String,
+    subnets: Vec<Subnet>,
+}
+
+fn number(address: IpAddr) -> (u128, bool) {
+    match address.to_canonical() {
+        IpAddr::V4(address) => (u128::from(address.to_bits()) << 96, true),
+        IpAddr::V6(address) => (address.to_bits(), false),
+    }
+}
+
+fn read_subnet(text: &str) -> Option<Subnet> {
+    let (address, length) = text.split_once('/').unzip();
+    let address: IpAddr = address.unwrap_or(text).parse().ok()?;
+    let most = [128, 32][usize::from(address.is_ipv4())];
+    let length = length.map_or(Ok(most), str::parse::<u32>).ok()?;
+    let (start, is_short) = number(address);
+    let hidden = [0, 96][usize::from(is_short && address.is_ipv6())];
+    let fixed = length.saturating_sub(hidden);
+    let mask = !u128::MAX.checked_shr(fixed).unwrap_or(0);
+    (length <= most).then_some(Subnet {
+        start: (start & mask, is_short),
+        mask,
+    })
+}
+
+pub fn read_preferred(text: &[u8]) -> Outcome<Preferred> {
+    let text = str::from_utf8(text).or(Err(WRONG_SUBNET))?;
+    let parts = text.split([' ', '\t', ',']);
+    let parts = parts.filter(|part| !part.is_empty());
+    let subnets: Option<_> = parts.map(read_subnet).collect();
+    Ok(Preferred {
+        text: text.into(),
+        subnets: subnets.ok_or(WRONG_SUBNET)?,
+    })
+}
+
+pub fn prefer(preferred: Preferred) {
+    *hold(&PREFERRED) = preferred;
+}
+
+pub fn show_preferred() -> String {
+    hold(&PREFERRED).text.clone()
+}
+
+pub fn is_preferred(address: IpAddr) -> bool {
+    let (address, is_short) = number(address);
+    let is_in = |subnet: &Subnet| (address & subnet.mask, is_short) == subnet.start;
+    hold(&PREFERRED).subnets.iter().any(is_in)
+}
+
+pub fn has_place(all: usize, preferred: usize, is_preferred: bool) -> bool {
+    let most = most_clients();
+    let reserved = SETTINGS[RESERVED].get() as usize;
+    let is_open = is_preferred || reserved == 0 || hold(&PREFERRED).subnets.is_empty();
+    all < most && (is_open || all - preferred < most.saturating_sub(reserved))
+}
 
 pub fn most_clients() -> usize {
     SETTINGS[MOST_CLIENTS].get() as usize
@@ -76,13 +147,14 @@ pub async fn refuse(mut stream: TcpStream, address: SocketAddr) -> io::Result<()
     let turn = LOOKS.try_acquire();
     if turn.is_ok()
         && is_link(&stream).await
-        && let Some(client) = Client::new(&stream, address, usize::MAX)
+        && let Some(client) = Client::new(&stream, address, true)
     {
         start(stream, client);
         return Ok(());
     }
     drop(turn);
     counts::add(REJECTED, 1);
+    counts::add(REJECTED_PREFERRED, is_preferred(address.ip()).into());
     let error = match mode() {
         "cluster" => TOO_MANY_WITH_LINKS,
         _ => TOO_MANY,
