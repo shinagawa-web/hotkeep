@@ -20,13 +20,14 @@ impl Run {
         entry.len() <= usize::from(u8::MAX)
     }
 
-    pub fn count_fitting(entries: &[&[u8]]) -> usize {
+    pub fn count_fitting(entries: &[impl AsRef<[u8]>]) -> usize {
         let mut size = 1;
-        let fits = |entry: &&&[u8]| {
+        let fits = |entry: &&[u8]| {
             size += entry.len() + 1;
             Run::can_hold(entry) && size <= BLOCK_LIMIT
         };
-        entries.iter().take(COUNT_LIMIT).take_while(fits).count()
+        let entries = entries.iter().map(AsRef::as_ref);
+        entries.take(COUNT_LIMIT).take_while(fits).count()
     }
 
     pub fn in_front_of(next: &Run) -> Self {

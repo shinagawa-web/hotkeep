@@ -1,6 +1,7 @@
+use crate::large_list::ListBuilder;
 use crate::sorted_set::{SortedSet, read_float};
 use crate::valkey_format::{read_array, read_length, read_slice, read_text};
-use crate::{Group, Hash, Key, List, NEVER, Set};
+use crate::{Group, Hash, Key, NEVER, Set};
 
 const WHOLE_SET: u8 = 11;
 const HASH: u8 = 16;
@@ -13,118 +14,160 @@ const UNKNOWN_COUNT: u16 = u16::MAX;
 const END: u8 = 0xff;
 const MOST_IN_ONE_BYTE: usize = 127;
 
+pub struct Entries<'a> {
+    rest: &'a [u8],
+    left: usize,
+}
+
+enum Entry<'a> {
+    Text(&'a [u8]),
+    Number(i64),
+}
+
+impl<'a> Entries<'a> {
+    pub fn new(bytes: &'a [u8]) -> Option<Self> {
+        let mut rest = bytes;
+        let total = u32::from_le_bytes(read_array(&mut rest)?);
+        let count = u16::from_le_bytes(read_array(&mut rest)?);
+        let rest = rest.strip_suffix(&[END])?;
+        let left = count_entries(rest)?;
+        let is_counted = count == UNKNOWN_COUNT || usize::from(count) == left;
+        (is_counted && total as usize == bytes.len()).then_some(Entries { rest, left })
+    }
+
+    pub fn len(&self) -> usize {
+        self.left
+    }
+}
+
+impl Iterator for Entries<'_> {
+    type Item = Key;
+
+    fn next(&mut self) -> Option<Key> {
+        let entry = read_entry(&mut self.rest)?;
+        self.left -= 1;
+        Some(match entry {
+            Entry::Text(text) => text.into(),
+            Entry::Number(number) => write_number(number),
+        })
+    }
+}
+
+fn count_entries(mut rest: &[u8]) -> Option<usize> {
+    let mut count = 0;
+    while !rest.is_empty() {
+        read_entry(&mut rest)?;
+        count += 1;
+    }
+    Some(count)
+}
+
 pub fn read_group(kind: u8, rest: &mut &[u8]) -> Option<Group> {
     if kind == LIST {
         return read_list(rest);
     }
     let bytes = read_text(rest)?;
-    match kind {
-        WHOLE_SET => read_set(read_whole_numbers(&bytes)?),
-        SET => read_set(read_listpack(&bytes)?),
-        HASH => read_hash(read_listpack(&bytes)?),
-        SORTED_SET => read_sorted_set(read_listpack(&bytes)?),
-        _ => None,
-    }
+    let group = match kind {
+        WHOLE_SET => Group::Set(read_whole_numbers(&bytes)?),
+        SET => read_set(Entries::new(&bytes)?)?,
+        HASH => read_hash(Entries::new(&bytes)?)?,
+        SORTED_SET => read_sorted_set(Entries::new(&bytes)?)?,
+        _ => return None,
+    };
+    (group.len() > 0).then_some(group)
 }
 
 fn read_list(rest: &mut &[u8]) -> Option<Group> {
-    let mut values = Vec::new();
+    let mut values = ListBuilder::default();
     for _ in 0..read_length(rest)? {
         let kind = read_length(rest)?;
         let bytes = read_text(rest)?;
         match kind {
-            LONG_VALUE if !bytes.is_empty() => values.push(bytes),
-            LISTPACK => values.extend(read_listpack(&bytes)?),
+            LONG_VALUE if !bytes.is_empty() => values.add(bytes),
+            LISTPACK => Entries::new(&bytes)?.for_each(|value| values.add(value)),
             _ => return None,
         }
     }
-    let values: Vec<_> = values.iter().map(|value| &**value).collect();
-    (!values.is_empty()).then(|| Group::List(List::from_values(&values)))
+    let list = Group::List(values.finish());
+    (list.len() > 0).then_some(list)
 }
 
-fn read_set(mut names: Vec<Key>) -> Option<Group> {
-    let mut set = Set::default();
-    let are_new = names.iter_mut().all(|name| set.add(name));
-    (are_new && !names.is_empty()).then_some(Group::Set(set))
+fn read_set(entries: Entries) -> Option<Group> {
+    let mut set = Set::with_room(entries.len());
+    for mut name in entries {
+        set.add(&mut name).then_some(())?;
+    }
+    Some(Group::Set(set))
 }
 
-fn read_hash(mut entries: Vec<Key>) -> Option<Group> {
-    let mut hash = Hash::default();
-    let pairs = find_pairs(&mut entries)?;
-    for pair in &mut *pairs {
-        hash.set(pair, None, NEVER);
+fn read_hash(mut entries: Entries) -> Option<Group> {
+    let count = count_pairs(&entries)?;
+    let mut hash = Hash::with_room(count);
+    while let (Some(name), Some(value)) = (entries.next(), entries.next()) {
+        hash.set(&mut [name, value], None, NEVER);
     }
     let group = Group::Hash(hash);
-    (group.len() == pairs.len()).then_some(group)
+    (group.len() == count).then_some(group)
 }
 
-fn read_sorted_set(mut entries: Vec<Key>) -> Option<Group> {
-    let mut set = SortedSet::default();
-    let pairs = find_pairs(&mut entries)?;
-    for [name, score] in &mut *pairs {
-        set.put(name, read_float(score)?)?;
+fn read_sorted_set(mut entries: Entries) -> Option<Group> {
+    let count = count_pairs(&entries)?;
+    let mut set = SortedSet::with_room(count);
+    while let (Some(mut name), Some(score)) = (entries.next(), entries.next()) {
+        set.put(&mut name, read_float(&score)?)?;
     }
-    (set.len() == pairs.len()).then_some(Group::SortedSet(set))
+    (set.len() == count).then_some(Group::SortedSet(set))
 }
 
-fn find_pairs(entries: &mut [Key]) -> Option<&mut [[Key; 2]]> {
-    let (pairs, rest) = entries.as_chunks_mut();
-    (!pairs.is_empty() && rest.is_empty()).then_some(pairs)
+fn count_pairs(entries: &Entries) -> Option<usize> {
+    entries.len().is_multiple_of(2).then(|| entries.len() / 2)
 }
 
-fn read_whole_numbers(bytes: &[u8]) -> Option<Vec<Key>> {
+fn read_whole_numbers(bytes: &[u8]) -> Option<Set> {
     let mut rest = bytes;
     let width = u32::from_le_bytes(read_array(&mut rest)?);
     let count = u32::from_le_bytes(read_array(&mut rest)?);
-    let numbers = match width {
+    let is_whole = u64::from(width) * u64::from(count) == rest.len() as u64;
+    is_whole.then_some(())?;
+    match width {
         2 => read_numbers(rest, |bytes| i16::from_le_bytes(bytes).into()),
         4 => read_numbers(rest, |bytes| i32::from_le_bytes(bytes).into()),
         8 => read_numbers(rest, i64::from_le_bytes),
-        _ => return None,
-    };
-    let is_whole = u64::from(width) * u64::from(count) == rest.len() as u64;
-    let is_in_order = numbers.is_sorted_by(|one, next| one < next);
-    (is_whole && is_in_order).then(|| numbers.into_iter().map(write_number).collect())
+        _ => None,
+    }
 }
 
-fn read_numbers<const WIDTH: usize>(bytes: &[u8], read: fn([u8; WIDTH]) -> i64) -> Vec<i64> {
-    let (numbers, _) = bytes.as_chunks();
-    numbers.iter().map(|number| read(*number)).collect()
+fn read_numbers<const WIDTH: usize>(bytes: &[u8], read: fn([u8; WIDTH]) -> i64) -> Option<Set> {
+    let numbers = bytes.as_chunks().0.iter().map(|number| read(*number));
+    let is_in_order = numbers.clone().is_sorted_by(|one, next| one < next);
+    is_in_order.then_some(())?;
+    let mut set = Set::with_room(numbers.len());
+    for number in numbers {
+        set.add(&mut write_number(number));
+    }
+    Some(set)
 }
 
 fn write_number(number: i64) -> Key {
     number.to_string().into_bytes().into()
 }
 
-pub fn read_listpack(bytes: &[u8]) -> Option<Vec<Key>> {
-    let mut rest = bytes;
-    let total = u32::from_le_bytes(read_array(&mut rest)?);
-    let count = u16::from_le_bytes(read_array(&mut rest)?);
-    let mut rest = rest.strip_suffix(&[END])?;
-    let mut entries = Vec::new();
-    while !rest.is_empty() {
-        entries.push(read_entry(&mut rest)?);
-    }
-    let is_counted = count == UNKNOWN_COUNT || usize::from(count) == entries.len();
-    (is_counted && total as usize == bytes.len()).then_some(entries)
-}
-
-fn read_entry(rest: &mut &[u8]) -> Option<Key> {
+fn read_entry<'a>(rest: &mut &'a [u8]) -> Option<Entry<'a>> {
     let before = rest.len();
     let [first] = read_array(rest)?;
     let entry = match first {
-        0..0x80 => write_number(first.into()),
-        0x80..0xc0 => read_slice((first & 0x3f).into(), rest)?.into(),
+        0..0x80 => Entry::Number(first.into()),
+        0x80..0xc0 => Entry::Text(read_slice((first & 0x3f).into(), rest)?),
         0xe0..0xf0 => {
             let [second] = read_array(rest)?;
             let length = u16::from_be_bytes([first & 0xf, second]);
-            read_slice(length.into(), rest)?.into()
+            Entry::Text(read_slice(length.into(), rest)?)
         }
         0xf0 => {
             let length = u32::from_le_bytes(read_array(rest)?);
-            read_slice(length.into(), rest)?.into()
+            Entry::Text(read_slice(length.into(), rest)?)
         }
-        _ => write_number(read_number(first, rest)?),
+        _ => Entry::Number(read_number(first, rest)?),
     };
     skip_size(before - rest.len(), rest)?;
     Some(entry)
