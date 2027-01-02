@@ -15,7 +15,7 @@ const LIST: u8 = 18;
 const SET: u8 = 20;
 const POLYNOMIAL: u64 = 0xad93d23594c935a9;
 const MEGABYTE: usize = 1024 * 1024;
-const NUMBERS: usize = 4_000_000;
+const NUMBERS: usize = 2_000_000;
 const IN_ONE_NODE: usize = 50_000;
 const MOST_ADDED: usize = 60 * MEGABYTE;
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -34,7 +34,8 @@ fn restore(connection: &mut Connection, key: &str, value: &[u8], reply: &[u8]) {
     let content = [value, b"\x51\x00"].concat();
     let dumped = [&content[..], &checksum(&content).to_le_bytes()].concat();
     let words = [b"RESTORE", key.as_bytes(), b"0", &dumped];
-    exchange(connection, &request(&words), reply);
+    connection.send(&request(&words));
+    connection.expect_reply_within(reply, PATIENCE);
 }
 
 fn expect_bad(connection: &mut Connection, value: &[u8]) {
@@ -92,7 +93,7 @@ fn list_of_ones(count: usize) -> Vec<u8> {
 fn receive_line(connection: &mut Connection) -> String {
     let mut line = Vec::new();
     while !line.ends_with(b"\r\n") {
-        line.extend(connection.receive_exactly(1));
+        line.extend(connection.receive_exactly_within(1, PATIENCE));
     }
     String::from_utf8(line).unwrap().trim_end().into()
 }

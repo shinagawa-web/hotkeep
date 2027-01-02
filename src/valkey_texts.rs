@@ -10,7 +10,7 @@ const TIMES: [&[u8]; 4] = [b"EX", b"EXAT", b"PX", b"PXAT"];
 
 pub struct Texts {
     words: Vec<Key>,
-    time: Option<usize>,
+    times: Vec<usize>,
     keys: Vec<(usize, Key)>,
 }
 
@@ -32,11 +32,11 @@ fn leave_out_get(request: &[Key]) -> Option<Vec<Key>> {
     Some(words)
 }
 
-fn find_time(request: &[Key]) -> Option<usize> {
+fn find_times(request: &[Key]) -> Option<Vec<usize>> {
     let count = parse_number(request.get(1)?, 1..=i64::from(i32::MAX))? as usize;
-    let options = request.get(2 + 2 * count..)?;
-    let place = options.iter().position(|word| is_one_of(word, &TIMES));
-    place.map(|place| 2 + 2 * count + place)
+    let places = 2 + 2 * count..request.len();
+    let is_time = |place: &usize| is_one_of(&request[*place], &TIMES);
+    Some(places.filter(is_time).collect())
 }
 
 impl Texts {
@@ -46,10 +46,13 @@ impl Texts {
         }
         let mut words = match name {
             b"SET" => leave_out_get(request)?,
-            b"MSETEX" if replicas::are_copied() => request.to_vec(),
-            b"SETNX" => request.to_vec(),
+            b"MSETEX" | b"SETNX" => request.to_vec(),
             _ if COUNTING.contains(&name) => request.to_vec(),
             _ => return None,
+        };
+        let times = match name {
+            b"MSETEX" => find_times(request)?,
+            _ => Vec::new(),
         };
         words[0] = name.into();
         let first = held.database * SHARDS;
@@ -58,14 +61,11 @@ impl Texts {
             .map(place)
             .collect();
         lock(keys.iter().map(|(number, _)| *number), held)?;
+        (name != b"MSETEX" || replicas::are_copied()).then_some(())?;
         let is_known = |(number, key): &(usize, Key)| can_repeat(held, *number, key);
         keys.iter().all(is_known).then_some(())?;
         held.is_noted_later = true;
-        Some(Texts {
-            time: (name == b"MSETEX").then(|| find_time(request)).flatten(),
-            words,
-            keys,
-        })
+        Some(Texts { times, words, keys })
     }
 
     pub fn note(mut self, held: &mut Locks) -> Option<()> {
@@ -75,7 +75,7 @@ impl Texts {
         let end = items.first()?.expiry();
         let mut whole = Changes::default();
         items.iter().for_each(|item| whole.put(item));
-        if let Some(time) = self.time {
+        for time in self.times {
             self.words[time] = b"PXAT"[..].into();
             self.words[time + 1] = end.to_string().into_bytes().into();
         }

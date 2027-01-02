@@ -74,7 +74,6 @@ type/stream-cgroups: Loading from legacy (Redis <= v6.2.x, rdb_ver < 10) persist
 type/stream-cgroups: Loading from legacy (Redis <= v7.0.x, rdb_ver < 11) persistence
 
 # Uses the value or the setting of a test that is left out
-cluster/cluster-shards: Verify information about the shards
 expire: Import mode should forbid active expiration
 
 # Checks the address of an object in memory
@@ -96,7 +95,6 @@ introspection: CONFIG SET rollback on apply error
 introspection: CONFIG SET set immutable
 introspection: CONFIG GET hidden configs
 introspection: CONFIG GET multiple args
-cluster/cluster-shards: Set cluster hostnames and verify they are propagated
 cluster/cluster-shards: Test the replica reports a loading state while it's loading
 cluster/manual-takeover: Replica resyncs when its primary changes while it loads a full sync
 cluster/consistency-check: Slave expired keys is loaded when restarted: appendonly=no
@@ -113,9 +111,6 @@ introspection: CLIENT KILL with IPv6 filter
 # Needs an address of IPv6 in start-as-valkey.sh, or the sizes of buffers in CLIENT LIST and CLIENT INFO
 introspection: CLIENT LIST with IPv6 filter
 introspection: CLIENT LIST with IPv6 negative filter
-
-# Needs CONFIG REWRITE
-introspection-2: COMMAND LIST FILTERBY PATTERN - list all commands/subcommands
 
 # Needs PFDEBUG or PFSELFTEST
 hyperloglog: HyperLogLogs are promote from sparse to dense
@@ -165,9 +160,6 @@ cluster/slot-ownership: Primary lost a slot during the shutdown waiting
 # Not run: reads what is sent to a replica of a server that it starts inside of the test
 scripting: INCRBYFLOAT: We can call scripts expanding client->argv from Lua
 
-# Not run: wants a cycle that ends keys to take long, which hotkeep does by chance only
-latency-monitor: LATENCY of expire events are correctly collected
-
 # Waits for a line in the log of Valkey
 cluster/slot-ownership: Primary lost a slot during the client pause command
 
@@ -184,6 +176,9 @@ scripting: EVAL does not leak in the Lua stack
 scripting: EVAL does not leak in the Lua stack #2
 scripting: EVAL does not leak in the Lua stack #3
 scripting: EVAL does not leak in the Lua stack #4
+
+# Not run: wants a cycle that ends keys to take long, which hotkeep does by chance only
+latency-monitor: LATENCY of expire events are correctly collected
 
 # Needs the summaries of COMMAND DOCS
 type/path_hash: Path Hash commands are registered with the PH prefix
