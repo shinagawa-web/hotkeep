@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Write};
+use std::ops::Range;
 use std::os::fd::AsFd;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -27,7 +28,8 @@ use crate::{
     BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, View, backlog, blocking, bulk, bulks, cluster, commands, database_count, failover,
     find_shard, functions, hash_key, hold, keys, now, operating, parse_number, pause, random,
-    read_buffered, read_line, read_request, send, shard_count, valkey_copy, values, write_integer,
+    read_buffered, read_line, read_request, send, shard_count, valkey_copy, valkey_words, values,
+    write_integer,
 };
 
 pub const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
@@ -136,6 +138,7 @@ pub struct Changes {
     databases: Option<[usize; 2]>,
     texts: Vec<u8>,
     text_count: usize,
+    for_valkey: Vec<(Range<usize>, Changes)>,
 }
 
 pub struct Link<'a> {
@@ -183,6 +186,13 @@ impl Changes {
         write_request(words, &mut self.bytes);
     }
 
+    pub fn add_both(&mut self, for_valkey: Changes, add: impl FnOnce(&mut Changes)) {
+        self.write_texts();
+        let start = self.bytes.len();
+        add(self);
+        self.for_valkey.push((start..self.bytes.len(), for_valkey));
+    }
+
     fn add_text(&mut self, key: &[u8], text: &[u8]) {
         bulk(key, &mut self.texts);
         bulk(text, &mut self.texts);
@@ -203,11 +213,8 @@ impl Changes {
         }
     }
 
-    fn put(&mut self, item: &Item) {
-        let expiry = match item.expiry() {
-            NEVER => 0,
-            expiry => expiry.max(1),
-        };
+    pub fn put(&mut self, item: &Item) {
+        let expiry = end(item);
         match (item.value(), expiry) {
             (View::Text(text), 0) => self.add_text(item.key(), text),
             (View::Text(text), _) => {
@@ -219,6 +226,14 @@ impl Changes {
                 let words = [b"RESTORE", item.key(), expiry.as_bytes(), &value];
                 self.add(&[&words[..], &[b"ABSTTL", b"REPLACE"]].concat());
             }
+        }
+    }
+
+    fn put_changed(&mut self, item: &Item) {
+        if backlog::is_on() && matches!(item.value(), View::Group(_)) {
+            self.add_both(valkey_words::put(item), |changes| changes.put(item));
+        } else {
+            self.put(item);
         }
     }
 
@@ -243,14 +258,32 @@ impl Changes {
         self.select(table.number / SHARDS);
         for key in dirty {
             match table.find(hash_key(&key), &key) {
-                Some(position) => self.put(&table.rows.items[position]),
+                Some(position) => self.put_changed(&table.rows.items[position]),
                 None => self.add(&[b"DEL", &key]),
             }
         }
     }
 
-    pub fn send(mut self) {
-        self.write_texts();
+    fn take_for_valkey(&mut self) -> Option<Changes> {
+        let parts = mem::take(&mut self.for_valkey);
+        (!parts.is_empty()).then_some(())?;
+        let mut changes = Changes {
+            count: self.count - parts.len(),
+            ..Changes::default()
+        };
+        let mut start = 0;
+        for (place, mut part) in parts {
+            part.write_texts();
+            changes.bytes.extend(&self.bytes[start..place.start]);
+            changes.bytes.append(&mut part.bytes);
+            changes.count += part.count;
+            start = place.end;
+        }
+        changes.bytes.extend(&self.bytes[start..]);
+        Some(changes)
+    }
+
+    fn join(mut self) -> Vec<u8> {
         if self.count > 1 {
             let mut bytes = Vec::with_capacity(self.bytes.len());
             write_request(&[b"MULTI"], &mut bytes);
@@ -258,8 +291,15 @@ impl Changes {
             write_request(&[b"EXEC"], &mut bytes);
             self.bytes = bytes;
         }
+        self.bytes
+    }
+
+    pub fn send(mut self) {
+        self.write_texts();
         if self.count > 0 {
-            send_to_all(self.bytes, self.databases);
+            let for_valkey = self.take_for_valkey().map(Changes::join);
+            let databases = self.databases;
+            send_to_all(self.join(), for_valkey, databases);
         }
     }
 }
@@ -447,6 +487,13 @@ impl Feed {
     }
 }
 
+pub fn end(item: &Item) -> i64 {
+    match item.expiry() {
+        NEVER => 0,
+        expiry => expiry.max(1),
+    }
+}
+
 pub fn new_name() -> String {
     format!("{:016x}{:016x}{:08x}", random(), random(), random() as u32)
 }
@@ -468,10 +515,10 @@ pub fn change_replicas<T>(change: impl FnOnce(&mut BTreeMap<u64, Replica>) -> T)
     Some(result)
 }
 
-fn send_to_all(bytes: Vec<u8>, databases: Option<[usize; 2]>) {
+fn send_to_all(bytes: Vec<u8>, for_valkey: Option<Vec<u8>>, databases: Option<[usize; 2]>) {
     let length = bytes.len();
     change_replicas(|replicas| {
-        backlog::add(databases, &bytes);
+        backlog::add(databases, for_valkey.as_ref().unwrap_or(&bytes));
         let position = POSITION.fetch_add(length as u64, Relaxed) + length as u64;
         let message = Arc::new(Message {
             position,
