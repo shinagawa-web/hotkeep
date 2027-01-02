@@ -127,6 +127,7 @@ mod sets;
 mod settings;
 mod shared_hyperloglog;
 mod slot_commands;
+mod slot_moves;
 mod slots;
 mod sort;
 mod sorted_set;
