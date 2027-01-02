@@ -17,6 +17,7 @@ use crate::{
 };
 
 const MANY: usize = usize::MAX;
+const HIDDEN: &[u8] = b"key-load-delay";
 const PATTERN_BYTES: &[u8] = b"*?[";
 const OTHER_SETTINGS: &[&str] = &[
     "acl-pubsub-default",
@@ -33,6 +34,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "cluster-slot-stats-enabled",
     "daemonize",
     "databases",
+    "dbfilename",
     "dir",
     "import-mode",
     "lazyfree-lazy-expire",
@@ -263,6 +265,7 @@ pub fn read_setting(name: &str) -> String {
         "cluster-forward-requests" => cluster::FORWARDS.show(),
         "cluster-require-full-coverage" => cluster::NEEDS_ALL_SLOTS.show(),
         "databases" => database_count().to_string(),
+        "dbfilename" => saving::show_file(),
         "dir" => {
             let directory = env::current_dir().unwrap_or_default();
             directory.to_string_lossy().into()
@@ -303,7 +306,8 @@ pub fn is_wanted(names: &[Key], setting: &str) -> bool {
     let setting = setting.as_bytes();
     names.iter().any(|name| {
         name.eq_ignore_ascii_case(setting)
-            || name.iter().any(|byte| PATTERN_BYTES.contains(byte))
+            || setting != HIDDEN
+                && name.iter().any(|byte| PATTERN_BYTES.contains(byte))
                 && scan::matches(&name.to_ascii_lowercase(), setting)
     })
 }

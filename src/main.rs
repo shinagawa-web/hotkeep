@@ -56,7 +56,7 @@ use slot_stats::Counted;
 use slots::{SLOTS, find_slot};
 use sorted_set::SortedSet;
 use stream::Stream;
-use unused::{Candidate, SAMPLES};
+use unused::Candidate;
 use valkey_texts::Texts;
 use valkey_words::Deleted;
 use watch::{Mark, Watching};
@@ -2290,40 +2290,37 @@ impl Table {
         item
     }
 
-    fn sample(&mut self, policy: u8) -> (usize, [Option<Candidate>; SAMPLES]) {
-        let mut found = [None; SAMPLES];
+    fn sample(&mut self, policy: u8, wanted: usize, found: &mut BTreeSet<Candidate>) -> usize {
         if policy == SOONEST {
             let soonest = self.find_soonest();
-            found[0] = soonest.and_then(|position| self.candidate(position, policy));
-            return (self.expiries.len(), found);
+            found.extend(soonest.and_then(|position| self.candidate(position, policy)));
+            return self.expiries.len();
         }
         let (count, all) = (self.expiries.len(), self.rows.items.len());
-        let seen = if !takes_all(policy) && count * LOOKS < all {
+        if !takes_all(policy) && count * LOOKS < all {
             let (before, after) = (self.expiries.iter(), self.expiries.iter());
             let places = after
                 .skip(random() % count.max(1))
                 .chain(before)
                 .take(count);
-            self.choose(places.map(|due| due.position()), policy, &mut found)
+            self.choose(places.map(|due| due.position()), policy, wanted, found)
         } else {
             let start = random() % all.max(1);
-            let places = (start..all).chain(0..start).take(SAMPLES * LOOKS);
-            self.choose(places, policy, &mut found)
-        };
-        (seen, found)
+            let places = (start..all).chain(0..start).take(wanted * LOOKS);
+            self.choose(places, policy, wanted, found)
+        }
     }
 
     fn choose(
         &self,
         places: impl Iterator<Item = usize>,
         policy: u8,
-        found: &mut [Option<Candidate>],
+        wanted: usize,
+        found: &mut BTreeSet<Candidate>,
     ) -> usize {
         let candidates = places.filter_map(|position| self.candidate(position, policy));
-        let places = found.iter_mut().zip(candidates);
-        places
-            .map(|(place, candidate)| *place = Some(candidate))
-            .count()
+        let candidates = candidates.take(wanted);
+        candidates.map(|candidate| found.insert(candidate)).count()
     }
 
     fn candidate(&self, position: usize, policy: u8) -> Option<Candidate> {
@@ -2619,6 +2616,7 @@ impl Arguments {
         match name.as_str() {
             "port" => self.port = Some(value.parse().ok()?),
             "dir" => env::set_current_dir(value).ok()?,
+            "dbfilename" => saving::name_file(value)?,
             "aclfile" => user_file::PATH.set(value.clone()).ok()?,
             "cluster-port" => settings.bus_port = Some(value.parse().ok()?),
             "cluster-config-file" => settings.file = value.clone(),
