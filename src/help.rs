@@ -64,6 +64,8 @@ DELSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...]
     Leave ranges of slots without an owner.
 FAILOVER [FORCE|TAKEOVER]
     Make this replica a primary.
+FLUSHSLOT <slot> [ASYNC|SYNC]
+    Remove all keys of a slot on this node.
 FLUSHSLOTS
     Leave all slots of this node without an owner.
 FORGET <node-id>

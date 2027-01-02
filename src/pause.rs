@@ -109,7 +109,9 @@ pub fn holds(request: &[Key], transaction: Option<&Transaction>) -> bool {
         Some(open) if name == b"EXEC" => {
             let mut requests = open.requests.iter();
             requests.any(|(name, request)| {
-                commands::is_write(name) || is_spread(name) || scripts::may_spread(name, request)
+                commands::changes_keys(name, request)
+                    || is_spread(name)
+                    || scripts::may_spread(name, request)
             })
         }
         _ => {

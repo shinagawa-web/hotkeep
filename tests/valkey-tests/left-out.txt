@@ -189,7 +189,6 @@ cluster/replica-redirect: redirect capa handles both keyed and keyless redirects
 
 # Needs CONFIG REWRITE
 introspection-2: COMMAND LIST FILTERBY PATTERN - list all commands/subcommands
-introspection-2: fuzzy traffic generator covers every data type
 
 # Needs the event expire-cycle of LATENCY, with the setting lazyfree-lazy-expire
 latency-monitor: LATENCY of expire events are correctly collected
@@ -321,22 +320,6 @@ tracking: Coverage: Basic CLIENT GETREDIR
 # Needs the fields qbuf and obl of CLIENT LIST
 protocol: Partial command after blocking command is completed on unblock
 protocol: Stale argc with DONT_PARSE should not crash
-
-# Needs CONFIG SET of maxclients, maxclients-reserved or priority-subnets
-qos: CONFIG SET / GET priority-subnets
-qos: CONFIG SET priority-subnets invalid inputs
-qos: CONFIG SET / GET maxclients-reserved
-qos: Admission control with maxclients-reserved and priority-subnets
-qos: Admission control when maxclients-reserved >= maxclients
-qos: Maxclients ceiling rejection with rejected_priority_connections stat
-qos: Admission control with comma-separated priority-subnets
-qos: Admission control with raw IP priority-subnets
-qos: Priority clients exceeding reservation do not starve normal clients
-qos: Admission-time priority enforcement on priority-subnets change
-qos: Normal clients rejected when normal quota exhausted, while priority clients still connect
-qos: Normal client rejected when total reaches maxclients even if normal quota has headroom
-qos: Dynamic reconfiguration of maxclients-reserved and priority-subnets
-qos: Zero maxclients-reserved or empty priority-subnets disables reservation
 
 # Needs CLUSTER SAVECONFIG
 cluster/cluster-shards: CLUSTER MYSHARDID reports same shard id after shard restart
