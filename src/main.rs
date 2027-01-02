@@ -25,7 +25,7 @@ use tokio::io::{
 };
 use tokio::net::TcpStream;
 use tokio::runtime::{Builder, Handle, RuntimeFlavor};
-use tokio::task::block_in_place;
+use tokio::task::{block_in_place, yield_now};
 use tokio::time::{sleep, timeout};
 
 use blocking::{ROLE_CHANGED, Waiter};
@@ -45,7 +45,7 @@ use field_expiry::ExpiringHash;
 use item::{Item, View};
 use large_list::LargeList;
 use listening::{Address, Door, UnixSocket};
-use measures::{Meter, hold};
+use measures::{Meter, NEW_CLIENTS, hold};
 use numbers::{Entry, MOST, Numbers};
 use packed::{Packed, Spot};
 use path_hashes::PathHash;
@@ -3081,6 +3081,7 @@ fn find_shard(hash: u64) -> usize {
 }
 
 async fn accept(listener: Door) {
+    let mut taken = 0;
     loop {
         if let Ok((stream, address)) = listener.accept().await {
             let client = Client::new(&stream, address, false);
@@ -3091,6 +3092,11 @@ async fn accept(listener: Door) {
             }
         } else {
             sleep(ACCEPT_PAUSE).await;
+        }
+        taken += 1;
+        if taken >= measures::SETTINGS[NEW_CLIENTS].get() {
+            taken = 0;
+            yield_now().await;
         }
     }
 }
