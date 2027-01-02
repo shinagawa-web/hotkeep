@@ -242,8 +242,8 @@ const SUBCOMMANDS: &str = "\
     admin loading stale|admin slow dangerous||hotkeys get:2 reset:2\n\
     loading stale|slow||hotkeys help:2\n\
     loading stale|slow||latency help:2\n\
-    admin noscript loading stale|admin slow dangerous||latency doctor:2 histogram:-2 history:3 \
-        latest:2 reset:-2\n\
+    admin noscript loading stale|admin slow dangerous||latency doctor:2 graph:3 histogram:-2 \
+        history:3 latest:2 reset:-2\n\
     loading stale|slow||memory help:2\n\
     readonly|read slow|RO@2|memory usage:-3\n\
     loading stale|slow||module help:2\n\

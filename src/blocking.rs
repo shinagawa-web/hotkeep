@@ -38,6 +38,7 @@ const LOOK_PAUSE: Duration = Duration::from_millis(100);
 
 const KINDS: [&str; 4] = ["list", "zset", "group", "stream"];
 
+static AWAITED_KEYS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static COUNTS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static CHANGED: Notify = Notify::const_new();
 
@@ -94,6 +95,19 @@ impl Table {
         })
     }
 
+    fn change_waiters(&mut self, key: &Key, change: impl FnOnce(&mut Vec<Arc<Waiter>>)) {
+        let waiters = self.waiting.entry(key.clone()).or_default();
+        let before = count_key(waiters);
+        change(waiters);
+        let after = count_key(waiters);
+        if waiters.is_empty() {
+            self.waiting.remove(key);
+        }
+        for (count, (before, after)) in AWAITED_KEYS.iter().zip(before.into_iter().zip(after)) {
+            count.fetch_add(after.wrapping_sub(before), Relaxed);
+        }
+    }
+
     fn first_waiter(&self, key: &[u8]) -> Option<Arc<Waiter>> {
         let mut waiters = self.waiting.get(key)?.iter();
         let first = waiters.find(|waiter| waiter.is_allowed() && self.is_ready(key, waiter))?;
@@ -114,12 +128,9 @@ impl Waiter {
         let sender = self.sender.lock().ok()?.take();
         for key in &self.keys {
             let mut table = lock_shard(hash_key(key), held)?;
-            if let Some(waiters) = table.waiting.get_mut(key) {
+            table.change_waiters(key, |waiters| {
                 waiters.retain(|waiter| !Arc::ptr_eq(waiter, self));
-                if waiters.is_empty() {
-                    table.waiting.remove(key);
-                }
-            }
+            });
         }
         sender
     }
@@ -170,6 +181,15 @@ impl Drop for Waiting {
 fn count_of(kind: &str) -> &'static AtomicUsize {
     let place = KINDS.iter().position(|known| *known == kind);
     &COUNTS[place.unwrap_or_default()]
+}
+
+fn count_key(waiters: &[Arc<Waiter>]) -> [usize; 2] {
+    let for_group = waiters.iter().any(|waiter| waiter.kind == "group");
+    [!waiters.is_empty(), for_group].map(usize::from)
+}
+
+pub fn awaited_keys() -> [usize; 2] {
+    AWAITED_KEYS.each_ref().map(|count| count.load(Relaxed))
 }
 
 pub fn count() -> usize {
@@ -405,8 +425,7 @@ pub fn run(
     hold(&waiter.sender).take_if(|_| client.listed.is_killed());
     for key in &waiter.keys {
         let mut table = lock_shard(hash_key(key), held)?;
-        let waiters = table.waiting.entry(key.clone()).or_default();
-        waiters.push(waiter.clone());
+        table.change_waiters(key, |waiters| waiters.push(waiter.clone()));
     }
     count_of(kind).fetch_add(1, Relaxed);
     client.waiting = Some(Waiting {
