@@ -192,6 +192,7 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--cluster-announce-bus-port <number>] [--cluster-replica-no-failover yes|no] \
     [--cluster-preferred-endpoint-type ip|hostname|unknown-endpoint] \
     [--cluster-forward-requests yes|no] \
+    [--cluster-allow-reads-when-down yes|no] \
     [--cluster-allow-replica-migration yes|no] [--cluster-slot-stats-enabled yes|no] \
     [--enable-debug-command yes|no] \
     [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \

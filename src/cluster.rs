@@ -57,6 +57,7 @@ const NOT_YET: &str = "-ERR This CLUSTER subcommand is not supported yet\r\n";
 const TWO_SLOTS: &str = "-CROSSSLOT Keys in request don't hash to the same slot\r\n";
 const NOT_SERVED: &str = "-CLUSTERDOWN Hash slot not served\r\n";
 pub const DOWN: &str = "-CLUSTERDOWN The cluster is down\r\n";
+pub const ONLY_READS: &str = "-CLUSTERDOWN The cluster is down and only accepts read commands\r\n";
 const BAD_SLOT: &str = "-ERR Invalid slot\r\n";
 const BAD_SLOT_OR_COUNT: &str = "-ERR Invalid slot or number of keys\r\n";
 pub const NOT_A_SLOT: &str = "-ERR Invalid or out of range slot\r\n";
@@ -102,6 +103,10 @@ static CONTACT_UNTIL: AtomicU64 = AtomicU64::new(0);
 pub static NEEDS_ALL_SLOTS: Switch = Switch {
     name: "cluster-require-full-coverage",
     is_on: AtomicBool::new(true),
+};
+pub static READS_WHEN_DOWN: Switch = Switch {
+    name: "cluster-allow-reads-when-down",
+    is_on: AtomicBool::new(false),
 };
 pub static STOPS_WRITES: Switch = Switch {
     name: "stop-writes-on-bgsave-error",
@@ -297,6 +302,7 @@ impl Switch {
 pub fn find_switch(name: &str) -> Option<&'static Switch> {
     let switches = [
         &NEEDS_ALL_SLOTS,
+        &READS_WHEN_DOWN,
         &JOINS_TAKERS,
         &FORWARDS,
         &SERVES_STALE,
@@ -595,21 +601,24 @@ impl State {
         }
     }
 
+    fn find_state(&self, slot: usize, primary: Option<Id>, is_holding: bool) -> u8 {
+        let owner = self.cluster.owners[slot];
+        let is_here = usize::from(owner == Some(self.cluster.me));
+        let open = self.cluster.open.get(&(slot as u16));
+        let is_open = open.is_some_and(|open| open.is_taken | primary.is_none());
+        let is_open = usize::from(is_open);
+        let state = [[ELSEWHERE, TAKING], [HERE, GIVING]][is_here][is_open];
+        let is_held = is_holding | self.held.contains(&slot);
+        let state = [state, HELD][usize::from(is_held) & is_here];
+        let state = [state, FOLLOWED][usize::from(primary.is_some() && owner == primary)];
+        state * u8::from(owner.is_some())
+    }
+
     fn find_states(&self, is_stopped: bool, is_holding: bool) -> Vec<u8> {
-        let owners = self.cluster.owners.iter().enumerate();
         let primary = self.cluster.my_primary().map(|primary| primary.id);
-        let states = owners.map(|(slot, owner)| {
-            let is_here = usize::from(*owner == Some(self.cluster.me));
-            let open = self.cluster.open.get(&(slot as u16));
-            let is_open = open.is_some_and(|open| open.is_taken | primary.is_none());
-            let is_open = usize::from(is_open);
-            let state = [[ELSEWHERE, TAKING], [HERE, GIVING]][is_here][is_open];
-            let is_held = is_holding | self.held.contains(&slot);
-            let state = [state, HELD][usize::from(is_held) & is_here];
-            let state = [state, FOLLOWED][usize::from(primary.is_some() && *owner == primary)];
-            [state, STOPPED][usize::from(is_stopped)] * u8::from(owner.is_some())
-        });
-        states.collect()
+        let highest = [u8::MAX, STOPPED][usize::from(is_stopped)];
+        let states = (0..SLOTS).map(|slot| self.find_state(slot, primary, is_holding));
+        states.map(|state| state.min(highest)).collect()
     }
 
     fn find_mine(&self) -> Vec<bool> {
@@ -1327,6 +1336,17 @@ fn find_server(slot: usize) -> Option<u8> {
     Some([HERE, other][usize::from(state.ends_channels(slot))])
 }
 
+fn find_state_when_down(slot: usize) -> Option<u8> {
+    let state = STATE.get()?.lock().ok()?;
+    let primary = state.cluster.my_primary().map(|primary| primary.id);
+    Some(state.find_state(slot, primary, state.is_holding()))
+}
+
+pub fn is_down_for(key: Option<&Key>) -> bool {
+    let is_stopped = |key: &Key| OWNERS[find_slot(key)].load(Relaxed) == STOPPED;
+    is_on() && (is_late() || key.is_some_and(is_stopped))
+}
+
 pub fn list_served(slots: RangeInclusive<usize>) -> Option<Vec<usize>> {
     let state = STATE.get()?.lock().ok()?;
     Some(slots.filter(|slot| !state.ends_channels(*slot)).collect())
@@ -1338,8 +1358,7 @@ fn is_giving(slot: usize) -> Option<bool> {
 }
 
 fn refuse(slot: usize, state: u8) -> String {
-    let refused = [NOT_SERVED, DOWN, HELD_BACK]
-        [usize::from(state == STOPPED) + 2 * usize::from(state == HELD)];
+    let refused = [NOT_SERVED, HELD_BACK][usize::from(state == HELD)];
     point_to(slot, state).unwrap_or(refused.into())
 }
 
@@ -1373,20 +1392,22 @@ pub fn check_keys(
     keys::lock([slot].into_iter(), held)?;
     let state = OWNERS[slot].load(Relaxed);
     let is_for_shard = commands::names_channels(name);
-    let is_stopped = is_for_shard && state == STOPPED;
-    let state = if is_stopped {
-        find_server(slot)?
-    } else {
-        state
-    };
-    let is_followed = is_reading && state == FOLLOWED;
-    let is_readable = !changes_data && (is_followed || state == HELD);
     let delay = *held.delay.get_or_insert_with(find_delay);
     let is_late = delay > 0 && (changes_data || scripts::may_write(name));
     let is_late = is_late || delay > find_timeout();
-    if is_late && state != NOBODY && !is_for_shard {
-        return Some(Err(DOWN.into()));
+    if (is_late && state != NOBODY || state == STOPPED) && !is_for_shard {
+        let refused = [DOWN, ONLY_READS][usize::from(READS_WHEN_DOWN.is_on())];
+        if changes_data || refused == DOWN {
+            return Some(Err(refused.into()));
+        }
     }
+    let state = match (state, is_for_shard) {
+        (STOPPED, true) => find_server(slot)?,
+        (STOPPED, false) => find_state_when_down(slot)?,
+        _ => state,
+    };
+    let is_followed = is_reading && state == FOLLOWED;
+    let is_readable = !changes_data && (is_followed || state == HELD);
     if state == HERE {
         return Some(Ok(()));
     }

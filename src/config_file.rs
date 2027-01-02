@@ -20,6 +20,7 @@ const PLAIN: &[&str] = &[
     "acl-pubsub-default",
     "cluster-forward-requests",
     "maxmemory-policy",
+    "cluster-allow-reads-when-down",
     "cluster-allow-replica-migration",
     "cluster-preferred-endpoint-type",
     "cluster-replica-no-failover",
