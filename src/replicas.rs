@@ -27,27 +27,28 @@ use crate::{
     BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, View, blocking, bulk, bulks, cluster, commands, database_count, failover,
     find_shard, functions, hash_key, hold, keys, now, operating, parse_number, pause, random,
-    read_buffered, read_line, read_request, send, shard_count, values, write_integer,
+    read_buffered, read_line, read_request, send, shard_count, valkey_copy, values, write_integer,
 };
 
 pub const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
 const NOT_IN_CLUSTER: &str = "-ERR REPLICAOF not allowed in cluster mode.\r\n";
 const FAILING_OVER: &str = "-ERR REPLICAOF not allowed while failing over.\r\n";
 const NO_LINK: &str = "-NOMASTERLINK This replica has no whole copy yet.\r\n";
+const NO_COMMAND: &[u8] = b"-ERR unknown command";
 const SAME_PRIMARY: &str = "+OK Already connected to specified master\r\n";
 const BAD_PORT: &str = "-ERR Invalid master port\r\n";
 const NO_WAIT: &str = "-ERR WAIT cannot be used with replica instances. \
     Writes to a replica are refused, so that there is nothing to wait for.\r\n";
-const NOT_APPLIED: &str = "not applied";
+pub const NOT_APPLIED: &str = "not applied";
 const WITH_WHOLE_VALUES: [&[u8]; 4] = [b"SET", b"MSET", b"RESTORE", b"FUNCTION"];
 const APPLIED_TOGETHER: u64 = 4 * PIECE as u64;
 const QUEUE_LIMIT: usize = 256 * 1024 * 1024;
-const POSITION_PAUSE: Duration = Duration::from_secs(1);
+pub const POSITION_PAUSE: Duration = Duration::from_secs(1);
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 const COPY_AGAIN_PAUSE: Duration = Duration::from_secs(1);
 const CONFIRM_LIMIT: u64 = 16 * 1024 * 1024;
 const QUIET_PAUSE: Duration = Duration::from_millis(2);
-const LINK_LIMIT: Duration = Duration::from_secs(60);
+pub const LINK_LIMIT: Duration = Duration::from_secs(60);
 const CATCH_UP_LIMIT: Duration = Duration::from_secs(1);
 
 pub static PORT: AtomicU16 = AtomicU16::new(0);
@@ -125,6 +126,14 @@ pub struct Changes {
     databases: Option<[usize; 2]>,
     texts: Vec<u8>,
     text_count: usize,
+}
+
+pub struct Link<'a> {
+    pub input: BufReader<Input<'a>>,
+    pub output: WriteHalf<'a>,
+    pub socket: std::net::TcpStream,
+    pub client: Client,
+    pub round: u64,
 }
 
 pub struct Arrived {
@@ -479,12 +488,16 @@ pub fn note_reply(name: &[u8], reply: &[u8]) -> Option<()> {
     (!WITH_WHOLE_VALUES.contains(&name)).then_some(())
 }
 
-fn show_failed(name: &[u8]) {
+pub fn show_failed(name: &[u8]) {
+    let name = String::from_utf8_lossy(name);
+    show_once(&format!("the replica could not apply a command: {name}"));
+}
+
+pub fn show_once(text: &str) {
     let mut shown = hold(&SHOWN);
-    if !shown.iter().any(|other| **other == *name) {
-        shown.push(name.into());
-        let name = String::from_utf8_lossy(name);
-        let line = format!("hotkeep: the replica could not apply a command: {name}\n");
+    if !shown.iter().any(|other| **other == *text.as_bytes()) {
+        shown.push(text.as_bytes().into());
+        let line = format!("hotkeep: {text}\n");
         let _ = io::stderr().write_all(line.as_bytes());
     }
 }
@@ -777,7 +790,7 @@ async fn stays_empty(socket: &std::net::TcpStream, is_behind: bool) -> bool {
     is_empty(socket)
 }
 
-async fn tell_when_empty<T>(
+pub async fn tell_when_empty<T>(
     socket: &std::net::TcpStream,
     arrived: &mut Arrived,
     round: u64,
@@ -806,16 +819,24 @@ async fn keep_following(address: Address, round: u64, mut hands_over: bool) {
     }
 }
 
-async fn ask(
+pub async fn ask_line(
     words: &[&[u8]],
-    start: &[u8],
     input: &mut (impl AsyncBufRead + Unpin),
     output: &mut WriteHalf<'_>,
 ) -> Result<Vec<u8>> {
     let mut request = Vec::new();
     write_request(words, &mut request);
     send(output, &mut request).await?;
-    let line = timeout(LINK_LIMIT, read_line(input, "")).await??;
+    Ok(timeout(LINK_LIMIT, read_line(input, "")).await??)
+}
+
+async fn ask(
+    words: &[&[u8]],
+    start: &[u8],
+    input: &mut (impl AsyncBufRead + Unpin),
+    output: &mut WriteHalf<'_>,
+) -> Result<Vec<u8>> {
+    let line = ask_line(words, input, output).await?;
     let rest = line.strip_prefix(start).ok_or("refused")?;
     Ok(rest.to_vec())
 }
@@ -846,7 +867,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     let own = Some(hold(&crate::PASSWORD).clone());
     let own = own.filter(|own| cluster::is_on() && !own.is_empty());
     let password = password.or(own.as_deref().map(Key::from));
-    let mut client = Client::new(&stream, address, usize::MAX).ok_or("refused")?;
+    let client = Client::new(&stream, address, usize::MAX).ok_or("refused")?;
     client.listed.set(FROM_PRIMARY, true);
     let socket = std::net::TcpStream::from(stream.as_fd().try_clone_to_owned()?);
     let (input, mut output) = stream.split();
@@ -863,8 +884,43 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     }
     let port = PORT.load(Relaxed).to_string();
     let words = [b"HOTKEEP.FOLLOW", port.as_bytes()];
-    ask(&words, b"+", &mut input, &mut output).await?;
+    let line = ask_line(&words, &mut input, &mut output).await?;
+    let link = Link {
+        input,
+        output,
+        socket,
+        client,
+        round,
+    };
+    if line.starts_with(NO_COMMAND) {
+        return valkey_copy::follow(link, &port).await;
+    }
+    line.starts_with(b"+").then_some(()).ok_or("refused")?;
+    follow_hotkeep(link).await
+}
+
+pub fn note_start(round: u64) {
     update_primary(round, |primary| primary.position = 0);
+}
+
+pub fn note_whole(round: u64, position: u64, name: &[u8]) {
+    update_primary(round, |primary| {
+        primary.is_linked = true;
+        primary.is_whole = true;
+        primary.position = position;
+        primary.name = String::from_utf8_lossy(name).into();
+    });
+}
+
+async fn follow_hotkeep(link: Link<'_>) -> Result<()> {
+    let Link {
+        mut input,
+        mut output,
+        socket,
+        mut client,
+        round,
+    } = link;
+    note_start(round);
     let mut copy = Some(Copy::start(&mut client).await);
     let mut arrived = Arrived::new(client.database);
     let mut last_confirmed = 0;
@@ -890,12 +946,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
                     copy.finish(round, &mut client).ok_or(NOT_APPLIED)?;
                     arrived = Arrived::new(client.database);
                 }
-                update_primary(round, |primary| {
-                    primary.is_linked = true;
-                    primary.is_whole = true;
-                    primary.position = position;
-                    primary.name = String::from_utf8_lossy(primary_name).into();
-                });
+                note_whole(round, position, primary_name);
                 let unconfirmed = position - last_confirmed;
                 let has_read_all = input.buffer().is_empty()
                     && stays_empty(&socket, unconfirmed > PIECE as u64).await;
@@ -969,7 +1020,7 @@ impl Arrived {
         self.changes.queue(&name, request)
     }
 
-    fn apply_whole(&mut self, round: u64, client: &mut Client) -> Option<()> {
+    pub fn apply_whole(&mut self, round: u64, client: &mut Client) -> Option<()> {
         let waits = self.in_multi.then_some(());
         waits.or_else(|| self.apply(round, client))
     }

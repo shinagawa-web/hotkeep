@@ -200,13 +200,22 @@ pub fn dump() -> Option<Vec<u8>> {
 }
 
 fn to_bytes(libraries: &Libraries) -> Vec<u8> {
+    pack(libraries.all.values().map(|library| &library.text))
+}
+
+pub fn pack<'a>(texts: impl Iterator<Item = &'a Key>) -> Vec<u8> {
     let mut bytes = DUMP_START.to_vec();
-    for library in libraries.all.values() {
-        values::write_bytes(&library.text, &mut bytes);
+    for text in texts {
+        values::write_bytes(text, &mut bytes);
     }
     let sum = values::add_up(&bytes);
     bytes.extend(sum.to_le_bytes());
     bytes
+}
+
+pub fn check(text: &[u8]) -> Result<(), String> {
+    let read = read_library(text);
+    read.map(|_| ()).map_err(|error| error.to_string())
 }
 
 fn from_bytes(bytes: &[u8]) -> Option<Vec<Key>> {

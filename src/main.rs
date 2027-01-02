@@ -128,12 +128,12 @@ mod strings;
 mod strings_with_options;
 mod unused;
 mod uses;
-#[allow(dead_code)]
+mod valkey_copy;
 mod valkey_file;
 mod valkey_format;
+mod valkey_link;
 mod valkey_small;
 mod valkey_streams;
-mod valkey_link;
 mod values;
 mod watch;
 mod whole;

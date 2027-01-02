@@ -42,12 +42,7 @@ struct RestoreOptions {
 
 impl RestoreOptions {
     fn used(&self) -> Option<u32> {
-        if uses::are_counted() {
-            return self.frequency.map(|count| uses::with_count(count as u32));
-        }
-        let idle = self.idle? % uses::IDLE_TIMES;
-        let pauses = idle * 1000 / REMOVE_PAUSE.as_millis() as i64;
-        Some(CLOCK.load(Relaxed).saturating_sub(pauses as u32))
+        find_used(self.idle, self.frequency)
     }
 }
 
@@ -101,6 +96,14 @@ pub fn dump(key: &[u8], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) 
         None => missing(protocol, replies),
     }
     Some(())
+}
+
+pub fn find_used(idle: Option<i64>, frequency: Option<i64>) -> Option<u32> {
+    if uses::are_counted() {
+        return frequency.map(|count| uses::with_count(count as u32));
+    }
+    let pauses = idle? % uses::IDLE_TIMES * 1000 / REMOVE_PAUSE.as_millis() as i64;
+    Some(CLOCK.load(Relaxed).saturating_sub(pauses as u32))
 }
 
 fn read_restore(options: &[Key]) -> Outcome<RestoreOptions> {

@@ -243,10 +243,6 @@ impl Place {
         Ok(asks_offset(request).then_some(before))
     }
 
-    pub fn offset(&self) -> u64 {
-        self.offset
-    }
-
     pub fn whole(&self) -> u64 {
         self.whole
     }

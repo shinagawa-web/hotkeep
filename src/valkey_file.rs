@@ -45,11 +45,11 @@ enum Part {
 }
 
 pub enum Found {
-    Start(u16),
+    Start,
     Note([Key; 2]),
     Library(Key),
     Database(u64),
-    Counts([u64; 2]),
+    Counts,
     Entry(Entry),
     End,
 }
@@ -130,11 +130,6 @@ impl FileReader {
             }
         }
         Ok(None)
-    }
-
-    pub fn into_rest(mut self) -> Vec<u8> {
-        self.bytes.drain(..self.start);
-        self.bytes
     }
 }
 
@@ -258,8 +253,8 @@ impl Known {
         self.sum = add_up_after(self.sum, &content[..summed]);
         if !self.is_started {
             self.is_started = true;
-            let version = read_version(content).ok_or("the file has an unknown start")?;
-            return Ok(Some(Found::Start(version)));
+            check_version(content).ok_or("the file has an unknown start")?;
+            return Ok(Some(Found::Start));
         }
         let (mark, mut rest) = (content[0], &content[1..]);
         if is_last {
@@ -301,7 +296,11 @@ impl Known {
         Some(match mark {
             NOTE => Found::Note([read_text(rest)?, read_text(rest)?]),
             LIBRARY => Found::Library(read_text(rest)?),
-            COUNTS => Found::Counts([read_length(rest)?, read_length(rest)?]),
+            COUNTS => {
+                read_length(rest)?;
+                read_length(rest)?;
+                Found::Counts
+            }
             DATABASE => {
                 self.database = read_length(rest)?;
                 Found::Database(self.database)
@@ -318,13 +317,13 @@ impl Known {
     }
 }
 
-fn read_version(start: &[u8]) -> Option<u16> {
+fn check_version(start: &[u8]) -> Option<()> {
     let digits = start.strip_prefix(b"VALKEY");
     let digits = digits.or_else(|| start.strip_prefix(b"REDIS"))?;
-    let version = str::from_utf8(digits).ok()?.parse().ok()?;
+    let version: u16 = str::from_utf8(digits).ok()?.parse().ok()?;
     let is_known = match digits.len() {
         3 => matches!(version, 80 | 81),
         _ => matches!(version, 9..=11),
     };
-    is_known.then_some(version)
+    is_known.then_some(())
 }
