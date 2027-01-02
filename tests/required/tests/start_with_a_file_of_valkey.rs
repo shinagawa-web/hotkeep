@@ -114,15 +114,15 @@ const USED: &str = "\
     maxmemory-clients maxmemory-eviction-tenacity maxmemory-policy maxmemory-samples \
     min-replicas-max-lag min-replicas-to-write min-slaves-max-lag min-slaves-to-write \
     notify-keyspace-events pidfile port primaryauth primaryuser priority-subnets protected-mode \
-    proto-max-bulk-len rdb-version-check rdbchecksum repl-backlog-size repl-backlog-ttl \
-    repl-disable-tcp-nodelay repl-ping-replica-period repl-ping-slave-period repl-timeout \
-    replica-announce-ip replica-announce-port replica-announced replica-ignore-maxmemory \
-    replica-priority replica-read-only replica-serve-stale-data replicaof requirepass save \
-    shutdown-on-sigint shutdown-on-sigterm shutdown-timeout slave-announce-ip slave-announce-port \
-    slave-ignore-maxmemory slave-priority slave-read-only slave-serve-stale-data slaveof \
-    slowlog-log-slower-than slowlog-max-len stop-writes-on-bgsave-error stream-node-max-entries \
-    tcp-backlog tcp-keepalive timeout tracking-table-max-keys unixsocket unixsocketgroup \
-    unixsocketperm";
+    proto-max-bulk-len rdb-version-check rdbchecksum rdbcompression repl-backlog-size \
+    repl-backlog-ttl repl-disable-tcp-nodelay repl-ping-replica-period repl-ping-slave-period \
+    repl-timeout replica-announce-ip replica-announce-port replica-announced \
+    replica-ignore-maxmemory replica-priority replica-read-only replica-serve-stale-data replicaof \
+    requirepass save shutdown-on-sigint shutdown-on-sigterm shutdown-timeout slave-announce-ip \
+    slave-announce-port slave-ignore-maxmemory slave-priority slave-read-only \
+    slave-serve-stale-data slaveof slowlog-log-slower-than slowlog-max-len \
+    stop-writes-on-bgsave-error stream-node-max-entries tcp-backlog tcp-keepalive timeout \
+    tracking-table-max-keys unixsocket unixsocketgroup unixsocketperm";
 const UNUSED: &str = "\
     active-defrag-cycle-max active-defrag-cycle-min active-defrag-cycle-us \
     active-defrag-ignore-bytes active-defrag-max-scan-fields active-defrag-threshold-lower \
@@ -140,18 +140,18 @@ const UNUSED: &str = "\
     list-max-ziplist-size log-format log-timestamp-format max-new-tls-connections-per-cycle \
     maxmemory-scripts mptcp no-appendfsync-on-rewrite oom-score-adj oom-score-adj-values \
     prefetch-batch-max-size priority-preemptive-poll-interval-us proc-title-template \
-    propagation-error-behavior rdb-del-sync-files rdb-save-incremental-fsync rdbcompression \
-    rdma-bind rdma-completion-vector rdma-rx-size repl-compression repl-diskless-load \
-    repl-diskless-sync repl-diskless-sync-delay repl-diskless-sync-max-replicas repl-mptcp \
-    repl-throttling-enabled replica-ignore-disk-write-errors replica-lazy-flush server-cpulist \
-    server_cpulist set-max-intset-entries set-max-listpack-entries set-max-listpack-value \
-    set-proc-title slave-lazy-flush slot-migration-max-failover-repl-bytes stream-node-max-bytes \
-    syslog-enabled syslog-facility syslog-ident tls-alt-cert-file tls-alt-key-file \
-    tls-alt-key-file-pass tls-auth-clients tls-auth-clients-user tls-auto-reload-interval \
-    tls-ca-cert-dir tls-ca-cert-file tls-cert-file tls-ciphers tls-ciphersuites \
-    tls-client-cert-file tls-client-key-file tls-client-key-file-pass tls-dh-params-file \
-    tls-groups tls-key-file tls-key-file-pass tls-prefer-server-ciphers tls-protocols \
-    tls-session-cache-size tls-session-cache-timeout tls-session-caching zset-max-listpack-entries \
+    propagation-error-behavior rdb-del-sync-files rdb-save-incremental-fsync rdma-bind \
+    rdma-completion-vector rdma-rx-size repl-compression repl-diskless-load repl-diskless-sync \
+    repl-diskless-sync-delay repl-diskless-sync-max-replicas repl-mptcp repl-throttling-enabled \
+    replica-ignore-disk-write-errors replica-lazy-flush server-cpulist server_cpulist \
+    set-max-intset-entries set-max-listpack-entries set-max-listpack-value set-proc-title \
+    slave-lazy-flush slot-migration-max-failover-repl-bytes stream-node-max-bytes syslog-enabled \
+    syslog-facility syslog-ident tls-alt-cert-file tls-alt-key-file tls-alt-key-file-pass \
+    tls-auth-clients tls-auth-clients-user tls-auto-reload-interval tls-ca-cert-dir \
+    tls-ca-cert-file tls-cert-file tls-ciphers tls-ciphersuites tls-client-cert-file \
+    tls-client-key-file tls-client-key-file-pass tls-dh-params-file tls-groups tls-key-file \
+    tls-key-file-pass tls-prefer-server-ciphers tls-protocols tls-session-cache-size \
+    tls-session-cache-timeout tls-session-caching zset-max-listpack-entries \
     zset-max-listpack-value zset-max-ziplist-entries zset-max-ziplist-value";
 const OLD: &str = "\
     dynamic-hz io-threads-do-reads list-max-ziplist-entries list-max-ziplist-value \
