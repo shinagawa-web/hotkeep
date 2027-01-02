@@ -29,7 +29,7 @@ use crate::measures::{self, SETTINGS};
 use crate::parts::write;
 use crate::script_libraries::read_raw_text;
 use crate::slots::find_slot;
-use crate::sorted_set::with_text;
+use crate::sorted_set::{reply_score, with_text};
 use crate::{
     ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, NOT_AWAITED, OUT_OF_MEMORY, Outcome,
     POLICY, REDIS_VERSION, SHARDS, SPINS, TURN, bulk, change_texts, cluster, counted,
@@ -1852,12 +1852,7 @@ fn write_table(
         }
     }
     if let Some(number) = script_libraries::number(&table.raw_get(double)?) {
-        let text = number.to_string();
-        if protocol == 3 {
-            write_line(b',', text.as_bytes(), reply);
-        } else {
-            bulk(text.as_bytes(), reply);
-        }
+        reply_score(Some(number), protocol, reply);
         return Ok(());
     }
     for (name, is_map) in [(map, true), (set, false)] {
