@@ -4,6 +4,22 @@ const TEXTS: [(&str, &str); 14] = [
     (
         "ACL",
         "\
+CAT [<category>]
+    List the categories of commands, or the commands of one.
+DELUSER <username> [<username> ...]
+    Remove these users and close their connections.
+DRYRUN <username> <command> [<arg> ...]
+    Show if the user may run the command, which is not run.
+GENPASS [<bits>]
+    Make a password of random digits, with 256 bits if no number is given.
+GETUSER <username>
+    Describe one user.
+LIST
+    Show all users with their rules.
+SETUSER <username> [<rule> ...]
+    Change the rules of a user, who is made if missing.
+USERS
+    List the names of all users.
 WHOAMI
     Show the name of the user of this connection.",
     ),

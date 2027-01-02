@@ -116,7 +116,11 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
             b"ADDSLOTSRANGE" | b"DELSLOTSRANGE" | b"MEET" | b"MIGRATESLOTS" | b"SETSLOT"
             | b"SLOT-STATS",
         ) => 4..=MANY,
-        (b"ACL", b"HELP" | b"WHOAMI")
+        (b"ACL", b"CAT" | b"GENPASS") => 2..=3,
+        (b"ACL", b"GETUSER") => 3..=3,
+        (b"ACL", b"DELUSER" | b"SETUSER") => 3..=MANY,
+        (b"ACL", b"DRYRUN") => 4..=MANY,
+        (b"ACL", b"HELP" | b"LIST" | b"USERS" | b"WHOAMI")
         | (b"COMMAND", b"COUNT")
         | (b"COMMAND" | b"CONFIG" | b"MEMORY" | b"OBJECT" | b"PUBSUB", b"HELP")
         | (b"FUNCTION" | b"SCRIPT" | b"XGROUP" | b"XINFO", b"HELP")
@@ -389,7 +393,6 @@ pub fn run(
             replies.extend(cluster::DISABLED.as_bytes())
         }
         (_, b"HELP", _) if commands::is_help(name, request) => help::write(name, replies)?,
-        (b"ACL", b"WHOAMI", _) => bulk(b"default", replies)?,
         (b"READONLY" | b"READWRITE", _, [_]) => replies.extend(b"+OK\r\n"),
         (b"CLUSTER", b"KEYSLOT", [_, _, key]) => write!(replies, ":{}\r\n", find_slot(key)).ok()?,
         (b"ASKING", _, [_]) if cluster::is_on() => replies.extend(b"+OK\r\n"),

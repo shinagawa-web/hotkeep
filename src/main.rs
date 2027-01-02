@@ -60,6 +60,7 @@ use whole::{Whole, read_whole};
 use writer::Writer;
 
 mod backlog;
+mod acl;
 mod bit_fields;
 mod bit_operations;
 mod bits;
@@ -115,6 +116,7 @@ mod places;
 mod reader;
 mod repeated;
 mod replicas;
+mod rights;
 mod room;
 mod run;
 mod saving;
@@ -126,6 +128,7 @@ mod scripts;
 mod server;
 mod sets;
 mod settings;
+mod sha256;
 mod shared_hyperloglog;
 mod slot_commands;
 mod slot_moves;
@@ -140,6 +143,7 @@ mod strings;
 mod strings_with_options;
 mod tracking;
 mod unused;
+mod users;
 mod uses;
 mod valkey_copy;
 mod valkey_feed;
@@ -954,7 +958,10 @@ impl Transaction {
             let inner = measures::watch_inner(&name, &request, size, client);
             let before = replies.len();
             let command = calls::find_place(&name, &request);
-            run(&name, &mut request, client, &mut held, replies)?;
+            match rights::refuse_queued(client, &request) {
+                Some(error) => replies.extend(error.as_bytes()),
+                None => run(&name, &mut request, client, &mut held, replies)?,
+            }
             calls::note(command, &request, &replies[before..], client);
             if replicas::is_applying() {
                 replicas::note_reply(&name, &replies[before..])?;
@@ -2411,7 +2418,9 @@ fn main() -> Result<()> {
         MEMORY_LIMIT.store(limit, Relaxed);
     }
     if let Some(password) = env::var_os("PASSWORD").filter(|password| !password.is_empty()) {
-        *hold(&PASSWORD) = password.into_encoded_bytes();
+        let password = password.into_encoded_bytes();
+        users::set_password(&password);
+        *hold(&PASSWORD) = password;
     }
     let is_safe = has_password() || addresses.iter().all(IpAddr::is_loopback);
     is_safe.then_some(()).ok_or(PASSWORD_NEEDED)?;
@@ -2876,7 +2885,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
     let (input, output) = stream.split();
     let mut input = Reader::new(input, client.listed.clone());
     let mut output = Writer::new(output, client.listed.clone());
-    let mut logged_in = !has_password();
+    let mut logged_in = !users::needs_login();
     let mut transaction = None::<Transaction>;
     let mut watching = Watching::default();
     let mut replies = Vec::new();
@@ -2929,6 +2938,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             };
             read.map(|read| request = read)
         };
+        client.follow_users();
         let mut writing = None;
         let mut is_plain = false;
         let mut answered = match read {
@@ -2936,7 +2946,12 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 client.end_skip();
                 continue;
             }
-            Ok(()) if logged_in && cluster::is_on() && *request[0] == *cluster::MESSAGE => {
+            Ok(())
+                if logged_in
+                    && client.is_unlimited
+                    && cluster::is_on()
+                    && *request[0] == *cluster::MESSAGE =>
+            {
                 cluster::receive(&request[1..], input.socket().as_ref(), &mut link)
             }
             Ok(()) => {
@@ -3577,6 +3592,15 @@ async fn answer(
         }
         *logged_in = name != b"QUIT";
     }
+    client.follow_users();
+    if let Some(error) = rights::refuse(client, name, request) {
+        if let Some(open) = transaction {
+            open.failed = true;
+        }
+        client.is_refused = true;
+        replies.extend(error);
+        return Some(());
+    }
     if let Some(redirect) = redirect_request(name, request, client) {
         if let Some(open) = transaction {
             open.failed = true;
@@ -3643,7 +3667,8 @@ async fn answer(
     }
     if name == b"RESET" && request.len() == 1 {
         counts::add(COMMANDS, 1);
-        *logged_in = !has_password();
+        *logged_in = !users::needs_login();
+        client.set_user(users::find_default());
         client.is_monitor = false;
         client.listed.set(MONITOR, false);
         client.listed.note_subscriptions([0; 3]);
@@ -3845,6 +3870,10 @@ fn run_command(
         replies.extend(b"+PONG\r\n");
         return Some(());
     }
+    if let Some(error) = rights::refuse_sort(client, name, request) {
+        replies.extend(error.as_bytes());
+        return Some(());
+    }
     let found = commands::find(name);
     let is_run = |(_, lengths, _): &commands::Command| lengths.contains(&request.len());
     counts::add(COMMANDS, u64::from(found.as_ref().is_some_and(is_run)));
@@ -3862,6 +3891,9 @@ fn run_command(
         Some(Places) => return geo::run(name, request, *protocol, held, replies),
         Some(Nearby) => return geo_search::run(name, request, *protocol, held, replies),
         Some(Operating) => return operating::run(name, request, client, held, replies),
+        Some(Server) if name == b"ACL" && !commands::is_help(name, request) => {
+            return acl::run(request, client, replies);
+        }
         Some(Server) => {
             if name.starts_with(b"READ") {
                 client.is_reading = name == b"READONLY";
@@ -3913,15 +3945,16 @@ fn run_command(
         }
         (b"HELLO", [_]) => replies.extend(describe_server(client)),
         (b"HELLO", [_, version, options @ ..]) => match read_hello(version, options) {
-            Ok((version, _, name)) => {
+            Ok((version, user, name)) => {
+                user.into_iter().for_each(|user| client.set_user(user));
                 client.change(version, name);
                 replies.extend(describe_server(client));
             }
             Err(error) => replies.extend(error),
         },
         (b"AUTH", [_, login @ ..]) => {
-            let error = check_login(login).err();
-            replies.extend(error.unwrap_or("+OK\r\n").as_bytes());
+            let user = users::log_in(login).map(|user| client.set_user(user));
+            replies.extend(user.err().unwrap_or("+OK\r\n").as_bytes());
         }
         (b"SELECT", [_, number]) => match select(number) {
             Ok(database) => {
@@ -4736,30 +4769,15 @@ fn check_before_login(name: &[u8], request: &[Key]) -> std::result::Result<(), V
     match (name, request) {
         (b"QUIT", _) | (b"RESET", [_]) => Ok(()),
         (b"RESET", _) => Err("-ERR wrong number of arguments for 'reset' command\r\n".into()),
-        (b"AUTH", [_, login @ ..]) => Ok(check_login(login)?),
+        (b"AUTH", [_, login @ ..]) => Ok(users::log_in(login).map(drop)?),
         (b"HELLO", [_, version, options @ ..]) => {
-            let (_, has_login, _) = read_hello(version, options)?;
-            has_login.then_some(()).ok_or(HELLO_NO_LOGIN.into())
+            let (_, user, _) = read_hello(version, options)?;
+            user.is_some().then_some(()).ok_or(HELLO_NO_LOGIN.into())
         }
         (b"HELLO", _) => Err(HELLO_NO_LOGIN.into()),
         (b"EXEC", _) => Err(EXEC_NO_LOGIN.into()),
         _ => Err(NO_LOGIN.into()),
     }
-}
-
-fn check_login(login: &[Key]) -> std::result::Result<(), &'static str> {
-    let password = hold(&PASSWORD).clone();
-    let (user, given) = match login {
-        [] => return Err("-ERR wrong number of arguments for 'auth' command\r\n"),
-        [_] if password.is_empty() => return Err(NO_PASSWORD),
-        [given] => (b"default".as_slice(), given),
-        [user, given] => (&**user, given),
-        _ => return Err(SYNTAX_ERROR),
-    };
-    let is_right = password.is_empty() || is_same(&password, given);
-    (is_right && user == b"default")
-        .then_some(())
-        .ok_or(WRONG_LOGIN)
 }
 
 fn is_same(password: &[u8], given: &[u8]) -> bool {
@@ -4784,10 +4802,12 @@ fn select(number: &[u8]) -> Outcome<usize> {
     }
 }
 
+type Hello<'a> = (i64, Option<Arc<users::User>>, Option<&'a Key>);
+
 fn read_hello<'a>(
     version: &[u8],
     options: &'a [Key],
-) -> std::result::Result<(i64, bool, Option<&'a Key>), Vec<u8>> {
+) -> std::result::Result<Hello<'a>, Vec<u8>> {
     let version = parse_number(version, i64::MIN..=i64::MAX)
         .ok_or("-ERR Protocol version is not an integer or out of range\r\n")?;
     if !(2..=3).contains(&version) {
@@ -4814,8 +4834,8 @@ fn read_hello<'a>(
             }
         }
     }
-    login.map_or(Ok(()), check_login)?;
-    Ok((version, login.is_some(), new_name))
+    let user = login.map(users::log_in).transpose()?;
+    Ok((version, user, new_name))
 }
 
 fn check_client_name(name: &[u8]) -> std::result::Result<(), &'static str> {

@@ -272,7 +272,17 @@ fn count_hidden(name: &[u8], word: &[u8]) -> usize {
 }
 
 fn hide_passwords(name: &[u8], mut request: Vec<Key>) -> Vec<Key> {
-    if !matches!(name, b"AUTH" | b"CONFIG" | b"HELLO" | b"MIGRATE") {
+    if !matches!(name, b"ACL" | b"AUTH" | b"CONFIG" | b"HELLO" | b"MIGRATE") {
+        return request;
+    }
+    let names_user = |word: &Key| {
+        let names = [&b"DELUSER"[..], b"GETUSER", b"SETUSER"];
+        names.contains(&&*word.to_ascii_uppercase())
+    };
+    if name == b"ACL" {
+        let hidden = request.get(1).is_some_and(names_user);
+        let words = request.iter_mut().skip(2).filter(|_| hidden);
+        words.for_each(|word| *word = b"(redacted)".as_slice().into());
         return request;
     }
     let is_migrate = name == b"MIGRATE";

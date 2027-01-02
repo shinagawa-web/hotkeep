@@ -209,7 +209,9 @@ const GROUPS: &str = "\
         scripting|RO+access@2/keys:0:1:1!9|eval_ro fcall_ro";
 
 const SUBCOMMANDS: &str = "\
-    noscript loading stale|slow||acl whoami:2\n\
+    noscript loading stale|slow||acl cat:-2 genpass:-2 whoami:2\n\
+    admin noscript loading stale|admin slow dangerous||acl deluser:-3 dryrun:-4 getuser:3 list:2 \
+        setuser:-3 users:2\n\
     loading stale|slow||acl help:2\n\
     noscript loading stale allow_busy|slow connection||client getname:2 id:2 no-touch:3 setinfo:4 \
         setname:3\n\
@@ -288,7 +290,7 @@ const TIPS: &str = "\
     request_policy:multi_shard|mget\n\
     request_policy:multi_shard response_policy:agg_sum|del exists touch unlink\n\
     request_policy:multi_shard response_policy:all_succeeded|mset msetex\n\
-    request_policy:all_nodes response_policy:all_succeeded|client|setinfo client|setname \
+    request_policy:all_nodes response_policy:all_succeeded|acl|deluser acl|setuser client|setinfo client|setname \
         commandlog|reset config|resetstat config|set script|flush script|load slowlog|reset\n\
     nondeterministic_output request_policy:all_shards|cluster|slot-stats\n\
     request_policy:all_nodes nondeterministic_output|commandlog|get slowlog|get\n\
@@ -410,13 +412,18 @@ pub fn is_read(name: &str) -> bool {
     group.is_some_and(|[flags, ..]| flags.split(' ').any(|flag| flag == "readonly"))
 }
 
+pub fn find_name(name: &str) -> Option<&'static str> {
+    let command = KNOWN_GROUPS.get_key_value(name).map(|(name, _)| *name);
+    command.or_else(|| find_subcommand(name).map(|(name, ..)| name.as_str()))
+}
+
 pub fn list_names() -> impl Iterator<Item = (&'static str, Group)> {
     let commands = KNOWN_GROUPS.iter().map(|(name, group)| (*name, *group));
     let subcommands = KNOWN_SUBCOMMANDS.values().flatten();
     commands.chain(subcommands.map(|(name, _, group)| (name.as_str(), *group)))
 }
 
-fn find_key_flags(name: &str) -> Option<[&'static str; 2]> {
+pub fn find_key_flags(name: &str) -> Option<[&'static str; 2]> {
     let places = match find_subcommand(name) {
         Some((_, _, [.., places])) => places,
         None => KNOWN_GROUPS.get(name)?[2],

@@ -13,7 +13,7 @@ use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
     bulks, calls, channels, cluster, commands, digests, events, hash_key, help, importing, keys,
     latency_graph, limits, lock_shard, missing, now, parse_number, read_memory_limit,
-    read_memory_policy, replicas, set_kind, settings, shorten, show_text, tracking, uses,
+    read_memory_policy, replicas, set_kind, settings, shorten, show_text, tracking, users, uses,
     wrong_number,
 };
 
@@ -307,6 +307,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     }
     if let Some(password) = password {
         *hold(&PASSWORD) = password.to_vec();
+        users::set_password(password);
     }
     for (name, value) in logins {
         replicas::set_login(&name, value);

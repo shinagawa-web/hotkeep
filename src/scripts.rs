@@ -34,7 +34,7 @@ use crate::{
     ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, NOT_AWAITED, OUT_OF_MEMORY, Outcome,
     POLICY, REDIS_VERSION, SHARDS, SPINS, TURN, bulk, change_texts, cluster, counted,
     database_count, find_shard, functions, hash_key, is_full, keys, migrate, missing, operating,
-    parse_number, read_buffered, replicas, script_keys, script_libraries, select, shorten,
+    parse_number, read_buffered, replicas, rights, script_keys, script_libraries, select, shorten,
     split_words, takes_all, wait_for,
 };
 
@@ -157,8 +157,7 @@ const MISSING_SUBCOMMANDS: [(&[u8], &[&[u8]]); 5] = [
     (
         b"ACL",
         &[
-            b"CAT", b"DELUSER", b"DRYRUN", b"GENPASS", b"GETUSER", b"LIST", b"LOAD", b"LOG",
-            b"SAVE", b"SETUSER", b"USERS",
+            b"LOAD", b"LOG", b"SAVE",
         ],
     ),
     (b"CONFIG", &[b"REWRITE"]),
@@ -616,6 +615,12 @@ impl State {
             Ok(commands::is_known(&words))
         })?;
         lua.globals().set("isknown", is_known)?;
+        let is_allowed = lua.create_function(|_, words: Vec<mlua::LuaString>| {
+            let words: Vec<_> = words.iter().map(|word| (*word.as_bytes()).into()).collect();
+            let run = unsafe { RUN.get().cast::<Run>().as_ref() };
+            Ok(run.is_none_or(|run| rights::refuse_in_script(run.client, &words).is_none()))
+        })?;
+        lua.globals().set("isallowed", is_allowed)?;
         let native = unsafe { lua.create_c_function(make_native) }?;
         lua.globals().set("native", native)?;
         let place = lua.create_function(|lua, ()| Ok(find_place(lua)))?;
@@ -1450,6 +1455,9 @@ impl Run<'_> {
                 || request.len() > 2 && request[1].eq_ignore_ascii_case(b"REPLICATE"));
         if is_cluster_change {
             return Err(NOT_ALLOWED.into());
+        }
+        if let Some(error) = rights::refuse_in_script(self.client, request) {
+            return Err(error.into());
         }
         self.check_room(name, request)?;
         if cluster::is_on()
