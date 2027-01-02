@@ -343,6 +343,8 @@ pub fn run(
         (b"PFADD" | b"PFCOUNT" | b"PFMERGE", [_, keys @ ..]) if !keys.is_empty() => {
             hyperloglog::run(name, keys, held, replies)?
         }
+        (b"PFDEBUG", [_, word, key]) => hyperloglog::debug(word, key, held, replies)?,
+        (b"PFSELFTEST", [_]) => hyperloglog::test(replies),
         (b"LCS", [_, _, _, ..]) => {
             crate::lcs::run(&request[1..3], &request[3..], protocol, held, replies)?
         }

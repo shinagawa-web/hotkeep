@@ -406,6 +406,7 @@ fn describe_command(
         Nothing | AllShards | NotInMulti | Counted | CountedPairs | TimeoutAndCounted
         | AfterStreams | OfSubcommand => (0, 0, 0),
         First | FirstAndStored | Sorted | TargetAndCounted => (1, 1, 1),
+        Second => (2, 2, 1),
         FirstTwo => (1, 2, 1),
         Migrated => (3, 3, 1),
         All | AllNotInMulti => (1, -1, 1),
