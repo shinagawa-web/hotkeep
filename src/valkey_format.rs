@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::large_list::ListBuilder;
-use crate::sorted_set::SortedSet;
+use crate::sorted_set::{SortedSet, read_float};
 use crate::valkey_small::read_group;
 use crate::valkey_streams::read_stream;
 use crate::{Group, Hash, Key, LENGTH_LIMIT, NEVER, Outcome, Set, Value};
@@ -16,11 +16,16 @@ const MOST_FROM_ONE_BYTE: u64 = 88;
 const TEXT: u8 = 0;
 const LIST: u8 = 1;
 const SET: u8 = 2;
+const SORTED_SET_WITH_TEXTS: u8 = 3;
 const HASH: u8 = 4;
 const SORTED_SET: u8 = 5;
+const OLD_STREAM: u8 = 15;
 const STREAM: u8 = 21;
 const EXPIRING_HASH: u8 = 22;
 const WITHOUT_EXPIRY: i64 = -1;
+const NOT_A_NUMBER: u8 = 0xfd;
+const HIGHEST: u8 = 0xfe;
+const LOWEST: u8 = 0xff;
 const LIBRARY: u8 = 0xf5;
 const LIBRARY_BEFORE_RELEASE: u8 = 0xf6;
 const POLYNOMIAL: u64 = 0xad93d23594c935a9_u64.reverse_bits();
@@ -99,8 +104,10 @@ pub fn read_value_of(kind: u8, rest: &mut &[u8]) -> Option<Value> {
         return read_text(rest).map(Value::Text);
     }
     let group = match kind {
-        LIST | SET | HASH | SORTED_SET | EXPIRING_HASH => read_plain(kind, rest)?,
-        STREAM => read_stream(rest)?,
+        LIST | SET | SORTED_SET_WITH_TEXTS | HASH | SORTED_SET | EXPIRING_HASH => {
+            read_plain(kind, rest)?
+        }
+        OLD_STREAM | STREAM => read_stream(kind == OLD_STREAM, rest)?,
         _ => read_group(kind, rest)?,
     };
     Some(Value::Group(Box::new(group)))
@@ -113,7 +120,8 @@ fn read_plain(kind: u8, rest: &mut &[u8]) -> Option<Group> {
         SET => read_set(count, rest)?,
         HASH => read_hash(count, rest, |_| Some(NEVER))?,
         EXPIRING_HASH => read_hash(count, rest, read_expiry)?,
-        _ => read_sorted_set(count, rest)?,
+        SORTED_SET_WITH_TEXTS => read_sorted_set(count, rest, read_text_score)?,
+        _ => read_sorted_set(count, rest, read_score)?,
     };
     (group.len() as u64 == count).then_some(group)
 }
@@ -154,15 +162,32 @@ fn read_expiry(rest: &mut &[u8]) -> Option<i64> {
     }
 }
 
-fn read_sorted_set(count: u64, rest: &mut &[u8]) -> Option<Group> {
+fn read_sorted_set(
+    count: u64,
+    rest: &mut &[u8],
+    read_score: fn(&mut &[u8]) -> Option<f64>,
+) -> Option<Group> {
     let mut set = SortedSet::default();
     for _ in 0..count {
         let mut name = read_text(rest)?;
-        let score = f64::from_le_bytes(read_array(rest)?);
-        (!score.is_nan()).then_some(())?;
-        set.put(&mut name, score)?;
+        set.put(&mut name, read_score(rest)?)?;
     }
     Some(Group::SortedSet(set))
+}
+
+fn read_score(rest: &mut &[u8]) -> Option<f64> {
+    let score = f64::from_le_bytes(read_array(rest)?);
+    (!score.is_nan()).then_some(score)
+}
+
+fn read_text_score(rest: &mut &[u8]) -> Option<f64> {
+    let [length] = read_array(rest)?;
+    match length {
+        NOT_A_NUMBER => None,
+        HIGHEST => Some(f64::INFINITY),
+        LOWEST => Some(f64::NEG_INFINITY),
+        _ => read_float(read_slice(length.into(), rest)?),
+    }
 }
 
 pub fn read_text(rest: &mut &[u8]) -> Option<Key> {

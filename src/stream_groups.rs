@@ -108,7 +108,7 @@ enum References {
 }
 
 impl Stream {
-    fn position(&self, id: Id) -> Option<i64> {
+    pub fn position(&self, id: Id) -> Option<i64> {
         if id == self.last || self.added == 0 || self.length == 0 && id < self.last {
             return Some(self.added as i64);
         }

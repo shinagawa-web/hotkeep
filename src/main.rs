@@ -158,6 +158,7 @@ mod valkey_feed;
 mod valkey_file;
 mod valkey_format;
 mod valkey_link;
+mod valkey_old;
 mod valkey_small;
 mod valkey_streams;
 mod valkey_texts;
