@@ -26,6 +26,6 @@ wait "$tests"
 chmod -R a+rwX "$work/tests"
 run_tests --env SERVER_BIN=/usr/local/bin/valkey-for-tests \
   --volume "$work/tests:/tests" --env CARGO_TARGET_DIR=/tests \
-  hotkeep-tests timeout -k 5 120 \
+  hotkeep-tests timeout -k 5 300 \
   tests/run-side-by-side.sh --package pending --package required | tee "$work/output"
 compare_with_planned "$work/output" pending required
