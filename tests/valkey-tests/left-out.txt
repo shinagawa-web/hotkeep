@@ -386,13 +386,6 @@ hyperloglog: Corrupted sparse HyperLogLogs are detected: Truncated XZERO at tail
 hyperloglog: PFMERGE results with simd
 hyperloglog: PFDEBUG GETREG returns the HyperLogLog raw registers
 
-# Other reply: HLEN does not count fields that have expired but are not removed yet
-hashexpire: HRANDFIELD - CASE 4: does not loop forever when valid fields fewer than count
-hashexpire: HSET - overwrite expired field without TTL clears expiration
-hashexpire: HINCRBY - on expired field
-hashexpire: HINCRBYFLOAT - on expired field
-hashexpire: HDEL - expired field is removed without triggering expiry logic
-
 # Reads bytes of the format of Valkey for a HyperLogLog or for DUMP
 hyperloglog: PFMERGE into a short sparse HLL does not abort when deltalen is zero
 hyperloglog: PFADD propagates elements applied before a corrupted sparse HLL error
