@@ -46,11 +46,6 @@ functions: FUNCTION - lazy free of restored-over functions does not touch a recr
 functions: FUNCTION RESTORE applies the load timeout
 expire: SET - use KEEPTTL option, TTL should not be removed after loadaof
 expire: GETEX use of PERSIST option should remove TTL after loadaof
-introspection: CONFIG SET with multiple args
-introspection: CONFIG SET rollback on set error
-introspection: CONFIG SET rollback on apply error
-introspection: CONFIG GET hidden configs
-introspection: CONFIG GET multiple args
 cluster/cluster-shards: Test the replica reports a loading state while it's loading
 cluster/manual-takeover: Replica resyncs when its primary changes while it loads a full sync
 cluster/consistency-check: Slave expired keys is loaded when restarted: appendonly=yes
@@ -84,9 +79,6 @@ multi: exec with read commands and stale replica state change
 # Describes a setting that hotkeep does not have
 other: CONFIG INFO with config name - enum type
 other: CONFIG INFO with config name - bool type
-other: CONFIG INFO with config name - string type
-other: CONFIG INFO alias for config with alias
-other: CONFIG INFO looking up by alias name includes alias flag and points back to primary name
 
 # Needs a setting of CONFIG SET that hotkeep does not have
 slowlog: SLOWLOG - Certain commands are omitted that contain sensitive information
