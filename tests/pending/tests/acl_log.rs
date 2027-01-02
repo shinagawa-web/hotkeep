@@ -36,7 +36,7 @@ fn read_log(connection: &mut Connection, line: &str) -> Vec<Vec<(String, String)
     let read = entries.map(|entry| {
         let values = entry
             .split("\r\n")
-            .filter(|line| !line.starts_with('$') && *line != "");
+            .filter(|line| !line.starts_with('$') && !line.is_empty());
         let values: Vec<_> = values.map(String::from).collect();
         let pairs = values.chunks(2);
         pairs
