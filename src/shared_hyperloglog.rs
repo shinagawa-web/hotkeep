@@ -56,13 +56,10 @@ const FIRST: Place = Place {
     register: 0,
 };
 
-<<<<<<< HEAD
 fn sparse_limit() -> usize {
     SETTINGS[SPARSE_BYTES].get() as usize
 }
 
-||||||| 5539e749
-=======
 /// Where to start to look for a register: for each step of them a run that lies before the run of
 /// its first register, so that the run before the one that is found is always known.
 struct Marks([Place; MARKS]);
@@ -94,7 +91,6 @@ impl Marks {
     }
 }
 
->>>>>>> bytes-of-new-hyperloglogs
 pub fn is_shared(text: &[u8]) -> bool {
     text.starts_with(MARK)
 }
