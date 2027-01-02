@@ -23,7 +23,8 @@ use crate::{
     database_count, help, missing, parse_number, pause, shorten, show_text,
 };
 
-const SUBCOMMANDS: [(&str, usize); 14] = [
+const SUBCOMMANDS: [(&str, usize); 15] = [
+    ("capa", 3),
     ("getname", 2),
     ("help", 2),
     ("id", 2),
@@ -51,6 +52,7 @@ pub const READING: usize = 6;
 const KNOWN_FLAGS: &[u8] = b"bcdehirtuxABEHIMNOPRSTU";
 const END_PAUSE: Duration = Duration::from_millis(1);
 const NO_CLIENT: &str = "-ERR No such client\r\n";
+const REDIRECT: &[u8] = b"r";
 const BAD_ID: &str = "-ERR client-id should be greater than 0\r\n";
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -74,6 +76,7 @@ pub struct Listed {
     queued: AtomicI32,
     watched: AtomicU32,
     is_killed: AtomicBool,
+    can_redirect: AtomicBool,
 }
 
 enum Wanted {
@@ -270,6 +273,7 @@ impl Listed {
             queued: AtomicI32::new(-1),
             watched: AtomicU32::new(0),
             is_killed: AtomicBool::new(false),
+            can_redirect: AtomicBool::new(false),
         }
     }
 
@@ -341,6 +345,11 @@ impl Listed {
         if shown.is_empty() { "N".into() } else { shown }
     }
 
+    fn abilities(&self) -> &'static [u8] {
+        let can_redirect = self.can_redirect.load(Relaxed);
+        &REDIRECT[..usize::from(can_redirect)]
+    }
+
     fn command(&self) -> String {
         let bytes = self.command.each_ref();
         let bytes = bytes.map(|part| part.load(Relaxed).to_le_bytes()).concat();
@@ -367,7 +376,7 @@ impl Listed {
             .each_ref()
             .map(|count| count.load(Relaxed));
         format!(
-            "id={} addr={} laddr={} fd={} name={name} age={} idle={} flags={} db={} \
+            "id={} addr={} laddr={} fd={} name={name} age={} idle={} flags={} capa={} db={} \
              sub={sub} psub={psub} ssub={ssub} multi={} watch={} cmd={} user=default resp={} \
              lib-name={library} lib-ver={version}",
             self.id,
@@ -377,6 +386,7 @@ impl Listed {
             self.age(),
             self.idle(),
             self.flags(),
+            self.abilities().escape_ascii(),
             self.database.load(Relaxed),
             self.queued.load(Relaxed),
             self.watched.load(Relaxed),
@@ -404,7 +414,10 @@ impl Listed {
         let is_same = match wanted {
             Wanted::Text(text) => !text.is_empty() && *text == self.field(stem),
             Wanted::Flags(flags) => {
-                let own = self.flags().into_bytes();
+                let own = match stem {
+                    b"CAPA" => self.abilities().into(),
+                    _ => self.flags().into_bytes(),
+                };
                 flags.iter().all(|flag| own.contains(flag))
             }
             Wanted::Ids(ids) => ids.contains(&self.id),
@@ -507,7 +520,12 @@ fn read_wanted(option: &[u8], value: &[u8]) -> Result<Wanted, Vec<u8>> {
             let start = format!("-ERR Unknown flags found in the {place} filter: ");
             Err([start.as_bytes(), &*shown, b"\r\n"].concat())
         }
-        b"FLAGS" => Ok(Wanted::Flags(value.into())),
+        b"CAPA" if !value.iter().all(|letter| REDIRECT.contains(letter)) => {
+            let place = ["NOT-CAPA", "provided"][usize::from(stem == option)];
+            let start = format!("-ERR Unknown capa found in the {place} filter: ");
+            Err([start.as_bytes(), &*shown, b"\r\n"].concat())
+        }
+        b"CAPA" | b"FLAGS" => Ok(Wanted::Flags(value.into())),
         b"DB" => read_database(option, value),
         b"ADDR" | b"LADDR" | b"IP" | b"USER" | b"NAME" | b"LIB-NAME" | b"LIB-VER" => {
             Ok(Wanted::Text(value.into()))
@@ -555,7 +573,9 @@ pub fn check(subcommand: &[u8], count: usize) -> Result<&'static str, Vec<u8>> {
     let mut known = SUBCOMMANDS.iter();
     match known.find(|(name, _)| subcommand.eq_ignore_ascii_case(name.as_bytes())) {
         Some((name, expected)) if *expected == count => Ok(name),
-        Some((name @ ("tracking" | "list" | "kill" | "pause"), least)) if *least < count => {
+        Some((name @ ("capa" | "tracking" | "list" | "kill" | "pause"), least))
+            if *least < count =>
+        {
             Ok(name)
         }
         Some((name, _)) => {
@@ -616,6 +636,13 @@ pub fn run(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Optio
             [option] if option.eq_ignore_ascii_case(b"OFF") => Ok(()),
             _ => Err(SYNTAX_ERROR.into()),
         },
+        Ok("capa") => {
+            let mut options = request[2..].iter();
+            if options.any(|option| option.eq_ignore_ascii_case(b"REDIRECT")) {
+                client.listed.can_redirect.store(true, Relaxed);
+            }
+            Ok(())
+        }
         Ok("reply") => client.change_replying(&request[2]),
         Ok("pause") => {
             client.has_paused = true;

@@ -10,6 +10,8 @@ WHOAMI
     (
         "CLIENT",
         "\
+CAPA <option> [<option> ...]
+    Note what this client can do. The option REDIRECT shows r in the field capa.
 GETNAME
     Show the name of this connection.
 ID
@@ -22,7 +24,7 @@ KILL <option> <value> [<option> <value> [...]]
     Close the connections that fit all options, which are those of LIST.
 LIST [options ...]
     Describe the connections that fit all options. Options are:
-    ADDR, DB, FLAGS, ID, IDLE, IP, LADDR, LIB-NAME, LIB-VER, MAXAGE, NAME,
+    ADDR, CAPA, DB, FLAGS, ID, IDLE, IP, LADDR, LIB-NAME, LIB-VER, MAXAGE, NAME,
     SKIPME, TYPE and USER, each with a value.
 NO-EVICT (ON|OFF)
     Accept the setting, which changes nothing here.
