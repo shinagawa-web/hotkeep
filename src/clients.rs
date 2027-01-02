@@ -18,6 +18,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::blocking::{Caller, UNBLOCKED, Waiting};
 use crate::channels::{Inbox, Subscriptions};
+use crate::counts::{self, EVICTED_CLIENTS};
 use crate::ending::Ending;
 use crate::forwarding::Forwarding;
 use crate::measures::hold;
@@ -55,7 +56,7 @@ const SUBCOMMANDS: [(&str, usize); 20] = [
     ("unpause", 2),
 ];
 
-const FLAGS: [char; 11] = ['O', 'S', 'M', 'P', 'x', 'b', 't', 'R', 'B', 'r', 'I'];
+const FLAGS: [char; 12] = ['O', 'S', 'M', 'P', 'x', 'b', 't', 'R', 'B', 'r', 'e', 'I'];
 pub const MONITOR: usize = 0;
 pub const REPLICA: usize = 1;
 pub const PRIMARY: usize = 2;
@@ -66,7 +67,8 @@ pub const TRACKING: usize = 6;
 pub const BROKEN: usize = 7;
 pub const BROADCASTING: usize = 8;
 pub const READING: usize = 9;
-pub const IMPORTING: usize = 10;
+pub const EXEMPT: usize = 10;
+pub const IMPORTING: usize = 11;
 pub const NO_REDIRECTION: i64 = -1;
 pub const UNREAD: usize = 0;
 pub const FREE: usize = 1;
@@ -105,7 +107,7 @@ pub struct Listed {
     database: AtomicU8,
     last_use: AtomicU32,
     command: [AtomicU64; 4],
-    flags: [AtomicBool; 11],
+    flags: [AtomicBool; 12],
     subscriptions: [AtomicU32; 3],
     queued: AtomicI32,
     watched: AtomicU32,
@@ -800,6 +802,32 @@ pub fn list_ids() -> BTreeSet<u64> {
     hold(&CLIENTS).keys().copied().collect()
 }
 
+pub fn evict() {
+    let Some(most) = limits::most_client_memory() else {
+        return;
+    };
+    let mut counted: Vec<_> = hold(&CLIENTS).values().cloned().collect();
+    counted.retain(|one| {
+        let is_link = one.has(PRIMARY) || one.has(REPLICA);
+        !is_link && !one.is_killed() && one.task.get().is_some()
+    });
+    let sizes = counted.iter().map(|one| {
+        let [.., size] = one.find_sizes();
+        size
+    });
+    let mut sizes: Vec<_> = sizes.zip(&counted).collect();
+    sizes.sort_unstable_by_key(|(size, _)| *size);
+    let mut total: usize = sizes.iter().map(|(size, _)| size).sum();
+    sizes.retain(|(_, one)| !one.has(EXEMPT));
+    while total > most
+        && let Some((size, one)) = sizes.pop()
+    {
+        total -= size;
+        one.kill();
+        counts::add(EVICTED_CLIENTS, 1);
+    }
+}
+
 pub fn check(subcommand: &[u8], count: usize) -> Result<&'static str, Vec<u8>> {
     let mut known = SUBCOMMANDS.iter();
     match known.find(|(name, _)| subcommand.eq_ignore_ascii_case(name.as_bytes())) {
@@ -893,7 +921,10 @@ pub fn run(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Optio
         }
         Ok("no-touch") => check_switch(&request[2])
             .map(|()| client.leaves_idle_time = request[2].eq_ignore_ascii_case(b"ON")),
-        Ok(_) => check_switch(&request[2]),
+        Ok(_) => check_switch(&request[2]).map(|()| {
+            let is_exempt = request[2].eq_ignore_ascii_case(b"ON");
+            client.listed.set(EXEMPT, is_exempt);
+        }),
         Err(error) => Err(error),
     };
     match changed {

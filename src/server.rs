@@ -273,6 +273,7 @@ pub fn read_setting(name: &str) -> String {
         slot_stats::SETTING => ["no", "yes"][usize::from(slot_stats::is_on())].into(),
         "import-mode" => ["no", "yes"][usize::from(importing::is_on())].into(),
         "notify-keyspace-events" => events::show(),
+        "maxmemory-clients" => limits::show_client_memory(),
         "priority-subnets" => limits::show_preferred(),
         zone::SETTING => zone::show(),
         valkey_format::SETTING => valkey_format::show_check(),
