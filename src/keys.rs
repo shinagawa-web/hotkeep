@@ -16,9 +16,9 @@ use crate::watch::count_changes;
 use crate::{
     DATA, DATABASES, DUE, Item, Key, LOCK_PAUSE, LOCK_STARTS, Locked, Locks, MEMORY_LIMIT, NEVER,
     NO_DATABASE, NOT_A_NUMBER, NOT_AWAITED, Outcome, Row, Rows, SHARDS, SPINS, STORED,
-    SYNTAX_ERROR, Shard, Table, bulk, change_stored, cluster, find_shard, find_table, hash_key,
-    let_others_run, lock_shard, lock_table, missing, now, parse_number, random, room, run_noted,
-    scan, select, shard_count, shorten, wait_for,
+    SYNTAX_ERROR, Shard, Table, bulk, change_stored, cluster, find_shard, find_table, has_due,
+    hash_key, let_others_run, lock_shard, lock_table, missing, now, parse_number, random, room,
+    run_noted, scan, select, shard_count, shorten, wait_for,
 };
 use crate::{commands, copies, measures, operating, replicas, scripts, tracking};
 
@@ -769,10 +769,10 @@ pub fn keep_count(database: usize, held: &mut Locks) -> bool {
 }
 
 fn remove_all_due(held: &mut Locks) -> Option<()> {
-    if !counts::has_ends(held.database) {
+    let now = operating::removal_time();
+    if !has_due(held.database, now) || !counts::has_ends(held.database) {
         return Some(());
     }
-    let now = operating::removal_time();
     let due = &DUE[held.database][..shard_count()];
     let mut spent = Duration::ZERO;
     for (shard, due) in due.iter().enumerate() {
