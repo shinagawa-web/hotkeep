@@ -121,6 +121,7 @@ const REFUSED_SETTINGS: &[(&str, &str)] = &[
     ("dir", PROTECTED),
     (log_file::SETTING, IMMUTABLE),
     (pid_file::SETTING, IMMUTABLE),
+    (valkey_format::SUMS_SETTING, IMMUTABLE),
     ("replicaof", IMMUTABLE),
     ("slaveof", IMMUTABLE),
     ("tcp-backlog", IMMUTABLE),

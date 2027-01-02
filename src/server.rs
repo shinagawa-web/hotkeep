@@ -65,6 +65,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "priority-subnets",
     "protected-mode",
     valkey_format::SETTING,
+    valkey_format::SUMS_SETTING,
     "repl-ping-slave-period",
     "replica-announce-ip",
     "replica-announced",
@@ -354,6 +355,7 @@ pub fn read_setting(name: &str) -> String {
         "unixsocket" | "unixsocketgroup" | "unixsocketperm" => listening::show_unix_socket(name),
         source::SETTING => source::show(),
         zone::SETTING => zone::show(),
+        valkey_format::SUMS_SETTING => operating::show_switch(&valkey_format::WRITES_SUMS),
         valkey_format::SETTING => valkey_format::show_check(),
         _ => {
             let found = measures::find_setting(name);

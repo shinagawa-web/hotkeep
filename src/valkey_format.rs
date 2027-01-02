@@ -31,10 +31,12 @@ const LIBRARY_BEFORE_RELEASE: u8 = 0xf6;
 const POLYNOMIAL: u64 = 0xad93d23594c935a9_u64.reverse_bits();
 
 pub const SETTING: &str = "rdb-version-check";
+pub const SUMS_SETTING: &str = "rdbchecksum";
 pub const CHECKS: [&str; 2] = ["strict", "relaxed"];
 const BAD_CHECK: &str = "argument(s) must be one of the following: strict, relaxed";
 
 static IS_RELAXED: AtomicBool = AtomicBool::new(false);
+pub static WRITES_SUMS: AtomicBool = AtomicBool::new(true);
 pub static SKIPS_SUMS: AtomicBool = AtomicBool::new(false);
 
 static SUMS: [[u64; 256]; 16] = {
