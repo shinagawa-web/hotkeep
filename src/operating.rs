@@ -57,6 +57,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "cluster-allow-replica-migration",
     "cluster-forward-requests",
     "cluster-require-full-coverage",
+    "cluster-slave-no-failover",
     "cluster-slot-stats-enabled",
     "import-mode",
     "lazyfree-lazy-expire",
