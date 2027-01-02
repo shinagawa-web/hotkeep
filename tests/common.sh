@@ -9,6 +9,10 @@ ln -s "${SERVER_DIR:-$work/build}" "$work/server"
 ln -s "${SERVER_DIR:-$work/build}/cargo" "$work/cargo"
 shopt -s nullglob
 
+# The tests get an address besides loopback, but no way out of the machine.
+network=hotkeep-tests
+docker network inspect "$network" >/dev/null 2>&1 || docker network create --internal "$network" >/dev/null
+
 fetch_crates() {
   timeout -k 5 300 docker run --rm --init --user "$(id -u):$(id -g)" \
     --volume "$root:/hotkeep:ro" --volume "$work/cargo:/cargo" --workdir /hotkeep \
@@ -25,7 +29,7 @@ build_image() {
 }
 
 run_offline() {
-  docker run --rm --init --network none --memory 4g --memory-swap 4g \
+  docker run --rm --init --network "$network" --memory 4g --memory-swap 4g \
     --read-only --tmpfs /tmp:exec --volume "$root:/hotkeep:ro" --workdir /hotkeep \
     --volume "$work/cargo:/cargo:ro" --env CARGO_HOME=/cargo --env CARGO_NET_OFFLINE=true \
     --env CARGO_TARGET_DIR=/tmp/target "$@"
