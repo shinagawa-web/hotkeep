@@ -141,7 +141,11 @@ impl Hash {
         now: i64,
     ) -> (bool, Option<Key>) {
         let (position, replaced) = self.insert(pair);
-        let is_new = replaced.is_none() || is_past(self.expiry(position), now);
+        let has_ended = is_past(self.expiry(position), now);
+        if has_ended && now != NEVER {
+            events::add_ended_fields();
+        }
+        let is_new = replaced.is_none() || has_ended;
         if let Some(expiry) = expiry.or(is_new.then_some(NEVER)) {
             self.expire(position, expiry);
         }
@@ -238,18 +242,12 @@ impl Hash {
     }
 
     pub fn has_ended(&self, now: impl FnOnce() -> i64) -> bool {
-        match self {
-            Hash::Small(packed) if packed.is_timed() => {
-                let now = now();
-                packed.times().all(|time| is_past(time, now))
-            }
-            Hash::Expiring(expiring) => {
-                let last = expiring.order.last();
-                expiring.order.len() == expiring.times.len()
-                    && last.is_some_and(|due| due.expiry() <= now())
-            }
-            _ => false,
+        if let Hash::Expiring(expiring) = self {
+            let last = expiring.order.last();
+            return expiring.order.len() == expiring.times.len()
+                && last.is_some_and(|due| due.expiry() <= now());
         }
+        self.first() != NEVER && self.count_unexpired(now()) == 0
     }
 }
 
@@ -343,6 +341,16 @@ impl Table {
         removed
     }
 
+    fn remove_over(&mut self, position: usize) -> Item {
+        let is_unexpired = self.rows.items[position].is_unexpired();
+        let item = self.remove_known(position, is_unexpired);
+        if is_unexpired {
+            events::tell_ended(events::ENDED_FIELDS, self.number, item.key());
+            events::tell_ended(events::DELETED, self.number, item.key());
+        }
+        item
+    }
+
     pub fn remove_expired_fields(&mut self, now: i64) -> Vec<Value> {
         let mut removed = Vec::new();
         while removed.len() < REMOVED_TOGETHER
@@ -351,7 +359,7 @@ impl Table {
         {
             let position = due.position();
             if self.rows.items[position].is_over() {
-                removed.push(self.remove_at(position).into_value());
+                removed.push(self.remove_over(position).into_value());
             } else {
                 let most = REMOVED_TOGETHER - removed.len();
                 removed.extend(self.remove_fields(position, now, most));
@@ -367,7 +375,7 @@ impl Table {
         let mut ended = ended.collect::<Vec<_>>();
         ended.sort_unstable();
         let ended = ended.into_iter().rev();
-        ended.map(|position| self.remove_at(position)).collect()
+        ended.map(|position| self.remove_over(position)).collect()
     }
 }
 

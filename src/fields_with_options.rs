@@ -172,6 +172,9 @@ pub fn set(key: &[u8], words: &mut [Key], held: &mut Locks, replies: &mut Vec<u8
         }
         Ok((is_set, usize::from(writes) * new.pairs.len()))
     })?;
+    if removes && changed == Ok(Some(Ok(true))) {
+        events::note_told(held.database, key);
+    }
     let is_set = match changed {
         Ok(is_set) => is_set.unwrap_or_else(|| new.check(&Hash::default(), NEVER)),
         Err(error) => Err(error.into()),

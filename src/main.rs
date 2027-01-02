@@ -2149,10 +2149,6 @@ impl Table {
         if is_unexpired {
             self.mark_changed(item.key());
             events::note_removed(self.number, item.key());
-            if item.value().has_ended() {
-                events::tell_ended(events::ENDED_FIELDS, self.number, item.key());
-                events::tell_ended(events::DELETED, self.number, item.key());
-            }
         } else {
             self.mark_removed(item.key(), item.expiry());
             events::tell_ended(events::EXPIRED, self.number, item.key());
