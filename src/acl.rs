@@ -128,7 +128,8 @@ fn make_password(bits: Option<&Key>) -> Result<String, Vec<u8>> {
     let mut bytes = vec![0; digits.div_ceil(2)];
     File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut bytes))
-        .map_err(|error| format!("-ERR no random bytes: {error}\r\n"))?;
+        .ok()
+        .ok_or("-ERR The server has no random bytes\r\n")?;
     let mut text: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     text.truncate(digits);
     Ok(text)

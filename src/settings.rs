@@ -83,9 +83,10 @@ fn describe(shown: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
         _ if shown == *newer => Some(*alias),
         _ => None,
     });
+    let is_about_channels = name == "acl-pubsub-default";
+    let choices = [&POLICIES[..], &CHANNELS][usize::from(is_about_channels)];
     let values: Option<(&str, Vec<Cow<str>>)> = match kind {
-        "enum" if name == "acl-pubsub-default" => Some(("values", CHANNELS.map(Cow::from).into())),
-        "enum" => Some(("values", POLICIES.map(Cow::from).into())),
+        "enum" => Some(("values", choices.iter().copied().map(Cow::from).collect())),
         "numeric" => Some(("range", find_range(name).map(Cow::from).into())),
         _ => None,
     };
