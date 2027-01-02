@@ -66,8 +66,6 @@ hyperloglog: PFDEBUG GETREG returns the HyperLogLog raw registers
 # Reads bytes of the format of Valkey for a HyperLogLog or for DUMP
 type/path_hash: RESTORE rejects malformed path hash payloads without destabilizing the server
 hyperloglog: PFADD propagates elements applied before a corrupted sparse HLL error
-hyperloglog: PFADD / PFCOUNT cache invalidation works
-hyperloglog: Corrupted dense HyperLogLogs are detected: Wrong length
 
 # Needs the field qbuf of CLIENT LIST
 querybuf: query buffer resized correctly when not idle
