@@ -16,6 +16,8 @@ on:
       - .github/workflows/replicas.yml
       - tests/compare/**
       - tests/compare-replicas.sh
+      - tests/move/**
+      - tests/move-from-valkey.sh
 
 permissions:
   contents: read
@@ -38,3 +40,8 @@ jobs:
           ROUNDS: 32
           MOST_DIFFERENCES: 4
           TIME_LIMIT: 600
+          SERVER_DIR: ${{ github.workspace }}/target
+      - run: tests/move-from-valkey.sh
+        if: always()
+        env:
+          SERVER_DIR: ${{ github.workspace }}/target
