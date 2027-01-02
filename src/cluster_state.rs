@@ -35,7 +35,6 @@ const LEFT_TIME: u64 = 2000;
 const RELEASE_TIME: u64 = 1000;
 const TAKEN_TIME: u64 = 10_000;
 const GIVEN_TIME: u64 = 10_000;
-const BY_HAND_TIME: u64 = 5000;
 const ASK_AGAIN_PAUSE: u64 = 100;
 const ELECTION_PAUSE: u64 = 500;
 const RANK_PAUSE: u64 = 1000;
@@ -156,6 +155,7 @@ pub struct Cluster {
     pub offset: u64,
     last_vote: u64,
     election: Election,
+    by_hand_from: u64,
     by_hand_until: u64,
     goal: u64,
     held: BTreeMap<Id, u64>,
@@ -173,6 +173,7 @@ pub struct Cluster {
     given: BTreeMap<usize, Given>,
     epoch: u64,
     pub timeout: u64,
+    pub by_hand_time: u64,
     pub needs_all_slots: bool,
     pub joins_takers: bool,
     taker: Option<Id>,
@@ -414,6 +415,8 @@ impl Cluster {
             offset: 0,
             last_vote: own.last_vote,
             election: Election::default(),
+            by_hand_time: 0,
+            by_hand_from: 0,
             by_hand_until: 0,
             goal: 0,
             held: BTreeMap::new(),
@@ -603,7 +606,8 @@ impl Cluster {
     }
 
     pub fn ask_by_hand(&mut self, goes_alone: bool, now: u64) {
-        self.by_hand_until = now + BY_HAND_TIME;
+        self.by_hand_from = now;
+        self.by_hand_until = now + self.by_hand_time;
         self.goal = [u64::MAX, 0][usize::from(goes_alone)];
         self.election = Election::default();
     }
@@ -1221,8 +1225,7 @@ impl Cluster {
     }
 
     fn find_patience(&self, is_by_hand: bool) -> u64 {
-        let begun = self.by_hand_until.saturating_sub(BY_HAND_TIME);
-        let spent = self.election.start.saturating_sub(begun);
+        let spent = self.election.start.saturating_sub(self.by_hand_from);
         let by_hand = ASK_AGAIN_PAUSE + u64::from(self.me.0[0]) + spent / 2;
         let longest = 2 * self.timeout;
         [longest, by_hand.min(longest)][usize::from(is_by_hand)]
@@ -1375,7 +1378,7 @@ impl Cluster {
                 self.count_vote(&message, now);
             }
             HOLD if is_mine => {
-                self.held.insert(from, now + BY_HAND_TIME);
+                self.held.insert(from, now + self.by_hand_time);
             }
             LET_GO => {
                 self.held.remove(&from);

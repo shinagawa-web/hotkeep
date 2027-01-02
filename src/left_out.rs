@@ -32,7 +32,6 @@ const UNUSED: &[&str] = &[
     "cluster-blacklist-ttl",
     "cluster-config-save-behavior",
     "cluster-link-sendbuf-limit",
-    "cluster-manual-failover-timeout",
     "cluster-migration-barrier",
     "cluster-replica-priority",
     "cluster-replica-validity-factor",
