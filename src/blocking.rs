@@ -244,7 +244,7 @@ pub fn serve_ready() {
 pub fn send_away(
     slot: usize,
     keeps_readers: bool,
-    reply: impl Fn() -> String,
+    reply: impl Fn(bool) -> String,
     held: &mut Locks,
 ) -> Option<()> {
     let table = lock_shard((slot as u64) << 32, held)?;
@@ -253,6 +253,7 @@ pub fn send_away(
     let waiters: Vec<_> = waiters.cloned().collect();
     drop(table);
     for waiter in waiters {
+        let reply = || reply(waiter.listed.is_v6());
         let _ = waiter.leave(held).map(|sender| sender.send(reply().into()));
     }
     Some(())

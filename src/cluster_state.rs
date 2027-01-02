@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display};
 use std::iter;
 use std::mem;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
 
 use crate::cluster::new_id;
@@ -40,6 +40,8 @@ const ELECTION_PAUSE: u64 = 500;
 const RANK_PAUSE: u64 = 1000;
 const NAME_PART: usize = 20;
 const NAME_LEFT_OUT: u8 = 255;
+const SEEN_START: [u8; 8] = *b"HOTKSEEN";
+const SEEN_V6_START: [u8; 4] = *b"HKV6";
 /// Is added to the length of the name.
 const STAYS_REPLICA: u8 = 128;
 const NO_SLOTS: [u8; SLOTS / 8] = [0; SLOTS / 8];
@@ -57,9 +59,17 @@ pub struct Place {
     pub bus_port: u16,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct Seen {
+    pub port: u16,
+    pub v4: Option<Ipv4Addr>,
+    pub v6: Option<Ipv6Addr>,
+}
+
 pub struct Node {
     pub id: Id,
     pub place: Place,
+    pub seen: Seen,
     pub primary: Option<Id>,
     pub shard: Id,
     pub offset: u64,
@@ -67,7 +77,7 @@ pub struct Node {
     voted: u64,
     pub suspected: bool,
     pub failed: bool,
-    seen: u64,
+    heard: u64,
     pinged: u64,
     answered: u64,
     unproven_until: Option<u64>,
@@ -126,6 +136,7 @@ pub struct Message {
     name: Option<String>,
     reads_names: bool,
     stays_replica: bool,
+    seen: Seen,
 }
 
 pub struct Letter {
@@ -210,7 +221,39 @@ impl Display for Id {
     }
 }
 
+impl Seen {
+    fn write(&self, bytes: &mut Vec<u8>) {
+        bytes.extend(SEEN_START);
+        bytes.extend(self.port.to_be_bytes());
+        bytes.extend(self.v4.unwrap_or(Ipv4Addr::UNSPECIFIED).octets());
+        bytes.extend([0; 6]);
+        bytes.extend(SEEN_V6_START);
+        bytes.extend(self.v6.unwrap_or(Ipv6Addr::UNSPECIFIED).octets());
+    }
+
+    fn read(&mut self, part: &Id) {
+        let mut rest = &part.0[..];
+        if let Some(mut rest) = rest.strip_prefix(&SEEN_START) {
+            self.port = take(&mut rest).map_or(0, u16::from_be_bytes);
+            let address = take::<4>(&mut rest).map(Ipv4Addr::from);
+            self.v4 = address.filter(|address| !address.is_unspecified());
+        } else if take(&mut rest) == Some(SEEN_V6_START) {
+            let address = take::<16>(&mut rest).map(Ipv6Addr::from);
+            self.v6 = address.filter(|address| !address.is_unspecified());
+        }
+    }
+}
+
 impl Place {
+    pub fn seen_as(self, seen: Seen, is_v6: bool) -> Place {
+        let addresses = [seen.v4.map(IpAddr::from), seen.v6.map(IpAddr::from)];
+        Place {
+            address: addresses[usize::from(is_v6)].unwrap_or(self.address),
+            port: [seen.port, self.port][usize::from(seen.port == 0)],
+            ..self
+        }
+    }
+
     fn is_at(&self, other: &Place) -> bool {
         (self.address, self.port) == (other.address, other.port)
     }
@@ -264,6 +307,7 @@ impl Message {
             name: None,
             reads_names: false,
             stays_replica: false,
+            seen: Seen::default(),
         }
     }
 
@@ -322,6 +366,7 @@ impl Message {
             name: None,
             reads_names: false,
             stays_replica: false,
+            seen: Seen::default(),
         };
         for _ in 0..u16::from_be_bytes(take(rest)?) {
             let slot = u16::from_be_bytes(take(rest)?);
@@ -348,6 +393,8 @@ impl Message {
             (rest, message.name, message.stays_replica) = split_name(rest)?;
         }
         message.forgotten = iter::from_fn(|| take(&mut rest).map(Id)).collect();
+        let ids = message.forgotten.iter();
+        ids.for_each(|id| message.seen.read(id));
         Some(message)
     }
 }
@@ -456,7 +503,7 @@ impl Cluster {
         cluster.open = own.open;
         cluster.close_slots();
         for node in cluster.nodes.values_mut().filter(|node| node.id != me) {
-            node.seen = 0;
+            node.heard = 0;
             node.answered = 0;
             node.suspected = true;
         }
@@ -502,6 +549,12 @@ impl Cluster {
     pub fn find_place(&self, id: Id) -> Option<Place> {
         let mut known = self.known_places();
         known.find_map(|(known, place)| (known == id).then_some(place))
+    }
+
+    pub fn find_seen(&self, id: Id) -> Seen {
+        self.nodes
+            .get(&id)
+            .map_or_else(Seen::default, |node| node.seen)
     }
 
     pub fn name_of(&self, id: Id) -> &str {
@@ -604,7 +657,7 @@ impl Cluster {
     }
 
     pub fn is_silent(&self, node: &Node, now: u64) -> bool {
-        node.suspected && now > node.seen.max(self.started) + self.timeout
+        node.suspected && now > node.heard.max(self.started) + self.timeout
     }
 
     pub fn ask_by_hand(&mut self, goes_alone: bool, now: u64) {
@@ -782,6 +835,9 @@ impl Cluster {
         self.turn += 1;
         let mut bytes = message.write();
         bytes.extend(self.told_to_forget.keys().flat_map(|id| id.0));
+        let me = self.nodes.get(&self.me);
+        me.map_or_else(Seen::default, |me| me.seen)
+            .write(&mut bytes);
         let mut nodes = self.nodes.values();
         if nodes.any(|node| node.reads_names && node.place.is_at(&place)) {
             let stays_replica = self.stays_replica();
@@ -1063,6 +1119,7 @@ impl Cluster {
         let node = self.nodes.entry(from).or_insert_with(|| Node {
             id: from,
             place: message.place,
+            seen: Seen::default(),
             primary: None,
             shard: message.shard,
             offset: 0,
@@ -1070,7 +1127,7 @@ impl Cluster {
             voted: 0,
             suspected: false,
             failed: false,
-            seen: 0,
+            heard: 0,
             pinged: 0,
             answered: now * u64::from(is_direct),
             unproven_until: Some(unproven_until),
@@ -1087,6 +1144,7 @@ impl Cluster {
         node.shard = message.shard;
         if is_direct {
             node.place = message.place;
+            node.seen = message.seen;
             node.reads_names = message.reads_names;
             if message.name.is_some() {
                 node.stays_replica = message.stays_replica;
@@ -1095,7 +1153,7 @@ impl Cluster {
             let name = message.name.clone().or(none);
             node.name = name.unwrap_or(mem::take(&mut node.name));
             node.offset = message.offset;
-            node.seen = now;
+            node.heard = now;
             node.suspected = false;
             node.failed = false;
         }
@@ -1291,7 +1349,7 @@ impl Cluster {
         let mut nodes = self.nodes.values_mut();
         let is_lost = |node: &&mut Node| !node.suspected && node.place.is_at(&message.place);
         let node = nodes.find(is_lost).filter(|_| message.kind == PONG)?;
-        node.seen = 0;
+        node.heard = 0;
         node.suspected = true;
         Some(self.tell_all())
     }
@@ -1420,9 +1478,9 @@ impl Cluster {
         self.ticked = now;
         self.remove_unproven(now.saturating_sub(late));
         for node in self.nodes.values_mut().filter(|node| node.id != self.me) {
-            node.seen = (node.seen + late).min(now);
+            node.heard = (node.heard + late).min(now);
             node.unproven_until = node.unproven_until.map(|until| until + late);
-            node.suspected = now > node.seen + self.timeout;
+            node.suspected = now > node.heard + self.timeout;
             let own = usize::from(primaries.contains(&self.me));
             let reports = node.count_reports(&primaries, now, self.timeout);
             let is_known = own + reports > primaries.len() / 2;
@@ -1475,8 +1533,8 @@ impl Cluster {
         ranges.collect()
     }
 
-    pub fn show_nodes(&self, is_linked: impl Fn(&Place) -> bool) -> String {
-        let nodes = self.nodes.values().map(|node| self.show(node));
+    pub fn show_nodes(&self, is_v6: bool, is_linked: impl Fn(&Place) -> bool) -> String {
+        let nodes = self.nodes.values().map(|node| self.show(node, is_v6));
         let meeting = self.asked_meetings().map(|(place, meeting)| {
             format!(
                 "{} {}:{}@{} handshake - 0 0 0 {}{}\n",
@@ -1491,7 +1549,8 @@ impl Cluster {
         nodes.chain(meeting).collect()
     }
 
-    pub fn show(&self, node: &Node) -> String {
+    pub fn show(&self, node: &Node, is_v6: bool) -> String {
+        let place = node.place.seen_as(node.seen, is_v6);
         let is_me = usize::from(node.id == self.me);
         let open = self.open.iter().filter(|_| node.id == self.me);
         let open = open.map(|(slot, open)| {
@@ -1506,9 +1565,9 @@ impl Cluster {
         format!(
             "{} {}:{}@{}{}{} {}{}{}{} {} {} {} {} {}{}{}\n",
             node.id,
-            node.place.show_address(),
-            node.place.port,
-            node.place.bus_port,
+            place.show_address(),
+            place.port,
+            place.bus_port,
             [",", ""][usize::from(node.name.is_empty())],
             node.name,
             ["", "myself,"][is_me],
@@ -1516,8 +1575,8 @@ impl Cluster {
             ["", ",fail?", ",fail"][down],
             ["", ",nofailover"][usize::from(node.stays_replica)],
             primary.map_or("-".into(), |id| id.to_string()),
-            node.pinged * u64::from(node.pinged > node.seen),
-            [node.seen, 0][is_me],
+            node.pinged * u64::from(node.pinged > node.heard),
+            [node.heard, 0][is_me],
             node.epoch,
             ["connected", "disconnected"][usize::from(node.suspected)],
             self.show_ranges(node.id),

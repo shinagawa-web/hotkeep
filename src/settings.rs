@@ -55,6 +55,8 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("cluster-allow-pubsubshard-when-down", "bool", &[]),
     ("cluster-allow-reads-when-down", "bool", &[]),
     ("cluster-allow-replica-migration", "bool", &[]),
+    ("cluster-announce-client-ipv4", "string", &[]),
+    ("cluster-announce-client-ipv6", "string", &[]),
     ("cluster-announce-hostname", "string", &[]),
     ("cluster-announce-human-nodename", "string", &[]),
     ("cluster-announce-ip", "string", &[]),

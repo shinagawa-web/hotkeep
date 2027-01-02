@@ -65,7 +65,8 @@ fn read_target(reply: &[u8], protocol: i64) -> Option<(Target, bool)> {
     (is_asking || text.starts_with("-MOVED ")).then_some(())?;
     let (host, port) = text.split_whitespace().nth(2)?.rsplit_once(':')?;
     let port = port.parse().ok().filter(|_| !host.is_empty())?;
-    Some(((host.into(), port, protocol), is_asking))
+    let (host, port) = cluster::find_reached(host, port);
+    Some(((host, port, protocol), is_asking))
 }
 
 pub fn prepare(
