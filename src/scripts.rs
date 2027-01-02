@@ -163,13 +163,7 @@ const MISSING_SUBCOMMANDS: [(&[u8], &[&[u8]]); 6] = [
     ),
     (
         b"CLIENT",
-        &[
-            b"CACHING",
-            b"GETREDIR",
-            b"IMPORT-SOURCE",
-            b"TRACKINGINFO",
-            b"UNBLOCK",
-        ],
+        &[b"CACHING", b"GETREDIR", b"IMPORT-SOURCE", b"TRACKINGINFO"],
     ),
     (b"CONFIG", &[b"REWRITE"]),
     (b"LATENCY", &[b"GRAPH"]),
