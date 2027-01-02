@@ -14,6 +14,8 @@ const LIST_START: usize = 7;
 const LIST_ROOM: usize = 8192;
 const SORTED_SET_ROOM: usize = 4096;
 const SCORE_ROOM: usize = 10;
+const MANY_PARTS: usize = 64;
+const PACKED: [&str; 2] = ["intset", "listpack"];
 
 impl Item {
     pub fn encoding(&self) -> &'static str {
@@ -32,6 +34,14 @@ impl Item {
 }
 
 impl Group {
+    pub fn is_freed_slowly(&self) -> bool {
+        match self {
+            Group::List(list) => list.memory() > MANY_PARTS * LIST_ROOM,
+            Group::Stream(stream) => stream.count_freed_parts() > MANY_PARTS,
+            _ => self.len() > MANY_PARTS && !PACKED.contains(&self.encoding()),
+        }
+    }
+
     fn encoding(&self) -> &'static str {
         let (is_small, large) = match self {
             Group::Hash(hash) => (is_small_hash(hash.plain()), "hashtable"),
