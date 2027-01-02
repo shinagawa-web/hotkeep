@@ -199,7 +199,7 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--user <name> <rule> ...] [--role <name> <rule> ...] \
     [--rename-command <name> <new name>] \
     [--repl-ping-replica-period <seconds>] [--repl-backlog-ttl <seconds>] \
-    [--repl-backlog-size <bytes>] \
+    [--repl-backlog-size <bytes>] [--repl-timeout <seconds>] \
     [--min-replicas-to-write <number>] [--min-replicas-max-lag <seconds>] \
     [--replica-serve-stale-data yes|no] [--replica-priority <number>] \
     [--lfu-decay-time <minutes>] [--lfu-log-factor <number>] \

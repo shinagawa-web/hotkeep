@@ -15,7 +15,7 @@ use crate::clients::{Client, Queued, REPLICA, is_first_end};
 use crate::commands::{self, Shards};
 use crate::counts::{self, REFUSED_SYNCS, SHORT_SYNCS, WHOLE_SYNCS};
 use crate::reader::Reader;
-use crate::replicas::{CONFIRMED, first_of, new_name, show_once, write_request};
+use crate::replicas::{CONFIRMED, end_when_silent, first_of, new_name, show_once, write_request};
 use crate::valkey_format::add_up;
 use crate::valkey_writer::{find_kind, write_content, write_length, write_text};
 use crate::{
@@ -278,7 +278,13 @@ pub async fn feed(
         hold(&feed.merge).go_on_at(next);
         first_of(feed.write_waiting(output), feed.collect()).await
     };
-    first_of(feed.read(input), writing)
+    let confirms = asked.takes_line;
+    let silent = end_when_silent(|| {
+        let followers = hold(&FOLLOWERS);
+        let follower = followers.get(&client.id)?;
+        (confirms && follower.is_copied).then_some(follower.heard)
+    });
+    first_of(first_of(feed.read(input), silent), writing)
         .await
         .map_err(Into::into)
 }
@@ -304,6 +310,8 @@ impl Feed {
                 self.update(|follower| (follower.offset, follower.heard) = (offset as u64, now()));
                 self.confirmed.notify_one();
                 CONFIRMED.notify_waiters();
+            } else if request.is_empty() {
+                self.update(|follower| follower.heard = now());
             }
         }
     }

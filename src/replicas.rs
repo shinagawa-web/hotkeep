@@ -24,7 +24,7 @@ use crate::blocking::Caller;
 use crate::clients::{Client, PRIMARY as FROM_PRIMARY, Queued, REPLICA, is_first_end};
 use crate::copies::Copy;
 use crate::counts::{self, Input, TOO_SLOW, WHOLE_SYNCS};
-use crate::measures::{FEWEST_REPLICAS, MOST_LAG, PRIORITY, REPLICA_PORT, SETTINGS};
+use crate::measures::{FEWEST_REPLICAS, LINK_TIME, MOST_LAG, PRIORITY, REPLICA_PORT, SETTINGS};
 use crate::parts::PART_OF_GROUP;
 use crate::reader::Reader;
 use crate::writer::Writer;
@@ -61,7 +61,6 @@ const RETRY_PAUSE: Duration = Duration::from_millis(100);
 const COPY_AGAIN_PAUSE: Duration = Duration::from_secs(1);
 const CONFIRM_LIMIT: u64 = 16 * 1024 * 1024;
 const QUIET_PAUSE: Duration = Duration::from_millis(2);
-pub const LINK_LIMIT: Duration = Duration::from_secs(60);
 const CATCH_UP_LIMIT: Duration = Duration::from_secs(1);
 
 pub static PORT: AtomicU16 = AtomicU16::new(0);
@@ -810,6 +809,22 @@ pub fn publish(name: &[u8], channel: &[u8], text: &[u8]) {
     }
 }
 
+pub fn link_limit() -> Duration {
+    Duration::from_secs(1 + SETTINGS[LINK_TIME].get() as u64)
+}
+
+pub async fn end_when_silent<T>(find_heard: impl Fn() -> Option<i64>) -> io::Result<T> {
+    let (mut last, mut since) = (None, Instant::now());
+    while since.elapsed() < link_limit() {
+        sleep(POSITION_PAUSE).await;
+        let heard = find_heard();
+        if heard.is_none() || heard != last {
+            (last, since) = (heard, Instant::now());
+        }
+    }
+    Err(ErrorKind::TimedOut.into())
+}
+
 pub async fn first_of<T>(one: impl Future<Output = T>, other: impl Future<Output = T>) -> T {
     let (mut one, mut other) = (pin!(one), pin!(other));
     poll_fn(|context| match one.as_mut().poll(context) {
@@ -850,6 +865,11 @@ pub async fn feed(
     counts::add(WHOLE_SYNCS, 1);
     client.listed.note_messages(&feed.waiting);
     let (confirmed, heard) = (feed.confirmed.clone(), feed.heard.clone());
+    let (is_copied, last) = (feed.is_copied.clone(), feed.heard.clone());
+    let silent = end_when_silent(move || {
+        let is_copied = is_copied.load(Relaxed);
+        is_copied.then(|| last.load(Relaxed))
+    });
     let reading = async {
         loop {
             let line = read_line(input, "").await?;
@@ -859,7 +879,7 @@ pub async fn feed(
             CONFIRMED.notify_waiters();
         }
     };
-    first_of(reading, feed.write(output))
+    first_of(first_of(reading, silent), feed.write(output))
         .await
         .map_err(Into::into)
 }
@@ -1194,7 +1214,7 @@ pub async fn ask_line(
     let mut request = Vec::new();
     write_request(words, &mut request);
     send(output, &mut request).await?;
-    Ok(timeout(LINK_LIMIT, read_line(input, "")).await??)
+    Ok(timeout(link_limit(), read_line(input, "")).await??)
 }
 
 async fn ask(
@@ -1215,7 +1235,7 @@ async fn check_target(
     let length = ask(&[b"INFO", b"replication"], b"$", input, output).await?;
     let length = parse_number(&length, 0..=PIECE as i64).ok_or("no length")?;
     let mut text = vec![0; length as usize + 2];
-    timeout(LINK_LIMIT, input.read_exact(&mut text)).await??;
+    timeout(link_limit(), input.read_exact(&mut text)).await??;
     let text = String::from_utf8_lossy(&text);
     let name = format!("master_replid:{}", *NAME);
     let has_data = ["master_link_status:up", &name].map(|line| text.contains(line));
@@ -1228,7 +1248,7 @@ async fn check_target(
 
 async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) -> Result<()> {
     update_primary(round, |primary| primary.state = State::Connecting);
-    let mut stream = timeout(LINK_LIMIT, TcpStream::connect((&**host, *port))).await??;
+    let mut stream = timeout(link_limit(), TcpStream::connect((&**host, *port))).await??;
     update_primary(round, |primary| primary.state = State::Handshake);
     stream.set_nodelay(true)?;
     let address = stream.peer_addr()?;
@@ -1316,7 +1336,7 @@ async fn follow_hotkeep(link: Link<'_>) -> Result<()> {
         } else {
             let next = read_request((&mut input).take(REQUEST_LIMIT), true);
             let telling = tell_when_empty(&socket, &mut arrived, round, &mut client);
-            let next = timeout(LINK_LIMIT, first_of(next, telling)).await;
+            let next = timeout(link_limit(), first_of(next, telling)).await;
             if !matches!(next, Ok(Ok(_))) {
                 arrived.apply_whole(round, &mut client);
             }

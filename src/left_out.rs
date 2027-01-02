@@ -99,7 +99,6 @@ const UNUSED: &[&str] = &[
     "repl-diskless-sync-max-replicas",
     "repl-mptcp",
     "repl-throttling-enabled",
-    "repl-timeout",
     "replica-ignore-disk-write-errors",
     "replica-ignore-maxmemory",
     "replica-lazy-flush",

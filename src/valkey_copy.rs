@@ -13,7 +13,7 @@ use crate::clients::Client;
 use crate::copies::Copy;
 use crate::counts::Input;
 use crate::replicas::{
-    Arrived, LINK_LIMIT, Link, NOT_APPLIED, POSITION_PAUSE, ask_line, first_of, is_current,
+    Arrived, Link, NOT_APPLIED, POSITION_PAUSE, ask_line, first_of, is_current, link_limit,
     note_start, note_whole, show_failed, show_once, tell_when_empty,
 };
 use crate::valkey_file::{FileReader, Found};
@@ -152,7 +152,7 @@ async fn read_line(input: &mut BufReader<Input<'_>>) -> Result<Vec<u8>> {
 }
 
 async fn fill<'a>(input: &'a mut BufReader<Input<'_>>) -> Result<&'a [u8]> {
-    let bytes = timeout(LINK_LIMIT, input.fill_buf()).await??;
+    let bytes = timeout(link_limit(), input.fill_buf()).await??;
     if bytes.is_empty() {
         return Err(io::Error::from(ErrorKind::UnexpectedEof).into());
     }
@@ -259,13 +259,14 @@ impl Following<'_> {
     }
 
     async fn wait(&mut self) -> Result<Vec<Key>> {
-        let waiting = timeout(LINK_LIMIT, self.wait_and_confirm());
+        let waiting = timeout(link_limit(), self.wait_and_confirm());
         waiting.await.map_err(io::Error::from)?
     }
 
     async fn wait_and_confirm(&mut self) -> Result<Vec<Key>> {
         let mut next = pin!(read_request((&mut self.input).take(REQUEST_LIMIT), true));
-        loop {
+        let start = Instant::now();
+        while start.elapsed() < link_limit() {
             let (arrived, client) = (&mut self.arrived, &mut self.client);
             let telling = tell_when_empty(&self.socket, arrived, self.round, client);
             let pause = POSITION_PAUSE.saturating_sub(self.confirmed.elapsed());
@@ -275,6 +276,7 @@ impl Following<'_> {
             write_offset(&mut self.output, self.kept.offset).await?;
             self.confirmed = Instant::now();
         }
+        Err(io::Error::from(ErrorKind::TimedOut).into())
     }
 
     async fn take(&mut self, mut request: Vec<Key>) -> Result<()> {
