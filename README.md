@@ -6,6 +6,10 @@ hotkeep listens on 127.0.0.1, or on the addresses given with `--bind`, as in `ho
 With any address that is not loopback it starts only if the environment variable `PASSWORD` is set, and clients must log in with that password.
 If that password is taken away while hotkeep runs, clients that connect from other machines are refused, unless `protected-mode` is `no`.
 
+hotkeep also starts with an existing `valkey.conf` or `redis.conf`, as in `hotkeep valkey.conf --port 6379`, where an argument counts more than the file.
+For each setting that does no harm when left out, such as `tcp-backlog` or `hash-max-listpack-entries`, it writes one line to stderr and starts.
+With settings that it cannot follow and that clients may rely on, such as `appendonly yes`, `daemonize yes` or a `tls-port`, and with unknown names, it does not start and says why.
+
 `SAVE`, `BGSAVE` and `SHUTDOWN SAVE` write the data to the file `hotkeep.data` in the directory where hotkeep was started, and it is loaded at the next start; without one of these commands nothing is saved, unless the setting `save` has save points.
 With `--save "3600 1 300 100"` or `CONFIG SET save "3600 1 300 100"` hotkeep saves by itself when more than 3600 seconds have passed since the last save and there is 1 change, or 300 seconds and 100 changes, and `SHUTDOWN` without words and the signal TERM save as well; `""`, the usual value, turns this off.
 With save points writes are refused after such a save or `BGSAVE` has failed, until a save works again, unless `stop-writes-on-bgsave-error` is `no`; `FLUSHALL` saves at once, and `SHUTDOWN FORCE` ends hotkeep even when the save fails.
