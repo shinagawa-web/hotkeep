@@ -242,18 +242,12 @@ impl Hash {
     }
 
     pub fn has_ended(&self, now: impl FnOnce() -> i64) -> bool {
-        match self {
-            Hash::Small(packed) if packed.is_timed() => {
-                let now = now();
-                packed.times().all(|time| is_past(time, now))
-            }
-            Hash::Expiring(expiring) => {
-                let last = expiring.order.last();
-                expiring.order.len() == expiring.times.len()
-                    && last.is_some_and(|due| due.expiry() <= now())
-            }
-            _ => false,
+        if let Hash::Expiring(expiring) = self {
+            let last = expiring.order.last();
+            return expiring.order.len() == expiring.times.len()
+                && last.is_some_and(|due| due.expiry() <= now());
         }
+        self.first() != NEVER && self.count_unexpired(now()) == 0
     }
 }
 
