@@ -59,7 +59,6 @@ const UNUSED: &[&str] = &[
     "log-format",
     "log-timestamp-format",
     "lua-replicate-commands",
-    "max-new-connections-per-cycle",
     "max-new-tls-connections-per-cycle",
     "maxmemory-eviction-tenacity",
     "maxmemory-scripts",

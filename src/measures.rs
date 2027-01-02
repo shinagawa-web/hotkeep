@@ -115,6 +115,7 @@ settings! {
     "cluster-migration-barrier" => 1, 0..=0x7fff_ffff;
     "tcp-backlog" => 511, 0..=0x7fff_ffff;
     "hll-sparse-max-bytes" => 3000, 0..=i64::MAX;
+    "max-new-connections-per-cycle" => 10, 1..=1000;
 }
 const LATENCY: usize = 6;
 const TOP: usize = 7;
@@ -154,6 +155,7 @@ pub const REPLICA_ORDER: usize = 40;
 pub const BARRIER: usize = 41;
 pub const QUEUE: usize = 42;
 pub const SPARSE_BYTES: usize = 43;
+pub const NEW_CLIENTS: usize = 44;
 
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];
