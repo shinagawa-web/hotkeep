@@ -20,6 +20,7 @@ const STOP: i32 = 19;
 const CONTINUE: i32 = 18;
 const ONE_PROCESS: i32 = 1;
 const UNTIL_STOPPED: i32 = 2;
+const TERMINATE: u32 = 15;
 const PORT_TAKEN: &str = "Address already in use";
 const FIRST_PORT: u16 = 12_000;
 const LAST_PORT: u16 = 32_000;
@@ -491,6 +492,16 @@ impl Server {
         })
     }
 
+    // The server opens its addresses one after another. It catches SIGTERM only when
+    // all of them are open.
+    fn catches_the_end(&self) -> bool {
+        let id = self.child.lock().unwrap().id();
+        let status = fs::read_to_string(format!("/proc/{id}/status")).unwrap_or_default();
+        let caught = status.lines().find_map(|line| line.strip_prefix("SigCgt:"));
+        let caught = caught.and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
+        caught.is_some_and(|mask| mask >> (TERMINATE - 1) & 1 == 1)
+    }
+
     fn is_alive(&self) -> bool {
         matches!(self.child.lock().unwrap().try_wait(), Ok(None))
     }
@@ -617,7 +628,7 @@ impl OwnServer {
     }
 
     fn comes_up(&self, old_log: usize, deadline: Instant) -> bool {
-        while !self.server.listens() {
+        while !(self.server.listens() && self.server.catches_the_end()) {
             let in_time = Instant::now() < deadline;
             if !self.server.is_alive() {
                 let log = self.server.log();
