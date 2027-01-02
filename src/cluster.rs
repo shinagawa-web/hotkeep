@@ -22,7 +22,9 @@ use crate::cluster_state::{
     Cluster, HOLD, Id, Letter, Message, Node, Open, PUBLISHED, PUBLISHED_IN_SHARD, Place, find_type,
 };
 use crate::commands::TAKE_NO_KEYS;
-use crate::measures::{ANNOUNCED_BUS_PORT, ANNOUNCED_PORT, NODE_TIMEOUT, SETTINGS, hold};
+use crate::measures::{
+    ANNOUNCED_BUS_PORT, ANNOUNCED_PORT, BY_HAND_TIME, NODE_TIMEOUT, SETTINGS, hold,
+};
 use crate::slots::{SLOTS, find_slot};
 use crate::{
     Key, Locks, NOT_A_NUMBER, Outcome, SHARDS, SYNTAX_ERROR, blocking, bulk, bulks, channels,
@@ -499,6 +501,7 @@ impl Incoming {
 impl State {
     fn note(&mut self, work: impl FnOnce(&mut Cluster) -> Option<Vec<Letter>>) -> Option<()> {
         self.cluster.timeout = find_timeout();
+        self.cluster.by_hand_time = SETTINGS[BY_HAND_TIME].get() as u64;
         self.cluster.needs_all_slots = NEEDS_ALL_SLOTS.is_on();
         self.cluster.joins_takers = JOINS_TAKERS.is_on();
         self.announce()?;
