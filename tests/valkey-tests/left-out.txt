@@ -41,7 +41,6 @@ expire: All TTL in commands are propagated as absolute timestamp in replication 
 scripting: SPOP: We can call scripts rewriting client->argv from Lua
 
 # Needs a field of INFO that hotkeep does not have
-info-command: info command includes used_active_time_main_thread field
 lazyfree: lazy free a stream with all types of metadata
 
 # Reads the append only file of Valkey
@@ -111,9 +110,7 @@ querybuf: query buffer resized correctly
 querybuf: query buffer resized correctly with fat argv
 
 # Needs replicas, with settings hotkeep does not have
-multi: exec with write commands and state change
 multi: exec with read commands and stale replica state change
-scripting: not enough good replicas
 
 # Describes a setting that hotkeep does not have
 other: CONFIG INFO with config name - enum type
@@ -123,7 +120,6 @@ other: CONFIG INFO alias for config with alias
 other: CONFIG INFO looking up by alias name includes alias flag and points back to primary name
 
 # Needs a setting of CONFIG SET that hotkeep does not have
-protocol: HELLO and availability-zone
 slowlog: SLOWLOG - Certain commands are omitted that contain sensitive information
 socket-prioritization: Verify replication connection upgrade (io-threads=1)
 socket-prioritization: Verify replication connection upgrade (io-threads=4)
