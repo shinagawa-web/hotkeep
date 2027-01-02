@@ -160,7 +160,11 @@ fn own_changes_are_told_after_the_reply() {
     ask(&mut keeper, &["GET a", "GET b"]);
     run(&mut keeper, "SET a 1", &after("+OK\r\n", &["a"]));
     ask(&mut keeper, &["GET a"]);
-    for (line, reply) in [("MULTI", "+OK"), ("INCR a", "+QUEUED"), ("INCR b", "+QUEUED")] {
+    for (line, reply) in [
+        ("MULTI", "+OK"),
+        ("INCR a", "+QUEUED"),
+        ("INCR b", "+QUEUED"),
+    ] {
         run(&mut keeper, line, format!("{reply}\r\n").as_bytes());
     }
     run(&mut keeper, "PING", b"+QUEUED\r\n");
@@ -178,7 +182,11 @@ fn keys_read_in_transactions_and_scripts() {
         &["MULTI", "GET key", "EXEC"][..],
         &["EVAL return(redis.call('GET','key')) 1 key"],
         &["EVAL_RO return(redis.call('GET','key')) 1 key"],
-        &["MULTI", "EVAL return(redis.call('GET','key')) 1 key", "EXEC"],
+        &[
+            "MULTI",
+            "EVAL return(redis.call('GET','key')) 1 key",
+            "EXEC",
+        ],
     ] {
         println!("{read:?}");
         ask(&mut keeper, read);
@@ -196,7 +204,10 @@ fn keys_that_end_or_leave() {
     ask(&mut other, &["SET key 1 PX 50"]);
     ask(&mut keeper, &["GET key"]);
     keeper.expect_reply(&told(&["key"]));
-    ask(&mut other, &["HSET hash a 1", "HPEXPIRE hash 50 FIELDS 1 a"]);
+    ask(
+        &mut other,
+        &["HSET hash a 1", "HPEXPIRE hash 50 FIELDS 1 a"],
+    );
     ask(&mut keeper, &["HGET hash a"]);
     keeper.expect_reply(&told(&["hash"]));
     ask(&mut other, &["SET key 1 EX 100"]);
@@ -444,7 +455,12 @@ fn the_limit_for_read_keys() {
     run(
         &mut other,
         "CONFIG GET tracking-table-max-keys",
-        format!("*2\r\n{}{}", text("tracking-table-max-keys"), text("1000000")).as_bytes(),
+        format!(
+            "*2\r\n{}{}",
+            text("tracking-table-max-keys"),
+            text("1000000")
+        )
+        .as_bytes(),
     );
     ask(&mut keeper, &["MGET a b c", "GET a"]);
     assert_eq!(information(&mut other, "tracking_total_keys"), 3);
@@ -470,23 +486,38 @@ fn wrong_requests() {
         client, and then re-enabling it with a different mode.";
     let overlaps = "Prefixes for a single client must not overlap.";
     for (line, error) in [
-        ("CLIENT TRACKING", "wrong number of arguments for 'client|tracking' command"),
+        (
+            "CLIENT TRACKING",
+            "wrong number of arguments for 'client|tracking' command",
+        ),
         ("CLIENT TRACKING MAYBE", "syntax error"),
         ("CLIENT TRACKING ON MAYBE", "syntax error"),
         ("CLIENT TRACKING ON REDIRECT", "syntax error"),
-        ("CLIENT TRACKING ON REDIRECT a", "value is not an integer or out of range"),
+        (
+            "CLIENT TRACKING ON REDIRECT a",
+            "value is not an integer or out of range",
+        ),
         (
             "CLIENT TRACKING ON REDIRECT 99999999",
             "The client ID you want redirect to does not exist",
         ),
-        ("CLIENT TRACKING ON PREFIX a", "PREFIX option requires BCAST mode to be enabled"),
-        ("CLIENT TRACKING ON BCAST OPTIN", "OPTIN and OPTOUT are not compatible with BCAST"),
+        (
+            "CLIENT TRACKING ON PREFIX a",
+            "PREFIX option requires BCAST mode to be enabled",
+        ),
+        (
+            "CLIENT TRACKING ON BCAST OPTIN",
+            "OPTIN and OPTOUT are not compatible with BCAST",
+        ),
         (
             "CLIENT TRACKING ON OPTIN OPTOUT",
             "You can't specify both OPTIN mode and OPTOUT mode",
         ),
         ("CLIENT CACHING YES", caching),
-        ("CLIENT CACHING", "wrong number of arguments for 'client|caching' command"),
+        (
+            "CLIENT CACHING",
+            "wrong number of arguments for 'client|caching' command",
+        ),
     ] {
         run(&mut other, line, format!("-ERR {error}\r\n").as_bytes());
     }
