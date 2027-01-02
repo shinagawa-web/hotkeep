@@ -447,6 +447,12 @@ pub fn reload(words: &[Key], held: &mut Locks) -> Outcome<()> {
     load_file(policy, held).map_err(|_| NOT_LOADED)
 }
 
+pub fn note_loaded(count: isize) {
+    let [loaded, expired] = &LOADED;
+    loaded.store(count as u64, Relaxed);
+    expired.store(0, Relaxed);
+}
+
 fn read_number(input: &mut impl Read) -> Option<u64> {
     let mut number = [0; 8];
     input.read_exact(&mut number).ok()?;
