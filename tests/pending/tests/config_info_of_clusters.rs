@@ -8,7 +8,7 @@ fn text(value: &str) -> Vec<u8> {
 
 fn described(name: &str, kind: &str, values: &[&str]) -> Vec<u8> {
     let mut words = ["name", name, "type", kind, "flags"].map(text).to_vec();
-    words.push(array(&[]));
+    words.push(b"*0\r\n".to_vec());
     if !values.is_empty() {
         words.extend([text("values"), array(values)]);
     }
