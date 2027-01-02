@@ -567,7 +567,7 @@ pub fn test() -> Outcome<()> {
     let (mut sparse, mut dense) = (NEW.to_vec(), NEW.to_vec());
     make_dense(&mut dense);
     let seed = random() as u64;
-    let mut marks = Marks::Steps([FIRST; MARKS]);
+    let mut marks = Marks::Steps(Box::new([FIRST; MARKS]));
     let mut next = 1;
     for number in 1..=MOST_TESTED {
         let (register, rank) = find_place(&(seed ^ number as u64).to_le_bytes());
