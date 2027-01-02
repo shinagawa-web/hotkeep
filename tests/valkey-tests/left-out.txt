@@ -189,7 +189,6 @@ cluster/replica-redirect: redirect capa handles both keyed and keyless redirects
 
 # Needs CONFIG REWRITE
 introspection-2: COMMAND LIST FILTERBY PATTERN - list all commands/subcommands
-introspection-2: fuzzy traffic generator covers every data type
 
 # Needs the event expire-cycle of LATENCY, with the setting lazyfree-lazy-expire
 latency-monitor: LATENCY of expire events are correctly collected
