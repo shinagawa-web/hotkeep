@@ -13,11 +13,12 @@ use support::{free_port, request, start_server};
 const PATIENCE: Duration = Duration::from_secs(20);
 const PAUSE: Duration = Duration::from_millis(20);
 const DATABASES: usize = 3;
-const KEYS: u64 = 100_000;
+const KEYS: u64 = 10_000;
 const TOGETHER: usize = 200;
 const PART: usize = 4 << 20;
-const FILL: &str = "for i = 0, 99999 do \
-        redis.call('SET', 'key:' .. i, ARGV[1] .. i .. string.rep('x', 200)) \
+const FILL: &str = "local rest = string.rep('x', 2000) \
+    for i = 0, 9999 do \
+        redis.call('SET', 'key:' .. i, ARGV[1] .. i .. rest) \
     end \
     return redis.status_reply('OK')";
 
