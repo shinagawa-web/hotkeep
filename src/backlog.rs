@@ -118,6 +118,9 @@ pub fn turn_off() {
 }
 
 pub fn add(databases: Option<[usize; 2]>, bytes: &[u8]) {
+    if !is_on() {
+        return;
+    }
     if let Some(backlog) = &mut *hold(&BACKLOG) {
         if let Some([first, last]) = databases {
             backlog.select(first);
