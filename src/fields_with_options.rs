@@ -1,3 +1,4 @@
+use crate::counts::{self, EXPIRED_FIELDS};
 use crate::field_expiry::is_past;
 use crate::hashes::{WRONG_COUNT, read_fields};
 use crate::strings::read_end;
@@ -125,6 +126,7 @@ pub fn get(
             }
             if let (Some(position), Some(after)) = (position, after) {
                 if removes {
+                    counts::add(EXPIRED_FIELDS, 1);
                     events::add("hexpired");
                     removed.push(hash.remove_at(position));
                 } else {
@@ -179,6 +181,8 @@ pub fn set(key: &[u8], words: &mut [Key], held: &mut Locks, replies: &mut Vec<u8
         Ok(is_set) => is_set.unwrap_or_else(|| new.check(&Hash::default(), NEVER)),
         Err(error) => Err(error.into()),
     };
+    let ended = usize::from(removes && is_set == Ok(true)) * new.pairs.len();
+    counts::add(EXPIRED_FIELDS, ended as u64);
     match is_set {
         Ok(is_set) => write_integer(b':', is_set.into(), replies),
         Err(error) => replies.extend(error.into_bytes()),

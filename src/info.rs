@@ -112,6 +112,7 @@ fn describe_stats() -> Option<String> {
         errors,
         received,
         sent,
+        expired_fields,
     ] = counts::totals().map(|total| total.to_string());
     let [channels, patterns] = channels::count().map(|count| count.to_string());
     let fields = [
@@ -122,6 +123,7 @@ fn describe_stats() -> Option<String> {
         ("total_net_output_bytes", sent),
         ("rejected_connections", rejected),
         ("expired_keys", expired),
+        ("expired_fields", expired_fields),
         ("evicted_keys", evicted),
         ("keyspace_hits", hits),
         ("keyspace_misses", misses),
