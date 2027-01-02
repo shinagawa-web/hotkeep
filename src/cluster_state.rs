@@ -41,6 +41,8 @@ const ELECTION_PAUSE: u64 = 500;
 const RANK_PAUSE: u64 = 1000;
 const NAME_PART: usize = 20;
 const NAME_LEFT_OUT: u8 = 255;
+/// Is added to the length of the name.
+const STAYS_REPLICA: u8 = 128;
 const NO_SLOTS: [u8; SLOTS / 8] = [0; SLOTS / 8];
 const EPOCH_WITH_OTHERS: &str = "-ERR The user can assign a config epoch only when the node \
     does not know any other node.\r\n";
@@ -73,6 +75,8 @@ pub struct Node {
     reports: BTreeMap<Id, u64>,
     pub name: String,
     reads_names: bool,
+    /// Whether it never takes over from its primary by itself.
+    pub stays_replica: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -122,6 +126,7 @@ pub struct Message {
     forgotten: Vec<Id>,
     name: Option<String>,
     reads_names: bool,
+    stays_replica: bool,
 }
 
 pub struct Letter {
@@ -146,6 +151,8 @@ type Ranges = BTreeMap<Id, Vec<(usize, usize)>>;
 
 pub struct Cluster {
     pub me: Id,
+    /// Where this server listens, whatever it announces.
+    pub own: Place,
     pub offset: u64,
     last_vote: u64,
     election: Election,
@@ -254,6 +261,7 @@ impl Message {
             forgotten: Vec::new(),
             name: None,
             reads_names: false,
+            stays_replica: false,
         }
     }
 
@@ -311,6 +319,7 @@ impl Message {
             forgotten: Vec::new(),
             name: None,
             reads_names: false,
+            stays_replica: false,
         };
         for _ in 0..u16::from_be_bytes(take(rest)?) {
             let slot = u16::from_be_bytes(take(rest)?);
@@ -334,7 +343,7 @@ impl Message {
         let mut message = Message::read(&mut rest)?;
         message.reads_names = rest.len() % NAME_PART == 1;
         if message.reads_names {
-            (rest, message.name) = split_name(rest)?;
+            (rest, message.name, message.stays_replica) = split_name(rest)?;
         }
         message.forgotten = iter::from_fn(|| take(&mut rest).map(Id)).collect();
         Some(message)
@@ -345,22 +354,25 @@ pub fn find_type(kind: u8) -> usize {
     TYPES.get(usize::from(kind)).copied().unwrap_or_default()
 }
 
-fn split_name(bytes: &[u8]) -> Option<(&[u8], Option<String>)> {
+fn split_name(bytes: &[u8]) -> Option<(&[u8], Option<String>, bool)> {
     let (parts, rest) = bytes.split_last()?;
     if *parts == NAME_LEFT_OUT {
-        return Some((rest, None));
+        return Some((rest, None, false));
     }
-    let start = rest.len().checked_sub(usize::from(*parts) * NAME_PART)?;
+    let stays_replica = parts & STAYS_REPLICA > 0;
+    let parts = parts & !STAYS_REPLICA;
+    let start = rest.len().checked_sub(usize::from(parts) * NAME_PART)?;
     let (rest, name) = rest.split_at(start);
     let name = String::from_utf8_lossy(name);
-    Some((rest, Some(name.trim_end_matches('\0').into())))
+    let name = name.trim_end_matches('\0').into();
+    Some((rest, Some(name), stays_replica))
 }
 
-fn write_name(name: &str, bytes: &mut Vec<u8>) {
+fn write_name(name: &str, stays_replica: bool, bytes: &mut Vec<u8>) {
     let parts = name.len().div_ceil(NAME_PART);
     bytes.extend(name.as_bytes());
     bytes.resize(bytes.len() + parts * NAME_PART - name.len(), 0);
-    bytes.push(parts as u8);
+    bytes.push(parts as u8 | STAYS_REPLICA * u8::from(stays_replica));
 }
 
 fn find_ranges(owners: &[Option<Id>]) -> Ranges {
@@ -398,6 +410,7 @@ impl Cluster {
         let me = own.from;
         let mut cluster = Cluster {
             me,
+            own: own.place,
             offset: 0,
             last_vote: own.last_vote,
             election: Election::default(),
@@ -463,6 +476,11 @@ impl Cluster {
     pub fn is_replica(&self) -> bool {
         let me = self.nodes.get(&self.me);
         me.is_some_and(|me| me.primary.is_some())
+    }
+
+    fn stays_replica(&self) -> bool {
+        let me = self.nodes.get(&self.me);
+        me.is_some_and(|me| me.stays_replica)
     }
 
     pub fn find_met(&self, name: &[u8]) -> Option<Id> {
@@ -760,7 +778,8 @@ impl Cluster {
         bytes.extend(self.told_to_forget.keys().flat_map(|id| id.0));
         let mut nodes = self.nodes.values();
         if nodes.any(|node| node.reads_names && node.place.is_at(&place)) {
-            write_name(self.name_of(self.me), &mut bytes);
+            let stays_replica = self.stays_replica();
+            write_name(self.name_of(self.me), stays_replica, &mut bytes);
         } else {
             bytes.push(NAME_LEFT_OUT);
         }
@@ -1052,6 +1071,7 @@ impl Cluster {
             reports: BTreeMap::new(),
             name: String::new(),
             reads_names: false,
+            stays_replica: false,
         });
         (is_direct | (message.epoch > node.epoch)).then_some(())?;
         let is_same_role = node.primary == message.primary;
@@ -1062,6 +1082,9 @@ impl Cluster {
         if is_direct {
             node.place = message.place;
             node.reads_names = message.reads_names;
+            if message.name.is_some() {
+                node.stays_replica = message.stays_replica;
+            }
             let none = (!message.reads_names).then(String::new);
             let name = message.name.clone().or(none);
             node.name = name.unwrap_or(mem::take(&mut node.name));
@@ -1218,7 +1241,8 @@ impl Cluster {
             return Some(vec![(place, HOLD)]);
         }
         let is_ready = is_by_hand & (self.offset >= self.goal);
-        let is_wanted = (is_ready | failed) & (self.offset > 0) & self.has_slots(id);
+        let is_due = is_ready | (failed & !self.stays_replica());
+        let is_wanted = is_due & (self.offset > 0) & self.has_slots(id);
         let mut epochs = self.nodes.values().map(|node| node.epoch);
         let is_lost = is_ready & epochs.any(|epoch| epoch >= self.election.epoch);
         if !is_wanted || is_lost || now > self.election.start + self.find_patience(is_ready) {
@@ -1227,7 +1251,7 @@ impl Cluster {
         is_wanted.then_some(())?;
         if self.election.start == 0 {
             let mine = (self.offset, self.me);
-            let better = self.replicas_of(id);
+            let better = self.replicas_of(id).filter(|node| !node.stays_replica);
             let rank = better.filter(|node| (node.offset, node.id) > mine).count() as u64;
             let pause = ELECTION_PAUSE + u64::from(self.me.0[0]) + rank * RANK_PAUSE;
             self.election.start = now + pause * u64::from(!is_ready);
@@ -1237,6 +1261,20 @@ impl Cluster {
         self.election.epoch = self.epoch;
         let kind = [ASK_VOTE, ASK_VOTE_BY_HAND][usize::from(is_ready)];
         Some(self.others().into_iter().zip(iter::repeat(kind)).collect())
+    }
+
+    /// Another server knows the one it meets by the place it asked. If that is not the announced
+    /// one, it is told there first.
+    fn answer_where_asked(&mut self, place: Place, here: IpAddr) -> Option<Letter> {
+        let asked = Place {
+            address: here,
+            ..self.own
+        };
+        let announced = mem::replace(&mut self.nodes.get_mut(&self.me)?.place, asked);
+        let is_other = !asked.is_at(&announced);
+        let letter = is_other.then(|| self.letter(place, PONG)).flatten();
+        self.nodes.get_mut(&self.me)?.place = announced;
+        letter
     }
 
     fn answer_left(&mut self, message: &Message) -> Option<Vec<Letter>> {
@@ -1324,7 +1362,11 @@ impl Cluster {
         let is_mine = message.primary == Some(self.me);
         let is_followed = self.my_primary().is_some_and(|primary| primary.id == from);
         match message.kind {
-            MEET | PING => letters.extend(self.letter(place, PONG)),
+            MEET => {
+                letters.extend(self.answer_where_asked(place, here));
+                letters.extend(self.letter(place, PONG));
+            }
+            PING => letters.extend(self.letter(place, PONG)),
             ASK_VOTE | ASK_VOTE_BY_HAND => {
                 let vote = self.vote(&message, now);
                 letters.extend(vote.and_then(|()| self.letter(place, VOTE)));
@@ -1457,7 +1499,7 @@ impl Cluster {
         let down = usize::from(node.suspected) + usize::from(node.failed);
         let role = ["master", "slave"][usize::from(node.primary.is_some())];
         format!(
-            "{} {}:{}@{}{}{} {}{}{} {} {} {} {} {}{}{}\n",
+            "{} {}:{}@{}{}{} {}{}{}{} {} {} {} {} {}{}{}\n",
             node.id,
             node.place.show_address(),
             node.place.port,
@@ -1467,6 +1509,7 @@ impl Cluster {
             ["", "myself,"][is_me],
             [role, "handshake"][usize::from(node.unproven_until.is_some())],
             ["", ",fail?", ",fail"][down],
+            ["", ",nofailover"][usize::from(node.stays_replica)],
             primary.map_or("-".into(), |id| id.to_string()),
             node.pinged * u64::from(node.pinged > node.seen),
             [node.seen, 0][is_me],

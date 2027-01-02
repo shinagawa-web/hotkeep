@@ -22,7 +22,7 @@ use crate::cluster_state::{
     Cluster, HOLD, Id, Letter, Message, Open, PUBLISHED, PUBLISHED_IN_SHARD, Place, find_type,
 };
 use crate::commands::TAKE_NO_KEYS;
-use crate::measures::{NODE_TIMEOUT, SETTINGS, hold};
+use crate::measures::{ANNOUNCED_BUS_PORT, ANNOUNCED_PORT, NODE_TIMEOUT, SETTINGS, hold};
 use crate::slots::{SLOTS, find_slot};
 use crate::{
     Key, Locks, NOT_A_NUMBER, Outcome, SHARDS, SYNTAX_ERROR, blocking, bulk, bulks, channels,
@@ -91,6 +91,8 @@ const BAD_ACTION: &str = "-ERR Invalid CLUSTER SETSLOT action or number of argum
     Try CLUSTER HELP\r\n";
 
 static HOST_NAME: Mutex<String> = Mutex::new(String::new());
+static ADDRESS: Mutex<Option<IpAddr>> = Mutex::new(None);
+static TITLE: Mutex<String> = Mutex::new(String::new());
 static ENDPOINT: AtomicU8 = AtomicU8::new(0);
 static IS_ON: AtomicBool = AtomicBool::new(false);
 static IS_HOLDING: AtomicBool = AtomicBool::new(false);
@@ -116,6 +118,10 @@ pub static JOINS_TAKERS: Switch = Switch {
     name: "cluster-allow-replica-migration",
     is_on: AtomicBool::new(true),
 };
+pub static STAYS_REPLICA: Switch = Switch {
+    name: "cluster-replica-no-failover",
+    is_on: AtomicBool::new(false),
+};
 /// Whether requests for other servers are passed on to them.
 pub static FORWARDS: Switch = Switch {
     name: "cluster-forward-requests",
@@ -129,9 +135,14 @@ static COUNTS: [[AtomicU64; TYPES.len()]; 2] =
 static DROPPED: AtomicI64 = AtomicI64::new(DROPS_NOTHING);
 static CLOSES_AT_DROPS: AtomicBool = AtomicBool::new(false);
 
-pub const TEXT_SETTINGS: [&str; 2] = [
-    "cluster-announce-hostname",
+const NAME_SETTING: &str = "cluster-announce-hostname";
+const ADDRESS_SETTING: &str = "cluster-announce-ip";
+const TITLE_SETTING: &str = "cluster-announce-human-nodename";
+pub const TEXT_SETTINGS: [&str; 4] = [
+    NAME_SETTING,
     "cluster-preferred-endpoint-type",
+    ADDRESS_SETTING,
+    TITLE_SETTING,
 ];
 pub const ENDPOINTS: [&str; 3] = ["ip", "hostname", "unknown-endpoint"];
 const BY_ADDRESS: u8 = 0;
@@ -139,6 +150,9 @@ const BY_NAME: u8 = 1;
 const LONGEST_NAME: usize = 255;
 const LONG_NAME: &str = "Hostnames must be less than 256 characters";
 const BAD_NAME: &str = "Hostnames may only contain alphanumeric characters, hyphens or dots";
+const BAD_ADDRESS: &str = "argument must be an IP address";
+const BAD_TITLE: &str = "Announced human node name contained invalid character";
+const NOT_IN_TITLES: &[u8] = b"!#$%&()*+:;<>?@[]^{|}~";
 const BAD_ENDPOINT: &str =
     "argument(s) must be one of the following: ip, hostname, unknown-endpoint";
 const NOBODY: u8 = 0;
@@ -170,6 +184,8 @@ pub struct Settings {
 
 pub enum Text {
     Name(String),
+    Address(Option<IpAddr>),
+    Title(String),
     Endpoint(u8),
 }
 
@@ -197,6 +213,7 @@ struct State {
     saved: Picture,
     followed: Option<Id>,
     is_serving: bool,
+    is_announced: bool,
     applied: u64,
     applying: usize,
     mine: Vec<bool>,
@@ -261,6 +278,7 @@ pub fn find_switch(name: &str) -> Option<&'static Switch> {
     let switches = [
         &NEEDS_ALL_SLOTS,
         &JOINS_TAKERS,
+        &STAYS_REPLICA,
         &FORWARDS,
         &SERVES_STALE,
         &STOPS_WRITES,
@@ -286,9 +304,26 @@ fn read_name(text: &[u8]) -> Result<Text, &'static str> {
     Ok(Text::Name(String::from_utf8_lossy(text).into()))
 }
 
+fn read_address(text: &[u8]) -> Result<Text, &'static str> {
+    if text.is_empty() {
+        return Ok(Text::Address(None));
+    }
+    let address = str::from_utf8(text).ok().and_then(|text| text.parse().ok());
+    Ok(Text::Address(Some(address.ok_or(BAD_ADDRESS)?)))
+}
+
+fn read_title(text: &[u8]) -> Result<Text, &'static str> {
+    let is_wrong = text.iter().any(|byte| NOT_IN_TITLES.contains(byte));
+    (!is_wrong).then_some(()).ok_or(BAD_TITLE)?;
+    Ok(Text::Title(String::from_utf8_lossy(text).into()))
+}
+
 pub fn read_text(name: &str, text: &[u8]) -> Result<Text, &'static str> {
-    if name == TEXT_SETTINGS[0] {
-        return read_name(text);
+    match name {
+        NAME_SETTING => return read_name(text),
+        ADDRESS_SETTING => return read_address(text),
+        TITLE_SETTING => return read_title(text),
+        _ => {}
     }
     let mut kinds = ENDPOINTS.iter();
     let kind = kinds.position(|kind| text.eq_ignore_ascii_case(kind.as_bytes()));
@@ -298,12 +333,23 @@ pub fn read_text(name: &str, text: &[u8]) -> Result<Text, &'static str> {
 pub fn set_text(text: Text) {
     match text {
         Text::Name(name) => *hold(&HOST_NAME) = name,
+        Text::Address(address) => *hold(&ADDRESS) = address,
+        Text::Title(title) => *hold(&TITLE) = title,
         Text::Endpoint(kind) => ENDPOINT.store(kind, Relaxed),
     }
 }
 
 pub fn show_name() -> String {
     hold(&HOST_NAME).clone()
+}
+
+pub fn show_announced_address() -> String {
+    let address = *hold(&ADDRESS);
+    address.map_or_else(String::new, |address| address.to_string())
+}
+
+pub fn show_title() -> String {
+    hold(&TITLE).clone()
 }
 
 pub fn show_endpoint() -> String {
@@ -408,8 +454,7 @@ impl State {
         self.cluster.timeout = find_timeout();
         self.cluster.needs_all_slots = NEEDS_ALL_SLOTS.is_on();
         self.cluster.joins_takers = JOINS_TAKERS.is_on();
-        let me = self.cluster.me;
-        self.cluster.nodes.get_mut(&me)?.name = show_name();
+        self.announce()?;
         let letters = work(&mut self.cluster)?;
         self.renew();
         IS_HOLDING.fetch_or(self.is_holding(), Relaxed);
@@ -420,6 +465,23 @@ impl State {
         if self.mine == self.next.mine {
             CONTACT_UNTIL.store(self.cluster.contact_until(), Relaxed);
         }
+        Some(())
+    }
+
+    /// Takes what the settings say about this server. Without an address it is found again when
+    /// another server writes.
+    fn announce(&mut self) -> Option<()> {
+        let address = *hold(&ADDRESS);
+        let [port, bus_port] = [ANNOUNCED_PORT, ANNOUNCED_BUS_PORT].map(|at| SETTINGS[at].get());
+        let own = self.cluster.own;
+        let me = self.cluster.nodes.get_mut(&self.cluster.me)?;
+        me.name = show_name();
+        me.stays_replica = STAYS_REPLICA.is_on();
+        me.place.port = [port as u16, own.port][usize::from(port == 0)];
+        me.place.bus_port = [bus_port as u16, own.bus_port][usize::from(bus_port == 0)];
+        let found = [me.place.address, own.address][usize::from(self.is_announced)];
+        me.place.address = address.unwrap_or(found);
+        self.is_announced = address.is_some();
         Some(())
     }
 
@@ -712,6 +774,7 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
         time,
     );
     let mut cluster = cluster.ok_or("the file of the cluster cannot be read")?;
+    cluster.own = place;
     let me = cluster.nodes.get_mut(&cluster.me);
     me.ok_or("the file of the cluster has no server")?.place = place;
     let mut state = State {
@@ -724,6 +787,7 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
         },
         followed: None,
         is_serving: false,
+        is_announced: false,
         applied: 0,
         applying: 0,
         mine: Vec::new(),

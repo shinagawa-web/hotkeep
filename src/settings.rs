@@ -14,7 +14,8 @@ const POLICIES: [&str; 8] = [
     "allkeys-random",
     "noeviction",
 ];
-const ALIASES: [(&str, &str); 10] = [
+const ALIASES: [(&str, &str); 11] = [
+    ("cluster-slave-no-failover", "cluster-replica-no-failover"),
     ("lua-time-limit", "busy-reply-threshold"),
     ("masterauth", "primaryauth"),
     ("masteruser", "primaryuser"),
@@ -39,9 +40,12 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("bind", "special", &["multi-arg"]),
     ("cluster-allow-replica-migration", "bool", &[]),
     ("cluster-announce-hostname", "string", &[]),
+    ("cluster-announce-human-nodename", "string", &[]),
+    ("cluster-announce-ip", "string", &[]),
     ("cluster-databases", "numeric", &["immutable"]),
     ("cluster-preferred-endpoint-type", "enum", &[]),
     ("cluster-forward-requests", "bool", &[]),
+    ("cluster-replica-no-failover", "bool", &[]),
     ("cluster-require-full-coverage", "bool", &[]),
     ("cluster-slot-stats-enabled", "bool", &[]),
     ("daemonize", "bool", &["immutable"]),
