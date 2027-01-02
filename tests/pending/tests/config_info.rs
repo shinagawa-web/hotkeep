@@ -198,7 +198,9 @@ fn described(setting: &Setting, protocol: u8) -> Vec<u8> {
         3 => format!("%{}\r\n", fields.len()),
         _ => format!("*{}\r\n", fields.len() * 2),
     };
-    let fields = fields.into_iter().map(|(name, value)| [name, value].concat());
+    let fields = fields
+        .into_iter()
+        .map(|(name, value)| [name, value].concat());
     [start.into_bytes(), fields.collect::<Vec<_>>().concat()].concat()
 }
 
