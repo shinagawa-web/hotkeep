@@ -115,6 +115,10 @@ pub static SERVES_STALE: Switch = Switch {
     name: "replica-serve-stale-data",
     is_on: AtomicBool::new(true),
 };
+pub static IS_ANNOUNCED: Switch = Switch {
+    name: "replica-announced",
+    is_on: AtomicBool::new(true),
+};
 pub static JOINS_TAKERS: Switch = Switch {
     name: "cluster-allow-replica-migration",
     is_on: AtomicBool::new(true),
@@ -136,12 +140,14 @@ const NAME_SETTING: &str = "cluster-announce-hostname";
 const ADDRESS_SETTING: &str = "cluster-announce-ip";
 const TITLE_SETTING: &str = "cluster-announce-human-nodename";
 const FAILOVER_SETTING: &str = "cluster-replica-no-failover";
-pub const TEXT_SETTINGS: [&str; 5] = [
+const REPLICA_SETTING: &str = "replica-announce-ip";
+pub const TEXT_SETTINGS: [&str; 6] = [
     NAME_SETTING,
     "cluster-preferred-endpoint-type",
     ADDRESS_SETTING,
     TITLE_SETTING,
     FAILOVER_SETTING,
+    REPLICA_SETTING,
 ];
 pub const ENDPOINTS: [&str; 3] = ["ip", "hostname", "unknown-endpoint"];
 /// The last one is how hotkeep always does it: a replica without data never takes over by itself.
@@ -190,6 +196,7 @@ pub enum Text {
     Name(String),
     Address(Option<IpAddr>),
     Title(String),
+    Replica(Vec<u8>),
     Failover(u8),
     Endpoint(u8),
 }
@@ -285,6 +292,7 @@ pub fn find_switch(name: &str) -> Option<&'static Switch> {
         &JOINS_TAKERS,
         &FORWARDS,
         &SERVES_STALE,
+        &IS_ANNOUNCED,
         &STOPS_WRITES,
         &PROTECTS,
     ];
@@ -329,6 +337,7 @@ pub fn read_text(name: &str, text: &[u8]) -> Result<Text, &'static str> {
         NAME_SETTING => return read_name(text),
         ADDRESS_SETTING => return read_address(text),
         TITLE_SETTING => return read_title(text),
+        REPLICA_SETTING => return Ok(Text::Replica(text.into())),
         _ => {}
     }
     let find = |kinds: [&str; 3]| {
@@ -346,6 +355,7 @@ pub fn set_text(text: Text) {
         Text::Name(name) => *hold(&HOST_NAME) = name,
         Text::Address(address) => *hold(&ADDRESS) = address,
         Text::Title(title) => *hold(&TITLE) = title,
+        Text::Replica(host) => replicas::announce_host(host),
         Text::Failover(kind) => STAYS_REPLICA.store(kind, Relaxed),
         Text::Endpoint(kind) => ENDPOINT.store(kind, Relaxed),
     }

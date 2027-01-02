@@ -62,8 +62,8 @@ struct Following<'a> {
     confirmed: Instant,
 }
 
-pub async fn follow(mut link: Link<'_>, port: &str) -> Result<()> {
-    let (kept, confirmed) = match ask_start(&mut link, port).await? {
+pub async fn follow(mut link: Link<'_>, port: &[u8], host: Option<&[u8]>) -> Result<()> {
+    let (kept, confirmed) = match ask_start(&mut link, port, host).await? {
         Start::Whole(id, offset) => (take_copy(&mut link, id, offset).await?, 0),
         Start::GoesOn(kept) => (kept.clone(), kept.offset),
     };
@@ -117,8 +117,8 @@ async fn take_copy(link: &mut Link<'_>, id: Id, offset: u64) -> Result<Kept> {
     })
 }
 
-async fn ask_start(link: &mut Link<'_>, port: &str) -> Result<Start> {
-    for step in list_steps(port) {
+async fn ask_start(link: &mut Link<'_>, port: &[u8], host: Option<&[u8]>) -> Result<Start> {
+    for step in list_steps(port, host) {
         let line = ask_line(&step, &mut link.input, &mut link.output).await?;
         is_accepted(&step, &line).then_some(()).ok_or("refused")?;
     }

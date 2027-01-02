@@ -165,7 +165,7 @@ pub struct Client {
     pub migration: Option<Box<Migration>>,
     pub forwarding: Option<Box<Forwarding>>,
     pub stopped: Option<Box<Transaction>>,
-    pub follower: Option<Key>,
+    pub follower: Option<Vec<Key>>,
     pub user: Arc<User>,
     pub is_unlimited: bool,
     is_link: bool,

@@ -24,7 +24,7 @@ use crate::blocking::Caller;
 use crate::clients::{Client, PRIMARY as FROM_PRIMARY, Queued, REPLICA, is_first_end};
 use crate::copies::Copy;
 use crate::counts::{self, Input, TOO_SLOW, WHOLE_SYNCS};
-use crate::measures::{FEWEST_REPLICAS, MOST_LAG, PRIORITY, SETTINGS};
+use crate::measures::{FEWEST_REPLICAS, MOST_LAG, PRIORITY, REPLICA_PORT, SETTINGS};
 use crate::parts::PART_OF_GROUP;
 use crate::reader::Reader;
 use crate::writer::Writer;
@@ -76,6 +76,7 @@ pub static CONFIRMED: Notify = Notify::const_new();
 static ROUND: AtomicU64 = AtomicU64::new(0);
 static LAST_ROUND: AtomicU64 = AtomicU64::new(0);
 static PRIMARY: Mutex<Option<Primary>> = Mutex::new(None);
+static ANNOUNCED_HOST: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static LOGIN: Mutex<[Vec<u8>; 2]> = Mutex::new([const { Vec::new() }; 2]);
 static ASKED: Notify = Notify::const_new();
 static CAUGHT_UP: Notify = Notify::const_new();
@@ -422,6 +423,8 @@ impl Primary {
         }
         lines.push(format!("slave_priority:{}", SETTINGS[PRIORITY].get()));
         lines.push("slave_read_only:1".into());
+        let is_announced = u8::from(cluster::IS_ANNOUNCED.is_on());
+        lines.push(format!("replica_announced:{is_announced}"));
         lines
     }
 }
@@ -816,10 +819,10 @@ pub async fn first_of<T>(one: impl Future<Output = T>, other: impl Future<Output
     .await
 }
 
-pub fn accept(port: &Key, client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
+pub fn accept(place: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
     let primary = PRIMARY.lock().ok()?;
     let is_whole = primary.as_ref().is_none_or(Primary::is_linked);
-    client.follower = is_whole.then(|| port.clone());
+    client.follower = is_whole.then(|| place.to_vec());
     replies.extend([NO_LINK, "+OK\r\n"][usize::from(is_whole)].as_bytes());
     Some(())
 }
@@ -832,14 +835,18 @@ pub fn has_whole(replies: &mut Vec<u8>) -> Option<bool> {
 }
 
 pub async fn feed(
-    port: &[u8],
+    place: &[Key],
     client: &Client,
     input: &mut Reader<'_>,
     output: &mut Writer<'_>,
 ) -> Result<()> {
     let host = input.socket().peer_addr()?.ip().to_string();
+    let announced = place
+        .get(1)
+        .map(|host| String::from_utf8_lossy(host).into());
+    let host = announced.unwrap_or(host);
     client.listed.set(REPLICA, true);
-    let feed = Feed::new(client.id, host, port, client.task.clone());
+    let feed = Feed::new(client.id, host, &place[0], client.task.clone());
     counts::add(WHOLE_SYNCS, 1);
     client.listed.note_messages(&feed.waiting);
     let (confirmed, heard) = (feed.confirmed.clone(), feed.heard.clone());
@@ -957,6 +964,21 @@ pub fn wait(
         Err(error) => replies.extend(error.as_bytes()),
     }
     Some(())
+}
+
+pub fn announce_host(host: Vec<u8>) {
+    *hold(&ANNOUNCED_HOST) = host;
+}
+
+pub fn announced_host() -> Vec<u8> {
+    hold(&ANNOUNCED_HOST).clone()
+}
+
+fn announced_port() -> String {
+    match SETTINGS[REPLICA_PORT].get() {
+        0 => PORT.load(Relaxed).to_string(),
+        port => port.to_string(),
+    }
 }
 
 pub fn set_login(name: &str, value: &[u8]) {
@@ -1229,8 +1251,10 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
         *hands_over = false;
         failover::note_taken();
     }
-    let port = PORT.load(Relaxed).to_string();
-    let words = [b"HOTKEEP.FOLLOW", port.as_bytes()];
+    let (port, host) = (announced_port().into_bytes(), announced_host());
+    let host = Some(&*host).filter(|host| !host.is_empty());
+    let mut words = vec![&b"HOTKEEP.FOLLOW"[..], &port];
+    words.extend(host);
     let line = ask_line(&words, &mut input, &mut output).await?;
     let link = Link {
         input,
@@ -1240,7 +1264,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
         round,
     };
     if line.starts_with(NO_COMMAND) {
-        return valkey_copy::follow(link, &port).await;
+        return valkey_copy::follow(link, &port, host).await;
     }
     line.starts_with(b"+").then_some(()).ok_or("refused")?;
     follow_hotkeep(link).await

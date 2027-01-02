@@ -51,13 +51,15 @@ pub struct Place {
     in_multi: bool,
 }
 
-pub fn list_steps(port: &str) -> [Vec<&[u8]>; 4] {
-    [
+pub fn list_steps<'a>(port: &'a [u8], host: Option<&'a [u8]>) -> Vec<Vec<&'a [u8]>> {
+    let mut steps: Vec<Vec<&[u8]>> = vec![
         vec![b"PING"],
-        vec![b"REPLCONF", b"listening-port", port.as_bytes()],
+        vec![b"REPLCONF", b"listening-port", port],
         vec![b"REPLCONF", b"capa", b"eof", b"capa", b"psync2"],
         vec![b"REPLCONF", b"version", VERSION],
-    ]
+    ];
+    steps.extend(host.map(|host| vec![&b"REPLCONF"[..], b"ip-address", host]));
+    steps
 }
 
 pub fn is_accepted(step: &[&[u8]], line: &[u8]) -> bool {
