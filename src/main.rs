@@ -169,6 +169,7 @@ mod values;
 mod watch;
 mod whole;
 mod writer;
+mod zone;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Key = Box<[u8]>;
@@ -4987,16 +4988,18 @@ fn check_client_name(name: &[u8]) -> std::result::Result<(), &'static str> {
 
 fn describe_server(Client { id, protocol, .. }: &Client) -> Vec<u8> {
     let version = env!("CARGO_PKG_VERSION");
-    let start = if *protocol == 3 { "%6" } else { "*12" };
+    let zone = zone::describe();
+    let count = 6 + usize::from(!zone.is_empty());
+    let (kind, size) = [('*', 2), ('%', 1)][usize::from(*protocol == 3)];
     let fields = [
-        start,
+        &format!("{kind}{}", count * size),
         "$6\r\nserver\r\n$7\r\nhotkeep",
         &format!("$7\r\nversion\r\n${}\r\n{version}", version.len()),
         &format!("$5\r\nproto\r\n:{protocol}\r\n$2\r\nid\r\n:{id}"),
         &format!("$4\r\nmode\r\n${}\r\n{}", mode().len(), mode()),
         "$4\r\nrole\r\n$6\r\nmaster\r\n",
     ];
-    fields.join("\r\n").into_bytes()
+    [fields.join("\r\n").into_bytes(), zone].concat()
 }
 
 fn wrong_number(name: &[u8], replies: &mut Vec<u8>) {
