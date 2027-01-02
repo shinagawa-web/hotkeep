@@ -1,6 +1,7 @@
 use std::ffi::{CStr, c_char};
 use std::sync::LazyLock;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
 use std::{mem, process};
 
 use libc::{RUSAGE_SELF, getrusage, timeval, uname};
@@ -215,12 +216,20 @@ fn show_time(time: timeval) -> String {
     format!("{}.{:06}", time.tv_sec, time.tv_usec)
 }
 
+fn show_active_time() -> String {
+    let workers = scripts::WORKERS.get().into_iter().flatten();
+    let times = workers.map(|worker| worker.metrics().worker_total_busy_duration(0));
+    let time = times.sum::<Duration>();
+    format!("{}.{:06}", time.as_secs(), time.subsec_micros())
+}
+
 fn describe_processor() -> Option<String> {
     let mut usage = unsafe { mem::zeroed() };
     unsafe { getrusage(RUSAGE_SELF, &mut usage) };
     let fields = [
         ("used_cpu_sys", show_time(usage.ru_stime)),
         ("used_cpu_user", show_time(usage.ru_utime)),
+        ("used_active_time_main_thread", show_active_time()),
     ];
     write_section("CPU", &fields)
 }
