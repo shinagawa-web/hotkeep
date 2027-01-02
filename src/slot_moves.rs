@@ -1,5 +1,21 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::mem;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Duration;
+
+use tokio::time::sleep;
+
+use crate::cluster::{self, map};
 use crate::cluster_state::{Cluster, Id};
-use crate::{Key, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, cluster, shorten};
+use crate::measures::hold;
+use crate::migrate::{self, Target, until_free};
+use crate::slots::{SLOTS, find_slot};
+use crate::{
+    Key, Locks, NOT_A_NUMBER, Outcome, PIECE, SHARDS, SYNTAX_ERROR, Value, bulk, bulks, hash_key,
+    keys, lock_shard, now, shorten, values, write_integer,
+};
 
 const ONLY_PRIMARIES: &str = "-ERR Slot migration can only be used on primary nodes.\r\n";
 const BY_HAND: [&str; 2] = [
@@ -14,7 +30,446 @@ const TWO_MOVES: &str = "-ERR Slot ranges in migrations overlap\r\n";
 const TO_MYSELF: &str = "-ERR Target node can not be this node.\r\n";
 const ID_LENGTH: usize = 40;
 
+const NOT_READY: &str = "-ERR The slots cannot move to this server\r\n";
+const ENDED: &str = "-ERR This move has ended\r\n";
+const STILL_TAKING: &str = "-TRYAGAIN The slots are being taken\r\n";
+const OK: &str = "+OK\r\n";
+const EMPTIED: &str = "The data was removed during the move";
+const LOST: &str = "The slots belong to another server now";
+const SILENT: &str = "No message of the source came in time";
+const REFUSED: &str = "The target did not take the slots";
+const COPYING: &str = "replicating";
+const TAKING: &str = "taking";
+const SUCCESS: &str = "success";
+const FAILED: &str = "failed";
+const MOST_MOVES: usize = 1000;
+const MOST_ROUNDS: usize = 100;
+const FEW_KEYS: usize = 100;
+const ASK_PAUSE: Duration = Duration::from_millis(100);
+
+static MOVES: Mutex<Vec<Move>> = Mutex::new(Vec::new());
+static MOVING: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
+static CHANGES: Mutex<Changes> = Mutex::new(Changes {
+    keys: BTreeSet::new(),
+    emptied: BTreeSet::new(),
+});
+
 type Range = (usize, usize);
+type Ranges = Vec<Range>;
+type Staged = BTreeMap<Key, (Value, i64)>;
+
+struct Changes {
+    keys: BTreeSet<(usize, Key)>,
+    emptied: BTreeSet<usize>,
+}
+
+struct Move {
+    name: String,
+    is_export: bool,
+    ranges: Ranges,
+    source: Id,
+    target: Id,
+    created: i64,
+    updated: i64,
+    state: &'static str,
+    answer: &'static str,
+    message: String,
+    staged: Staged,
+}
+
+struct Export {
+    name: String,
+    ranges: Ranges,
+    source: Id,
+    target: Id,
+}
+
+impl Move {
+    fn new(export: &Export, is_export: bool) -> Move {
+        Move {
+            name: export.name.clone(),
+            is_export,
+            ranges: export.ranges.clone(),
+            source: export.source,
+            target: export.target,
+            created: now(),
+            updated: now(),
+            state: COPYING,
+            answer: ENDED,
+            message: String::new(),
+            staged: Staged::new(),
+        }
+    }
+
+    fn is_going_on(&self) -> bool {
+        [COPYING, TAKING].contains(&self.state)
+    }
+
+    fn change(&mut self, state: &'static str, answer: &'static str) {
+        (self.state, self.answer, self.updated) = (state, answer, now());
+    }
+
+    fn fail(&mut self, message: String) {
+        self.change(FAILED, ENDED);
+        self.message = message;
+        self.staged.clear();
+    }
+
+    fn show(&self, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+        let ranges = self.ranges.iter();
+        let ranges: Vec<_> = ranges
+            .map(|(first, last)| format!("{first}-{last}"))
+            .collect();
+        let texts = [
+            ("name", self.name.clone()),
+            (
+                "operation",
+                ["IMPORT", "EXPORT"][usize::from(self.is_export)].into(),
+            ),
+            ("slot_ranges", ranges.join(" ")),
+            ("target_node", self.target.to_string()),
+            ("source_node", self.source.to_string()),
+        ];
+        replies.extend(map(protocol, 12).into_bytes());
+        write_texts(&texts, replies)?;
+        let updated = self.updated / 1000;
+        let times = [
+            ("create_time", self.created / 1000),
+            ("last_update_time", updated),
+            ("last_ack_time", updated),
+        ];
+        write_numbers(&times, replies)?;
+        let state = ("state", self.state.to_string());
+        write_texts(&[state, ("message", self.message.clone())], replies)?;
+        write_numbers(&[("cow_size", 0), ("remaining_repl_size", 0)], replies)
+    }
+}
+
+fn write_texts(texts: &[(&str, String)], replies: &mut Vec<u8>) -> Option<()> {
+    let mut texts = texts.iter().flat_map(|(name, text)| [*name, text]);
+    texts.try_for_each(|text| bulk(text.as_bytes(), replies))
+}
+
+fn write_numbers(numbers: &[(&str, i64)], replies: &mut Vec<u8>) -> Option<()> {
+    for (name, number) in numbers {
+        bulk(name.as_bytes(), replies)?;
+        write_integer(b':', *number, replies);
+    }
+    Some(())
+}
+
+pub fn show(protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+    let moves = hold(&MOVES);
+    write!(replies, "*{}\r\n", moves.len()).ok()?;
+    let mut moves = moves.iter().rev();
+    moves.try_for_each(|known| known.show(protocol, replies))
+}
+
+pub fn note_change(number: usize, key: &[u8]) {
+    let slot = number % SHARDS;
+    if MOVING[slot].load(Relaxed) {
+        hold(&CHANGES).keys.insert((slot, key.into()));
+    }
+}
+
+pub fn note_emptied(number: usize) {
+    let slot = number % SHARDS;
+    if MOVING[slot].load(Relaxed) {
+        hold(&CHANGES).emptied.insert(slot);
+    }
+}
+
+fn list_slots(ranges: &Ranges) -> Vec<usize> {
+    let ranges = ranges.iter();
+    ranges.flat_map(|(first, last)| *first..=*last).collect()
+}
+
+fn find_ranges(words: &[Key]) -> Result<Ranges, String> {
+    let (pairs, rest) = words.as_chunks::<2>();
+    let is_whole = rest.is_empty() && !pairs.is_empty();
+    is_whole.then_some(()).ok_or(SYNTAX_ERROR)?;
+    pairs.iter().map(|pair| read_range(pair)).collect()
+}
+
+fn read_move(rest: &mut &[Key]) -> Result<Export, String> {
+    let mut words = rest.iter();
+    let place = words.position(|word| word.eq_ignore_ascii_case(b"NODE"));
+    let (ranges, after) = rest.split_at(place.ok_or(SYNTAX_ERROR)?);
+    let target = after.get(1).ok_or(SYNTAX_ERROR)?;
+    *rest = &after[2..];
+    Ok(Export {
+        name: cluster::new_id().to_string(),
+        ranges: find_ranges(&ranges[1..])?,
+        source: cluster::my_id(),
+        target: cluster::find_known(target).ok_or(NOT_READY)?,
+    })
+}
+
+fn read_moves(mut words: &[Key], moves: &[Move]) -> Result<Vec<Export>, String> {
+    cluster::check_moves(words)?;
+    let going_on = moves.iter().filter(|known| known.is_going_on());
+    let mut taken: BTreeSet<_> = going_on
+        .flat_map(|known| list_slots(&known.ranges))
+        .collect();
+    let mut exports = Vec::new();
+    while !words.is_empty() {
+        let export = read_move(&mut words)?;
+        for slot in list_slots(&export.ranges) {
+            let error = format!("-ERR I am already migrating slot {slot}.\r\n");
+            taken.insert(slot).then_some(()).ok_or(error)?;
+        }
+        exports.push(export);
+    }
+    Ok(exports)
+}
+
+fn note_move(moves: &mut Vec<Move>, known: Move) {
+    moves.push(known);
+    moves.drain(..moves.len().saturating_sub(MOST_MOVES));
+}
+
+pub fn start(words: &[Key], replies: &mut Vec<u8>) {
+    let mut moves = hold(&MOVES);
+    let exports = read_moves(words, &moves);
+    let reply = exports.map(|exports| {
+        for export in exports {
+            note_move(&mut moves, Move::new(&export, true));
+            set_moving(&list_slots(&export.ranges), true);
+            cluster::run_beside(move_slots(export));
+        }
+        OK.to_string()
+    });
+    replies.extend(reply.unwrap_or_else(|error| error).into_bytes());
+}
+
+async fn move_slots(export: Export) {
+    let slots = list_slots(&export.ranges);
+    let result = copy_and_give(&export, &slots).await;
+    set_moving(&slots, false);
+    forget_changes(&slots);
+    let is_given = result.is_ok();
+    until_free(|| cluster::end_hold(&slots, is_given.then_some(export.target))).await;
+    let mut moves = hold(&MOVES);
+    let known = moves.iter_mut().find(|known| known.name == export.name);
+    known.into_iter().for_each(|known| match &result {
+        Ok(()) => known.change(SUCCESS, OK),
+        Err(message) => known.fail(message.trim_end().into()),
+    });
+}
+
+fn set_moving(slots: &[usize], is_moving: bool) {
+    for slot in slots {
+        MOVING[*slot].store(is_moving, Relaxed);
+    }
+}
+
+impl Changes {
+    fn take_keys(&mut self, slots: &BTreeSet<usize>) -> Vec<Key> {
+        let changed = self.keys.extract_if(.., |(slot, _)| slots.contains(slot));
+        changed.map(|(_, key)| key).collect()
+    }
+}
+
+fn forget_changes(slots: &[usize]) {
+    let slots: BTreeSet<_> = slots.iter().copied().collect();
+    let mut changes = hold(&CHANGES);
+    changes.take_keys(&slots);
+    changes.emptied = &changes.emptied - &slots;
+}
+
+fn take_changes(slots: &[usize]) -> Result<Vec<Key>, String> {
+    let slots: BTreeSet<_> = slots.iter().copied().collect();
+    let mut changes = hold(&CHANGES);
+    let is_kept = changes.emptied.is_disjoint(&slots);
+    is_kept.then_some(()).ok_or(EMPTIED)?;
+    Ok(changes.take_keys(&slots))
+}
+
+async fn open(export: &Export) -> Result<Target, String> {
+    let address = cluster::find_address(export.target).ok_or(LOST)?;
+    Target::open(&address, cluster::silence()).await
+}
+
+fn write_start(export: &Export) -> Vec<u8> {
+    let ranges = export.ranges.iter();
+    let ranges = ranges.flat_map(|(first, last)| [first.to_string(), last.to_string()]);
+    let words = ["CLUSTER", "SYNCSLOTS", "HOTKEEP.START", &export.name].map(String::from);
+    let words = words.into_iter().chain([export.source.to_string()]);
+    let words: Vec<_> = words.chain(ranges).collect();
+    let mut request = Vec::new();
+    bulks('*', words.len(), words.iter(), &mut request);
+    request
+}
+
+async fn copy_and_give(export: &Export, slots: &[usize]) -> Result<(), String> {
+    let mut target = open(export).await?;
+    target.ask(&write_start(export), 1).await?;
+    for slot in slots {
+        send_keys(
+            &mut target,
+            &export.name,
+            until_free(|| list_keys(*slot)).await,
+        )
+        .await?;
+    }
+    for _ in 0..MOST_ROUNDS {
+        let changed = take_changes(slots)?;
+        let is_last = changed.len() <= FEW_KEYS;
+        send_keys(&mut target, &export.name, changed).await?;
+        if is_last {
+            break;
+        }
+    }
+    let is_held = until_free(|| cluster::hold_slots(slots)).await;
+    is_held.then_some(()).ok_or(LOST)?;
+    send_keys(&mut target, &export.name, take_changes(slots)?).await?;
+    let is_taken = ask_until_known(export, slots).await;
+    is_taken.then_some(()).ok_or(REFUSED.into())
+}
+
+async fn ask_until_known(export: &Export, slots: &[usize]) -> bool {
+    let (mut known, mut pause) = (None, Duration::ZERO);
+    while known.is_none() {
+        sleep(pause).await;
+        pause = ASK_PAUSE;
+        let is_lost = !cluster::owns(slots, export.source);
+        known = ask_to_take(export).await.or(is_lost.then_some(true));
+        cluster::hold_others(known.is_some());
+    }
+    known == Some(true)
+}
+
+async fn ask_to_take(export: &Export) -> Option<bool> {
+    let mut target = open(export).await.ok()?;
+    let words = ["CLUSTER", "SYNCSLOTS", "HOTKEEP.TAKE", &export.name];
+    let mut request = Vec::new();
+    bulks('*', words.len(), words.iter(), &mut request);
+    let answer = target.ask_once(&request).await?;
+    let error = answer.clone().err().unwrap_or_default();
+    let is_early = migrate::is_error(&error, STILL_TAKING);
+    (!is_early).then_some(answer.is_ok())
+}
+
+fn list_keys(slot: usize) -> Option<Vec<Key>> {
+    keys::read_present(slot, &mut Locks::new(0), |table| {
+        let items = table.rows.items.iter();
+        items.map(|item| Key::from(item.key())).collect()
+    })
+}
+
+fn write_key(name: &str, key: &Key, requests: &mut Vec<u8>) -> Option<()> {
+    let hash = hash_key(key);
+    let mut held = Locks::new(0);
+    let shard = lock_shard(hash, &mut held)?;
+    let found = shard.get(hash, key);
+    let found = found.map(|item| (values::to_bytes(item.value()), item.expiry()));
+    let (bytes, expiry) = found.unwrap_or_default();
+    let expiry = expiry.max(0).to_string();
+    let start = [&b"CLUSTER"[..], b"SYNCSLOTS", b"HOTKEEP.KEY"];
+    let words = [name.as_bytes(), key, expiry.as_bytes(), &bytes];
+    bulks('*', 7, start.iter().chain(&words), requests)
+}
+
+async fn send_keys(target: &mut Target, name: &str, keys: Vec<Key>) -> Result<(), String> {
+    let mut keys = keys.iter().peekable();
+    while keys.peek().is_some() {
+        let (mut requests, mut count) = (Vec::new(), 0);
+        while requests.len() < PIECE
+            && let Some(key) = keys.next()
+        {
+            until_free(|| write_key(name, key, &mut requests)).await;
+            count += 1;
+        }
+        target.ask(&requests, count).await?;
+    }
+    Ok(())
+}
+
+pub fn end_silent() {
+    let limit = now() - cluster::silence().as_millis() as i64;
+    let mut moves = hold(&MOVES);
+    let silent = moves.iter_mut().filter(|known| {
+        let is_waiting = !known.is_export & (known.state == COPYING);
+        is_waiting & (known.updated < limit)
+    });
+    silent.for_each(|known| known.fail(SILENT.into()));
+}
+
+fn begin(name: &Key, source: &Key, ranges: &[Key]) -> Result<(), String> {
+    let ranges = find_ranges(ranges)?;
+    let source = cluster::find_known(source).ok_or(NOT_READY)?;
+    let slots = list_slots(&ranges);
+    let is_ready = cluster::owns(&slots, source) && cluster::can_take();
+    is_ready.then_some(()).ok_or(NOT_READY)?;
+    let export = Export {
+        name: String::from_utf8_lossy(name).into(),
+        ranges,
+        source,
+        target: cluster::my_id(),
+    };
+    note_move(&mut hold(&MOVES), Move::new(&export, false));
+    Ok(())
+}
+
+fn find_import<'a>(moves: &'a mut [Move], name: &[u8]) -> Option<&'a mut Move> {
+    let mut moves = moves.iter_mut().filter(|known| !known.is_export);
+    moves.find(|known| known.name.as_bytes() == name)
+}
+
+fn stage(name: &Key, key: &Key, [time, bytes]: [&Key; 2]) -> Result<(), String> {
+    let is_gone = bytes.is_empty();
+    let value = (!is_gone).then(|| migrate::read_value(time, bytes, true));
+    let value = value.transpose()?;
+    let mut moves = hold(&MOVES);
+    let known = find_import(&mut moves, name);
+    let known = known.filter(|known| known.state == COPYING).ok_or(ENDED)?;
+    let slot = find_slot(key);
+    let mut ranges = known.ranges.iter();
+    let is_inside = ranges.any(|(first, last)| (*first..=*last).contains(&slot));
+    is_inside.then_some(()).ok_or(NOT_READY)?;
+    known.updated = now();
+    known.staged.remove(key);
+    known.staged.extend(value.map(|value| (key.clone(), value)));
+    Ok(())
+}
+
+fn start_to_take(name: &Key, slots: &[usize]) -> Result<Staged, &'static str> {
+    let mut moves = hold(&MOVES);
+    let known = find_import(&mut moves, name).ok_or(ENDED)?;
+    let is_ready = known.state == COPYING && cluster::owns(slots, known.source);
+    let is_ready = is_ready && cluster::can_take();
+    is_ready.then_some(()).ok_or(known.answer)?;
+    known.change(TAKING, STILL_TAKING);
+    Ok(mem::take(&mut known.staged))
+}
+
+fn end_import(name: &Key) {
+    let mut moves = hold(&MOVES);
+    let known = find_import(&mut moves, name).into_iter();
+    known.for_each(|known| known.change(SUCCESS, OK));
+}
+
+fn take(words: &[Key], held: &mut Locks) -> Option<Result<(), String>> {
+    let name = words.first().cloned().unwrap_or_default();
+    let slots = find_import(&mut hold(&MOVES), &name).map(|known| list_slots(&known.ranges));
+    let slots = slots.unwrap_or_default();
+    keys::lock(slots.iter().copied(), held)?;
+    let taken = start_to_take(&name, &slots).map(|staged| {
+        let taken = cluster::take_slots(&slots, staged, held);
+        taken.map(|()| end_import(&name))
+    });
+    taken.map_err(String::from).transpose()
+}
+
+pub fn receive(words: &[Key], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+    let done = match (&*words[0], &words[1..]) {
+        (b"HOTKEEP.START", [name, source, ranges @ ..]) => begin(name, source, ranges),
+        (b"HOTKEEP.KEY", [name, key, time, bytes]) => stage(name, key, [time, bytes]),
+        (_, words) => take(words, held)?,
+    };
+    replies.extend(done.map_or_else(|error| error, |()| OK.into()).into_bytes());
+    Some(())
+}
 
 fn overlaps(one: &Range, other: &Range) -> bool {
     one.0 <= other.1 && other.0 <= one.1
