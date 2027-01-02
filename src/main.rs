@@ -2843,6 +2843,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
     let mut request = Vec::new();
     let mut meter = Meter::default();
     let mut fetched = 0;
+    let mut link = None;
     loop {
         if input.buffer().is_empty() {
             if !replies.is_empty() {
@@ -2889,7 +2890,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 continue;
             }
             Ok(()) if logged_in && cluster::is_on() && *request[0] == *cluster::MESSAGE => {
-                cluster::receive(&request[1..], input.socket().as_ref())
+                cluster::receive(&request[1..], input.socket().as_ref(), &mut link)
             }
             Ok(()) => {
                 let is_usual =

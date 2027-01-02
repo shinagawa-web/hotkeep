@@ -78,6 +78,8 @@ INFO
     Describe the state of the cluster.
 KEYSLOT <key>
     Show the slot of a key.
+LINKS
+    List the links between this node and the others.
 MEET <ip> <port> [<bus-port>]
     Connect this node with another one.
 MYID
@@ -92,6 +94,8 @@ REPLICATE <node-id>
     Make this node a replica of a primary.
 RESET [HARD|SOFT]
     Forget the other nodes and all slots, with HARD also the id of this node.
+SAVECONFIG
+    Write the file of the cluster at once.
 SET-CONFIG-EPOCH <epoch>
     Set the config epoch of a new node.
 SETSLOT <slot> (IMPORTING <node-id>|MIGRATING <node-id>|STABLE|NODE <node-id>)
