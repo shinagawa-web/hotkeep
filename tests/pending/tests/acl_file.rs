@@ -198,6 +198,10 @@ fn a_wrong_file_changes_nothing() {
                 "{path}:1: The specified ACL role does not exist. {path}:2: Syntax error. "
             ),
         ),
+        (
+            "user a\tb on",
+            format!("'{path}:1: username 'a\tb' contains invalid characters. "),
+        ),
         ("user a (+get", format!("{path}:1: Unmatched parenthesis in selector definition.")),
     ] {
         users.write(text);
