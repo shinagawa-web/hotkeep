@@ -220,7 +220,7 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--replica-read-only yes|no] \
     [--replica-ignore-maxmemory yes|no] \
     [--shutdown-timeout <seconds>] [--stop-writes-on-bgsave-error yes|no] \
-    [--client-query-buffer-limit <bytes>] \
+    [--client-query-buffer-limit <bytes>] [--hll-sparse-max-bytes <bytes>] \
     [--maxmemory-clients <bytes>|<percent>%] \
     [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
     volatile-random|volatile-ttl|noeviction] [--notify-keyspace-events <letters>]";

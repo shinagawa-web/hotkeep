@@ -8,7 +8,7 @@ use crate::{
 use KeyPlaces::{
     AfterStreams, All, AllAfterFirst, AllButLast, AllNotInMulti, AllShards, Counted, CountedPairs,
     EverySecond, First, FirstAndStored, FirstTwo, Migrated, NotInMulti, Nothing, OfSubcommand,
-    Sorted, TargetAndCounted, TimeoutAndCounted,
+    Second, Sorted, TargetAndCounted, TimeoutAndCounted,
 };
 use Kind::{
     Blocking, Connections, Hashes, Keys, Lists, Nearby, Operating, Places, Scripts, Server, Sets,
@@ -81,6 +81,7 @@ pub enum KeyPlaces {
     AllNotInMulti,
     AfterStreams,
     OfSubcommand,
+    Second,
 }
 
 pub enum Shards {
@@ -219,7 +220,9 @@ commands! {
         b"MSETNX" => (Strings, 3..=MANY, EverySecond),
         b"PFADD" => (Strings, 2..=MANY, First),
         b"PFCOUNT" => (Strings, 2..=MANY, All),
+        b"PFDEBUG" => (Strings, 3..=3, Second),
         b"PFMERGE" => (Strings, 2..=MANY, All),
+        b"PFSELFTEST" => (Strings, 1..=1, Nothing),
         b"PSETEX" => (Strings, 4..=4, First),
         b"SET" => (Strings, 3..=MANY, First),
         b"SETBIT" => (Strings, 4..=4, First),
@@ -544,6 +547,7 @@ pub fn is_write(name: &[u8]) -> bool {
             | b"MSETEX"
             | b"MSETNX"
             | b"PFADD"
+            | b"PFDEBUG"
             | b"PFMERGE"
             | b"PSETEX"
             | b"SET"
@@ -643,7 +647,7 @@ fn adds_data(name: &[u8], request: &[Key]) -> bool {
         | b"GEORADIUS" | b"GEORADIUSBYMEMBER" | b"GEOSEARCHSTORE" | b"GETSET" | b"HINCRBY"
         | b"HINCRBYFLOAT" | b"HMSET" | b"HSET" | b"HSETEX" | b"HSETNX" | b"INCR" | b"INCRBY"
         | b"INCRBYFLOAT" | b"INCREX" | b"LINSERT" | b"LMOVE" | b"LPUSH" | b"LPUSHX" | b"LSET"
-        | b"MSET" | b"MSETEX" | b"MSETNX" | b"PFADD" | b"PFMERGE" | b"PHMSET" | b"PHSET"
+        | b"MSET" | b"MSETEX" | b"MSETNX" | b"PFADD" | b"PFDEBUG" | b"PFMERGE" | b"PHMSET" | b"PHSET"
         | b"PSETEX" | b"RESTORE" | b"RESTORE-ASKING" | b"RPOPLPUSH" | b"RPUSH" | b"RPUSHX"
         | b"SADD" | b"SDIFFSTORE" | b"SET" | b"SETBIT" | b"SETEX" | b"SETNX" | b"SETRANGE"
         | b"SINTERSTORE" | b"SORT" | b"SUNIONSTORE" | b"XADD" | b"XSETID" | b"ZADD"
@@ -747,6 +751,7 @@ fn find_keys<'a>(
     let (first, rest, step) = match places {
         Nothing | AllShards | NotInMulti => (&[][..], &[][..], 1),
         First => (&request[1..2], &[][..], 1),
+        Second => (&request[2..3], &[][..], 1),
         OfSubcommand => (request.get(2..3).unwrap_or_default(), &[][..], 1),
         FirstTwo => (&request[1..3], &[][..], 1),
         All | AllNotInMulti => (&request[1..], &[][..], 1),

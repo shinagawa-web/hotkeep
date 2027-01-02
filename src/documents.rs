@@ -135,6 +135,7 @@ const ARGUMENTS: &str = "\
     &pair(@key value) = mset msetnx\n\
     #numkeys &pair(@key value) {one} ?expiration[{ends}|KEEPTTL] = msetex\n\
     @key ?&element = pfadd\n\
+    subcommand @key = pfdebug\n\
     @destination ?&@@source = pfmerge\n\
     @key &field = hdel hmget\n\
     @key field = hexists hget hstrlen\n\

@@ -2,7 +2,8 @@ use std::iter;
 use std::ops::Range;
 
 use crate::hyperloglog::{DAMAGED, EXACT_RANK, NOT_VALID, REGISTER_BITS, REGISTERS, Sums};
-use crate::{Key, Outcome};
+use crate::measures::{SETTINGS, SPARSE_BYTES};
+use crate::{Key, Outcome, random};
 
 const MARK: &[u8] = b"HYLL";
 pub const NEW: &[u8] = b"HYLL\x01\0\0\0\0\0\0\0\0\0\0\x80\x7f\xff";
@@ -14,7 +15,6 @@ const HEADER: usize = COUNT + size_of::<u64>();
 const NOT_COUNTED: u64 = 1 << 63;
 const OLD_COUNT: u8 = 1 << 7;
 const DENSE_LENGTH: usize = HEADER + REGISTERS / 4 * 3;
-const SPARSE_LIMIT: usize = 3000;
 const SPARSE_RANKS: u8 = 32;
 const SHORT_ZEROS: usize = 64;
 const FILLED: u8 = 1 << 7;
@@ -33,6 +33,13 @@ const INNER_FROM_SAME: &[u8] = [[0, 0xf0, 0x30]; PACKED_TOGETHER / 3].as_flatten
 const PACKED_FROM_SAME: &[u8] = [[0, 0x0f, 0x03]; PACKED_TOGETHER / 3].as_flattened();
 const PACKED_FROM_NEXT: &[u8] = [[0xc0, 0xf0, 0]; PACKED_TOGETHER / 3].as_flattened();
 const WORD: usize = 6;
+const SPARSE_TESTED: usize = 100;
+const MOST_TESTED: usize = 1_000_000;
+const ERROR: f64 = 1.04 / 128.0;
+const BAD_REGISTER: &str = "-ERR TESTFAILED a register has another value\r\n";
+const BAD_FORM: &str = "-ERR TESTFAILED sparse encoding not used\r\n";
+const BAD_MATCH: &str = "-ERR TESTFAILED dense/sparse disagree\r\n";
+const BAD_COUNT: &str = "-ERR TESTFAILED Too big error\r\n";
 
 type Block = [u8; PACKED_TOGETHER];
 
@@ -46,6 +53,10 @@ const FIRST: Place = Place {
     offset: HEADER,
     register: 0,
 };
+
+fn sparse_limit() -> usize {
+    SETTINGS[SPARSE_BYTES].get() as usize
+}
 
 pub fn is_shared(text: &[u8]) -> bool {
     text.starts_with(MARK)
@@ -194,9 +205,10 @@ fn start(kind: u8) -> Vec<u8> {
 
 pub fn pack(ranks: &[u8]) -> Vec<u8> {
     let mut text = start(SPARSE);
+    let limit = sparse_limit();
     for run in ranks.chunk_by(|one, other| one == other) {
         write_run(&mut text, run.len(), run[0]);
-        if text.len() > SPARSE_LIMIT || run[0] > SPARSE_RANKS {
+        if text.len() > limit || run[0] > SPARSE_RANKS {
             let mut text = start(DENSE);
             write_dense(&mut text, ranks);
             return text;
@@ -272,7 +284,7 @@ fn raise_sparse(text: &mut Vec<u8>, from: &mut Place, register: usize, rank: u8)
     }
     let runs = split_at(register, rank, place.register, next.register, old);
     let length = text.len() - (next.offset - place.offset) + runs.len();
-    if rank > SPARSE_RANKS || length > SPARSE_LIMIT.max(text.len()) {
+    if rank > SPARSE_RANKS || length > sparse_limit().max(text.len()) {
         return None;
     }
     text.splice(place.offset..next.offset, runs);
@@ -444,4 +456,81 @@ pub fn merge(target: &mut Vec<u8>, texts: &[&[u8]]) {
             raise(target, &mut from, register, rank);
         }
     }
+}
+
+pub fn name_form(text: &[u8]) -> Outcome<&'static str> {
+    check_header(text)?;
+    Ok(["dense", "sparse"][usize::from(text[KIND])])
+}
+
+pub fn become_dense(text: &mut Vec<u8>) -> Outcome<bool> {
+    let is_sparse = check(text)?[KIND] == SPARSE;
+    if is_sparse {
+        make_dense(text);
+    }
+    Ok(is_sparse)
+}
+
+/// The runs in the words of Valkey: `z` and `Z` for empty registers in one and two bytes, `v` for
+/// a value and how many registers have it.
+pub fn list_runs(text: &[u8]) -> Outcome<String> {
+    check_header(text)?;
+    if text[KIND] == DENSE {
+        return Err("-ERR HLL encoding is not sparse\r\n");
+    }
+    let mut shown = Vec::new();
+    let mut rest = &text[HEADER..];
+    while let Some((length, rank, after)) = split_run(rest) {
+        let is_long = rest[0] >> RANK_BITS == 1;
+        if is_long && rest.len() == 1 {
+            return Err(DAMAGED);
+        }
+        shown.push(match (rank, is_long) {
+            (0, false) => format!("z:{length}"),
+            (0, true) => format!("Z:{length}"),
+            _ => format!("v:{rank},{length}"),
+        });
+        rest = after;
+    }
+    Ok(shown.join(" "))
+}
+
+fn test_registers() -> Outcome<()> {
+    let mut ranks = [0; REGISTERS];
+    for rank in &mut ranks {
+        *rank = random() as u8 % (1 << RANK_BITS);
+    }
+    let mut text = start(DENSE);
+    write_dense(&mut text, &ranks);
+    (split_dense(&text) == ranks)
+        .then_some(())
+        .ok_or(BAD_REGISTER)
+}
+
+/// Adds elements to both forms, which must count the same and about right.
+pub fn test() -> Outcome<()> {
+    test_registers()?;
+    let (mut sparse, mut dense) = (NEW.to_vec(), NEW.to_vec());
+    make_dense(&mut dense);
+    let seed = random() as u64;
+    let mut next = 1;
+    for number in 1..=MOST_TESTED {
+        let (register, rank) = find_place(&(seed ^ number as u64).to_le_bytes());
+        raise(&mut sparse, &mut FIRST.clone(), register, rank);
+        raise_dense(&mut dense, register, rank);
+        if number < next {
+            continue;
+        }
+        next *= 10;
+        let is_short = number <= SPARSE_TESTED && number < sparse_limit() / 8;
+        if is_short && sparse[KIND] != SPARSE {
+            return Err(BAD_FORM);
+        }
+        let [one, other] = [&sparse, &dense].map(|text| estimate(&unpack(&[text])));
+        (one == other).then_some(()).ok_or(BAD_MATCH)?;
+        let most = (ERROR * 6.0 * number as f64).ceil() as u64;
+        let is_near = one.abs_diff(number as i64) <= most;
+        is_near.then_some(()).ok_or(BAD_COUNT)?;
+    }
+    Ok(())
 }
