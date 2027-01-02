@@ -11,7 +11,8 @@ resolver = "3"
 [dependencies]
 libc = "0.2.192"
 mlua = { version = "=0.12.3", default-features = false, features = ["lua51", "vendored"] }
-tikv-jemalloc-ctl = { version = "0.8.0", features = ["stats"] }
+tikv-jemalloc-ctl = { version = "0.8.0", features = ["stats", "use_std"] }
+tikv-jemalloc-sys = "0.8.0"
 tikv-jemallocator = { version = "0.8.0", features = ["disable_cache_oblivious"] }
 tokio = { version = "1.55.0", features = ["net", "rt-multi-thread", "io-util", "signal", "sync", "time"] }
 
