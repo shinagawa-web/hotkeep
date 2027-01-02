@@ -446,9 +446,8 @@ pub fn find_listeners(is_found: impl Fn(&[u8], bool) -> bool) -> BTreeSet<u64> {
         .collect()
 }
 
-pub fn count() -> [usize; 2] {
-    let [names, patterns, _] = &*hold(&CHANNELS);
-    [names.len(), patterns.len()]
+pub fn count() -> [usize; 3] {
+    hold(&CHANNELS).each_ref().map(BTreeMap::len)
 }
 
 pub fn describe(request: &[Key], replies: &mut Vec<u8>) -> Option<()> {

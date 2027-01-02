@@ -108,6 +108,20 @@ fn find_size() -> usize {
     (SETTINGS[BACKLOG_SIZE].get() as usize).max(LEAST_SIZE)
 }
 
+pub fn describe() -> [String; 4] {
+    let size = find_size();
+    let backlog = hold(&BACKLOG);
+    let backlog = backlog.as_ref();
+    let first = backlog.map_or(0, Backlog::first);
+    let length = backlog.map_or(0, |backlog| backlog.kept.len());
+    [
+        format!("repl_backlog_active:{}", u8::from(backlog.is_some())),
+        format!("repl_backlog_size:{size}"),
+        format!("repl_backlog_first_byte_offset:{first}"),
+        format!("repl_backlog_histlen:{length}"),
+    ]
+}
+
 pub fn is_on() -> bool {
     IS_ON.load(Relaxed)
 }

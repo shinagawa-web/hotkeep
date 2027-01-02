@@ -7,6 +7,7 @@ use tokio::io::AsyncWrite;
 use tokio::net::tcp::WriteHalf;
 
 use crate::clients::{Listed, SENT, UNSENT};
+use crate::counts::{self, WRITES};
 
 pub struct Writer<'a> {
     output: WriteHalf<'a>,
@@ -34,6 +35,7 @@ impl AsyncWrite for Writer<'_> {
         let written = Pin::new(&mut self.output).poll_write(context, bytes);
         if let Poll::Ready(Ok(length)) = written {
             self.sent += length;
+            counts::add(WRITES, 1);
             self.listed.note(SENT, self.sent);
         }
         let unsent = bytes.len() * usize::from(written.is_pending());
