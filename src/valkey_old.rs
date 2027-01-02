@@ -69,13 +69,18 @@ pub fn read_zipmap(bytes: &[u8]) -> Option<Vec<Key>> {
     let mut rest = rest.strip_suffix(&[END])?;
     let mut parts = Vec::new();
     while !rest.is_empty() {
-        let length = read_size(&mut rest)?;
+        let length = read_length(&mut rest)?;
         parts.push(read_slice(length, &mut rest)?.into());
-        let length = read_size(&mut rest)?;
+        let length = read_length(&mut rest)?;
         let [free] = read_array(&mut rest)?;
         parts.push(read_slice(length, &mut rest)?.into());
         read_slice(free.into(), &mut rest)?;
     }
     let is_counted = *count == MANY_PAIRS || usize::from(*count) * 2 == parts.len();
     is_counted.then_some(parts)
+}
+
+fn read_length(rest: &mut &[u8]) -> Option<u64> {
+    let is_long = rest.first() == Some(&LONG_SIZE);
+    read_size(rest).filter(|length| !is_long || *length >= LONG_SIZE.into())
 }
