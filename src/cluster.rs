@@ -25,8 +25,8 @@ use crate::cluster_state::{
 };
 use crate::commands::TAKE_NO_KEYS;
 use crate::measures::{
-    ANNOUNCED_BUS_PORT, ANNOUNCED_PORT, BY_HAND_TIME, NODE_TIMEOUT, PING_PERIOD, REPLICA_ORDER,
-    SEEN_PORT, SETTINGS, VALIDITY, hold,
+    ANNOUNCED_BUS_PORT, ANNOUNCED_PORT, BARRIER, BY_HAND_TIME, NODE_TIMEOUT, PING_PERIOD,
+    REPLICA_ORDER, SEEN_PORT, SETTINGS, VALIDITY, hold,
 };
 use crate::slots::{SLOTS, find_slot};
 use crate::{
@@ -535,6 +535,7 @@ impl State {
         self.cluster.by_hand_time = SETTINGS[BY_HAND_TIME].get() as u64;
         self.cluster.needs_all_slots = NEEDS_ALL_SLOTS.is_on();
         self.cluster.joins_takers = JOINS_TAKERS.is_on();
+        self.cluster.barrier = SETTINGS[BARRIER].get() as usize;
         self.announce()?;
         let letters = work(&mut self.cluster)?;
         self.renew();

@@ -39,6 +39,8 @@ const GIVEN_TIME: u64 = 10_000;
 const ASK_AGAIN_PAUSE: u64 = 100;
 const ELECTION_PAUSE: u64 = 500;
 const RANK_PAUSE: u64 = 1000;
+const ALONE_TIME: u64 = 5000;
+const LEAST_TO_LEAVE: usize = 2;
 const NAME_PART: usize = 20;
 const NAME_LEFT_OUT: u8 = 255;
 const SEEN_START: [u8; 8] = *b"HOTKSEEN";
@@ -88,6 +90,8 @@ pub struct Node {
     reads_names: bool,
     /// Whether it never takes over from its primary by itself.
     pub stays_replica: bool,
+    had_replicas: bool,
+    alone_since: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -190,6 +194,7 @@ pub struct Cluster {
     pub is_old: bool,
     pub needs_all_slots: bool,
     pub joins_takers: bool,
+    pub barrier: usize,
     taker: Option<Id>,
     meeting: BTreeMap<Place, Meeting>,
     forgotten: BTreeMap<Id, u64>,
@@ -489,6 +494,7 @@ impl Cluster {
             timeout,
             needs_all_slots,
             joins_takers,
+            barrier: 1,
             taker: None,
             meeting: BTreeMap::new(),
             forgotten: BTreeMap::new(),
@@ -1139,6 +1145,8 @@ impl Cluster {
             name: String::new(),
             reads_names: false,
             stays_replica: false,
+            had_replicas: false,
+            alone_since: None,
         });
         (is_direct | (message.epoch > node.epoch)).then_some(())?;
         let is_same_role = node.primary == message.primary;
@@ -1471,6 +1479,42 @@ impl Cluster {
         (now >= last + LONGEST_SILENCE).then_some(next.id)
     }
 
+    fn list_living_replicas(&self) -> BTreeMap<Id, Vec<Id>> {
+        let mut living = BTreeMap::<_, Vec<_>>::new();
+        for node in self.nodes.values().filter(|node| !node.suspected) {
+            if let Some(primary) = node.primary {
+                living.entry(primary).or_default().push(node.id);
+            }
+        }
+        living
+    }
+
+    fn note_alone(&mut self, living: &BTreeMap<Id, Vec<Id>>, now: u64) {
+        for node in self.nodes.values_mut() {
+            let has_some = living.contains_key(&node.id);
+            node.had_replicas |= has_some | node.primary.is_some();
+            let is_alone = node.had_replicas & !has_some & !node.suspected;
+            let since = node.alone_since.unwrap_or(now);
+            node.alone_since = (is_alone & node.primary.is_none()).then_some(since);
+        }
+    }
+
+    fn find_alone(&self, living: &BTreeMap<Id, Vec<Id>>, now: u64) -> Option<Id> {
+        let primary = self.my_primary().filter(|primary| !primary.suspected)?;
+        let mates = living.get(&primary.id)?;
+        let most = living.values().map(Vec::len).max()?;
+        let is_enough = mates.len() >= most.max(LEAST_TO_LEAVE).max(self.barrier + 1);
+        let moves = is_enough & self.joins_takers & (mates.first() == Some(&self.me));
+        let is_alone = |node: &&Node| {
+            let is_late = node
+                .alone_since
+                .is_some_and(|since| now > since + ALONE_TIME);
+            is_late & self.has_slots(node.id)
+        };
+        let alone = self.nodes.values().find(is_alone);
+        alone.filter(|_| moves).map(|node| node.id)
+    }
+
     pub fn tick(&mut self, now: u64) -> Vec<Letter> {
         self.end_meetings(now);
         self.held.retain(|_, until| now < *until);
@@ -1496,6 +1540,12 @@ impl Cluster {
                 wanted.push((node.place, PING));
             }
         }
+        let living = self.list_living_replicas();
+        self.note_alone(&living, now);
+        let alone = self.find_alone(&living, now);
+        let joined = alone.and_then(|id| self.follow(id));
+        let told = joined.map(|()| self.others()).unwrap_or_default();
+        wanted.extend(told.into_iter().zip(iter::repeat(PONG)));
         wanted.extend(self.give_up(now));
         wanted.extend(self.ask_votes(now).unwrap_or_default());
         self.letters(wanted)

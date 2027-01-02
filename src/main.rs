@@ -194,7 +194,7 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--cluster-announce-ip <address>] [--cluster-announce-port <number>] \
     [--cluster-announce-bus-port <number>] [--cluster-announce-client-port <number>] \
     [--cluster-announce-client-ipv4 <address>] [--cluster-announce-client-ipv6 <address>] \
-    [--cluster-replica-priority <number>] \
+    [--cluster-replica-priority <number>] [--cluster-migration-barrier <number>] \
     [--cluster-replica-no-failover yes|no] \
     [--cluster-preferred-endpoint-type ip|hostname|unknown-endpoint] \
     [--cluster-forward-requests yes|no] \
