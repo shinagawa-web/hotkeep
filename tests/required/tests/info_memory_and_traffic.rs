@@ -113,7 +113,13 @@ fn the_memory_of_the_data_and_the_rest() {
     let server = start_server();
     let connection = &mut server.connect("");
     let before = information(connection);
-    set(connection, b"large", &vec![b'x'; 20 * MEGABYTE as usize]);
+    let mut writer = server.connect("writer: ");
+    set(&mut writer, b"large", &vec![b'x'; 20 * MEGABYTE as usize]);
+    drop(writer);
+    let most = number(&before, "used_memory_overhead") + MEGABYTE;
+    wait_until(connection, "the end of the writer", |text| {
+        number(text, "used_memory_overhead") < most
+    });
     let after = information(connection);
     for text in [&before, &after] {
         let [used, overhead, start, data] = [
