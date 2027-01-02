@@ -134,6 +134,7 @@ mod strings_with_options;
 mod unused;
 mod uses;
 mod valkey_copy;
+mod valkey_feed;
 mod valkey_file;
 mod valkey_format;
 mod valkey_link;
@@ -2978,6 +2979,11 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 send(&mut output, &mut replies).await?;
                 return Box::pin(replicas::feed(&port, client, &mut input, &mut output)).await;
             }
+            if let Some(asked) = client.asked.take() {
+                send(&mut output, &mut replies).await?;
+                let feeding = valkey_feed::feed(asked, client, &mut input, &mut output);
+                return Box::pin(feeding).await;
+            }
             if let Some(wait) = client.wait.take() {
                 client.listed.set(BLOCKED, true);
                 Box::pin(wait.run(&mut input, &mut output, &mut replies)).await?;
@@ -3503,6 +3509,19 @@ async fn answer(
         && let [_, port] = &**request
     {
         return replicas::accept(port, client, replies);
+    }
+    if name == b"REPLCONF" && transaction.is_none() {
+        valkey_feed::announce(request, client, replies);
+        return Some(());
+    }
+    if name == b"PSYNC"
+        && transaction.is_none()
+        && let [_, id, offset] = &**request
+    {
+        if replicas::has_whole(replies)? {
+            valkey_feed::ask(id, offset, client, replies);
+        }
+        return Some(());
     }
     if name == b"MGET"
         && request.len() > 1

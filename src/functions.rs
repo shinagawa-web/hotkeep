@@ -229,6 +229,12 @@ pub fn dump() -> Option<Vec<u8>> {
     Some(to_bytes(&*LIBRARIES.lock().ok()?))
 }
 
+pub fn texts() -> Option<Vec<Key>> {
+    let libraries = LIBRARIES.lock().ok()?;
+    let texts = libraries.all.values().map(|library| library.text.clone());
+    Some(texts.collect())
+}
+
 fn to_bytes(libraries: &Libraries) -> Vec<u8> {
     pack(libraries.all.values().map(|library| &library.text))
 }
