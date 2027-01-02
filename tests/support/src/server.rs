@@ -399,7 +399,12 @@ fn run(mut command: Command, port: u16, arguments: &[String], dir: &Path) -> io:
         .create(true)
         .append(true)
         .open(dir.join("log"))?;
+    let has_file = arguments
+        .first()
+        .is_some_and(|word| !word.starts_with("--"));
+    let (file, arguments) = arguments.split_at(usize::from(has_file));
     command
+        .args(file)
         .args(["--port", &port.to_string()])
         .args(arguments)
         .current_dir(dir)

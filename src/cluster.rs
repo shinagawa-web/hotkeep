@@ -25,7 +25,7 @@ use crate::slots::{SLOTS, find_slot};
 use crate::{
     Key, Locks, NOT_A_NUMBER, Outcome, SHARDS, SYNTAX_ERROR, blocking, bulk, bulks,
     channels, commands, hash_key, keys, lock_shard, migrate, now, parse_number, random, replicas,
-    scripts, show_text, slot_moves, write_integer,
+    scripts, show_text, slot_moves, slot_stats, write_integer,
 };
 
 pub const MESSAGE: &[u8] = b"HOTKEEPMESSAGE";
@@ -768,6 +768,7 @@ fn change_slots(slots: &[usize], held: &mut Locks) -> Option<()> {
     let ended = ended.filter(|slot| state.ends_channels(*slot)).collect();
     drop(state);
     channels::end_sharded(&ended)?;
+    slot_stats::forget(ended.into_iter());
     for (slot, count) in slots.iter().zip(counts) {
         keys::remove_from(*slot, count, held)?;
     }

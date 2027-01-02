@@ -8,14 +8,15 @@ use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 use tokio::time::sleep;
 
+use crate::measures::{BACKLOG_SIZE, BACKLOG_TIME, PING_PERIOD, SETTINGS};
 use crate::replicas::{WERE_THERE, change_replicas, new_name, write_request, write_select};
 use crate::valkey_feed::count_followers;
 use crate::{PIECE, hold};
 
-const SIZE: usize = 10 * 1024 * 1024;
+const LEAST_SIZE: usize = 16 * 1024;
+const FIRST_ROOM: usize = 10 * 1024 * 1024;
 const LIMIT: usize = 256 * 1024 * 1024;
-const PING_PAUSE: Duration = Duration::from_secs(10);
-const PAUSES_ALONE: usize = 3;
+const SECOND: Duration = Duration::from_secs(1);
 
 static IS_ON: AtomicBool = AtomicBool::new(false);
 static BACKLOG: Mutex<Option<Backlog>> = Mutex::new(None);
@@ -47,11 +48,11 @@ impl Backlog {
     fn new() -> Backlog {
         Backlog {
             id: new_name(),
-            kept: VecDeque::with_capacity(SIZE),
+            kept: VecDeque::with_capacity(find_size().min(FIRST_ROOM)),
             places: BTreeMap::new(),
             next: 1,
             database: None,
-            pings: tokio::spawn(ping()).abort_handle(),
+            pings: tokio::spawn(tend()).abort_handle(),
         }
     }
 
@@ -68,15 +69,16 @@ impl Backlog {
     }
 
     fn push(&mut self, bytes: &[u8]) {
+        let size = find_size();
         let next = self.next + bytes.len() as u64;
         let oldest = self.places.values().min().map_or(u64::MAX, |place| *place);
-        let first = next.saturating_sub(SIZE as u64).min(oldest);
-        let first = first.max(next.saturating_sub(LIMIT as u64));
+        let first = next.saturating_sub(size as u64).min(oldest);
+        let first = first.max(next.saturating_sub(LIMIT.max(size) as u64));
         let gone = first.saturating_sub(self.first()) as usize;
         let gone_before = gone.min(self.kept.len());
         self.kept.drain(..gone_before);
-        if self.kept.len() <= SIZE && self.kept.capacity() > 2 * SIZE {
-            self.kept.shrink_to(SIZE);
+        if self.kept.len() <= size && self.kept.capacity() / 2 > size {
+            self.kept.shrink_to(size);
         }
         self.kept.extend(&bytes[gone - gone_before..]);
         self.next = next;
@@ -92,6 +94,10 @@ impl Backlog {
         bytes.extend(&tail[start.saturating_sub(middle)..end.saturating_sub(middle)]);
         Some(())
     }
+}
+
+fn find_size() -> usize {
+    (SETTINGS[BACKLOG_SIZE].get() as usize).max(LEAST_SIZE)
 }
 
 pub fn is_on() -> bool {
@@ -188,17 +194,21 @@ pub async fn wait_and_read(id: &str, from: u64, bytes: &mut Vec<u8>) -> Option<(
     }
 }
 
-async fn ping() {
+async fn tend() {
     let mut bytes = Vec::new();
     write_request(&[b"PING"], &mut bytes);
     let mut alone = 0;
-    loop {
-        sleep(PING_PAUSE).await;
-        alone = [alone + 1, 0][usize::from(count_followers() > 0)];
-        if alone >= PAUSES_ALONE && end_alone() {
+    for second in 1.. {
+        sleep(SECOND).await;
+        let is_alone = count_followers() == 0;
+        alone = [0, alone + 1][usize::from(is_alone)];
+        let most = SETTINGS[BACKLOG_TIME].get();
+        if most > 0 && alone > most && end_alone() {
             return;
         }
-        add(None, &bytes);
+        if !is_alone && second % SETTINGS[PING_PERIOD].get() == 0 {
+            add(None, &bytes);
+        }
     }
 }
 

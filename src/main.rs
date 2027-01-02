@@ -51,10 +51,13 @@ use path_hashes::PathHash;
 use reader::Reader;
 use repeated::Repeated;
 use replicas::Changes;
+use slot_stats::Counted;
 use slots::{SLOTS, find_slot};
 use sorted_set::SortedSet;
 use stream::Stream;
 use unused::{Candidate, SAMPLES};
+use valkey_texts::Texts;
+use valkey_words::Deleted;
 use watch::{Mark, Watching};
 use whole::{Whole, read_whole};
 use writer::Writer;
@@ -133,6 +136,7 @@ mod sha256;
 mod shared_hyperloglog;
 mod slot_commands;
 mod slot_moves;
+mod slot_stats;
 mod slots;
 mod sort;
 mod sorted_set;
@@ -154,6 +158,7 @@ mod valkey_format;
 mod valkey_link;
 mod valkey_small;
 mod valkey_streams;
+mod valkey_texts;
 mod valkey_words;
 mod valkey_writer;
 mod values;
@@ -169,9 +174,12 @@ type Outcome<T> = std::result::Result<T, &'static str>;
 const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--cluster-enabled yes|no] [--cluster-port <port>] [--cluster-config-file <name>] \
     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
-    [--cluster-allow-replica-migration yes|no] [--enable-debug-command yes|no] \
+    [--cluster-allow-replica-migration yes|no] [--cluster-slot-stats-enabled yes|no] \
+    [--enable-debug-command yes|no] \
     [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \
     [--aclfile <name>] \
+    [--repl-ping-replica-period <seconds>] [--repl-backlog-ttl <seconds>] \
+    [--repl-backlog-size <bytes>] \
     [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
     volatile-random|volatile-ttl|noeviction]";
 const REDIS_VERSION: &str = "7.2.4";
@@ -329,6 +337,7 @@ struct Table {
     is_uncopied: bool,
     past: RefCell<BTreeSet<u32>>,
     dirty: BTreeSet<Key>,
+    deleted: BTreeSet<Key>,
     ended: Vec<(Key, Vec<Key>)>,
     expiries: DueBlocks,
     field_expiries: BTreeSet<Due>,
@@ -952,6 +961,8 @@ impl Transaction {
         let line = mem::take(&mut client.line);
         let mut started = Instant::now();
         let mut called = Vec::with_capacity(self.requests.len());
+        let mut counted = Counted::read(&self.requests);
+        let begin = replies.len();
         while let Some((name, mut request)) = self.requests.pop_front() {
             if measures::uses_times(&name) {
                 measures::share_time(started, &mem::take(&mut called));
@@ -974,6 +985,7 @@ impl Transaction {
             if let Some(inner) = inner {
                 measures::show_line(client, client.database, client.address);
                 inner.note(&name, &request, client, replies.len() - before);
+                counted.note(replies.len() - begin);
             }
             if client.migration.is_some() {
                 self.shards = held.tables.numbers().collect();
@@ -983,6 +995,7 @@ impl Transaction {
         }
         client.line = line;
         measures::share_time(started, &called);
+        counted.end();
         Some(())
     }
 }
@@ -2433,6 +2446,7 @@ fn main() -> Result<()> {
     replicas::PORT.store(port.get(), Relaxed);
     let links = settings.map(|settings| cluster::start(port.get(), settings));
     let links = links.transpose()?;
+    slot_stats::switch(slot_stats::is_on());
     open(0);
     saving::load()?;
     cluster::remove_unowned();
@@ -2520,6 +2534,13 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
             "--aclfile" if value.is_empty() => {}
             "--aclfile" => user_file::PATH.set(value.clone()).ok()?,
             "--cluster-config-file" => settings.file = value.clone(),
+            "--repl-ping-replica-period"
+            | "--repl-ping-slave-period"
+            | "--repl-backlog-ttl"
+            | "--repl-backlog-size" => {
+                let setting = measures::find_setting(&name[2..])?;
+                setting.set(setting.read(value.as_bytes()).ok()?);
+            }
             "--masteruser" | "--primaryuser" | "--masterauth" | "--primaryauth" => {
                 replicas::set_login(&name[2..], value.as_bytes());
             }
@@ -2528,6 +2549,7 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
                     "--cluster-enabled",
                     "--cluster-require-full-coverage",
                     "--cluster-allow-replica-migration",
+                    "--cluster-slot-stats-enabled",
                     "--enable-debug-command",
                 ];
                 let is_known = switches.contains(&name) && ["yes", "no"].contains(&value.as_str());
@@ -2535,6 +2557,9 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
                 let words = [name, value.as_str()];
                 if words == ["--enable-debug-command", "yes"] {
                     operating::DEBUG_ALLOWED.get_or_init(|| ());
+                }
+                if name == "--cluster-slot-stats-enabled" {
+                    slot_stats::switch(value == "yes");
                 }
                 is_cluster |= words == ["--cluster-enabled", "yes"];
                 if let Some(switch) = cluster::find_switch(&name[2..]) {
@@ -2928,7 +2953,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             let limit = transaction
                 .as_ref()
                 .map_or(REQUEST_LIMIT, |open| open.memory_left);
-            let mut next = Box::pin(read_request((&mut input).take(limit), logged_in));
+            let mut next = Box::pin(read_measured((&mut input).take(limit), logged_in));
             let read = match poll_fn(|context| Poll::Ready(next.as_mut().poll(context))).await {
                 Poll::Ready(read) => read,
                 Poll::Pending => loop {
@@ -2944,7 +2969,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                     client.listed.note_use(Instant::now());
                 },
             };
-            read.map(|read| request = read)
+            read.map(|read| request = meter.expect_length(read))
         };
         client.follow_users();
         let mut writing = None;
@@ -3305,15 +3330,25 @@ fn buffered_long_number<'a>(
 }
 
 async fn read_request(
-    mut input: Take<impl AsyncBufRead + Unpin>,
+    input: Take<impl AsyncBufRead + Unpin>,
     logged_in: bool,
 ) -> io::Result<Vec<Key>> {
+    let (request, _) = read_measured(input, logged_in).await?;
+    Ok(request)
+}
+
+async fn read_measured(
+    mut input: Take<impl AsyncBufRead + Unpin>,
+    logged_in: bool,
+) -> io::Result<(Vec<Key>, Option<usize>)> {
     if input.fill_buf().await?.first() != Some(&b'*') {
         let line = read_until(&mut input, b'\n', "too big inline request").await?;
         if line.contains(&0) {
             return Err(protocol_error("embedded NUL byte in inline request"));
         }
-        return split_words(&line).ok_or_else(|| protocol_error("unbalanced quotes in request"));
+        let words = split_words(&line);
+        let words = words.ok_or_else(|| protocol_error("unbalanced quotes in request"))?;
+        return Ok((words, Some(line.len() + 1)));
     }
     let line = read_line(&mut input, "too big mbulk count string").await?;
     let count = parse_number(&line[1..], i64::MIN..=COUNT_LIMIT)
@@ -3331,14 +3366,14 @@ async fn read_request(
         last.push(part);
     }
     if full.is_empty() {
-        return Ok(last);
+        return Ok((last, None));
     }
     let mut request = Vec::with_capacity(full.len() * LIST_PIECE + last.len());
     for piece in full {
         request.extend(piece);
     }
     request.extend(last);
-    Ok(request)
+    Ok((request, None))
 }
 
 async fn read_part(
@@ -3863,11 +3898,15 @@ fn run_noted(
     let start = replies.len();
     let command = parts::Command::read(name, request, held);
     let repeated = Repeated::read(name, request, held);
+    let deleted = Deleted::read(name, request, held);
+    let texts = Texts::read(name, request, held);
     let watch = events::Watch::start(name, request, held);
     let done = run_command(name, request, client, held, replies);
     watch.into_iter().for_each(events::Watch::end);
     command.and_then(|command| command.note(name, held, &replies[start..]));
     repeated.and_then(|repeated| repeated.note(held));
+    deleted.and_then(|deleted| deleted.note(held));
+    texts.and_then(|texts| texts.note(held));
     done
 }
 
