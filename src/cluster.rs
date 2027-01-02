@@ -24,7 +24,7 @@ use crate::slots::{SLOTS, find_slot};
 use crate::{
     Key, Locks, NOT_A_NUMBER, Outcome, PASSWORD, SHARDS, SYNTAX_ERROR, blocking, bulk, bulks,
     channels, commands, hash_key, keys, lock_shard, migrate, now, parse_number, random, replicas,
-    scripts, show_text, write_integer,
+    scripts, show_text, slot_moves, write_integer,
 };
 
 pub const MESSAGE: &[u8] = b"HOTKEEPMESSAGE";
@@ -44,6 +44,7 @@ pub const HELD_BACK: &str = "";
 const TO_MYSELF: &str = "-ERR Target node is myself\r\n";
 const FORGET_MYSELF: &str = "-ERR I tried hard but I can't forget myself...\r\n";
 const FORGET_PRIMARY: &str = "-ERR Can't forget my master!\r\n";
+const NO_MOVES: &str = "-ERR No migrations ongoing\r\n";
 const NOT_ONE_NODE: &str = "-ERR unknown subcommand or wrong number of arguments for 'REPLICATE'. \
     Try CLUSTER HELP.\r\n";
 const FOLLOW_MYSELF: &str = "-ERR Can't replicate myself\r\n";
@@ -983,6 +984,14 @@ fn set_slot(cluster: &mut Cluster, words: &[Key], count: usize) -> Result<(), St
     Ok(())
 }
 
+fn move_slots(words: &[Key], replies: &mut Vec<u8>) -> Option<()> {
+    let state = STATE.get()?.lock().ok()?;
+    let checked = slot_moves::check(&state.cluster, words);
+    let reply = checked.err().unwrap_or(NOT_YET.into());
+    replies.extend(reply.into_bytes());
+    Some(())
+}
+
 fn forget(cluster: &mut Cluster, name: &[u8]) -> Result<(), String> {
     let now = now() as u64;
     if cluster.has_forgotten(name, now) {
@@ -1340,6 +1349,9 @@ pub fn run(
             })??,
             Err(error) => replies.extend(error.as_bytes()),
         },
+        (b"MIGRATESLOTS", words, true) => move_slots(words, replies)?,
+        (b"GETSLOTMIGRATIONS", _, true) => replies.extend(b"*0\r\n"),
+        (b"CANCELSLOTMIGRATIONS", _, true) => replies.extend(NO_MOVES.as_bytes()),
         (_, _, is_on) => replies.extend([DISABLED, NOT_YET][usize::from(is_on)].as_bytes()),
     }
     Some(())
