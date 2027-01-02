@@ -14,7 +14,7 @@ use crate::valkey_format::SKIPS_SUMS;
 use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
     bulks, calls, channels, cluster, commands, config_file, digests, events, hash_key, help,
-    importing, keys, latency_graph, limits, listening, lock_shard, log_file, missing, now,
+    importing, keys, latency_graph, limits, listening, lock_shard, log_file, missing, now, order,
     parse_number, pid_file, read_memory_limit, read_memory_policy, replicas, set_kind, settings,
     shorten, show_text, slot_stats, source, tracking, users, uses, valkey_format, wrong_number,
     zone,
@@ -106,6 +106,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "repl-disable-tcp-nodelay",
     "lazyfree-lazy-user-flush",
     "stop-writes-on-bgsave-error",
+    order::SETTING,
 ];
 
 pub const FIXED_SETTINGS: [&str; 4] = ["appendonly", "cluster-databases", "daemonize", "databases"];
@@ -278,7 +279,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     let (mut switches, mut texts) = (Vec::new(), Vec::new());
     let (mut counts_slots, mut is_relaxed, mut named) = (None, None, None);
     let (mut is_timed, mut percentiles, mut level) = (None, None, None);
-    let (mut origin, mut link_memory) = (None, None);
+    let (mut origin, mut link_memory, mut locale) = (None, None, None);
     let mut listeners = listening::Change::default();
     let mut endings = Vec::new();
     for pair in pairs.chunks(2) {
@@ -417,6 +418,10 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
             origin = value;
             continue;
         }
+        if name == order::SETTING {
+            locale = value;
+            continue;
+        }
         if name == valkey_format::SETTING
             && let Some(value) = value
         {
@@ -468,9 +473,17 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     {
         limits::check(setting, *count)?;
     }
+    let before = order::show();
+    if let Some(locale) = locale {
+        let error = |reason| refuse_setting(order::SETTING, reason);
+        order::choose(locale).map_err(error)?;
+    }
     listeners
         .make(password.map(|password| &**password))
-        .map_err(|(name, reason)| refuse_setting(&name, reason))?;
+        .map_err(|(name, reason)| {
+            let _ = order::choose(before.as_bytes());
+            refuse_setting(&name, reason)
+        })?;
     if let Some(limit) = memory_limit {
         keys::change_memory_limit(limit, held).ok_or("")?;
     }

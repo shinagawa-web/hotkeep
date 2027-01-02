@@ -3,8 +3,8 @@ use std::borrow::Cow;
 use crate::measures::SETTINGS;
 use crate::server::is_wanted;
 use crate::{
-    Key, bulk, bulks, calls, cluster, ending, limits, log_file, pid_file, source, valkey_format,
-    write_integer, zone,
+    Key, bulk, bulks, calls, cluster, ending, limits, log_file, order, pid_file, source,
+    valkey_format, write_integer, zone,
 };
 
 const POLICIES: [&str; 8] = [
@@ -108,6 +108,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("unixsocketperm", "numeric", &["immutable"]),
     (pid_file::SETTING, "string", &["immutable"]),
     (log_file::LEVEL, "enum", &[]),
+    (order::SETTING, "string", &[]),
     (log_file::SETTING, "string", &["immutable"]),
 ];
 

@@ -8,9 +8,9 @@ use crate::slots::may_leave_slot;
 use crate::sorted_set::{read_score, skip_spaces};
 use crate::whole::Shown;
 use crate::{
-    Group, Key, List, Locks, NEVER, NOT_A_NUMBER, Outcome, SHARDS, SYNTAX_ERROR, Value, View,
-    WRONG_TYPE, bulk, cluster, find_shard, hash_key, keys, lock_shard, missing, parse_number,
-    shard_count,
+    Group, Key, List, Locks, NEVER, NOT_A_NUMBER, OUT_OF_MEMORY, Outcome, SHARDS, SYNTAX_ERROR,
+    Value, View, WRONG_TYPE, bulk, cluster, find_shard, hash_key, keys, lock_shard, missing, order,
+    parse_number, shard_count,
 };
 
 const NOT_A_SCORE: &str = "-ERR One or more scores can't be converted into double\r\n";
@@ -177,6 +177,15 @@ impl Options<'_> {
         let pattern = self.by.map_or(b"#".as_slice(), |pattern| pattern);
         if self.alpha {
             let is_whole = self.target.is_some();
+            if !is_whole && !order::is_by_bytes() {
+                let texts = elements.iter().map(|element| {
+                    let text = find_value(pattern, element, held);
+                    text.map(before_zero)
+                });
+                let places = order::sort(&texts.collect::<Vec<_>>()).or(Err(OUT_OF_MEMORY))?;
+                *elements = places.into_iter().map(|place| elements[place]).collect();
+                return Ok(());
+            }
             elements.sort_by_cached_key(|element| {
                 let text = find_value(pattern, element, held)?;
                 Some(if is_whole { text } else { before_zero(text) })

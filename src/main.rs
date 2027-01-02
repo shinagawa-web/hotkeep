@@ -118,6 +118,7 @@ mod memory_reports;
 mod migrate;
 mod numbers;
 mod operating;
+mod order;
 mod packed;
 mod parts;
 mod path_hashes;

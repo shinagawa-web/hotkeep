@@ -129,7 +129,6 @@ const ONLY: &[(&str, &[&str])] = &[
     ("enable-module-command", &["no"]),
     ("enable-protected-configs", &["no"]),
     ("extended-redis-compatibility", &["no"]),
-    ("locale-collate", &[""]),
     ("rdma-port", &["0"]),
     ("socket-mark-id", &["0"]),
     ("supervised", &["no", "auto"]),
