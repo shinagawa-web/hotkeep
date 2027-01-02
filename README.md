@@ -45,7 +45,8 @@ A hotkeep that runs already does the same after `CONFIG SET primaryauth secret` 
 5. Start the clients again with the address of hotkeep. What they still write to Valkey is not copied any more.
 
 If the link is cut, hotkeep connects again and goes on without a new copy as long as the backlog of Valkey holds the missing writes.
-A HyperLogLog that came from Valkey cannot be merged or counted together with one that `PFADD` made new on hotkeep, also while hotkeep is a replica.
+A HyperLogLog has the same bytes as on Valkey, so those that came from Valkey and those made on hotkeep can be merged and counted together.
+Only those that hotkeep made up to version 0.2.0 keep their older form, also after an update: `PFCOUNT` and `PFMERGE` of one of them together with one in the form of Valkey answer `WRONGTYPE`, until the older key has expired or is deleted.
 
 This was tried with Valkey 9.2.2 and, without expiries of hash fields, with Redis 7.2.17.
 From Redis the groups of streams may arrive with other `entries-read` and `lag`, as on a replica of Redis itself.
@@ -68,7 +69,7 @@ A Valkey that runs already does the same after `CONFIG SET primaryauth secret` a
 4. Send `REPLICAOF NO ONE` to Valkey, and start the clients again with its address.
 
 Hashes with paths (`PHSET`) are not copied, because Valkey has no such type.
-A HyperLogLog arrives in the form of Valkey, so that `GET` shows other bytes.
+A HyperLogLog that hotkeep made up to version 0.2.0 arrives in the form of Valkey, so that `GET` shows other bytes, and elements that are added to it again there are counted twice.
 Valkey logs a command that it cannot run as `This replica is sending an error to its primary`; look for this line before the last step.
 
 To go from Valkey to hotkeep again, follow the steps of the part before this one.

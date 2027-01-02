@@ -5,6 +5,7 @@ use crate::hyperloglog::{DAMAGED, EXACT_RANK, NOT_VALID, REGISTER_BITS, REGISTER
 use crate::{Key, Outcome};
 
 const MARK: &[u8] = b"HYLL";
+pub const NEW: &[u8] = b"HYLL\x01\0\0\0\0\0\0\0\0\0\0\x80\x7f\xff";
 const KIND: usize = MARK.len();
 const DENSE: u8 = 0;
 const SPARSE: u8 = 1;
@@ -16,6 +17,11 @@ const DENSE_LENGTH: usize = HEADER + REGISTERS / 4 * 3;
 const SPARSE_LIMIT: usize = 3000;
 const SPARSE_RANKS: u8 = 32;
 const SHORT_ZEROS: usize = 64;
+const FILLED: u8 = 1 << 7;
+const MOST_FILLED: u8 = 4;
+const JOINED_RUNS: usize = 5;
+const MARKS: usize = 64;
+const STEP: usize = REGISTERS / MARKS;
 const RANK_BITS: usize = 6;
 const HASH_BITS: u32 = u64::BITS - REGISTER_BITS;
 const HASH_START: u64 = 0xadc8_3b19;
@@ -31,6 +37,63 @@ const PACKED_FROM_NEXT: &[u8] = [[0xc0, 0xf0, 0]; PACKED_TOGETHER / 3].as_flatte
 const WORD: usize = 6;
 
 type Block = [u8; PACKED_TOGETHER];
+
+#[derive(Clone, Copy)]
+struct Place {
+    offset: usize,
+    register: usize,
+}
+
+const FIRST: Place = Place {
+    offset: HEADER,
+    register: 0,
+};
+
+/// Where to start to look for a register, so that the run before the one that is found is known.
+enum Marks {
+    /// The run before the last one, for registers that come in their order.
+    Last(Place),
+    /// For each step of registers a run that lies before the run of its first one.
+    Steps(Box<[Place; MARKS]>),
+}
+
+impl Marks {
+    fn find(&mut self, text: &[u8], register: usize) -> Option<(Place, Place, Place, u8)> {
+        match self {
+            Marks::Last(last) => {
+                let mut found = find_run(text, *last, register)?;
+                if found.0.offset == found.1.offset {
+                    found = find_run(text, FIRST, register)?;
+                }
+                *last = found.0;
+                Some(found)
+            }
+            Marks::Steps(marks) => {
+                let mark = &mut marks[register / STEP];
+                (*mark, ..) = find_run(text, *mark, register / STEP * STEP)?;
+                find_run(text, *mark, register)
+            }
+        }
+    }
+
+    /// Takes in that the runs between the two places have changed, the second as it is now.
+    fn change(&mut self, start: usize, end: usize, length_before: usize, length: usize) {
+        let Marks::Steps(marks) = self else {
+            return;
+        };
+        let kept = marks.iter().filter(|mark| mark.offset < start);
+        let last = kept.max_by_key(|mark| mark.offset).copied();
+        let last = last.unwrap_or(FIRST);
+        for mark in marks.iter_mut().filter(|mark| mark.offset >= start) {
+            let moved = mark.offset + length - length_before;
+            if moved >= end {
+                mark.offset = moved;
+            } else {
+                *mark = last;
+            }
+        }
+    }
+}
 
 pub fn is_shared(text: &[u8]) -> bool {
     text.starts_with(MARK)
@@ -50,7 +113,7 @@ pub fn are_shared(texts: &[&[u8]]) -> Outcome<bool> {
     let filled = texts.iter().copied().filter(|text| text.len() > MARK.len());
     let (shared, own): (Vec<_>, Vec<_>) = filled.partition(|text| is_shared(text));
     let is_mixed = !shared.is_empty() && !own.is_empty();
-    (!is_mixed).then_some(!shared.is_empty()).ok_or(NOT_VALID)
+    (!is_mixed).then_some(own.is_empty()).ok_or(NOT_VALID)
 }
 
 pub fn check(text: &[u8]) -> Outcome<&[u8]> {
@@ -159,12 +222,6 @@ fn join_group(ranks: &[u8; 4]) -> [u8; 3] {
     [first, second, third]
 }
 
-fn start(kind: u8) -> Vec<u8> {
-    let mut text = [MARK, &[kind, 0, 0, 0]].concat();
-    text.extend(NOT_COUNTED.to_le_bytes());
-    text
-}
-
 fn write_run(text: &mut Vec<u8>, length: usize, rank: u8) {
     if rank > 0 {
         text.extend(iter::repeat_n(0x83 | (rank - 1) << 2, length / 4));
@@ -177,25 +234,111 @@ fn write_run(text: &mut Vec<u8>, length: usize, rank: u8) {
     }
 }
 
+fn start(kind: u8) -> Vec<u8> {
+    let mut text = [MARK, &[kind, 0, 0, 0]].concat();
+    text.extend(NOT_COUNTED.to_le_bytes());
+    text
+}
+
 pub fn pack(ranks: &[u8]) -> Vec<u8> {
     let mut text = start(SPARSE);
     for run in ranks.chunk_by(|one, other| one == other) {
         write_run(&mut text, run.len(), run[0]);
         if text.len() > SPARSE_LIMIT || run[0] > SPARSE_RANKS {
-            return pack_dense(ranks);
+            let mut text = start(DENSE);
+            write_dense(&mut text, ranks);
+            return text;
         }
     }
     text
 }
 
-fn pack_dense(ranks: &[u8]) -> Vec<u8> {
-    let mut text = start(DENSE);
+fn make_dense(text: &mut Vec<u8>) {
+    let ranks = unpack(&[text]);
+    text[KIND] = DENSE;
+    write_dense(text, &ranks);
+}
+
+fn write_dense(text: &mut Vec<u8>, ranks: &[u8]) {
     text.resize(DENSE_LENGTH, 0);
     let groups = text[HEADER..].as_chunks_mut().0;
     for (group, ranks) in groups.iter_mut().zip(ranks.as_chunks().0) {
         *group = join_group(ranks);
     }
+}
+
+fn find_run(text: &[u8], from: Place, register: usize) -> Option<(Place, Place, Place, u8)> {
+    let (mut before, mut place) = (from, from);
+    loop {
+        let (length, rank, rest) = split_run(&text[place.offset..])?;
+        let next = Place {
+            offset: text.len() - rest.len(),
+            register: place.register + length,
+        };
+        if register < next.register {
+            return Some((before, place, next, rank));
+        }
+        (before, place) = (place, next);
+    }
+}
+
+fn split_at(register: usize, rank: u8, from: usize, to: usize, before: u8) -> Vec<u8> {
+    let runs = [
+        (register - from, before),
+        (1, rank),
+        (to - register - 1, before),
+    ];
+    let mut text = Vec::with_capacity(JOINED_RUNS);
+    for (length, rank) in runs.into_iter().filter(|(length, _)| *length > 0) {
+        write_run(&mut text, length, rank);
+    }
     text
+}
+
+/// Gives the place up to which runs may have changed.
+fn join_runs(text: &mut Vec<u8>, mut offset: usize) -> usize {
+    for _ in 0..JOINED_RUNS {
+        match text[offset..] {
+            [first, second, ..]
+                if first >= FILLED
+                    && first >> 2 == second >> 2
+                    && first % 4 + second % 4 + 2 <= MOST_FILLED =>
+            {
+                text[offset] = first + second % 4 + 1;
+                text.remove(offset + 1);
+            }
+            [first, ..] => offset += 1 + usize::from(first >> RANK_BITS == 1),
+            [] => {}
+        }
+    }
+    (offset + 2).min(text.len())
+}
+
+fn raise_sparse(text: &mut Vec<u8>, marks: &mut Marks, register: usize, rank: u8) -> Option<bool> {
+    let (before, place, next, old) = marks.find(text, register)?;
+    if old >= rank {
+        return Some(false);
+    }
+    let runs = split_at(register, rank, place.register, next.register, old);
+    let length = text.len() - (next.offset - place.offset) + runs.len();
+    if rank > SPARSE_RANKS || length > SPARSE_LIMIT.max(text.len()) {
+        return None;
+    }
+    let length_before = text.len();
+    text.splice(place.offset..next.offset, runs);
+    let end = join_runs(text, before.offset);
+    marks.change(before.offset, end, length_before, text.len());
+    Some(true)
+}
+
+fn raise(text: &mut Vec<u8>, marks: &mut Marks, register: usize, rank: u8) -> bool {
+    if text[KIND] == SPARSE {
+        if let Some(is_higher) = raise_sparse(text, marks, register, rank) {
+            return is_higher;
+        }
+        make_dense(text);
+    }
+    raise_dense(text, register, rank)
 }
 
 fn hash(element: &[u8]) -> u64 {
@@ -232,12 +375,6 @@ fn raise_dense(text: &mut [u8], register: usize, rank: u8) -> bool {
     is_higher
 }
 
-fn raise(ranks: &mut [u8], register: usize, rank: u8) -> bool {
-    let is_higher = ranks[register] < rank;
-    ranks[register] = ranks[register].max(rank);
-    is_higher
-}
-
 pub fn add(text: &mut Vec<u8>, elements: &[Key]) -> Outcome<usize> {
     check_header(text)?;
     if elements.is_empty() {
@@ -245,18 +382,13 @@ pub fn add(text: &mut Vec<u8>, elements: &[Key]) -> Outcome<usize> {
     }
     check(text)?;
     let places = elements.iter().map(|element| find_place(element));
-    if text[KIND] == DENSE {
-        let raised = places.filter(|(register, rank)| raise_dense(text, *register, *rank));
-        let raised = raised.count();
-        text[HEADER - 1] |= u8::from(raised > 0) * OLD_COUNT;
-        return Ok(raised);
-    }
-    let mut ranks = unpack(&[text]);
-    let raised = places.filter(|(register, rank)| raise(&mut ranks, *register, *rank));
+    let mut marks = match elements {
+        [_] => Marks::Last(FIRST),
+        _ => Marks::Steps(Box::new([FIRST; MARKS])),
+    };
+    let raised = places.filter(|(register, rank)| raise(text, &mut marks, *register, *rank));
     let raised = raised.count();
-    if raised > 0 {
-        *text = pack(&ranks);
-    }
+    text[HEADER - 1] |= u8::from(raised > 0) * OLD_COUNT;
     Ok(raised)
 }
 
@@ -353,12 +485,17 @@ pub fn merge_into(target: &mut [u8], texts: &[&[u8]]) {
     }
 }
 
-pub fn merge(mut texts: Vec<&[u8]>) -> Vec<u8> {
-    let Some(place) = texts.iter().position(|text| is_dense(text)) else {
-        return pack(&unpack(&texts));
-    };
-    let mut merged = texts.swap_remove(place).to_vec();
-    merged[..HEADER].copy_from_slice(&start(DENSE));
-    merge_into(&mut merged, &texts);
-    merged
+pub fn merge(target: &mut Vec<u8>, texts: &[&[u8]]) {
+    let (dense, sparse) = split_kinds(texts);
+    if !dense.is_empty() {
+        make_dense(target);
+        return merge_into(target, texts);
+    }
+    target[HEADER - 1] |= OLD_COUNT;
+    let mut marks = Marks::Last(FIRST);
+    for (register, rank) in unpack(&sparse).into_iter().enumerate() {
+        if rank > 0 {
+            raise(target, &mut marks, register, rank);
+        }
+    }
 }
