@@ -235,9 +235,10 @@ fn change(is_limited: bool, update: impl FnOnce(&mut Libraries) -> Loaded<()>) -
         }
         changes.send();
     }
+    let is_empty = libraries.all.is_empty();
     drop(libraries);
     if removes {
-        scripts::give_memory_back();
+        scripts::give_memory_back(is_empty);
     }
     Ok(())
 }
