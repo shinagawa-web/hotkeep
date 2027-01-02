@@ -805,7 +805,10 @@ fn count_one_by_one(held: &mut Locks) -> Option<usize> {
 }
 
 pub fn choose(protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
-    let now = operating::removal_time();
+    let mut now = operating::removal_time();
+    if replicas::are_all_of_valkey() && !replicas::leaves_ended() {
+        now = crate::now();
+    }
     for _ in 0..MOST_TRIES {
         let Some(shard) = room::choose(held.database) else {
             break;
