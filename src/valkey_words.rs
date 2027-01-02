@@ -1,8 +1,8 @@
 use std::sync::atomic::Ordering::Relaxed;
 
 use crate::hyperloglog::{for_valkey, is_own};
-use crate::parts::{PART_OF_GROUP, lock};
-use crate::replicas::{Changes, are_all_of_valkey, end};
+use crate::parts::{PART_OF_GROUP, lock, write};
+use crate::replicas::{Changes, are_all_of_valkey, are_copied, end};
 use crate::stream::Stream;
 use crate::stream_groups::Readers;
 use crate::valkey_writer::write_dump;
@@ -29,11 +29,19 @@ fn is_deleting(name: &[u8]) -> bool {
     DELETING.contains(&name) || (!is_lazy && [&b"RESTORE"[..], b"SPOP"].contains(&name))
 }
 
-pub struct Deleted(Vec<(usize, Key)>);
+fn is_of_several(name: &[u8], request: &[Key]) -> bool {
+    request.len() > 2 && [&b"DEL"[..], b"UNLINK"].contains(&name) && are_all_of_valkey()
+}
+
+pub struct Deleted {
+    keys: Vec<(usize, Key)>,
+    written: Option<Vec<u8>>,
+}
 
 impl Deleted {
     pub fn read(name: &[u8], request: &[Key], held: &mut Locks) -> Option<Deleted> {
-        if !backlog::is_on() || !is_deleting(name) {
+        let is_of_several = is_of_several(name, request);
+        if !backlog::is_on() || !(is_of_several || is_deleting(name)) {
             return None;
         }
         let first = held.database * SHARDS;
@@ -41,22 +49,33 @@ impl Deleted {
         let keys = commands::find_valid_keys(name, request)?;
         let mut keys: Vec<_> = keys.map(place).collect();
         lock(keys.iter().map(|(number, _)| *number), held)?;
+        let is_whole = is_of_several && are_copied();
+        (is_whole || is_deleting(name)).then_some(())?;
         keys.retain(|(number, key)| {
             let table = held.tables.get(*number);
             table.is_some_and(|table| table.look_at(key).is_some())
         });
         held.is_noted_later = true;
-        Some(Deleted(keys))
+        let written = is_whole.then(|| write(name, request));
+        Some(Deleted { keys, written })
     }
 
     pub fn note(self, held: &mut Locks) -> Option<()> {
         held.is_noted_later = false;
-        for (number, key) in self.0 {
+        let mut is_changed = false;
+        for (number, key) in self.keys {
             let place = held.tables.find(number).ok()?;
             let table = held.tables.at(place);
-            if table.dirty.contains(&key) {
+            if self.written.is_some() {
+                held.changes.collect_ended(table);
+                is_changed |= table.dirty.remove(&key);
+            } else if table.dirty.contains(&key) {
                 table.deleted.insert(key);
             }
+        }
+        if let Some(written) = self.written.filter(|_| is_changed) {
+            held.changes.select(held.database);
+            held.changes.add_written(written);
         }
         Some(())
     }
