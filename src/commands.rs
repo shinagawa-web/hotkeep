@@ -696,9 +696,9 @@ pub fn is_valid_read(name: &[u8], request: &[Key]) -> bool {
         && find_valid(name, request).is_some()
 }
 
-pub fn runs_when_stale(name: &[u8], request: &[Key]) -> bool {
+pub fn runs_when(state: &str, name: &[u8], request: &[Key]) -> bool {
     let shown = show_name(name, request);
-    shown.is_empty() || descriptions::has_flag(&String::from_utf8_lossy(&shown), "stale")
+    shown.is_empty() || descriptions::has_flag(&String::from_utf8_lossy(&shown), state)
 }
 
 pub fn is_refused_to_listeners(name: &[u8], request: &[Key]) -> bool {

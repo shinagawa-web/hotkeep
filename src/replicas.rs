@@ -34,12 +34,14 @@ use crate::{
     BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, View, backlog, blocking, bulk, bulks, cluster, commands, database_count, failover,
     find_shard, functions, hash_key, hold, importing, keys, measures, now, operating, parse_number,
-    pause, random, read_buffered, read_line, read_request, saving, send, shard_count, slot_stats,
-    valkey_copy, valkey_feed, valkey_words, values, write_integer,
+    pause, random, read_buffered, read_line, read_request, room, saving, send, shard_count,
+    slot_stats, valkey_copy, valkey_feed, valkey_words, values, write_integer,
 };
 
 const REPLICAS_THERE: u8 = 1;
 const SAVE_FAILED: u8 = 2;
+const LOADING: u8 = 4;
+const NOT_LOADED: &str = "-LOADING Valkey is loading the dataset in memory\r\n";
 const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
 pub const STALE: &str = "-MASTERDOWN Link with MASTER is down and replica-serve-stale-data \
     is set to 'no'.\r\n";
@@ -136,6 +138,7 @@ struct Primary {
     state: State,
     changed: Option<Instant>,
     is_whole: bool,
+    started: i64,
     task: AbortHandle,
 }
 
@@ -395,6 +398,7 @@ impl Primary {
             self.changed = Some(Instant::now());
         }
         self.state = State::Connect;
+        note_loading(false);
     }
 
     fn describe(&self) -> Vec<String> {
@@ -660,11 +664,38 @@ pub fn note_settings() {
 }
 
 pub fn note_save(is_saved: bool) {
-    if is_saved {
-        NOTED.fetch_and(!SAVE_FAILED, Relaxed);
+    note(SAVE_FAILED, !is_saved);
+}
+
+fn note_loading(is_loading: bool) {
+    note(LOADING, is_loading);
+}
+
+fn note(what: u8, is_so: bool) {
+    if is_so {
+        NOTED.fetch_or(what, Relaxed);
     } else {
-        NOTED.fetch_or(SAVE_FAILED, Relaxed);
+        NOTED.fetch_and(!what, Relaxed);
     }
+}
+
+fn is_loading() -> bool {
+    NOTED.load(Relaxed) & LOADING != 0
+}
+
+pub fn describe_loading() -> Vec<String> {
+    let primary = hold(&PRIMARY);
+    let copying = primary
+        .as_ref()
+        .filter(|primary| primary.state == State::Sync && primary.started > 0);
+    let is_loading = is_loading();
+    let is_beside = copying.is_some() && !is_loading;
+    let mut lines = vec![
+        format!("loading:{}", u8::from(is_loading)),
+        format!("async_loading:{}", u8::from(is_beside)),
+    ];
+    lines.extend(copying.map(|primary| format!("loading_start_time:{}", primary.started)));
+    lines
 }
 
 /// The replicas that have everything and have answered lately.
@@ -695,7 +726,10 @@ pub fn is_stale() -> bool {
 }
 
 pub fn find_stale_refusal(name: &[u8], request: &[Key]) -> Option<&'static str> {
-    (is_stale() && !commands::runs_when_stale(name, request)).then_some(STALE)
+    let is_refused = |state| !commands::runs_when(state, name, request);
+    let stale = (is_stale() && is_refused("stale")).then_some(STALE);
+    let is_loading = is_loading() && !is_applying() && is_refused("loading");
+    stale.or(is_loading.then_some(NOT_LOADED))
 }
 
 pub fn were_there() -> bool {
@@ -974,6 +1008,7 @@ fn replace_primary(address: Option<Address>, hands_over: bool, keeps_position: b
         .as_ref()
         .map_or(0, |_| LAST_ROUND.fetch_add(1, Relaxed) + 1);
     ROUND.store(round, Relaxed);
+    note_loading(false);
     if round == 0 {
         valkey_copy::forget();
     }
@@ -987,6 +1022,7 @@ fn replace_primary(address: Option<Address>, hands_over: bool, keeps_position: b
         state: State::Connect,
         changed: None,
         is_whole,
+        started: 0,
     });
     if round > 0 {
         blocking::note_changed_role();
@@ -1208,13 +1244,22 @@ pub fn note_start(round: u64) {
     valkey_copy::forget();
     update_primary(round, |primary| {
         primary.state = State::Sync;
-        primary.position = 0;
+        primary.started = 0;
+    });
+}
+
+pub fn note_long_copy(round: u64) {
+    let is_empty = (0..database_count()).all(|database| room::keys(database) == 0);
+    update_primary(round, |primary| {
+        primary.started = now() / 1000;
+        note_loading(is_empty && !primary.is_whole);
     });
 }
 
 pub fn note_whole(round: u64, position: u64, name: &[u8]) {
     update_primary(round, |primary| {
         primary.state = State::Connected;
+        note_loading(false);
         primary.changed = Some(Instant::now());
         primary.is_whole = true;
         primary.position = position;
@@ -1267,7 +1312,9 @@ async fn follow_hotkeep(link: Link<'_>) -> Result<()> {
                 }
             }
             _ if let Some(copy) = &mut copy => {
+                let length = request.iter().map(|word| word.len()).sum();
                 copy.add(request, round, &mut client).ok_or(NOT_APPLIED)?;
+                copy.wait(length, round).await;
             }
             _ => {
                 arrived
