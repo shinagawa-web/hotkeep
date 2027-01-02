@@ -49,6 +49,7 @@ use packed::{Packed, Spot};
 use path_hashes::PathHash;
 use reader::Reader;
 use repeated::Repeated;
+use valkey_words::Deleted;
 use replicas::Changes;
 use slots::{SLOTS, find_slot};
 use sorted_set::SortedSet;
@@ -320,6 +321,7 @@ struct Table {
     is_uncopied: bool,
     past: RefCell<BTreeSet<u32>>,
     dirty: BTreeSet<Key>,
+    deleted: BTreeSet<Key>,
     ended: Vec<(Key, Vec<Key>)>,
     expiries: DueBlocks,
     field_expiries: BTreeSet<Due>,
@@ -3795,11 +3797,13 @@ fn run_noted(
     let start = replies.len();
     let command = parts::Command::read(name, request, held);
     let repeated = Repeated::read(name, request, held);
+    let deleted = Deleted::read(name, request, held);
     let watch = events::Watch::start(name, request, held);
     let done = run_command(name, request, client, held, replies);
     watch.into_iter().for_each(events::Watch::end);
     command.and_then(|command| command.note(name, held, &replies[start..]));
     repeated.and_then(|repeated| repeated.note(held));
+    deleted.and_then(|deleted| deleted.note(held));
     done
 }
 

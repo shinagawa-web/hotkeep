@@ -260,6 +260,16 @@ impl Changes {
         }
     }
 
+    fn remove(&mut self, key: &[u8], is_deleted: bool) {
+        if backlog::is_on() && !is_deleted {
+            let mut for_valkey = Changes::default();
+            for_valkey.add(&[b"UNLINK", key]);
+            self.add_both(for_valkey, |changes| changes.add(&[b"DEL", key]));
+        } else {
+            self.add(&[b"DEL", key]);
+        }
+    }
+
     pub fn collect_ended(&mut self, table: &mut Table) {
         if table.ended.is_empty() {
             return;
@@ -278,11 +288,12 @@ impl Changes {
             return;
         }
         let dirty = mem::take(&mut table.dirty);
+        let deleted = mem::take(&mut table.deleted);
         self.select(table.number / SHARDS);
         for key in dirty {
             match table.find(hash_key(&key), &key) {
                 Some(position) => self.put_changed(&table.rows.items[position]),
-                None => self.add(&[b"DEL", &key]),
+                None => self.remove(&key, deleted.contains(&key)),
             }
         }
     }
