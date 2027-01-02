@@ -7,7 +7,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering::Acquire, Ordering::Relaxed,
     Ordering::Release,
 };
-use std::thread::sleep;
+use std::thread::{Builder, sleep};
 use std::time::Instant;
 
 use tokio::task::spawn_blocking;
@@ -36,6 +36,7 @@ const BAD_RELOAD: &str =
     "-ERR DEBUG RELOAD only supports the MERGE, NOFLUSH and NOSAVE options.\r\n";
 
 const FUNCTIONS: u8 = 255;
+const RETRY_SECONDS: i64 = 5;
 
 const IDLE: u8 = 0;
 const WRITING: u8 = 1;
@@ -50,6 +51,9 @@ static IS_SAVED: AtomicBool = AtomicBool::new(true);
 static SAVED_CHANGES: AtomicU64 = AtomicU64::new(0);
 static HELD_FOR: AtomicU64 = AtomicU64::new(0);
 static COPIED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static POINTS: Mutex<Points> = Mutex::new(Vec::new());
+
+pub type Points = Vec<[i64; 2]>;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum After {
@@ -218,6 +222,10 @@ fn count_changes() -> u64 {
     used.map(|changes| changes.load(Relaxed)).sum()
 }
 
+fn unsaved_changes() -> u64 {
+    count_changes().saturating_sub(SAVED_CHANGES.load(Relaxed))
+}
+
 fn add_piece(sum: u64, piece: &[u8]) -> u64 {
     let sums = [sum, piece.len() as u64, values::add_up(piece)];
     values::add_up(sums.map(u64::to_le_bytes).as_flattened())
@@ -250,6 +258,63 @@ pub fn save_behind(
     Ok(())
 }
 
+pub fn read_points(words: &[impl AsRef<[u8]>]) -> Option<Points> {
+    let words: Vec<_> = words.iter().map(AsRef::as_ref).collect();
+    let words = match &*words {
+        [] | [b""] => return Some(Vec::new()),
+        [line] => line.split(|byte| *byte == b' ').collect(),
+        _ => words,
+    };
+    let read = |word: &&[u8]| str::from_utf8(word).ok()?.parse().ok();
+    let numbers: Vec<i64> = words.iter().map(read).collect::<Option<_>>()?;
+    let (points, rest) = numbers.as_chunks();
+    let counts = 0..=i64::from(i32::MAX);
+    let is_right = |[seconds, count]: &[i64; 2]| *seconds > 0 && counts.contains(count);
+    (rest.is_empty() && points.iter().all(is_right)).then(|| points.to_vec())
+}
+
+pub fn add_points(words: &[Vec<u8>]) -> Option<()> {
+    let added = read_points(words)?;
+    let mut points = hold(&POINTS);
+    let kept = points.len() * usize::from(!added.is_empty());
+    points.truncate(kept);
+    points.extend(added);
+    Some(())
+}
+
+pub fn set_points(points: Points) {
+    *hold(&POINTS) = points;
+}
+
+pub fn has_points() -> bool {
+    !hold(&POINTS).is_empty()
+}
+
+pub fn show_points() -> String {
+    let points = hold(&POINTS);
+    let numbers: Vec<_> = points.as_flattened().iter().map(i64::to_string).collect();
+    numbers.join(" ")
+}
+
+fn is_due() -> bool {
+    let second = now() / 1000;
+    let passed = second - last_time();
+    let is_reached =
+        |[seconds, count]: &[i64; 2]| passed > *seconds && unsaved_changes() >= *count as u64;
+    let rested = second - STARTED_AT.load(Relaxed) / 1000 > RETRY_SECONDS;
+    hold(&POINTS).iter().any(is_reached)
+        && (rested || IS_SAVED.load(Relaxed))
+        && !scripts::is_busy()
+}
+
+pub fn save_when_due() {
+    if is_due()
+        && let Ok(saving) = Saving::start(After::GoOn)
+    {
+        let _ = Builder::new().spawn(|| saving.save());
+    }
+}
+
 pub fn last_time() -> i64 {
     SAVED_AT.load(Relaxed)
 }
@@ -261,7 +326,7 @@ pub fn last_hold() -> u64 {
 pub fn describe() -> String {
     let is_running = PHASE.load(Acquire) != IDLE;
     let seconds = (now() - STARTED_AT.load(Relaxed)) / 1000;
-    let changes = count_changes().saturating_sub(SAVED_CHANGES.load(Relaxed));
+    let changes = unsaved_changes();
     [
         "# Persistence".into(),
         "loading:0".into(),

@@ -8,7 +8,7 @@ use std::{fs, process};
 
 use crate::measures::{SETTINGS, hold};
 use crate::{
-    MEMORY_LIMIT, PASSWORD, operating, random, replicas, server, settings, slot_stats,
+    MEMORY_LIMIT, PASSWORD, operating, random, replicas, saving, server, settings, slot_stats,
     valkey_format, zone,
 };
 
@@ -189,11 +189,14 @@ fn list_settings() -> Vec<Written> {
         [quote(host.as_bytes()), port].concat()
     });
     let memory = show_memory().into_bytes();
+    let points = saving::show_points();
+    let points = [&*points, "\"\""][usize::from(points.is_empty())].into();
     let first = [
         ("port", Some(port)),
         ("bind", Some(addresses)),
         ("replicaof", primary),
         ("maxmemory", Some(memory)),
+        ("save", Some(points)),
     ];
     first
         .into_iter()
