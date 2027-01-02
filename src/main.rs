@@ -179,7 +179,8 @@ const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--cluster-allow-replica-migration yes|no] [--cluster-slot-stats-enabled yes|no] \
     [--enable-debug-command yes|no] \
     [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \
-    [--aclfile <name>] \
+    [--aclfile <name>] [--acl-pubsub-default allchannels|resetchannels] \
+    [--user <name> <rule> ...] [--role <name> <rule> ...] \
     [--repl-ping-replica-period <seconds>] [--repl-backlog-ttl <seconds>] \
     [--repl-backlog-size <bytes>] \
     [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
@@ -2440,9 +2441,7 @@ fn main() -> Result<()> {
         users::set_password(&password);
         *hold(&PASSWORD) = password;
     }
-    if let Some(path) = user_file::find_path() {
-        user_file::load(path)?;
-    }
+    user_file::load_first()?;
     let is_safe = users::needs_login() || addresses.iter().all(IpAddr::is_loopback);
     is_safe.then_some(()).ok_or(PASSWORD_NEEDED)?;
     replicas::PORT.store(port.get(), Relaxed);
@@ -2522,6 +2521,11 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
             primary = Some(values.to_vec().try_into().ok()?);
             continue;
         }
+        if ["--user", "--role"].contains(&name.as_str()) {
+            let values = values.iter().map(String::as_str);
+            user_file::give([&name[2..]].into_iter().chain(values));
+            continue;
+        }
         let value = values.first().filter(|_| values.len() == 1)?;
         match name.as_str() {
             "--port" => port = Some(value.parse().ok()?),
@@ -2532,6 +2536,10 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
             }
             "--maxmemory-policy" => {
                 POLICY.store(read_memory_policy(value.as_bytes()).ok()?, Relaxed);
+            }
+            "--acl-pubsub-default" => {
+                let place = settings::CHANNELS.iter().position(|known| known == value)?;
+                users::STARTS_WITH_CHANNELS.store(place == 0, Relaxed);
             }
             "--aclfile" => user_file::PATH.set(value.clone()).ok()?,
             "--cluster-config-file" => settings.file = value.clone(),
