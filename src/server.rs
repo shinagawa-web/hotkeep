@@ -25,6 +25,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "appendonly",
     zone::SETTING,
     "bind",
+    "cluster-allow-pubsubshard-when-down",
     "cluster-allow-reads-when-down",
     "cluster-allow-replica-migration",
     "cluster-announce-hostname",
@@ -283,6 +284,7 @@ pub fn read_setting(name: &str) -> String {
     match name {
         "appendonly" | "daemonize" => "no".into(),
         "bind" => listening::show_addresses(),
+        "cluster-allow-pubsubshard-when-down" => cluster::CHANNELS_WHEN_DOWN.show(),
         "cluster-allow-reads-when-down" => cluster::READS_WHEN_DOWN.show(),
         "cluster-allow-replica-migration" => cluster::JOINS_TAKERS.show(),
         "cluster-announce-hostname" => cluster::show_name(),

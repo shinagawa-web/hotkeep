@@ -27,7 +27,6 @@ const UNUSED: &[&str] = &[
     "bgsave_cpulist",
     "bio-cpulist",
     "bio_cpulist",
-    "cluster-allow-pubsubshard-when-down",
     "cluster-announce-client-tls-port",
     "cluster-announce-tls-port",
     "cluster-blacklist-ttl",

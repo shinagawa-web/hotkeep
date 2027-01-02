@@ -104,6 +104,10 @@ pub static NEEDS_ALL_SLOTS: Switch = Switch {
     name: "cluster-require-full-coverage",
     is_on: AtomicBool::new(true),
 };
+pub static CHANNELS_WHEN_DOWN: Switch = Switch {
+    name: "cluster-allow-pubsubshard-when-down",
+    is_on: AtomicBool::new(true),
+};
 pub static READS_WHEN_DOWN: Switch = Switch {
     name: "cluster-allow-reads-when-down",
     is_on: AtomicBool::new(false),
@@ -302,6 +306,7 @@ impl Switch {
 pub fn find_switch(name: &str) -> Option<&'static Switch> {
     let switches = [
         &NEEDS_ALL_SLOTS,
+        &CHANNELS_WHEN_DOWN,
         &READS_WHEN_DOWN,
         &JOINS_TAKERS,
         &FORWARDS,
@@ -1398,8 +1403,9 @@ pub fn check_keys(
     let delay = *held.delay.get_or_insert_with(find_delay);
     let is_late = delay > 0 && (changes_data || scripts::may_write(name));
     let is_late = is_late || delay > find_timeout();
-    if (is_late && state != NOBODY || state == STOPPED) && !is_for_shard {
-        let refused = [DOWN, ONLY_READS][usize::from(READS_WHEN_DOWN.is_on())];
+    if is_late && state != NOBODY || state == STOPPED {
+        let allowed = [&READS_WHEN_DOWN, &CHANNELS_WHEN_DOWN][usize::from(is_for_shard)];
+        let refused = [DOWN, ONLY_READS][usize::from(allowed.is_on())];
         if changes_data || refused == DOWN {
             return Some(Err(refused.into()));
         }
