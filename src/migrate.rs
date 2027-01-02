@@ -15,8 +15,8 @@ use crate::valkey_writer::write_dump;
 use crate::watch::Watching;
 use crate::{
     CLOCK, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REMOVE_PAUSE, SYNTAX_ERROR, Table,
-    Value, View, bulk, bulks, cluster, commands, find_shard, hash_key, keys, lock_shard, missing,
-    now, parse_number, read_line, scripts, uses, valkey_format, values,
+    Value, View, bulk, bulks, cluster, commands, events, find_shard, hash_key, keys, lock_shard,
+    missing, now, parse_number, read_line, scripts, uses, valkey_format, values,
 };
 
 const BUSY: &str = "-BUSYKEY Target key name already exists.\r\n";
@@ -528,6 +528,9 @@ fn remove(database: usize, sent: &mut Sent) -> Option<bool> {
         shard.remove(hash, &sent.key)
     });
     drop(shard);
+    if matches!(removed, Some(Some(_))) {
+        events::tell(events::DELETED, database, &sent.key);
+    }
     drop(held);
     drop(removed);
     Some(is_same)
