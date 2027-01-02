@@ -73,6 +73,7 @@ mod copies;
 mod counts;
 mod descriptions;
 mod digests;
+mod documents;
 mod due_blocks;
 mod encodings;
 mod ending;

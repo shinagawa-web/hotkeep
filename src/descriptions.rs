@@ -231,7 +231,7 @@ const SUBCOMMANDS: &str = "\
     admin noscript stale|admin slow dangerous||cluster reset:-2\n\
     loading stale|slow||commandlog help:2\n\
     admin loading stale|admin slow dangerous||commandlog get:4 len:3 reset:3\n\
-    loading stale|slow connection||command count:2 getkeys:-3 getkeysandflags:-3 help:2 \
+    loading stale|slow connection||command count:2 docs:-2 getkeys:-3 getkeysandflags:-3 help:2 \
         info:-2 list:-2\n\
     loading stale|slow||config help:2\n\
     admin noscript loading stale|admin slow dangerous||config get:-3 resetstat:2 set:-4\n\
@@ -276,8 +276,8 @@ const TIPS: &str = "\
         xautoclaim xclaim xinfo|consumers xpending xtrim zrandmember zscan\n\
     nondeterministic_output request_policy:all_shards response_policy:special|function|stats info\n\
     nondeterministic_output request_policy:special response_policy:special|clusterscan scan\n\
-    nondeterministic_output_order|command command|info command|list function|list hgetall hkeys \
-        hvals module|list phgetall sdiff sinter smembers sunion\n\
+    nondeterministic_output_order|command command|docs command|info command|list function|list \
+        hgetall hkeys hvals module|list phgetall sdiff sinter smembers sunion\n\
     request_policy:all_shards nondeterministic_output_order|keys\n\
     request_policy:all_shards response_policy:agg_min|wait waitaof\n\
     request_policy:all_shards response_policy:agg_sum|dbsize\n\
@@ -444,6 +444,17 @@ pub fn write_keys(
         write_key(key, flags, protocol, replies)?;
     }
     Some(())
+}
+
+pub fn subcommand_names(command: &str) -> Vec<&'static str> {
+    let known = KNOWN_SUBCOMMANDS.get(command).into_iter().flatten();
+    known.map(|(name, ..)| name.as_str()).collect()
+}
+
+pub fn categories(command: &str) -> Option<&'static str> {
+    KNOWN_GROUPS
+        .get(command)
+        .map(|[_, categories, _]| *categories)
 }
 
 fn write_entry(
