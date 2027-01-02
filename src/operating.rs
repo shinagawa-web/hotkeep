@@ -72,7 +72,8 @@ const OTHER_SETTINGS: [&str; 17] = [
 
 const IMMUTABLE: &str = "can't set immutable config";
 const PROTECTED: &str = "can't set protected config";
-const REFUSED_SETTINGS: [(&str, &str); 3] = [
+const REFUSED_SETTINGS: [(&str, &str); 4] = [
+    ("aclfile", IMMUTABLE),
     ("cluster-databases", IMMUTABLE),
     ("databases", IMMUTABLE),
     ("dir", PROTECTED),
