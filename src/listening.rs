@@ -1,6 +1,8 @@
 use std::fmt::{self, Display, Formatter};
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
+};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{PermissionsExt, chown};
 use std::os::unix::net::UnixListener;
@@ -17,7 +19,7 @@ use tokio::task::AbortHandle;
 use crate::measures::{self, ALIVE_TIME, QUEUE, hold};
 use crate::replicas::PORT;
 use crate::scripts::WORKERS;
-use crate::{accept, cluster, parse_number, users};
+use crate::{accept, cluster, let_others_run, parse_number, users};
 
 pub const SETTINGS: [&str; 2] = ["bind", "port"];
 const MOST_RIGHTS: u32 = 0o777;
@@ -107,7 +109,8 @@ impl Address {
         let is_optional = name.is_some();
         let name = name.unwrap_or(text);
         let special = SPECIAL.iter().find(|(known, _)| *known == name);
-        let own = special.map(|(_, own)| *own).or_else(|| name.parse().ok())?;
+        let own = special.map(|(_, own)| *own).or_else(|| name.parse().ok());
+        let own = own.or_else(|| find_address(name))?;
         Some(Address {
             text: text.into(),
             own,
@@ -197,6 +200,12 @@ impl UnixSocket {
         }
         Ok(())
     }
+}
+
+fn find_address(name: &str) -> Option<IpAddr> {
+    let mut found = None;
+    let_others_run(|| found = (name, 0).to_socket_addrs().ok());
+    found?.find(SocketAddr::is_ipv4).map(|place| place.ip())
 }
 
 fn find_group(name: &str) -> Option<u32> {

@@ -70,6 +70,7 @@ const OTHER_SETTINGS: &[&str] = &[
     calls::PERCENTILES,
     "lazyfree-lazy-expire",
     "lazyfree-lazy-server-del",
+    "lazyfree-lazy-user-del",
     "lua-time-limit",
     "masterauth",
     "masteruser",
