@@ -851,6 +851,11 @@ impl Cluster {
         self.taken.insert(slot, taken);
     }
 
+    pub fn forget_taken(&mut self, slots: &[usize]) {
+        self.taken
+            .retain(|slot, _| !slots.contains(&usize::from(*slot)));
+    }
+
     fn keep_taken(&mut self, open: &BTreeMap<u16, Open>, now: u64) {
         for (slot, open) in open {
             if open.is_taken & (self.owners.get(usize::from(*slot)) == Some(&Some(self.me))) {
