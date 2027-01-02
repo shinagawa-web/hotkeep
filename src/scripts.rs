@@ -1011,6 +1011,18 @@ fn find_missing(name: &[u8], text: &[u8]) -> Option<Option<&'static str>> {
     Some(is_no_hash.then_some(NO_SCRIPT))
 }
 
+fn check_again(
+    name: &[u8],
+    names: &[Key],
+    client: &Client,
+    held: &mut Locks,
+) -> Option<Option<String>> {
+    let names: Vec<_> = names.iter().collect();
+    let asked = [client.has_asked, false];
+    let checked = cluster::check_keys(name, &names, asked, client.is_reading, false, held)?;
+    Some(checked.err().filter(|error| error != cluster::HELD_BACK))
+}
+
 pub fn run(
     name: &[u8],
     request: &mut [Key],
@@ -1065,6 +1077,7 @@ pub fn run(
     let (database, in_multi, protocol) = (held.database, held.in_multi, client.protocol);
     let mut result = None;
     let mut expected = script.expected_habit();
+    let mut is_again = false;
     while result.is_none() {
         let habit = script.habit.load(Relaxed);
         if held.is_free() && held.turn.is_none() {
@@ -1072,6 +1085,10 @@ pub fn run(
         }
         if !in_multi {
             keys::lock_sorted(declared.iter().copied(), held)?;
+        }
+        if is_again && let Some(error) = check_again(name, names, client, held)? {
+            replies.extend(error.as_bytes());
+            return Some(());
         }
         (held.in_multi, held.in_script, held.missed) = (true, true, false);
         let stage = Arc::new(AtomicU8::new(RUNS));
@@ -1115,6 +1132,7 @@ pub fn run(
                 .store([KEEPS, STRAYS][usize::from(strays)], Relaxed);
         }
         expected = STRAYS;
+        is_again = cluster::is_on();
         if !missed | in_multi | has_changed {
             tally.end(client);
             result = Some(reply??);
