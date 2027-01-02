@@ -184,7 +184,8 @@ fn refuse_repeats(pairs: &[Key]) -> Result<(), String> {
             return Err(refuse_setting(&shown, reason));
         }
         let is_measured = SETTINGS.iter().any(|setting| setting.name == name);
-        if !is_measured && !OTHER_SETTINGS.contains(&&*name) {
+        let is_text = cluster::TEXT_SETTINGS.contains(&&*name);
+        if !is_measured && !is_text && !OTHER_SETTINGS.contains(&&*name) {
             return Err(unknown_setting(&pair[0]));
         }
         let error = refuse_setting(&shown, "duplicate parameter");
@@ -205,7 +206,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     let (mut password, mut memory_limit, mut memory_policy) = (None, None, None);
     let (mut chosen, mut imports, mut preferred, mut logins) = (None, None, None, Vec::new());
     let mut frees_later = None;
-    let mut switches = Vec::new();
+    let (mut switches, mut texts) = (Vec::new(), Vec::new());
     let mut counts_slots = None;
     for pair in pairs.chunks(2) {
         let name = String::from_utf8_lossy(&pair[0]).to_lowercase();
@@ -270,6 +271,13 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
             switches.push((switch, read.map_err(|error| format!("{start}{error}\r\n"))?));
             continue;
         }
+        if cluster::TEXT_SETTINGS.contains(&&*name)
+            && let Some(value) = value
+        {
+            let read = cluster::read_text(&name, value);
+            texts.push(read.map_err(|error| format!("{start}{error}\r\n"))?);
+            continue;
+        }
         if replicas::LOGIN_SETTINGS.contains(&&*name)
             && let Some(value) = value
         {
@@ -321,6 +329,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     for (switch, is_on) in switches {
         switch.set(is_on);
     }
+    texts.into_iter().for_each(cluster::set_text);
     cluster::follow_settings(held);
     tracking::forget_some();
     Ok(())
