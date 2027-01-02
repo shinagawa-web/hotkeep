@@ -2751,6 +2751,7 @@ fn removes_at_once(expiry: i64, now: impl FnOnce() -> i64) -> bool {
 fn remove_expired() -> ! {
     let start = Instant::now();
     let mut seen = None;
+    let mut looked = 0;
     loop {
         let time = start.elapsed().as_millis() / REMOVE_PAUSE.as_millis();
         CLOCK.store(CLOCK_START.wrapping_add(time as u32), Relaxed);
@@ -2761,6 +2762,10 @@ fn remove_expired() -> ! {
         copies::free_left();
         tracking::sweep();
         clients::evict();
+        if looked != start.elapsed().as_secs() {
+            looked = start.elapsed().as_secs();
+            clients::end_idle();
+        }
         saving::save_when_due();
         if !remove_due(operating::removal_time()) {
             counts::sample_rate();
