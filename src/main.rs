@@ -193,6 +193,8 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--repl-ping-replica-period <seconds>] [--repl-backlog-ttl <seconds>] \
     [--repl-backlog-size <bytes>] \
     [--min-replicas-to-write <number>] [--min-replicas-max-lag <seconds>] \
+    [--lfu-decay-time <minutes>] \
+    [--shutdown-timeout <seconds>] \
     [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
     volatile-random|volatile-ttl|noeviction] [--notify-keyspace-events <letters>]";
 const REDIS_VERSION: &str = "7.2.4";

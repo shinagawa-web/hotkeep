@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
+use crate::measures::{DECAY_TIME, SETTINGS};
 use crate::{ANY, ANY_ENDING, CLOCK, LEAST_USED, LEAST_USED_ENDING, POLICY, random};
 
 pub const IDLE_TIMES: i64 = 1 << 24;
@@ -67,7 +68,8 @@ pub fn count(used: u32) -> u32 {
         return FIRST;
     }
     let minutes = (time() / MINUTE).saturating_sub((used & !MOST) / MINUTE);
-    (used & MOST).saturating_sub(minutes)
+    let steps = minutes.checked_div(SETTINGS[DECAY_TIME].get() as u32);
+    (used & MOST).saturating_sub(steps.unwrap_or(0))
 }
 
 pub fn rank(used: u32) -> i64 {

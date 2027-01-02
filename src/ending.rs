@@ -10,6 +10,7 @@ use tokio::sync::{Notify, RwLockWriteGuard};
 use tokio::task::{spawn_blocking, yield_now};
 use tokio::time::{sleep, timeout};
 
+use crate::measures::{ENDING_TIME, SETTINGS};
 use crate::saving::{NOT_SAVED, Saving};
 use crate::{Key, Outcome, SYNTAX_ERROR, failover, replicas, scripts};
 
@@ -129,7 +130,8 @@ fn abort() -> Outcome<()> {
 async fn wait_for_replicas() -> Option<Option<Held>> {
     let aborted = ABORTED.notified();
     WAITING.fetch_add(1, Relaxed);
-    let same = async { Some(timeout(LONGEST_WAIT, hold_until_same()).await.ok()) };
+    let longest = Duration::from_secs(SETTINGS[ENDING_TIME].get() as u64);
+    let same = async { Some(timeout(longest, hold_until_same()).await.ok()) };
     let stopped = async {
         aborted.await;
         None
