@@ -1923,13 +1923,16 @@ impl Table {
     }
 
     fn get_with_ended(&self, hash: u64, key: &[u8]) -> Option<&Item> {
-        let position = self.find(hash, key)?;
+        Some(self.unexpired_at(self.find(hash, key)?)?.mark_used())
+    }
+
+    fn unexpired_at(&self, position: usize) -> Option<&Item> {
         let item = &self.rows.items[position];
         if !item.is_unexpired() {
             self.note_past(position);
             return None;
         }
-        Some(item.mark_used())
+        Some(item)
     }
 
     fn item_at(&self, position: usize) -> Option<&Item> {
@@ -3896,7 +3899,7 @@ fn count_held(hashes: &[u64], keys: &[Key], marks: bool, held: &mut Locks) -> Op
 fn is_there(hash: u64, key: &[u8], marks: bool, held: &mut Locks) -> Option<bool> {
     let shard = lock_shard(hash, held)?;
     let position = shard.find(hash, key);
-    let item = position.and_then(|position| shard.present_at(position));
+    let item = position.and_then(|position| shard.unexpired_at(position));
     if marks {
         item.map(Item::mark_used);
     }
@@ -3995,10 +3998,7 @@ fn read_hash(
         }
         None => None,
     };
-    let counts_ended = name == b"HLEN" && replicas::is_following();
-    let now = fields.filter(|_| !counts_ended);
-    let now = now.map_or(NEVER, Hash::reading_time);
-    let fields = fields.filter(|fields| request.len() > 2 || !fields.has_ended(|| now));
+    let now = fields.map_or(NEVER, Hash::reading_time);
     let count = || fields.map_or(0, |fields| fields.count_unexpired(now));
     let find = |field: &Key| fields.and_then(|fields| fields.get_at(field, now));
     match name {
@@ -4134,8 +4134,7 @@ fn change_group_at<T>(
     change_stored(memory, item.limited_memory());
     let new_first = item.value().first_expiry();
     shard.change_field_end(position, first, new_first);
-    let now = now.unwrap_or(NEVER);
-    if after == 0 || field_expiry::is_past(new_first, now) && shard.has_ended_at(position, now) {
+    if after == 0 {
         removed = Some(shard.remove_at(position));
         shard.count_changes(changes.saturating_sub(1) as i64);
     } else if changes > usize::from(is_new) {

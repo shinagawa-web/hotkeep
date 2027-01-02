@@ -113,7 +113,7 @@ fn find_fields(words: &[Key]) -> Option<usize> {
 }
 
 fn can_be_short(item: &Item, name: &[u8]) -> bool {
-    EXPIRING.contains(&name) || item.is_present()
+    EXPIRING.contains(&name) || item.is_unexpired()
 }
 
 fn length(value: View) -> usize {
