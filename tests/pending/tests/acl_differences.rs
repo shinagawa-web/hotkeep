@@ -22,11 +22,7 @@ fn ask(connection: &mut Connection, line: &str) -> String {
 fn a_waiting_command_that_is_refused_counts_as_rejected() {
     let server = start_server();
     let mut connection = server.connect("default: ");
-    run(
-        &mut connection,
-        "ACL SETUSER alice on nopass +@all ~*",
-        OK,
-    );
+    run(&mut connection, "ACL SETUSER alice on nopass +@all ~*", OK);
     let mut alice = server.connect("alice: ");
     run(&mut alice, "AUTH alice any", OK);
     alice.send(&request(&[b"BLPOP", b"list", b"0"]));
@@ -52,7 +48,8 @@ fn a_waiting_command_that_is_refused_counts_as_rejected() {
 fn acl_cat_with_too_many_words() {
     let server = start_server();
     let mut connection = server.connect("");
-    let error = b"-ERR unknown subcommand or wrong number of arguments for 'CAT'. Try ACL HELP.\r\n";
+    let error =
+        b"-ERR unknown subcommand or wrong number of arguments for 'CAT'. Try ACL HELP.\r\n";
     run(&mut connection, "ACL CAT read write", error);
 }
 
@@ -66,7 +63,10 @@ fn a_pattern_without_its_sign() {
     connection.send(&question);
     connection.expect_reply(OK);
     let refused = ask(&mut connection, "ACL DRYRUN alice GET x");
-    assert!(refused.contains("has no permissions to access the 'x' key"), "{refused}");
+    assert!(
+        refused.contains("has no permissions to access the 'x' key"),
+        "{refused}"
+    );
     let alice = ask(&mut connection, "ACL GETUSER alice");
     assert_eq!(alice, ask(&mut connection, "ACL GETUSER bob"));
     run(&mut connection, "ACL SETUSER carol on nopass %R +@all", OK);
@@ -74,7 +74,11 @@ fn a_pattern_without_its_sign() {
     assert!(carol.contains("%R~\r\n"), "{carol}");
     for rule in ["%", "%~", "%~a", "%X~a", "%RX"] {
         let error = format!("-ERR Error in ACL SETUSER modifier '{rule}': Syntax error\r\n");
-        run(&mut connection, &format!("ACL SETUSER dave {rule}"), error.as_bytes());
+        run(
+            &mut connection,
+            &format!("ACL SETUSER dave {rule}"),
+            error.as_bytes(),
+        );
     }
 }
 
