@@ -18,20 +18,20 @@ const NOT_IN_DEFAULT: [&[u8]; 2] = [b"commandstats", b"latencystats"];
 static RUN_ID: LazyLock<String> = LazyLock::new(|| cluster::new_id().to_string());
 static SYSTEM: LazyLock<String> = LazyLock::new(describe_system);
 
-type Describe = fn() -> Option<String>;
+type Describe = fn(bool) -> Option<String>;
 
 const SECTIONS: [(&[u8], Describe); 12] = [
-    (b"server", describe_server),
-    (b"clients", describe_clients),
-    (b"memory", describe_memory),
-    (b"persistence", || Some(saving::describe())),
-    (b"stats", describe_stats),
-    (b"replication", replicas::describe),
-    (b"cpu", describe_processor),
-    (b"commandstats", calls::describe_commands),
-    (b"errorstats", calls::describe_errors),
-    (b"latencystats", calls::describe_times),
-    (b"cluster", describe_cluster),
+    (b"server", |_| describe_server()),
+    (b"clients", |_| describe_clients()),
+    (b"memory", |_| describe_memory()),
+    (b"persistence", |_| Some(saving::describe())),
+    (b"stats", |_| describe_stats()),
+    (b"replication", |_| replicas::describe()),
+    (b"cpu", |_| describe_processor()),
+    (b"commandstats", |_| calls::describe_commands()),
+    (b"errorstats", |_| calls::describe_errors()),
+    (b"latencystats", |_| calls::describe_times()),
+    (b"cluster", |_| describe_cluster()),
     (b"keyspace", describe_keyspace),
 ];
 
@@ -152,13 +152,13 @@ fn describe_cluster() -> Option<String> {
     write_section("Cluster", &[("cluster_enabled", is_on)])
 }
 
-fn describe_keyspace() -> Option<String> {
+fn describe_keyspace(is_free: bool) -> Option<String> {
     let opened = (0..database_count()).filter(|database| DATA[*database].get().is_some());
-    let databases = opened.filter_map(counts::describe_database);
+    let databases = opened.filter_map(|database| counts::describe_database(database, is_free));
     Some(format!("# Keyspace\r\n{}", databases.collect::<String>()))
 }
 
-pub fn show(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+pub fn show(sections: &[Key], is_free: bool, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let is_wanted = |name: &[u8]| {
         let is_default = !NOT_IN_DEFAULT.contains(&name);
         let groups = &GROUPS[..2 + usize::from(is_default)];
@@ -169,7 +169,7 @@ pub fn show(sections: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()
         sections.is_empty() && is_default || sections.iter().any(is_one)
     };
     let wanted = SECTIONS.iter().filter(|(name, _)| is_wanted(name));
-    let shown = wanted.map(|(_, describe)| describe());
+    let shown = wanted.map(|(_, describe)| describe(is_free));
     let shown = shown.collect::<Option<Vec<_>>>()?;
     show_text(&shown.join("\r\n"), protocol, replies)
 }

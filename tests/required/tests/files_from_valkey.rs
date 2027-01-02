@@ -8,6 +8,7 @@ use support::{Connection, OK, OwnServer, bulk, get, request, run, set, start_ser
 const PATIENCE: Duration = Duration::from_secs(20);
 const PAUSE: Duration = Duration::from_millis(5);
 const SHORT_PAUSE: Duration = Duration::from_micros(100);
+const BYTE_PAUSE: Duration = Duration::from_millis(1);
 const ID: &str = "0123456789012345678901234567890123456789";
 const UNKNOWN: &[u8] = b"-ERR unknown command 'HOTKEEP.FOLLOW', with args beginning with: \r\n";
 const MARK: &[u8] = b"aabaabaabaabaabaabaabaabaabaabaabaabaabz";
@@ -59,6 +60,7 @@ impl Primary {
             sleep(PAUSE);
         };
         stream.set_nonblocking(false).unwrap();
+        stream.set_nodelay(true).unwrap();
         stream.set_read_timeout(Some(PATIENCE)).unwrap();
         let mut link = Link {
             stream: BufReader::new(stream),
@@ -122,6 +124,13 @@ impl Link {
         for piece in pieces {
             self.write(piece);
             self.wait_until_taken();
+        }
+    }
+
+    fn write_slowly(&mut self, bytes: &[u8]) {
+        for byte in bytes.chunks(1) {
+            self.write(byte);
+            sleep(BYTE_PAUSE);
         }
     }
 
@@ -312,8 +321,8 @@ fn a_counted_file_that_comes_byte_by_byte_arrives() {
     let file = file(&[write_groups(), vec![packed]].concat());
     let primary = Primary::start(&mut replica);
     let mut link = primary.accept_copy();
-    link.write_apart(format!("${}\r\n", file.len()).as_bytes().chunks(2));
-    link.write_apart(file.chunks(1));
+    link.write_slowly(format!("${}\r\n", file.len()).as_bytes());
+    link.write_slowly(&file);
     link.expect_confirmed(0);
     check_groups(&mut replica);
     get(&mut replica, b"packed", &bulk(b"aaaaa"));
@@ -332,7 +341,7 @@ fn a_marked_file_with_starts_of_the_mark_arrives() {
     let primary = Primary::start(&mut replica);
     let mut link = primary.accept_copy();
     link.write(&[b"$EOF:", MARK, b"\r\n"].concat());
-    link.write_apart([&*file(&entries), MARK].concat().chunks(1));
+    link.write_slowly(&[&*file(&entries), MARK].concat());
     link.expect_confirmed(0);
     for (key, value) in ["one", "two", "three", "four"].into_iter().zip(values) {
         get(&mut replica, key.as_bytes(), &bulk(value));
