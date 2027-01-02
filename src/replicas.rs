@@ -26,6 +26,7 @@ use crate::counts::{self, Input, TOO_SLOW, WHOLE_SYNCS};
 use crate::measures::{FEWEST_REPLICAS, LINK_TIME, MOST_LAG, PRIORITY, REPLICA_PORT, SETTINGS};
 use crate::parts::PART_OF_GROUP;
 use crate::reader::Reader;
+use crate::valkey_link::measure;
 use crate::writer::Writer;
 use crate::{
     BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
@@ -81,6 +82,7 @@ static ASKED: Notify = Notify::const_new();
 static CAUGHT_UP: Notify = Notify::const_new();
 static IS_ASKED: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicU64 = AtomicU64::new(0);
+static COPY_TIME: AtomicI64 = AtomicI64::new(-1);
 static SHOWN: Mutex<Vec<Key>> = Mutex::new(Vec::new());
 
 thread_local! {
@@ -136,7 +138,15 @@ struct Primary {
     changed: Option<Instant>,
     is_whole: bool,
     started: i64,
+    progress: Option<Progress>,
     task: AbortHandle,
+}
+
+struct Progress {
+    start: Instant,
+    heard: Instant,
+    total: u64,
+    read: u64,
 }
 
 pub struct Wait {
@@ -396,6 +406,54 @@ impl Drop for Replica {
     }
 }
 
+impl Progress {
+    fn new() -> Progress {
+        Progress {
+            start: Instant::now(),
+            heard: Instant::now(),
+            total: 0,
+            read: 0,
+        }
+    }
+
+    fn left(&self) -> u64 {
+        self.total.saturating_sub(self.read)
+    }
+
+    fn percent(&self) -> String {
+        let percent = self.read as f64 * 100.0 / self.total.max(1) as f64;
+        format!("{:.2}", percent * f64::from(u8::from(self.total > 0)))
+    }
+
+    fn describe(&self) -> [String; 5] {
+        [
+            format!("master_sync_total_bytes:{}", self.total),
+            format!("master_sync_read_bytes:{}", self.read),
+            format!("master_sync_left_bytes:{}", self.left()),
+            format!("master_sync_perc:{}", self.percent()),
+            format!(
+                "master_sync_last_io_seconds_ago:{}",
+                self.heard.elapsed().as_secs()
+            ),
+        ]
+    }
+
+    fn describe_loading(&self, started: i64) -> Vec<String> {
+        let mut lines = vec![
+            format!("loading_start_time:{started}"),
+            format!("loading_total_bytes:{}", self.total),
+            format!("loading_loaded_bytes:{}", self.read),
+        ];
+        if self.total > 0 {
+            let spent = self.start.elapsed().as_secs_f64();
+            let left = spent * self.left() as f64 / self.read.max(1) as f64;
+            lines.push(format!("loading_loaded_perc:{}", self.percent()));
+            lines.push(format!("loading_eta_seconds:{}", left as u64));
+        }
+        lines
+    }
+}
+
 impl Primary {
     fn is_linked(&self) -> bool {
         self.state == State::Connected
@@ -406,6 +464,7 @@ impl Primary {
             self.changed = Some(Instant::now());
         }
         self.state = State::Connect;
+        self.progress = None;
         note_loading(false);
     }
 
@@ -424,10 +483,15 @@ impl Primary {
             format!("master_port:{}", self.port),
             format!("master_link_status:{link}"),
             format!("master_last_io_seconds_ago:{heard}"),
+            format!(
+                "last_successful_sync_duration_ms:{}",
+                COPY_TIME.load(Relaxed)
+            ),
             format!("master_sync_in_progress:{is_copying}"),
             format!("slave_read_repl_offset:{}", self.position),
             format!("slave_repl_offset:{}", self.position),
         ];
+        lines.extend(self.progress.iter().flat_map(Progress::describe));
         if !is_linked {
             lines.push(format!("master_link_down_since_seconds:{seconds}"));
         }
@@ -714,7 +778,9 @@ pub fn describe_loading() -> Vec<String> {
         format!("loading:{}", u8::from(is_loading)),
         format!("async_loading:{}", u8::from(is_beside)),
     ];
-    lines.extend(copying.map(|primary| format!("loading_start_time:{}", primary.started)));
+    let progress = copying.and_then(|primary| Some((primary.started, primary.progress.as_ref()?)));
+    let loading = progress.map(|(started, progress)| progress.describe_loading(started));
+    lines.extend(loading.into_iter().flatten());
     lines
 }
 
@@ -1092,6 +1158,7 @@ fn replace_primary(address: Option<Address>, hands_over: bool, keeps_position: b
         changed: None,
         is_whole,
         started: 0,
+        progress: None,
     });
     if round > 0 {
         blocking::note_changed_role();
@@ -1322,6 +1389,17 @@ pub fn note_start(round: u64) {
     update_primary(round, |primary| {
         primary.state = State::Sync;
         primary.started = 0;
+        primary.progress = Some(Progress::new());
+    });
+}
+
+pub fn note_copied(round: u64, added: u64, total: u64) {
+    update_primary(round, |primary| {
+        if let Some(progress) = &mut primary.progress {
+            progress.heard = Instant::now();
+            progress.total = total;
+            progress.read += added;
+        }
     });
 }
 
@@ -1336,6 +1414,9 @@ pub fn note_long_copy(round: u64) {
 pub fn note_whole(round: u64, position: u64, name: &[u8]) {
     update_primary(round, |primary| {
         primary.state = State::Connected;
+        if let Some(progress) = primary.progress.take() {
+            COPY_TIME.store(progress.start.elapsed().as_millis() as i64, Relaxed);
+        }
         note_loading(false);
         primary.changed = Some(Instant::now());
         primary.is_whole = true;
@@ -1390,9 +1471,10 @@ async fn follow_hotkeep(link: Link<'_>) -> Result<()> {
                 }
             }
             _ if let Some(copy) = &mut copy => {
-                let length = request.iter().map(|word| word.len()).sum();
+                let length = measure(&request);
+                note_copied(round, length, 0);
                 copy.add(request, round, &mut client).ok_or(NOT_APPLIED)?;
-                copy.wait(length, round).await;
+                copy.wait(length as usize, round).await;
             }
             _ => {
                 arrived
@@ -1495,6 +1577,10 @@ fn find_listed() -> Option<backlog::State> {
     backlog::state().filter(|_| replicas.is_empty())
 }
 
+fn find_lag(heard: i64) -> i64 {
+    (now() - heard).max(0) / 1000 * i64::from(heard > 0)
+}
+
 pub fn describe() -> Option<String> {
     let mut lines = vec!["# Replication".to_string()];
     let mut name = NAME.clone();
@@ -1523,16 +1609,18 @@ pub fn describe() -> Option<String> {
         let (host, port) = (&replica.host, &replica.port);
         let state = ["send_bulk", "online"][usize::from(replica.is_copied.load(Relaxed))];
         let confirmed = replica.confirmed.load(Relaxed);
+        let lag = find_lag(replica.heard.load(Relaxed));
         lines.push(format!(
-            "slave{number}:ip={host},port={port},state={state},offset={confirmed},lag=0"
+            "slave{number}:ip={host},port={port},state={state},offset={confirmed},lag={lag}"
         ));
     }
     let mut number = replicas.len();
     valkey_feed::visit_followers(|follower| {
         let (host, port, offset) = (&follower.host, &follower.port, follower.offset);
+        let lag = find_lag(follower.heard);
         let state = ["send_bulk", "online"][usize::from(follower.is_copied)];
         lines.push(format!(
-            "slave{number}:ip={host},port={port},state={state},offset={offset},lag=0"
+            "slave{number}:ip={host},port={port},state={state},offset={offset},lag={lag}"
         ));
         number += 1;
     });
