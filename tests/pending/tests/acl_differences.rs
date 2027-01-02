@@ -87,5 +87,8 @@ fn info_shows_the_memory_that_does_not_count() {
     let server = start_server();
     let mut connection = server.connect("");
     let info = ask(&mut connection, "INFO memory");
-    assert!(info.contains("\r\nmem_not_counted_for_evict:0\r\n"), "{info}");
+    assert!(
+        info.contains("\r\nmem_not_counted_for_evict:0\r\n"),
+        "{info}"
+    );
 }
