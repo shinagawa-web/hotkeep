@@ -93,10 +93,12 @@ pub fn note(place: usize, request: &[Key], reply: &[u8], client: &mut Client) ->
 
 pub fn note_late(place: usize, reply: &[u8]) {
     if let Some(error) = find_error(reply) {
-        let is_rejected = ["UNBLOCKED", "REDIRECT", "NOPERM"].contains(&&*first_word(error));
-        add_to_command(place, DONE, u64::from(!is_rejected).wrapping_neg());
+        let word = first_word(error);
+        let is_rejected = ["UNBLOCKED", "REDIRECT", "NOPERM"].contains(&&*word);
+        let is_done = ["UNBLOCKED", "REDIRECT"].contains(&&*word);
+        add_to_command(place, DONE, u64::from(!is_done).wrapping_neg());
         add_to_command(place, [FAILED, REJECTED][usize::from(is_rejected)], 1);
-        add_errors(first_word(error), 1);
+        add_errors(word, 1);
     }
 }
 
