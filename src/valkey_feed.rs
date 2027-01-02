@@ -18,9 +18,9 @@ use crate::replicas::{CONFIRMED, first_of, new_name, show_once, write_request};
 use crate::valkey_format::add_up;
 use crate::valkey_writer::{find_kind, write_content, write_length, write_text};
 use crate::{
-    Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table, database_count,
-    find_shard, find_table, functions, hash_key, hold, keys, now, parse_number, read_buffered,
-    read_request, send, shard_count, writer, wrong_number,
+    DATABASES, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
+    database_count, find_shard, find_table, functions, hash_key, hold, keys, now, parse_number,
+    read_buffered, read_request, send, shard_count, writer, wrong_number,
 };
 
 const START: &[u8] = b"VALKEY081";
@@ -38,7 +38,7 @@ const UNKNOWN: &str = "-ERR Unrecognized REPLCONF option\r\n";
 const PENDING_REPLIES: &str = "-ERR SYNC and PSYNC are invalid with pending output\r\n";
 const BAD_OFFSET: &str = "-ERR value is not an integer or out of range\r\n";
 const TOO_SLOW: &str = "the replica is too slow";
-const CHANGED_ALL: &str = "a change of all keys came during the copy";
+const BAD_NUMBER: &str = "a change has a wrong number of a database";
 
 static COPYING: AtomicUsize = AtomicUsize::new(0);
 static FOLLOWERS: Mutex<BTreeMap<u64, Follower>> = Mutex::new(BTreeMap::new());
@@ -86,6 +86,9 @@ struct Merge {
     copied: Vec<Option<u64>>,
     last: Option<u64>,
     is_plain: bool,
+    database: usize,
+    names: Vec<usize>,
+    emptied: Vec<bool>,
 }
 
 struct Feed {
@@ -339,13 +342,32 @@ impl Feed {
             let read = backlog::wait_and_read(&id, next, &mut bytes).await;
             let read = read.and_then(|()| read_more(&id, next, &mut bytes));
             read.ok_or_else(|| io::Error::other(TOO_SLOW))?;
-            let taken = hold(&self.merge).take(&bytes);
-            if let Err(error) = taken {
-                show_once(&format!("a replica of Valkey has to start again: {error}"));
-                return Err(io::Error::other(error));
-            }
+            self.take(next, &bytes)?;
             self.added.notify_one();
             yield_now().await;
+        }
+    }
+
+    fn take(&self, next: u64, bytes: &[u8]) -> io::Result<()> {
+        let mut merge = hold(&self.merge);
+        if merge.find_place().1 == next {
+            merge.take(bytes).map_err(|error| {
+                show_once(&format!("a replica of Valkey has to start again: {error}"));
+                io::Error::other(error)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn catch_up(&self, last: u64) -> io::Result<()> {
+        loop {
+            let (id, next) = hold(&self.merge).find_place();
+            if next > last {
+                return Ok(());
+            }
+            let mut bytes = Vec::new();
+            read_more(&id, next, &mut bytes).ok_or(ErrorKind::Other)?;
+            self.take(next, &bytes)?;
         }
     }
 
@@ -362,7 +384,7 @@ impl Feed {
         }
         writer.start(state)?;
         for shard in 0..shard_count() {
-            self.copy(shard, &mut writer).ok_or(ErrorKind::Other)?;
+            self.copy(shard, &mut writer)?;
             if writer.bytes.len() >= PIECE {
                 writer.pass(output).await?;
             }
@@ -380,14 +402,19 @@ impl Feed {
         send(output, &mut mark.into_bytes()).await
     }
 
-    fn copy(&self, shard: usize, writer: &mut Writer) -> Option<()> {
-        let held = lock_all(shard)?;
-        let last = backlog::state()?.last;
-        hold(&self.merge).copied[shard] = Some(last);
-        held.tables
-            .values()
-            .for_each(|table| writer.add_table(table));
-        Some(())
+    fn copy(&self, shard: usize, writer: &mut Writer) -> io::Result<()> {
+        let held = lock_all(shard).ok_or(ErrorKind::Other)?;
+        let last = backlog::last().ok_or(ErrorKind::Other)?;
+        self.catch_up(last)?;
+        let mut merge = hold(&self.merge);
+        merge.copied[shard] = Some(last);
+        for table in held.tables.values() {
+            let database = table.number / SHARDS;
+            if !merge.emptied[database] {
+                writer.add_table(table, merge.names[database]);
+            }
+        }
+        Ok(())
     }
 
     async fn write_waiting(&self, output: &mut writer::Writer<'_>) -> io::Result<()> {
@@ -409,12 +436,13 @@ fn wait_for_earlier() -> Option<()> {
 }
 
 fn read_more(id: &str, from: u64, bytes: &mut Vec<u8>) -> Option<()> {
-    let mut before = 0;
-    while (before + 1..READ_TOGETHER).contains(&bytes.len()) {
-        before = bytes.len();
+    loop {
+        let before = bytes.len();
         backlog::read(id, from + before as u64, bytes)?;
+        if bytes.len() == before || bytes.len() >= READ_TOGETHER {
+            return Some(());
+        }
     }
-    Some(())
 }
 
 fn lock_all(shard: usize) -> Option<Locks> {
@@ -441,6 +469,9 @@ impl Merge {
             copied: vec![None; shard_count()],
             last: None,
             is_plain: false,
+            database: state.database.unwrap_or(0),
+            names: (0..DATABASES).collect(),
+            emptied: vec![false; DATABASES],
         }
     }
 
@@ -508,8 +539,13 @@ impl Merge {
                 self.debt += bytes.len();
                 return Ok(());
             }
-            b"PING" | b"MULTI" | b"EXEC" | b"SELECT" | b"FUNCTION" | b"PUBLISH" | b"SPUBLISH"
-            | b"REPLCONF" => Vec::new(),
+            b"SELECT" | b"SWAPDB" | b"FLUSHDB" | b"FLUSHALL" => {
+                self.note_databases(name, &request[1..])?;
+                Vec::new()
+            }
+            b"PING" | b"MULTI" | b"EXEC" | b"FUNCTION" | b"PUBLISH" | b"SPUBLISH" | b"REPLCONF" => {
+                Vec::new()
+            }
             b"MSET" => {
                 self.pass_texts(bytes, &request[1..]);
                 return Ok(());
@@ -520,17 +556,31 @@ impl Merge {
             }
             _ => commands::find_shards(name, request).map_or(Vec::new(), Shards::list),
         };
-        let held = shards.iter().filter(|shard| self.has_change(**shard));
-        match held.count() {
-            0 => self.ready.extend(bytes),
-            count if count == shards.len() => self.debt += bytes.len(),
-            _ => return Err(CHANGED_ALL),
+        if shards.iter().any(|shard| self.has_change(*shard)) {
+            self.debt += bytes.len();
+        } else {
+            self.ready.extend(bytes);
         }
         Ok(())
     }
 
     fn has_change(&self, shard: usize) -> bool {
-        self.copied[shard].is_none_or(|copied| self.next <= copied)
+        !self.emptied[self.database] && self.copied[shard].is_none_or(|copied| self.next <= copied)
+    }
+
+    fn note_databases(&mut self, name: &[u8], numbers: &[Key]) -> Outcome<()> {
+        let read = |number: &Key| parse_number(number, 0..=DATABASES as i64 - 1);
+        let numbers: Option<Vec<_>> = numbers.iter().map(read).collect();
+        match (name, &*numbers.ok_or(BAD_NUMBER)?) {
+            (b"SELECT", [number]) => self.database = *number as usize,
+            (b"SWAPDB", [first, second]) => {
+                self.names.swap(*first as usize, *second as usize);
+                self.emptied.swap(*first as usize, *second as usize);
+            }
+            (b"FLUSHDB", _) => self.emptied[self.database] = true,
+            _ => self.emptied.fill(true),
+        }
+        Ok(())
     }
 
     fn find_new<'a>(&self, texts: &'a [Key]) -> Vec<&'a [u8]> {
@@ -628,10 +678,10 @@ impl Writer {
         write_text(value, &mut self.bytes);
     }
 
-    fn add_table(&mut self, table: &Table) {
+    fn add_table(&mut self, table: &Table, database: usize) {
         if !table.rows.items.is_empty() {
             self.bytes.push(DATABASE);
-            write_length((table.number / SHARDS) as u64, &mut self.bytes);
+            write_length(database as u64, &mut self.bytes);
             table.rows.items.iter().for_each(|item| self.add_item(item));
         }
     }
