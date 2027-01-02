@@ -21,7 +21,7 @@ use crate::channels::{Inbox, Subscriptions};
 use crate::counts::{self, EVICTED_CLIENTS};
 use crate::ending::Ending;
 use crate::forwarding::Forwarding;
-use crate::measures::hold;
+use crate::measures::{IDLE_TIME, SETTINGS, hold};
 use crate::migrate::Migration;
 use crate::replicas::Wait;
 use crate::saving::Saving;
@@ -123,6 +123,8 @@ pub struct Listed {
     redirection: AtomicI64,
     pub inbox: Mutex<Inbox>,
     is_offered: AtomicBool,
+    moved: AtomicUsize,
+    last_move: AtomicU32,
     waker: OnceLock<Waker>,
     user: Mutex<Key>,
 }
@@ -384,6 +386,8 @@ impl Listed {
             redirection: AtomicI64::new(NO_REDIRECTION),
             inbox: Mutex::default(),
             is_offered: AtomicBool::new(false),
+            moved: AtomicUsize::new(0),
+            last_move: AtomicU32::new(0),
             waker: OnceLock::new(),
             user: Mutex::new(Key::from(*b"default")),
         }
@@ -534,6 +538,24 @@ impl Listed {
     fn idle(&self) -> u64 {
         self.age()
             .saturating_sub(self.last_use.load(Relaxed).into())
+    }
+
+    fn is_at_work(&self) -> bool {
+        let stays = [MONITOR, REPLICA, PRIMARY, SUBSCRIBED, BLOCKED];
+        let moved = self.size(RECEIVED) + self.size(SENT);
+        moved != self.moved.swap(moved, Relaxed)
+            || self.size(WORDS) > 0
+            || stays.iter().any(|flag| self.has(*flag))
+    }
+
+    fn is_idle_for(&self, seconds: u64) -> bool {
+        let age = self.age();
+        if self.is_at_work() {
+            self.last_move.store(age as u32, Relaxed);
+        }
+        let last = self.last_move.load(Relaxed);
+        let last = last.max(self.last_use.load(Relaxed));
+        age.saturating_sub(last.into()) > seconds
     }
 
     fn flags(&self) -> String {
@@ -876,6 +898,15 @@ pub fn evict() {
         total -= size;
         one.kill();
         counts::add(EVICTED_CLIENTS, 1);
+    }
+}
+
+pub fn end_idle() {
+    let seconds = SETTINGS[IDLE_TIME].get() as u64;
+    if seconds > 0 {
+        let clients = hold(&CLIENTS);
+        let idle = clients.values().filter(|one| one.is_idle_for(seconds));
+        idle.for_each(|one| drop(one.kill()));
     }
 }
 
