@@ -568,6 +568,10 @@ impl OwnServer {
         self.server.port
     }
 
+    pub fn log(&self) -> String {
+        String::from_utf8_lossy(&self.server.log()).into()
+    }
+
     pub fn ended(&self) -> Option<ExitStatus> {
         self.server.child.lock().unwrap().try_wait().unwrap()
     }
