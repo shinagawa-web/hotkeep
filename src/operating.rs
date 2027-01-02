@@ -10,9 +10,9 @@ use crate::measures::{self, SETTINGS, SPIKED, hold};
 use crate::saving::{self, After, Saving};
 use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
-    bulks, calls, channels, commands, hash_key, help, keys, limits, lock_shard, missing, now,
-    parse_number, read_memory_limit, read_memory_policy, replicas, set_kind, shorten, show_text,
-    uses, wrong_number,
+    bulks, calls, channels, commands, events, hash_key, help, keys, limits, lock_shard, missing,
+    now, parse_number, read_memory_limit, read_memory_policy, replicas, set_kind, shorten,
+    show_text, uses, wrong_number,
 };
 
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
@@ -34,10 +34,11 @@ const BAD_TIMEOUT: &str = "-ERR timeout is not an integer or out of range\r\n";
 const NEGATIVE_TIMEOUT: &str = "-ERR timeout is negative\r\n";
 const NO_KEY: &str = "-ERR no such key\r\n";
 const BIG_NUMBER: &str = "1234567999999999999999999999999999999";
-const OTHER_SETTINGS: [&str; 4] = [
+const OTHER_SETTINGS: [&str; 5] = [
     "lua-time-limit",
     "maxmemory",
     "maxmemory-policy",
+    "notify-keyspace-events",
     "requirepass",
 ];
 
@@ -148,6 +149,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     refuse_repeats(pairs)?;
     let mut changes = Vec::new();
     let (mut password, mut memory_limit, mut memory_policy) = (None, None, None);
+    let mut chosen = None;
     for pair in pairs.chunks(2) {
         let mut name = String::from_utf8_lossy(&pair[0]).to_lowercase();
         let value = pair.get(1);
@@ -166,6 +168,13 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
         {
             let read = read_memory_policy(value);
             memory_policy = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
+            continue;
+        }
+        if name == "notify-keyspace-events"
+            && let Some(value) = value
+        {
+            let read = events::read(value);
+            chosen = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
             continue;
         }
         if name == "requirepass" {
@@ -189,6 +198,9 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     }
     if let Some(policy) = memory_policy {
         uses::follow(policy);
+    }
+    if let Some(chosen) = chosen {
+        events::choose(chosen);
     }
     if let Some(password) = password {
         *hold(&PASSWORD) = password.to_vec();

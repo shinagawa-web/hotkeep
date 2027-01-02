@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::{
-    CHANGES, Key, Locks, NEVER, REQUEST_LIMIT, SHARDS, Table, copies, find_shard, find_table,
-    hash_key, lock_table, now, replicas, scripts,
+    CHANGES, Key, Locks, NEVER, REQUEST_LIMIT, SHARDS, Table, copies, events, find_shard,
+    find_table, hash_key, lock_table, now, replicas, scripts,
 };
 
 const WATCH_MEMORY: u64 = 256;
@@ -130,6 +130,7 @@ impl Table {
     pub fn mark_changes(&mut self, key: &[u8], count: usize) {
         self.count_changes(count as i64);
         self.note_dirty(key);
+        events::note_change(self.number, key);
         if !self.watched.is_empty() {
             for (mark, _) in self.watched.remove(key).unwrap_or_default() {
                 mark.store(true, Relaxed);

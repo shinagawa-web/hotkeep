@@ -11,7 +11,7 @@ use crate::streams::{
     write_found, write_name,
 };
 use crate::{
-    ERROR_LIMIT, Key, Locks, Outcome, SYNTAX_ERROR, Table, allocated, bulk, missing, now,
+    ERROR_LIMIT, Key, Locks, Outcome, SYNTAX_ERROR, Table, allocated, bulk, events, missing, now,
     parse_number, server, shorten, values, wrong_number,
 };
 
@@ -278,6 +278,9 @@ impl Readers {
 
     fn see(&mut self, name: &[u8]) -> (Arc<[u8]>, bool) {
         let is_new = self.add_consumer(name);
+        if is_new {
+            events::add("xgroup-createconsumer");
+        }
         let entry = self.consumers.entry(name.into());
         let name = entry.key().clone();
         entry.and_modify(|consumer| consumer.seen = now());
