@@ -45,6 +45,8 @@ const PLAIN: &[&str] = &[
 ];
 const QUOTED: &[&str] = &[
     zone::SETTING,
+    "cluster-announce-client-ipv4",
+    "cluster-announce-client-ipv6",
     "cluster-announce-hostname",
     "cluster-announce-human-nodename",
     "cluster-announce-ip",

@@ -1054,7 +1054,7 @@ fn check_again(
 ) -> Option<Option<String>> {
     let names: Vec<_> = names.iter().collect();
     let asked = [client.has_asked, false];
-    let checked = cluster::check_keys(name, &names, asked, client.is_reading, false, held)?;
+    let checked = cluster::check_keys(name, &names, asked, client, false, held)?;
     Some(checked.err().filter(|error| error != cluster::HELD_BACK))
 }
 
@@ -1481,12 +1481,11 @@ impl Run<'_> {
             let binds = self.in_one_slot && !keys.is_empty();
             let is_bound = mem::replace(&mut self.is_bound, binds);
             let changes_data = commands::is_write(name);
-            let is_reading = self.client.is_reading;
             let checked = cluster::check_keys(
                 name,
                 &keys,
                 [self.client.has_asked, false],
-                is_reading,
+                self.client,
                 changes_data,
                 self.held,
             );

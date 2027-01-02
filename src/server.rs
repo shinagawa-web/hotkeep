@@ -28,6 +28,8 @@ const OTHER_SETTINGS: &[&str] = &[
     "cluster-allow-pubsubshard-when-down",
     "cluster-allow-reads-when-down",
     "cluster-allow-replica-migration",
+    "cluster-announce-client-ipv4",
+    "cluster-announce-client-ipv6",
     "cluster-announce-hostname",
     "cluster-announce-human-nodename",
     "cluster-announce-ip",
@@ -290,6 +292,7 @@ pub fn read_setting(name: &str) -> String {
         "cluster-allow-pubsubshard-when-down" => cluster::CHANNELS_WHEN_DOWN.show(),
         "cluster-allow-reads-when-down" => cluster::READS_WHEN_DOWN.show(),
         "cluster-allow-replica-migration" => cluster::JOINS_TAKERS.show(),
+        "cluster-announce-client-ipv4" | "cluster-announce-client-ipv6" => cluster::show_seen(name),
         "cluster-announce-hostname" => cluster::show_name(),
         "cluster-announce-human-nodename" => cluster::show_title(),
         "cluster-announce-ip" => cluster::show_announced_address(),
@@ -475,6 +478,7 @@ pub fn run(
     name: &[u8],
     request: &[Key],
     protocol: i64,
+    is_v6: bool,
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
@@ -502,7 +506,7 @@ pub fn run(
             slot_commands::show_stats(word, words, protocol, held, replies)?
         }
         (b"CLUSTER", subcommand, [_, _, words @ ..]) => {
-            cluster::run(subcommand, words, protocol, held, replies)?
+            cluster::run(subcommand, words, protocol, is_v6, held, replies)?
         }
         (b"FUNCTION", subcommand, [_, _, ..]) => {
             functions::manage(subcommand, request, protocol, replies)

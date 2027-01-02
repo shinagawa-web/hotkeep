@@ -407,6 +407,10 @@ impl Listed {
         self.id
     }
 
+    pub fn is_v6(&self) -> bool {
+        self.address.ip().to_canonical().is_ipv6()
+    }
+
     pub fn note_redirection(&self, redirection: i64) {
         self.redirection.store(redirection, Relaxed);
     }

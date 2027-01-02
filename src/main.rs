@@ -192,7 +192,9 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
     [--cluster-announce-hostname <name>] [--cluster-announce-human-nodename <name>] \
     [--cluster-announce-ip <address>] [--cluster-announce-port <number>] \
-    [--cluster-announce-bus-port <number>] [--cluster-replica-no-failover yes|no] \
+    [--cluster-announce-bus-port <number>] [--cluster-announce-client-port <number>] \
+    [--cluster-announce-client-ipv4 <address>] [--cluster-announce-client-ipv6 <address>] \
+    [--cluster-replica-no-failover yes|no] \
     [--cluster-preferred-endpoint-type ip|hostname|unknown-endpoint] \
     [--cluster-forward-requests yes|no] \
     [--cluster-allow-pubsubshard-when-down yes|no] \
@@ -872,7 +874,7 @@ impl Transaction {
                 name,
                 keys,
                 [self.is_asking, ignores_missing],
-                client.is_reading,
+                client,
                 self.changes_data(),
                 held,
             );
@@ -3720,7 +3722,7 @@ fn check_request(
         name,
         &keys.collect::<Vec<_>>(),
         [is_asking, is_queued],
-        client.is_reading,
+        client,
         commands::is_write(name) || scripts::is_write(name, request),
         held,
     );
@@ -4174,7 +4176,8 @@ fn run_command(
                 client.is_reading = name == b"READONLY";
                 client.listed.set(READING, client.is_reading);
             }
-            return server::run(name, request, *protocol, held, replies);
+            let is_v6 = client.listed.is_v6();
+            return server::run(name, request, *protocol, is_v6, held, replies);
         }
         Some(Scripts) => return scripts::run(name, request, client, held, replies),
         Some(Blocking) => return blocking::run(name, request, client, held, replies),

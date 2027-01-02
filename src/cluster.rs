@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::iter;
 use std::mem;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::{Range, RangeInclusive};
 use std::path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering::Relaxed};
@@ -18,13 +18,15 @@ use tokio::sync::Notify;
 use tokio::task::{AbortHandle, spawn_blocking};
 use tokio::time::{sleep, timeout};
 
+use crate::clients::Client;
 use crate::cluster_state::{
-    Cluster, HOLD, Id, Letter, Message, Node, Open, PUBLISHED, PUBLISHED_IN_SHARD, Place, find_type,
+    Cluster, HOLD, Id, Letter, Message, Node, Open, PUBLISHED, PUBLISHED_IN_SHARD, Place, Seen,
+    find_type,
 };
 use crate::commands::TAKE_NO_KEYS;
 use crate::measures::{
-    ANNOUNCED_BUS_PORT, ANNOUNCED_PORT, BY_HAND_TIME, NODE_TIMEOUT, PING_PERIOD, SETTINGS,
-    VALIDITY, hold,
+    ANNOUNCED_BUS_PORT, ANNOUNCED_PORT, BY_HAND_TIME, NODE_TIMEOUT, PING_PERIOD, SEEN_PORT,
+    SETTINGS, VALIDITY, hold,
 };
 use crate::slots::{SLOTS, find_slot};
 use crate::{
@@ -96,6 +98,8 @@ const BAD_ACTION: &str = "-ERR Invalid CLUSTER SETSLOT action or number of argum
 
 static HOST_NAME: Mutex<String> = Mutex::new(String::new());
 static ADDRESS: Mutex<Option<IpAddr>> = Mutex::new(None);
+static SEEN_V4: Mutex<String> = Mutex::new(String::new());
+static SEEN_V6: Mutex<String> = Mutex::new(String::new());
 static TITLE: Mutex<String> = Mutex::new(String::new());
 static ENDPOINT: AtomicU8 = AtomicU8::new(0);
 static STAYS_REPLICA: AtomicU8 = AtomicU8::new(0);
@@ -158,11 +162,15 @@ static CLOSES_AT_DROPS: AtomicBool = AtomicBool::new(false);
 
 const NAME_SETTING: &str = "cluster-announce-hostname";
 const ADDRESS_SETTING: &str = "cluster-announce-ip";
+const V4_SETTING: &str = "cluster-announce-client-ipv4";
+const V6_SETTING: &str = "cluster-announce-client-ipv6";
 const TITLE_SETTING: &str = "cluster-announce-human-nodename";
 const FAILOVER_SETTING: &str = "cluster-replica-no-failover";
 const REPLICA_SETTING: &str = "replica-announce-ip";
-pub const TEXT_SETTINGS: [&str; 6] = [
+pub const TEXT_SETTINGS: &[&str] = &[
     NAME_SETTING,
+    V4_SETTING,
+    V6_SETTING,
     "cluster-preferred-endpoint-type",
     ADDRESS_SETTING,
     TITLE_SETTING,
@@ -179,6 +187,8 @@ const LONGEST_NAME: usize = 255;
 const LONG_NAME: &str = "Hostnames must be less than 256 characters";
 const BAD_NAME: &str = "Hostnames may only contain alphanumeric characters, hyphens or dots";
 const BAD_ADDRESS: &str = "argument must be an IP address";
+const BAD_V4: &str = "Invalid IPv4 address";
+const BAD_V6: &str = "Invalid IPv6 address";
 const BAD_TITLE: &str = "Announced human node name contained invalid character";
 const LAST_NOT_IN_TITLES: u8 = b',';
 const NOT_IN_TITLES: &[u8] = b";<=>?@[]^{|}~\\\x7f";
@@ -215,6 +225,8 @@ pub struct Settings {
 pub enum Text {
     Name(String),
     Address(Option<IpAddr>),
+    SeenV4(String),
+    SeenV6(String),
     Title(String),
     Replica(Vec<u8>),
     Failover(u8),
@@ -348,6 +360,16 @@ fn read_address(text: &[u8]) -> Result<Text, &'static str> {
     Ok(Text::Address(Some(address.ok_or(BAD_ADDRESS)?)))
 }
 
+fn read_seen(name: &str, text: &[u8]) -> Result<Text, &'static str> {
+    let text = String::from_utf8_lossy(text).into_owned();
+    if name == V4_SETTING {
+        let is_known = text.is_empty() || text.parse::<Ipv4Addr>().is_ok();
+        return is_known.then_some(Text::SeenV4(text)).ok_or(BAD_V4);
+    }
+    let is_known = text.is_empty() || text.parse::<Ipv6Addr>().is_ok();
+    is_known.then_some(Text::SeenV6(text)).ok_or(BAD_V6)
+}
+
 fn read_title(text: &[u8]) -> Result<Text, &'static str> {
     let is_wrong = |byte: &u8| *byte <= LAST_NOT_IN_TITLES || NOT_IN_TITLES.contains(byte);
     (!text.iter().any(is_wrong))
@@ -360,6 +382,7 @@ pub fn read_text(name: &str, text: &[u8]) -> Result<Text, &'static str> {
     match name {
         NAME_SETTING => return read_name(text),
         ADDRESS_SETTING => return read_address(text),
+        V4_SETTING | V6_SETTING => return read_seen(name, text),
         TITLE_SETTING => return read_title(text),
         REPLICA_SETTING => return Ok(Text::Replica(text.into())),
         _ => {}
@@ -378,6 +401,8 @@ pub fn set_text(text: Text) {
     match text {
         Text::Name(name) => *hold(&HOST_NAME) = name,
         Text::Address(address) => *hold(&ADDRESS) = address,
+        Text::SeenV4(address) => *hold(&SEEN_V4) = address,
+        Text::SeenV6(address) => *hold(&SEEN_V6) = address,
         Text::Title(title) => *hold(&TITLE) = title,
         Text::Replica(host) => replicas::announce_host(host),
         Text::Failover(kind) => STAYS_REPLICA.store(kind, Relaxed),
@@ -392,6 +417,11 @@ pub fn show_name() -> String {
 pub fn show_announced_address() -> String {
     let address = *hold(&ADDRESS);
     address.map_or_else(String::new, |address| address.to_string())
+}
+
+pub fn show_seen(name: &str) -> String {
+    let seen = [&SEEN_V4, &SEEN_V6][usize::from(name == V6_SETTING)];
+    hold(seen).clone()
 }
 
 pub fn show_title() -> String {
@@ -527,6 +557,11 @@ impl State {
         let own = self.cluster.own;
         let me = self.cluster.nodes.get_mut(&self.cluster.me)?;
         me.name = show_name();
+        me.seen = Seen {
+            port: SETTINGS[SEEN_PORT].get() as u16,
+            v4: show_seen(V4_SETTING).parse().ok(),
+            v6: show_seen(V6_SETTING).parse().ok(),
+        };
         me.stays_replica = STAYS_REPLICA.load(Relaxed) == ALWAYS;
         me.place.port = [port as u16, own.port][usize::from(port == 0)];
         me.place.bus_port = [bus_port as u16, own.bus_port][usize::from(bus_port == 0)];
@@ -1089,7 +1124,8 @@ fn change_slots(slots: &[usize], held: &mut Locks) -> Option<()> {
         let state = OWNERS[*slot].load(Relaxed);
         if [ELSEWHERE, NOBODY, FOLLOWED].contains(&state) {
             let keeps_readers = state == FOLLOWED;
-            blocking::send_away(*slot, keeps_readers, || refuse(*slot, state), held)?;
+            let refuse_to = |is_v6| refuse(*slot, state, is_v6);
+            blocking::send_away(*slot, keeps_readers, refuse_to, held)?;
         }
     }
     Some(())
@@ -1332,7 +1368,21 @@ pub fn is_unheld(slot: Option<usize>) -> bool {
     !HOLDS_SOME.load(Relaxed) && slot.is_some_and(|slot| OWNERS[slot].load(Relaxed) == HERE)
 }
 
-fn point_to(slot: usize, state: u8) -> Option<String> {
+pub fn find_reached(host: &str, port: u16) -> (String, u16) {
+    let state = STATE.get().map(hold);
+    let mut nodes = state.iter().flat_map(|state| state.cluster.nodes.values());
+    let is_there = |node: &&Node| {
+        [false, true].into_iter().any(|is_v6| {
+            let place = node.place.seen_as(node.seen, is_v6);
+            let shown = find_endpoint(place, &node.name);
+            (shown.as_deref(), place.port) == (Some(host), port)
+        })
+    };
+    let found = nodes.find(is_there).map(|node| show_place(node.place));
+    found.unwrap_or((host.into(), port))
+}
+
+fn point_to(slot: usize, state: u8, is_v6: bool) -> Option<String> {
     let held = STATE.get()?.lock().ok()?;
     let cluster = &held.cluster;
     let is_other = |id: &Id| *id != cluster.me;
@@ -1347,6 +1397,7 @@ fn point_to(slot: usize, state: u8) -> Option<String> {
         _ => return None,
     };
     let place = cluster.find_place(id)?;
+    let place = place.seen_as(cluster.find_seen(id), is_v6);
     let address = find_endpoint(place, cluster.name_of(id)).unwrap_or_default();
     Some(format!("-{word} {slot} {address}:{}\r\n", place.port))
 }
@@ -1378,9 +1429,9 @@ fn is_giving(slot: usize) -> Option<bool> {
     Some(state.cluster.open.contains_key(&(slot as u16)))
 }
 
-fn refuse(slot: usize, state: u8) -> String {
+fn refuse(slot: usize, state: u8, is_v6: bool) -> String {
     let refused = [NOT_SERVED, HELD_BACK][usize::from(state == HELD)];
-    point_to(slot, state).unwrap_or(refused.into())
+    point_to(slot, state, is_v6).unwrap_or(refused.into())
 }
 
 pub fn lock_open(name: &[u8], request: &[Key], held: &mut Locks) -> Option<()> {
@@ -1396,10 +1447,11 @@ pub fn check_keys(
     name: &[u8],
     keys: &[&Key],
     [is_asking, ignores_missing]: [bool; 2],
-    is_reading: bool,
+    client: &Client,
     changes_data: bool,
     held: &mut Locks,
 ) -> Option<Result<(), String>> {
+    let is_reading = client.is_reading;
     let is_asking = is_asking && (is_reading || !replicas::is_following());
     let is_reading = is_reading || commands::names_channels(name);
     let is_reading = is_reading || name == b"EXEC" && ignores_missing;
@@ -1454,7 +1506,7 @@ pub fn check_keys(
     Some(match (is_open, is_answered, is_mixed) {
         (true, true, _) => Ok(()),
         (true, _, true) => Err(TRY_AGAIN.into()),
-        _ => Err(refuse(slot, state)),
+        _ => Err(refuse(slot, state, client.listed.is_v6())),
     })
 }
 
@@ -1613,7 +1665,7 @@ fn fail_over(cluster: &mut Cluster, words: &[Key]) -> Result<(), String> {
     Ok(())
 }
 
-fn show_replicas(name: &[u8], replies: &mut Vec<u8>) -> Option<()> {
+fn show_replicas(name: &[u8], is_v6: bool, replies: &mut Vec<u8>) -> Option<()> {
     let state = STATE.get()?.lock().ok()?;
     let cluster = &state.cluster;
     let id = find_node(cluster, name, "Unknown node").and_then(|id| {
@@ -1622,7 +1674,9 @@ fn show_replicas(name: &[u8], replies: &mut Vec<u8>) -> Option<()> {
     });
     match id {
         Ok(id) => {
-            let lines = cluster.replicas_of(id).map(|node| cluster.show(node));
+            let lines = cluster
+                .replicas_of(id)
+                .map(|node| cluster.show(node, is_v6));
             let lines: Vec<_> = lines.collect();
             bulks(
                 '*',
@@ -1713,7 +1767,7 @@ fn is_loading(cluster: &Cluster, node: &Node) -> bool {
     node.primary.is_some() && offset_of(cluster, node) == 0
 }
 
-fn show_slots(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+fn show_slots(cluster: &Cluster, protocol: i64, is_v6: bool, replies: &mut Vec<u8>) -> Option<()> {
     let ranges = cluster.known_places().flat_map(|(id, place)| {
         let ranges = cluster.ranges_of(id).iter();
         ranges.map(move |(first, last)| (*first, *last, id, place))
@@ -1733,6 +1787,7 @@ fn show_slots(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Option
         for (id, place) in nodes {
             replies.extend(b"*4\r\n");
             let name = cluster.name_of(id);
+            let place = place.seen_as(cluster.find_seen(id), is_v6);
             match find_endpoint(place, name) {
                 Some(endpoint) => bulk(endpoint.as_bytes(), replies)?,
                 None => missing(protocol, replies),
@@ -1755,7 +1810,7 @@ fn bulks_alone(texts: &[&str], replies: &mut Vec<u8>) -> Option<()> {
     texts.try_for_each(|text| bulk(text.as_bytes(), replies))
 }
 
-fn show_shards(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+fn show_shards(cluster: &Cluster, protocol: i64, is_v6: bool, replies: &mut Vec<u8>) -> Option<()> {
     let shards = cluster.shards();
     write!(replies, "*{}\r\n", shards.len()).ok()?;
     for (shard, nodes) in shards {
@@ -1770,14 +1825,15 @@ fn show_shards(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Optio
         for node in nodes {
             let has_name = usize::from(!node.name.is_empty());
             replies.extend(map(protocol, 7 + has_name).into_bytes());
-            let (id, address) = (node.id.to_string(), node.place.show_address());
-            let port = node.place.port;
+            let place = node.place.seen_as(node.seen, is_v6);
+            let (id, address) = (node.id.to_string(), place.show_address());
+            let port = place.port;
             let role = ["master", "replica"][usize::from(node.primary.is_some())];
             let state = usize::from(is_loading(cluster, node)) + 2 * usize::from(node.failed);
             let health = ["online", "loading", "fail", "fail"][state];
             bulks_alone(&["id", &id], replies)?;
             write!(replies, "$4\r\nport\r\n:{port}\r\n").ok()?;
-            let endpoint = find_endpoint(node.place, &node.name).unwrap_or_default();
+            let endpoint = find_endpoint(place, &node.name).unwrap_or_default();
             bulks_alone(&["ip", &address, "endpoint", &endpoint], replies)?;
             bulks_alone(&["hostname", &node.name][..2 * has_name], replies)?;
             bulks_alone(&["role", role], replies)?;
@@ -1805,7 +1861,7 @@ fn show_links(links: &[ShownLink], protocol: i64, replies: &mut Vec<u8>) -> Opti
     Some(())
 }
 
-fn show(subcommand: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+fn show(subcommand: &[u8], protocol: i64, is_v6: bool, replies: &mut Vec<u8>) -> Option<()> {
     let state = STATE.get()?.lock().ok()?;
     let cluster = &state.cluster;
     match subcommand {
@@ -1821,12 +1877,12 @@ fn show(subcommand: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
             bulk(me.shard.to_string().as_bytes(), replies)
         }
         b"NODES" => show_text(
-            &cluster.show_nodes(|place| state.is_linked(place)),
+            &cluster.show_nodes(is_v6, |place| state.is_linked(place)),
             protocol,
             replies,
         ),
-        b"SLOTS" => show_slots(cluster, protocol, replies),
-        _ => show_shards(cluster, protocol, replies),
+        b"SLOTS" => show_slots(cluster, protocol, is_v6, replies),
+        _ => show_shards(cluster, protocol, is_v6, replies),
     }
 }
 
@@ -1847,6 +1903,7 @@ pub fn run(
     subcommand: &[u8],
     words: &[Key],
     protocol: i64,
+    is_v6: bool,
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
@@ -1901,12 +1958,12 @@ pub fn run(
             b"INFO" | b"LINKS" | b"MYID" | b"MYSHARDID" | b"NODES" | b"SHARDS" | b"SLOTS",
             _,
             true,
-        ) => show(subcommand, protocol, replies)?,
+        ) => show(subcommand, protocol, is_v6, replies)?,
         (b"GETSLOTMIGRATIONS", _, true) => slot_moves::show(protocol, replies)?,
         (b"MIGRATESLOTS", _, true) => slot_moves::start(words, replies),
         (b"SYNCSLOTS", [_, ..], true) => slot_moves::receive(words, held, replies)?,
         (b"SAVECONFIG", _, true) => save_file(replies)?,
-        (b"REPLICAS" | b"SLAVES", [name], true) => show_replicas(name, replies)?,
+        (b"REPLICAS" | b"SLAVES", [name], true) => show_replicas(name, is_v6, replies)?,
         (b"COUNT-FAILURE-REPORTS", [name], true) => count_reports(name, replies)?,
         (b"COUNTKEYSINSLOT", [slot], true) => match read_slot(slot, BAD_SLOT) {
             Ok(slot) => {
