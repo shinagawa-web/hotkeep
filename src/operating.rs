@@ -60,6 +60,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "cluster-allow-replica-migration",
     "cluster-forward-requests",
     limits::OUTPUT,
+    cluster::MEMORY_SETTING,
     "cluster-require-full-coverage",
     "cluster-slave-no-failover",
     "cluster-slave-validity-factor",
@@ -100,6 +101,8 @@ const OTHER_SETTINGS: &[&str] = &[
     "slowlog-log-slower-than",
     "slowlog-max-len",
     source::SETTING,
+    "repl-disable-tcp-nodelay",
+    "lazyfree-lazy-user-flush",
     "stop-writes-on-bgsave-error",
 ];
 
@@ -271,7 +274,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     let (mut switches, mut texts) = (Vec::new(), Vec::new());
     let (mut counts_slots, mut is_relaxed, mut named) = (None, None, None);
     let (mut is_timed, mut percentiles) = (None, None);
-    let mut origin = None;
+    let (mut origin, mut link_memory) = (None, None);
     let mut listeners = listening::Change::default();
     let mut endings = Vec::new();
     for pair in pairs.chunks(2) {
@@ -282,6 +285,15 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
             let limit = value.and_then(|value| read_memory_limit(str::from_utf8(value).ok()?));
             let error = format!("{start}argument must be a memory value\r\n");
             memory_limit = Some(limit.ok_or(error)?);
+            continue;
+        }
+        if name == cluster::MEMORY_SETTING
+            && let Some(value) = value
+        {
+            let text = [&**value, b"0"][usize::from(value.is_empty())];
+            let limit = str::from_utf8(text).ok().and_then(read_memory_limit);
+            let error = format!("{start}argument must be a memory value\r\n");
+            link_memory = Some(limit.ok_or(error)?);
             continue;
         }
         if name == "maxmemory-policy"
@@ -450,6 +462,9 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
         .map_err(|(name, reason)| refuse_setting(&name, reason))?;
     if let Some(limit) = memory_limit {
         keys::change_memory_limit(limit, held).ok_or("")?;
+    }
+    if let Some(limit) = link_memory {
+        cluster::LINK_MEMORY.store(limit, Relaxed);
     }
     if let Some(policy) = memory_policy {
         uses::follow(policy);

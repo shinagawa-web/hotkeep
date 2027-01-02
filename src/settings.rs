@@ -64,6 +64,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("cluster-preferred-endpoint-type", "enum", &[]),
     ("cluster-forward-requests", "bool", &[]),
     ("cluster-replica-no-failover", "enum", &[]),
+    (cluster::MEMORY_SETTING, "numeric", &[]),
     ("cluster-require-full-coverage", "bool", &[]),
     ("cluster-slot-stats-enabled", "bool", &[]),
     ("daemonize", "bool", &["immutable"]),
@@ -96,6 +97,8 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("save", "special", &["multi-arg"]),
     (ending::SIGNALS[0], "enum", &["multi-arg"]),
     (ending::SIGNALS[1], "enum", &["multi-arg"]),
+    ("repl-disable-tcp-nodelay", "bool", &[]),
+    ("lazyfree-lazy-user-flush", "bool", &["debug"]),
     ("stop-writes-on-bgsave-error", "bool", &[]),
     ("tcp-backlog", "numeric", &["immutable"]),
     ("unixsocket", "string", &["immutable"]),
@@ -131,8 +134,9 @@ fn find_range(name: &str) -> [String; 2] {
     if let Some((_, most)) = small.find(|(known, _)| *known == name) {
         return [0, most].map(|limit| limit.to_string());
     }
-    let most = [i32::MAX as u64, u64::MAX][usize::from(name == "maxmemory")];
-    let least = u8::from(name != "maxmemory");
+    let is_memory = ["maxmemory", cluster::MEMORY_SETTING].contains(&name);
+    let most = [i32::MAX as u64, u64::MAX][usize::from(is_memory)];
+    let least = u8::from(!is_memory);
     [least.to_string(), most.to_string()]
 }
 

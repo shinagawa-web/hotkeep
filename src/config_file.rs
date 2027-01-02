@@ -10,8 +10,8 @@ use std::{fs, process};
 
 use crate::measures::{SETTINGS, hold};
 use crate::{
-    MEMORY_LIMIT, PASSWORD, calls, ending, limits, log_file, operating, pid_file, random, replicas,
-    saving, scan, server, settings, slot_stats, source, valkey_format, zone,
+    MEMORY_LIMIT, PASSWORD, calls, cluster, ending, limits, log_file, operating, pid_file, random,
+    replicas, saving, scan, server, settings, slot_stats, source, valkey_format, zone,
 };
 
 const LONGEST: &str = "proto-max-bulk-len";
@@ -39,6 +39,8 @@ const PLAIN: &[&str] = &[
     "replica-serve-stale-data",
     ending::SIGNALS[0],
     ending::SIGNALS[1],
+    "repl-disable-tcp-nodelay",
+    "lazyfree-lazy-user-flush",
     "stop-writes-on-bgsave-error",
     "unixsocketperm",
     valkey_format::SETTING,
@@ -283,6 +285,7 @@ fn list_settings() -> Vec<Written> {
         [quote(host.as_bytes()), port].concat()
     });
     let memory = show_memory(MEMORY_LIMIT.load(Relaxed) as u64).into_bytes();
+    let link_memory = show_memory(cluster::LINK_MEMORY.load(Relaxed) as u64).into_bytes();
     let outputs = ["normal", "replica", "pubsub"].into_iter();
     let outputs = outputs.zip(limits::outputs());
     let outputs = outputs.map(|(class, [hard, soft, seconds])| {
@@ -301,6 +304,7 @@ fn list_settings() -> Vec<Written> {
         ("replicaof", primary),
         ("maxmemory", Some(memory)),
         (LONGEST, Some(longest)),
+        (cluster::MEMORY_SETTING, Some(link_memory)),
         ("save", Some(points)),
         (limits::OUTPUT, Some(outputs.into_bytes())),
         (calls::PERCENTILES, Some(percentiles)),
