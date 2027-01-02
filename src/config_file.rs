@@ -39,6 +39,7 @@ const PLAIN: &[&str] = &[
     "replica-serve-stale-data",
     ending::SIGNALS[0],
     ending::SIGNALS[1],
+    "repl-disable-tcp-nodelay",
     "stop-writes-on-bgsave-error",
     "unixsocketperm",
     valkey_format::SETTING,
