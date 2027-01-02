@@ -926,7 +926,8 @@ pub fn remove_all(
     let numbers = databases.start * SHARDS..databases.end * SHARDS;
     if !lock_all_used(databases.clone(), held)? {
         lock_opened(databases, held)?;
-        held.note(&[name]);
+        let words = [name].into_iter().chain(options.iter().map(|word| &**word));
+        held.note(&words.collect::<Vec<_>>());
     }
     let is_at_once = options
         .iter()

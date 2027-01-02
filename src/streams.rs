@@ -184,6 +184,34 @@ pub fn find_new_id(words: &[Key]) -> Option<&[Key]> {
     read_new_id(rest.first()?).is_ok().then_some(rest)
 }
 
+pub fn settle_trim(words: &[Key], stream: &Stream) -> Vec<Key> {
+    let (mut settled, mut rest) = (Vec::new(), words);
+    while let [word, after @ ..] = rest
+        && word.first().is_some_and(u8::is_ascii_alphabetic)
+    {
+        let name = &*word.to_ascii_uppercase();
+        let sign = after.first().map_or(&b""[..], |sign| &**sign);
+        let length = match name {
+            b"NOMKSTREAM" => 1,
+            b"LIMIT" => 2,
+            _ => 2 + usize::from([&b"="[..], b"~"].contains(&sign)),
+        };
+        let (taken, after) = rest.split_at(length);
+        if sign == b"~" {
+            let first = stream.blocks.front().map_or(Id::LAST, |block| block.first);
+            let value = match name {
+                b"MAXLEN" => stream.length.to_string().into_bytes(),
+                _ => first.text(),
+            };
+            settled.extend([word.clone(), b"="[..].into(), value.into()]);
+        } else if name != b"LIMIT" {
+            settled.extend_from_slice(taken);
+        }
+        rest = after;
+    }
+    settled
+}
+
 pub fn find_keys(request: &[Key]) -> Option<&[Key]> {
     let mut rest = &request[1..];
     loop {

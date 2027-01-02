@@ -540,7 +540,8 @@ impl Merge {
                 return Ok(());
             }
             b"SELECT" | b"SWAPDB" | b"FLUSHDB" | b"FLUSHALL" => {
-                self.note_databases(name, &request[1..])?;
+                let count = [request.len(), 1][usize::from(name.starts_with(b"FLUSH"))];
+                self.note_databases(name, &request[1..count])?;
                 Vec::new()
             }
             b"PING" | b"MULTI" | b"EXEC" | b"FUNCTION" | b"PUBLISH" | b"SPUBLISH" | b"REPLCONF" => {

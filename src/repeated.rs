@@ -1,7 +1,7 @@
 use crate::parts::{join, lock, write};
 use crate::{
-    Group, Item, Key, Locks, NEVER, SHARDS, View, backlog, commands, find_shard, hash_key, keys,
-    now, replicas, sort, valkey_words,
+    Item, Key, Locks, NEVER, SHARDS, backlog, commands, find_shard, hash_key, keys, now, replicas,
+    sort, valkey_words,
 };
 
 const FROM_OTHER_KEYS: [&[u8]; 12] = [
@@ -78,10 +78,6 @@ fn place_keys(name: &[u8], request: &[Key], database: usize) -> Option<Vec<(usiz
     Some(keys.into_iter().enumerate().map(place).collect())
 }
 
-fn has_order(value: View) -> bool {
-    matches!(value.group(), Ok(Group::List(_)))
-}
-
 fn find_items<'a>(keys: &[(usize, Key)], held: &'a Locks) -> impl Iterator<Item = &'a Item> {
     keys.iter().filter_map(|(number, key)| {
         let table = held.tables.get(*number)?;
@@ -98,10 +94,8 @@ impl Repeated {
         let target = keys.last()?.0 / SHARDS;
         lock(keys.iter().map(|(number, _)| *number), held)?;
         let items: Vec<_> = find_items(&keys, held).collect();
-        let is_same = name != b"SORT" || items.first().is_some_and(|item| has_order(item.value()));
         let first_end = items.iter().map(|item| item.expiry());
         let first_end = first_end.filter(|expiry| *expiry != NEVER).min();
-        is_same.then_some(())?;
         held.collect();
         held.is_noted_later = true;
         Some(Repeated {
