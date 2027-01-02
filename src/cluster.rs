@@ -142,6 +142,7 @@ struct Queue {
 struct Link {
     queue: Mutex<Queue>,
     news: Notify,
+    is_open: AtomicBool,
 }
 
 impl Queue {
@@ -193,6 +194,11 @@ impl State {
             CONTACT_UNTIL.store(self.cluster.contact_until(), Relaxed);
         }
         Some(())
+    }
+
+    fn is_linked(&self, place: &Place) -> bool {
+        let link = self.links.get(&(place.address, place.port));
+        link.is_some_and(|link| link.is_open.load(Relaxed))
     }
 
     fn drop_old(&mut self) {
@@ -351,6 +357,7 @@ async fn carry(address: (IpAddr, u16), link: Arc<Link>) {
         };
         let sent = timeout(LINK_LIMIT, write(open, &letter)).await;
         stream = sent.ok().and_then(Result::ok);
+        link.is_open.store(stream.is_some(), Relaxed);
     }
 }
 
@@ -697,7 +704,7 @@ fn point_to(slot: usize, state: u8) -> Option<String> {
         }
         _ => return None,
     };
-    let place = cluster.nodes.get(&id)?.place;
+    let place = cluster.find_place(id)?;
     let address = place.show_address();
     Some(format!("-{word} {slot} {address}:{}\r\n", place.port))
 }
@@ -828,20 +835,20 @@ fn change_owners(cluster: &mut Cluster, subcommand: &[u8], words: &[Key]) -> Res
 }
 
 fn find_node(cluster: &Cluster, name: &[u8], start: &str) -> Result<Id, String> {
-    let mut ids = cluster.nodes.keys();
+    let mut ids = cluster.known_places().map(|(id, _)| id);
     let id = ids.find(|id| id.to_string().as_bytes() == name);
     let name = String::from_utf8_lossy(name);
-    id.copied().ok_or(format!("-ERR {start} {name}\r\n"))
+    id.ok_or(format!("-ERR {start} {name}\r\n"))
 }
 
 fn find_target(cluster: &Cluster, name: &[u8], start: &str) -> Result<Id, String> {
     let id = find_node(cluster, name, start)?;
-    let is_primary = cluster.nodes[&id].primary.is_none();
+    let is_primary = cluster.is_primary(id);
     Ok(is_primary.then_some(id).ok_or(TO_REPLICA)?)
 }
 
 fn set_slot(cluster: &mut Cluster, words: &[Key], count: usize) -> Result<(), String> {
-    let is_primary = cluster.my_primary().is_none();
+    let is_primary = !cluster.is_replica();
     is_primary.then_some(()).ok_or(SET_BY_REPLICA)?;
     let slot = read_slot(&words[0], NOT_A_SLOT).or(Err(NOT_A_SLOT))?;
     let is_mine = cluster.owners[slot] == Some(cluster.me);
@@ -944,7 +951,7 @@ fn show_replicas(name: &[u8], replies: &mut Vec<u8>) -> Option<()> {
     let state = STATE.get()?.lock().ok()?;
     let cluster = &state.cluster;
     let id = find_node(cluster, name, "Unknown node").and_then(|id| {
-        let is_primary = cluster.nodes[&id].primary.is_none();
+        let is_primary = cluster.is_primary(id);
         Ok(is_primary.then_some(id).ok_or(NOT_A_PRIMARY)?)
     });
     match id {
@@ -970,7 +977,6 @@ fn count_reports(name: &[u8], replies: &mut Vec<u8>) -> Option<()> {
     let cluster = &state.cluster;
     let id = find_node(cluster, name, "Unknown node");
     let count = id.map(|id| cluster.count_reports(id, now() as u64));
-    let count = count.or_else(|error| cluster.find_met(name).map(|_| 0).ok_or(error));
     let reply = count.map(|count| format!(":{count}\r\n"));
     replies.extend(reply.unwrap_or_else(|error| error).into_bytes());
     Some(())
@@ -1034,26 +1040,26 @@ fn set_epoch(cluster: &mut Cluster, words: &[Key]) -> Result<(), String> {
 }
 
 fn show_slots(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
-    let owners = cluster.nodes.values();
-    let ranges = owners.flat_map(|node| {
-        let ranges = cluster.ranges_of(node.id).iter();
-        ranges.map(move |(first, last)| (*first, *last, node))
+    let ranges = cluster.known_places().flat_map(|(id, place)| {
+        let ranges = cluster.ranges_of(id).iter();
+        ranges.map(move |(first, last)| (*first, *last, id, place))
     });
     let mut ranges = ranges.collect::<Vec<_>>();
     ranges.sort_by_key(|(first, ..)| *first);
     let details = map(protocol, 0);
     write_integer(b'*', ranges.len() as i64, replies);
-    for (first, last, node) in ranges {
-        let replicas = cluster.replicas_of(node.id).filter(|node| !node.failed);
-        let nodes: Vec<_> = [node].into_iter().chain(replicas).collect();
+    for (first, last, id, place) in ranges {
+        let replicas = cluster.replicas_of(id).filter(|node| !node.failed);
+        let replicas = replicas.map(|node| (node.id, node.place));
+        let nodes: Vec<_> = [(id, place)].into_iter().chain(replicas).collect();
         write_integer(b'*', nodes.len() as i64 + 2, replies);
         write_integer(b':', first as i64, replies);
         write_integer(b':', last as i64, replies);
-        for node in nodes {
+        for (id, place) in nodes {
             replies.extend(b"*4\r\n");
-            bulk(node.place.show_address().as_bytes(), replies)?;
-            write_integer(b':', node.place.port.into(), replies);
-            bulk(node.id.to_string().as_bytes(), replies)?;
+            bulk(place.show_address().as_bytes(), replies)?;
+            write_integer(b':', place.port.into(), replies);
+            bulk(id.to_string().as_bytes(), replies)?;
             replies.extend_from_slice(details.as_bytes());
         }
     }
@@ -1115,7 +1121,11 @@ fn show(subcommand: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
             let me = cluster.nodes.get(&cluster.me)?;
             bulk(me.shard.to_string().as_bytes(), replies)
         }
-        b"NODES" => show_text(&cluster.show_nodes(), protocol, replies),
+        b"NODES" => show_text(
+            &cluster.show_nodes(|place| state.is_linked(place)),
+            protocol,
+            replies,
+        ),
         b"SLOTS" => show_slots(cluster, protocol, replies),
         _ => show_shards(cluster, protocol, replies),
     }
