@@ -853,7 +853,7 @@ pub fn show_user() -> String {
     String::from_utf8_lossy(&hold(&LOGIN)[0]).into()
 }
 
-fn list_login() -> Vec<Vec<u8>> {
+pub fn list_login() -> Vec<Vec<u8>> {
     let [user, password] = hold(&LOGIN).clone();
     let own = hold(&crate::PASSWORD).clone();
     let login = if password.is_empty() && cluster::is_on() {

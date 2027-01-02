@@ -44,7 +44,7 @@ use ends::{Due, End, change_due, move_due};
 use field_expiry::ExpiringHash;
 use item::{Item, View};
 use large_list::LargeList;
-use measures::{Meter, has_password, hold};
+use measures::{Meter, hold};
 use numbers::{Entry, MOST, Numbers};
 use packed::{Packed, Spot};
 use path_hashes::PathHash;
@@ -88,6 +88,7 @@ mod events;
 mod failover;
 mod field_expiry;
 mod fields_with_options;
+mod forwarding;
 mod functions;
 mod geo;
 mod geo_search;
@@ -148,6 +149,7 @@ mod strings;
 mod strings_with_options;
 mod tracking;
 mod unused;
+mod user_file;
 mod users;
 mod uses;
 mod valkey_copy;
@@ -173,9 +175,11 @@ type Outcome<T> = std::result::Result<T, &'static str>;
 const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--cluster-enabled yes|no] [--cluster-port <port>] [--cluster-config-file <name>] \
     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
+    [--cluster-forward-requests yes|no] \
     [--cluster-allow-replica-migration yes|no] [--cluster-slot-stats-enabled yes|no] \
     [--enable-debug-command yes|no] \
     [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \
+    [--aclfile <name>] \
     [--repl-ping-replica-period <seconds>] [--repl-backlog-ttl <seconds>] \
     [--repl-backlog-size <bytes>] \
     [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
@@ -2436,7 +2440,10 @@ fn main() -> Result<()> {
         users::set_password(&password);
         *hold(&PASSWORD) = password;
     }
-    let is_safe = has_password() || addresses.iter().all(IpAddr::is_loopback);
+    if let Some(path) = user_file::find_path() {
+        user_file::load(path)?;
+    }
+    let is_safe = users::needs_login() || addresses.iter().all(IpAddr::is_loopback);
     is_safe.then_some(()).ok_or(PASSWORD_NEEDED)?;
     replicas::PORT.store(port.get(), Relaxed);
     let links = settings.map(|settings| cluster::start(port.get(), settings));
@@ -2526,6 +2533,7 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
             "--maxmemory-policy" => {
                 POLICY.store(read_memory_policy(value.as_bytes()).ok()?, Relaxed);
             }
+            "--aclfile" => user_file::PATH.set(value.clone()).ok()?,
             "--cluster-config-file" => settings.file = value.clone(),
             "--repl-ping-replica-period"
             | "--repl-ping-slave-period"
@@ -2540,6 +2548,7 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
             name => {
                 let switches = [
                     "--cluster-enabled",
+                    "--cluster-forward-requests",
                     "--cluster-require-full-coverage",
                     "--cluster-allow-replica-migration",
                     "--cluster-slot-stats-enabled",
@@ -3105,6 +3114,9 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 blocking::serve_ready();
             }
             drop(writing);
+            if let Some(forwarding) = client.forwarding.take() {
+                Box::pin(forwarding.run(&mut replies)).await;
+            }
             if mem::take(&mut client.has_paused) {
                 Box::pin(pause::wait_for_writes()).await;
             }
@@ -3801,6 +3813,12 @@ async fn answer(
             break (error, held);
         }
     };
+    if transaction.is_none()
+        && let Some(forwarding) = forwarding::prepare(name, request, error.as_deref(), client)
+    {
+        client.forwarding = Some(forwarding);
+        return Some(());
+    }
     let full = is_refused(name, request).then(|| OUT_OF_MEMORY.into());
     if let Some(error) = error.or(full) {
         if let Some(open) = transaction {

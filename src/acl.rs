@@ -5,7 +5,7 @@ use crate::clients::{self, Client};
 use crate::users::{self, CATEGORIES, Selector, User, has_category};
 use crate::{
     ERROR_LIMIT, Key, NOT_A_NUMBER, bulk, bulks, channels, commands, descriptions, missing,
-    parse_number, refusals, set_kind, shorten, write_integer,
+    parse_number, refusals, set_kind, shorten, user_file, write_integer,
 };
 
 const MOST_BITS: i64 = 4096;
@@ -14,6 +14,8 @@ const OF_SELECTOR: i64 = 4;
 const OF_USER: i64 = 4;
 const OF_ROLE: i64 = 2;
 const KEPT_USER: &str = "-ERR The 'default' user cannot be removed\r\n";
+const WRONG_CAT: &str = "-ERR unknown subcommand or wrong number of arguments for 'CAT'. Try ACL \
+    HELP.\r\n";
 const WRONG_BITS: &str = "-ERR ACL GENPASS argument must be the number of bits for the output \
     password, a positive number up to 4096\r\n";
 
@@ -168,6 +170,20 @@ fn answer(
             write_integer(b':', remove_users(names, client)?, replies);
             Some(())
         }
+        (b"LOAD", _) => {
+            for name in user_file::load_again()? {
+                clients::end_of_user(&name, |_| true, client);
+            }
+            let users = users::list();
+            users.iter().for_each(|user| end_listeners(user, client));
+            replies.extend(b"+OK\r\n");
+            Some(())
+        }
+        (b"SAVE", _) => {
+            user_file::save()?;
+            replies.extend(b"+OK\r\n");
+            Some(())
+        }
         (b"SETROLE", words) => {
             let changed = users::change_role(&words[0], &words[1..])?;
             changed.iter().for_each(|user| end_listeners(user, client));
@@ -209,6 +225,7 @@ fn answer(
             bulks('*', lines.len(), lines.iter(), replies)
         }
         (b"CAT", [category]) => list_commands(category, replies)?,
+        (b"CAT", [_, _, ..]) => return Err(WRONG_CAT.into()),
         (b"CAT", _) => bulks('*', CATEGORIES.len(), CATEGORIES.iter(), replies),
         (b"GENPASS", words) => bulk(make_password(words.first())?.as_bytes(), replies),
         (b"DRYRUN", [name, request @ ..]) => match try_command(name, request, client.database)? {
