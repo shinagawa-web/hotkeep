@@ -10,9 +10,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
 
 use crate::clients::{Client, Listed, MONITOR, NAMES_MEMORY, TRACKING};
-use crate::measures::{MONITORED, change_flag, hold};
+use crate::measures::{self, MONITORED, change_flag, hold};
 use crate::slots::find_slot;
-use crate::{ERROR_LIMIT, Key, REPLIES_LIMIT, bulk, bulks, missing, scan, shorten};
+use crate::{ERROR_LIMIT, Key, REPLIES_LIMIT, bulk, bulks, missing, scan, shorten, slot_stats};
 
 const WAITING_LIMIT: usize = 32 * 1024 * 1024;
 const MESSAGE_MEMORY: usize = 64;
@@ -422,6 +422,10 @@ pub fn publish_sharded(channel: &[u8], text: &[u8], replies: &mut Vec<u8>) -> Op
     if let Some(subscribers) = subscribers {
         let message = build(&[b"smessage", channel, text])?;
         subscribers.values().for_each(|one| one.send(&message));
+        if measures::counts_slots() {
+            let length = (message.len() + 1) * subscribers.len();
+            slot_stats::add(slot_stats::SENT, find_slot(channel), length as u64);
+        }
     }
     let receivers = subscribers.map_or(0, BTreeMap::len);
     write!(replies, ":{receivers}\r\n").ok()

@@ -1514,6 +1514,7 @@ impl Run<'_> {
         };
         if let Some(inner) = inner.filter(|_| answered.is_some()) {
             measures::show_line(self.client, self.held.database, "lua");
+            inner.note_slot(reply.len(), self.in_one_slot);
             inner.note(name, request, self.client, reply.len());
         }
         if named.place.is_none() && reply.starts_with(WRONG_NUMBER_START) {
