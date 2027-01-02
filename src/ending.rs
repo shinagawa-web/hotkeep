@@ -27,6 +27,7 @@ static STOP: RwLock<()> = RwLock::new(());
 type Held = RwLockWriteGuard<'static, ()>;
 
 pub struct Ending {
+    gives_way: bool,
     saves: bool,
     waits: bool,
 }
@@ -44,7 +45,11 @@ impl Ending {
             replies.extend(b"+OK\r\n");
             return Ok(None);
         }
+        let gives_way = !has(b"NOSAVE");
+        let is_refused = gives_way && scripts::is_busy();
+        (!is_refused).then_some(()).ok_or(scripts::busy_reply())?;
         Ok(Some(Ending {
+            gives_way,
             saves: has(b"SAVE"),
             waits: !has(b"NOW"),
         }))
@@ -56,9 +61,11 @@ impl Ending {
             held = wait_for_replicas().await;
         }
         if held.is_some() {
-            let _ = spawn_blocking(move || end(self.saves)).await;
+            let _ = spawn_blocking(move || end(self.saves, self.gives_way)).await;
         }
-        replies.extend([NOT_SAVED, ABORTED_REPLY][usize::from(held.is_none())]);
+        let is_late = self.gives_way && scripts::is_busy();
+        let failed = [NOT_SAVED, scripts::busy_reply().as_bytes()][usize::from(is_late)];
+        replies.extend([failed, ABORTED_REPLY][usize::from(held.is_none())]);
     }
 }
 
@@ -66,11 +73,12 @@ pub fn is_stopping() -> bool {
     IS_STOPPING.load(Relaxed)
 }
 
-fn end(saves: bool) {
+fn end(saves: bool, gives_way: bool) {
     let _held = STOP.write().unwrap_or_else(PoisonError::into_inner);
     IS_STOPPING.store(true, Relaxed);
     stop_workers();
-    if !saves || Saving::start_instead().is_some_and(Saving::save) {
+    let is_refused = gives_way && scripts::is_busy();
+    if !is_refused && (!saves || Saving::start_instead().is_some_and(Saving::save)) {
         process::exit(0);
     }
     IS_STOPPING.store(false, Relaxed);
@@ -101,8 +109,12 @@ pub async fn end_on_signal() -> io::Result<()> {
     let mut asked = signal(SignalKind::terminate())?;
     loop {
         asked.recv().await;
-        let (saves, waits) = (false, true);
-        Ending { saves, waits }.run(&mut Vec::new()).await;
+        let ending = Ending {
+            gives_way: false,
+            saves: false,
+            waits: true,
+        };
+        ending.run(&mut Vec::new()).await;
     }
 }
 
