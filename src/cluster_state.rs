@@ -1073,7 +1073,7 @@ impl Cluster {
         if is_direct {
             self.note_foreign(from, told);
         }
-        let is_raised = usize::from((taken.len() > asking.len()) | (back > 0));
+        let is_raised = usize::from(is_direct & ((taken.len() > asking.len()) | (back > 0)));
         self.epoch = self.epoch.saturating_add(is_raised as u64);
         let me = self.nodes.get_mut(&self.me)?;
         me.epoch = [me.epoch, self.epoch][is_raised];
