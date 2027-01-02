@@ -420,8 +420,11 @@ impl Listed {
     }
 
     fn abilities(&self) -> &'static [u8] {
-        let can_redirect = self.can_redirect.load(Relaxed);
-        &REDIRECT[..usize::from(can_redirect)]
+        &REDIRECT[..usize::from(self.can_redirect())]
+    }
+
+    pub fn can_redirect(&self) -> bool {
+        self.can_redirect.load(Relaxed)
     }
 
     fn command(&self) -> String {

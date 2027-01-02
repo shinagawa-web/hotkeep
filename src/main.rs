@@ -740,8 +740,13 @@ impl Transaction {
     fn changes_data(&self) -> bool {
         let mut requests = self.requests.iter();
         requests.any(|(name, words)| {
-            commands::changes_keys(name, words) || scripts::is_write(name, words)
+            commands::is_valid_write(name, words) || scripts::is_write(name, words)
         })
+    }
+
+    fn reads_data(&self) -> bool {
+        let mut requests = self.requests.iter();
+        requests.any(|(name, words)| commands::is_valid_read(name, words))
     }
 
     fn only_names_channels(&self) -> bool {
@@ -886,11 +891,12 @@ impl Transaction {
         let [compared, used] = errors;
         let full = self.is_refused().then(|| EXEC_OUT_OF_MEMORY.into());
         let reads_only = replicas::is_following() && self.changes_data();
-        client.is_refused = !is_changed && (full.is_some() || reads_only);
+        let redirect = find_redirect(client, || self.changes_data(), || self.reads_data());
+        client.is_refused = !is_changed && (full.is_some() || reads_only || redirect.is_some());
         let refused = match (is_changed, reads_only) {
             (true, _) => compared,
-            (_, true) => used.or(Some(EXEC_READ_ONLY.into())),
-            _ => used.or(full),
+            (_, true) => used.or(redirect).or(Some(EXEC_READ_ONLY.into())),
+            _ => used.or(redirect).or(full),
         };
         let error = match (refused, read) {
             (Some(error), _) => Some(error),
@@ -2917,14 +2923,16 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                     }
                     writing = loop {
                         let open = transaction.as_ref();
-                        if logged_in && pause::holds(&request, open) {
+                        let is_held = pause::holds(&request, open);
+                        if logged_in && is_held && !is_redirected(&request, client) {
                             send(&mut output, &mut replies).await?;
                             client.listed.set(BLOCKED, true);
                             Box::pin(pause::wait(&request, open)).await;
                             client.listed.set(BLOCKED, false);
                         }
                         let writing = failover::start_write(&request, open).await;
-                        if !logged_in || !pause::holds(&request, open) {
+                        let is_held = logged_in && pause::holds(&request, open);
+                        if !is_held || is_redirected(&request, client) {
                             break writing;
                         }
                     };
@@ -3436,6 +3444,37 @@ fn check_request(
     Some(checked?.err())
 }
 
+fn find_redirect(
+    client: &Client,
+    changes_data: impl FnOnce() -> bool,
+    reads_data: impl FnOnce() -> bool,
+) -> Option<String> {
+    if !client.listed.can_redirect() || !replicas::is_following() {
+        return None;
+    }
+    let is_sent = match client.is_reading {
+        true => !cluster::is_on() && changes_data(),
+        false => changes_data() || reads_data(),
+    };
+    is_sent.then(replicas::find_redirect).flatten()
+}
+
+fn redirect_request(name: &[u8], request: &[Key], client: &Client) -> Option<String> {
+    let changes_data =
+        || commands::is_valid_write(name, request) || scripts::is_write(name, request);
+    let reads_data = || commands::is_valid_read(name, request);
+    let redirect = find_redirect(client, changes_data, reads_data)?;
+    let mut keys = commands::find_valid_keys(name, request)
+        .into_iter()
+        .flatten();
+    (!cluster::is_on() || keys.next().is_none()).then_some(redirect)
+}
+
+fn is_redirected(request: &[Key], client: &Client) -> bool {
+    let (name, length) = read_name(&request[0]);
+    redirect_request(&name[..length], request, client).is_some()
+}
+
 #[inline(always)]
 fn is_usual() -> bool {
     !cluster::is_holding(b"")
@@ -3497,6 +3536,14 @@ async fn answer(
             return Some(());
         }
         *logged_in = name != b"QUIT";
+    }
+    if let Some(redirect) = redirect_request(name, request, client) {
+        if let Some(open) = transaction {
+            open.failed = true;
+        }
+        client.is_refused = true;
+        replies.extend(redirect.as_bytes());
+        return Some(());
     }
     if client.only_listens()
         && commands::is_refused_to_listeners(name, request)
@@ -3653,7 +3700,13 @@ async fn answer(
             open.failed = true;
         }
         client.is_refused = true;
-        replies.extend(replicas::READ_ONLY.as_bytes());
+        let redirect = redirect_request(name, request, client);
+        replies.extend(
+            redirect
+                .as_deref()
+                .unwrap_or(replicas::READ_ONLY)
+                .as_bytes(),
+        );
         return Some(());
     }
     if let Some(open) = transaction {

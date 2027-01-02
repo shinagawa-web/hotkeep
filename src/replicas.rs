@@ -884,6 +884,12 @@ pub fn follow_in_cluster(address: Option<Address>, is_same_shard: bool) -> Optio
         .or_else(|| replace_primary(address, false, is_same_shard))
 }
 
+pub fn find_redirect() -> Option<String> {
+    let primary = hold(&PRIMARY);
+    let Primary { host, port, .. } = primary.as_ref()?;
+    Some(format!("-REDIRECT {host}:{port}\r\n"))
+}
+
 pub fn find_offset() -> u64 {
     let primary = PRIMARY.lock();
     let offset = primary.map_or(None, |primary| {
