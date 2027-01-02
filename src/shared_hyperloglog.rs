@@ -20,6 +20,8 @@ const SHORT_ZEROS: usize = 64;
 const FILLED: u8 = 1 << 7;
 const MOST_FILLED: u8 = 4;
 const JOINED_RUNS: usize = 5;
+const MARKS: usize = 64;
+const STEP: usize = REGISTERS / MARKS;
 const RANK_BITS: usize = 6;
 const HASH_BITS: u32 = u64::BITS - REGISTER_BITS;
 const HASH_START: u64 = 0xadc8_3b19;
@@ -46,6 +48,37 @@ const FIRST: Place = Place {
     offset: HEADER,
     register: 0,
 };
+
+/// Where to start to look for a register: for each step of them a run that lies before the run of
+/// its first register, so that the run before the one that is found is always known.
+struct Marks([Place; MARKS]);
+
+impl Marks {
+    fn new() -> Marks {
+        Marks([FIRST; MARKS])
+    }
+
+    fn find(&mut self, text: &[u8], register: usize) -> Option<(Place, Place, Place, u8)> {
+        let mark = &mut self.0[register / STEP];
+        (*mark, ..) = find_run(text, *mark, register / STEP * STEP)?;
+        find_run(text, *mark, register)
+    }
+
+    /// Takes in that the runs between the two places have changed, the second as it is now.
+    fn change(&mut self, start: usize, end: usize, length_before: usize, length: usize) {
+        let kept = self.0.iter().filter(|mark| mark.offset < start);
+        let last = kept.max_by_key(|mark| mark.offset).copied();
+        let last = last.unwrap_or(FIRST);
+        for mark in self.0.iter_mut().filter(|mark| mark.offset >= start) {
+            let moved = mark.offset + length - length_before;
+            if moved >= end {
+                mark.offset = moved;
+            } else {
+                *mark = last;
+            }
+        }
+    }
+}
 
 pub fn is_shared(text: &[u8]) -> bool {
     text.starts_with(MARK)
@@ -247,7 +280,8 @@ fn split_at(register: usize, rank: u8, from: usize, to: usize, before: u8) -> Ve
     text
 }
 
-fn join_runs(text: &mut Vec<u8>, mut offset: usize) {
+/// Gives the place up to which runs may have changed.
+fn join_runs(text: &mut Vec<u8>, mut offset: usize) -> usize {
     for _ in 0..JOINED_RUNS {
         match text[offset..] {
             [first, second, ..]
@@ -262,11 +296,11 @@ fn join_runs(text: &mut Vec<u8>, mut offset: usize) {
             [] => {}
         }
     }
+    (offset + 2).min(text.len())
 }
 
-fn raise_sparse(text: &mut Vec<u8>, from: &mut Place, register: usize, rank: u8) -> Option<bool> {
-    let (before, place, next, old) = find_run(text, *from, register)?;
-    *from = before;
+fn raise_sparse(text: &mut Vec<u8>, marks: &mut Marks, register: usize, rank: u8) -> Option<bool> {
+    let (before, place, next, old) = marks.find(text, register)?;
     if old >= rank {
         return Some(false);
     }
@@ -275,14 +309,16 @@ fn raise_sparse(text: &mut Vec<u8>, from: &mut Place, register: usize, rank: u8)
     if rank > SPARSE_RANKS || length > SPARSE_LIMIT.max(text.len()) {
         return None;
     }
+    let length_before = text.len();
     text.splice(place.offset..next.offset, runs);
-    join_runs(text, before.offset);
+    let end = join_runs(text, before.offset);
+    marks.change(before.offset, end, length_before, text.len());
     Some(true)
 }
 
-fn raise(text: &mut Vec<u8>, from: &mut Place, register: usize, rank: u8) -> bool {
+fn raise(text: &mut Vec<u8>, marks: &mut Marks, register: usize, rank: u8) -> bool {
     if text[KIND] == SPARSE {
-        if let Some(is_higher) = raise_sparse(text, from, register, rank) {
+        if let Some(is_higher) = raise_sparse(text, marks, register, rank) {
             return is_higher;
         }
         make_dense(text);
@@ -331,8 +367,8 @@ pub fn add(text: &mut Vec<u8>, elements: &[Key]) -> Outcome<usize> {
     }
     check(text)?;
     let places = elements.iter().map(|element| find_place(element));
-    let raised =
-        places.filter(|(register, rank)| raise(text, &mut FIRST.clone(), *register, *rank));
+    let mut marks = Marks::new();
+    let raised = places.filter(|(register, rank)| raise(text, &mut marks, *register, *rank));
     let raised = raised.count();
     text[HEADER - 1] |= u8::from(raised > 0) * OLD_COUNT;
     Ok(raised)
@@ -438,10 +474,10 @@ pub fn merge(target: &mut Vec<u8>, texts: &[&[u8]]) {
         return merge_into(target, texts);
     }
     target[HEADER - 1] |= OLD_COUNT;
-    let mut from = FIRST;
+    let mut marks = Marks::new();
     for (register, rank) in unpack(&sparse).into_iter().enumerate() {
         if rank > 0 {
-            raise(target, &mut from, register, rank);
+            raise(target, &mut marks, register, rank);
         }
     }
 }
