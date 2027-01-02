@@ -62,12 +62,9 @@ fn show_user(user: &User, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
 }
 
 fn set_user(words: &[Key], client: &mut Client) -> Reply {
-    let (before, user) = users::change(&words[0], &words[1..])?;
-    if before.is_some() {
-        let lost =
-            channels::find_listeners(|name, is_pattern| !user.allows_channel(name, is_pattern));
-        clients::end_of_user(&user.name, |id| lost.contains(&id), client);
-    }
+    let user = users::change(&words[0], &words[1..])?;
+    let lost = channels::find_listeners(|name, is_pattern| !user.allows_channel(name, is_pattern));
+    clients::end_of_user(&user.name, |id| lost.contains(&id), client);
     Ok(())
 }
 

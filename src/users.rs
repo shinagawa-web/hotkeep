@@ -368,16 +368,15 @@ fn join_selectors(words: &[Key]) -> Result<Vec<Vec<u8>>, Vec<u8>> {
     Ok(rules)
 }
 
-/// Returns the user from before, if there was one, and the changed one.
-pub fn change(name: &[u8], words: &[Key]) -> Result<(Option<Arc<User>>, Arc<User>), Vec<u8>> {
+/// Returns the changed user.
+pub fn change(name: &[u8], words: &[Key]) -> Result<Arc<User>, Vec<u8>> {
     if !is_free(name) {
         return Err("-ERR Usernames can't contain spaces or null characters\r\n".into());
     }
     let rules = join_selectors(words)?;
     let mut users = hold(&USERS);
-    let before = users.get(name).cloned();
-    let mut user = before.as_deref().cloned();
-    let mut user = user.take().unwrap_or_else(|| User::new(name));
+    let before = users.get(name).map(|user| (**user).clone());
+    let mut user = before.unwrap_or_else(|| User::new(name));
     for rule in rules {
         user.change(&rule).map_err(|error| {
             let shown = shorten(&rule, rule.len());
@@ -388,7 +387,7 @@ pub fn change(name: &[u8], words: &[Key]) -> Result<(Option<Arc<User>>, Arc<User
     let user = Arc::new(user);
     users.insert(name.into(), user.clone());
     VERSION.fetch_add(1, Relaxed);
-    Ok((before, user))
+    Ok(user)
 }
 
 pub fn remove(name: &[u8]) -> bool {

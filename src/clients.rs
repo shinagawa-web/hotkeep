@@ -269,7 +269,9 @@ impl Client {
         let version = users::version();
         if version != self.version && !self.is_link {
             self.version = version;
-            users::find(&self.user.name).map(|user| self.set_user(user));
+            if let Some(user) = users::find(&self.user.name) {
+                self.set_user(user);
+            }
         }
     }
 

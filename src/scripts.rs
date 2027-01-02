@@ -1452,7 +1452,7 @@ impl Run<'_> {
             return Err(NOT_ALLOWED.into());
         }
         if let Some(error) = rights::refuse_in_script(self.client, request) {
-            return Err(error.into());
+            return Err(error);
         }
         self.check_room(name, request)?;
         if cluster::is_on()
