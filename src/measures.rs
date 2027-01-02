@@ -116,6 +116,7 @@ settings! {
     "tcp-backlog" => 511, 0..=0x7fff_ffff;
     "hll-sparse-max-bytes" => 3000, 0..=i64::MAX;
     "max-new-connections-per-cycle" => 10, 1..=1000;
+    "maxmemory-eviction-tenacity" => 10, 0..=100;
 }
 const LATENCY: usize = 6;
 const TOP: usize = 7;
@@ -156,6 +157,7 @@ pub const BARRIER: usize = 41;
 pub const QUEUE: usize = 42;
 pub const SPARSE_BYTES: usize = 43;
 pub const NEW_CLIENTS: usize = 44;
+pub const TENACITY: usize = 45;
 
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];
