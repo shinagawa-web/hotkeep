@@ -19,6 +19,11 @@ const UNCHANGED: &str = "WARNING: ACL errors detected, no change to the previous
 /// The file that was named at the start.
 pub static PATH: OnceLock<String> = OnceLock::new();
 
+/// The name of the file, if there is one.
+pub fn find_path() -> Option<&'static String> {
+    PATH.get().filter(|path| !path.is_empty())
+}
+
 /// The errors of the lines, all in one text.
 struct Reader<'a> {
     path: &'a str,
@@ -142,12 +147,14 @@ fn write(path: &str) -> io::Result<()> {
         let _ = fs::remove_file(&new);
     }
     written?;
-    let folder = Path::new(path).parent().filter(|folder| *folder != "");
+    let folder = Path::new(path)
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty());
     File::open(folder.unwrap_or(Path::new(".")))?.sync_all()
 }
 
 pub fn save() -> Result<(), Vec<u8>> {
-    let path = PATH.get().ok_or(NO_FILE)?;
+    let path = find_path().ok_or(NO_FILE)?;
     write(path).map_err(|error| {
         eprintln!("cannot save the users in {path}: {error}");
         NOT_SAVED.into()
@@ -155,6 +162,6 @@ pub fn save() -> Result<(), Vec<u8>> {
 }
 
 pub fn load_again() -> Result<BTreeSet<Key>, Vec<u8>> {
-    let path = PATH.get().ok_or(NO_FILE)?;
+    let path = find_path().ok_or(NO_FILE)?;
     load(path).map_err(|errors| format!("-ERR {errors}\r\n").into())
 }

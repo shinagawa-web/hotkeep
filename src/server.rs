@@ -250,7 +250,7 @@ fn read_setting(name: &str) -> String {
         "masteruser" | "primaryuser" => replicas::show_user(),
         "maxmemory" => MEMORY_LIMIT.load(Relaxed).to_string(),
         "maxmemory-policy" => POLICY_NAMES[usize::from(POLICY.load(Relaxed))].into(),
-        "aclfile" => user_file::PATH.get().cloned().unwrap_or_default(),
+        "aclfile" => user_file::find_path().cloned().unwrap_or_default(),
         "acl-pubsub-default" => {
             let takes_all = users::STARTS_WITH_CHANNELS.load(Relaxed);
             ["resetchannels", "allchannels"][usize::from(takes_all)].into()
