@@ -60,7 +60,7 @@ static ARE_THERE: AtomicBool = AtomicBool::new(false);
 pub static WERE_THERE: AtomicBool = AtomicBool::new(false);
 static POSITION: AtomicU64 = AtomicU64::new(0);
 static REPLICAS: Mutex<BTreeMap<u64, Replica>> = Mutex::new(BTreeMap::new());
-static CONFIRMED: Notify = Notify::const_new();
+pub static CONFIRMED: Notify = Notify::const_new();
 static ROUND: AtomicU64 = AtomicU64::new(0);
 static LAST_ROUND: AtomicU64 = AtomicU64::new(0);
 static PRIMARY: Mutex<Option<Primary>> = Mutex::new(None);
@@ -128,6 +128,7 @@ pub struct Wait {
     count: usize,
     limit: Duration,
     position: u64,
+    offset: u64,
     changed: Pin<Box<Notified<'static>>>,
 }
 
@@ -671,12 +672,12 @@ pub async fn feed(
         .map_err(Into::into)
 }
 
-fn count_confirmed(position: u64) -> Option<usize> {
+fn count_confirmed(position: u64, offset: u64) -> Option<usize> {
     let replicas = REPLICAS.lock().ok()?;
     let same = replicas
         .values()
         .filter(|replica| replica.has_all(position));
-    Some(same.count())
+    Some(same.count() + valkey_feed::count_confirmed(offset))
 }
 
 pub fn find_same(target: &Option<Address>, position: u64) -> Option<Address> {
@@ -709,6 +710,7 @@ impl Wait {
             count,
             limit: limit.map_or(Duration::MAX, Duration::from_millis),
             position,
+            offset: backlog::last().filter(|_| position > 0).unwrap_or(0),
             changed,
         })
     }
@@ -723,7 +725,7 @@ impl Wait {
         let waiting = async {
             loop {
                 let confirmed = CONFIRMED.notified();
-                if count_confirmed(self.position) >= Some(self.count) {
+                if count_confirmed(self.position, self.offset) >= Some(self.count) {
                     return Ok(false);
                 }
                 confirmed.await;
@@ -738,7 +740,7 @@ impl Wait {
         if timeout(self.limit, ends).await.unwrap_or(Ok(false))? {
             return replies.write_all(blocking::ROLE_CHANGED.as_bytes());
         }
-        let count = count_confirmed(self.position).unwrap_or_default();
+        let count = count_confirmed(self.position, self.offset).unwrap_or_default();
         write!(replies, ":{count}\r\n")
     }
 }
@@ -752,10 +754,11 @@ pub fn wait(
 ) -> Option<()> {
     match Wait::read(count, time, client.written) {
         Ok(wait) => {
-            let count = count_confirmed(wait.position)?;
+            let count = count_confirmed(wait.position, wait.offset)?;
             if held.in_multi || count >= wait.count {
                 write!(replies, ":{count}\r\n").ok()?;
             } else {
+                backlog::ask_for_offsets();
                 client.wait = Some(wait);
             }
         }
