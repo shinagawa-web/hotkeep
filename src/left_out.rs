@@ -61,7 +61,6 @@ const UNUSED: &[&str] = &[
     "lazyfree-lazy-eviction",
     "lazyfree-lazy-user-del",
     "lazyfree-lazy-user-flush",
-    "lfu-log-factor",
     "list-compress-depth",
     "list-max-listpack-size",
     "list-max-ziplist-entries",

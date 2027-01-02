@@ -1,13 +1,12 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use crate::measures::{DECAY_TIME, SETTINGS};
+use crate::measures::{DECAY_TIME, LOG_FACTOR, SETTINGS};
 use crate::{ANY, ANY_ENDING, CLOCK, LEAST_USED, LEAST_USED_ENDING, POLICY, random};
 
 pub const IDLE_TIMES: i64 = 1 << 24;
 const FIRST: u32 = 5;
 const MOST: u32 = 255;
-const SLOWER: u32 = 10;
 const MINUTE: u32 = 600;
 const TIES: i64 = (1 << 31) - 1;
 
@@ -97,15 +96,17 @@ fn time() -> u32 {
 fn count_one(used: &AtomicU32) {
     let before = used.load(Relaxed);
     let count = count(before);
-    let is_counted = count < MOST && is_chosen(count.saturating_sub(FIRST) * SLOWER + 1);
+    let grown = u64::from(count.saturating_sub(FIRST));
+    let is_counted =
+        count < MOST && (grown == 0 || is_chosen(grown * SETTINGS[LOG_FACTOR].get() as u64 + 1));
     let after = with_count(count + u32::from(is_counted));
     if after != before {
         used.store(after, Relaxed);
     }
 }
 
-fn is_chosen(among: u32) -> bool {
-    among == 1 || (chance() >> 32).is_multiple_of(among.into())
+fn is_chosen(among: u64) -> bool {
+    among == 1 || (chance() >> 32).is_multiple_of(among)
 }
 
 fn chance() -> u64 {
