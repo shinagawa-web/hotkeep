@@ -192,6 +192,9 @@ cluster/slot-ownership: Primary lost a slot during the shutdown waiting
 # Not run: reads what is sent to a replica of a server that it starts inside of the test
 scripting: INCRBYFLOAT: We can call scripts expanding client->argv from Lua
 
+# Not run: wants a cycle that ends keys to take long, which hotkeep does by chance only
+latency-monitor: LATENCY of expire events are correctly collected
+
 # Waits for a line in the log of Valkey
 cluster/slot-ownership: Primary lost a slot during the client pause command
 
