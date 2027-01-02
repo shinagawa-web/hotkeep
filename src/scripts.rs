@@ -859,7 +859,7 @@ pub fn adds_data(name: &[u8], text: &[u8]) -> bool {
 }
 
 pub fn is_write(name: &[u8], request: &[Key]) -> bool {
-    if !replicas::is_following() || !commands::is_script(name) || request.len() < 3 {
+    if replicas::find_refusal().is_none() || !commands::is_script(name) || request.len() < 3 {
         return false;
     }
     let text = &request[1];
