@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
 use crate::measures::hold;
-use crate::{bulk, bulks, set_kind, write_integer};
+use crate::{Key, bulk, bulks, set_kind, write_integer};
 
 type Group = [&'static str; 3];
 type Subcommand = (String, i64, Group);
@@ -231,7 +231,8 @@ const SUBCOMMANDS: &str = "\
     admin noscript stale|admin slow dangerous||cluster reset:-2\n\
     loading stale|slow||commandlog help:2\n\
     admin loading stale|admin slow dangerous||commandlog get:4 len:3 reset:3\n\
-    loading stale|slow connection||command count:2 getkeys:-3 help:2 info:-2 list:-2\n\
+    loading stale|slow connection||command count:2 getkeys:-3 getkeysandflags:-3 help:2 \
+        info:-2 list:-2\n\
     loading stale|slow||config help:2\n\
     admin noscript loading stale|admin slow dangerous||config get:-3 resetstat:2 set:-4\n\
     write noscript|write slow scripting||function delete:3 flush:-2\n\
@@ -406,6 +407,43 @@ pub fn list_names() -> impl Iterator<Item = (&'static str, Group)> {
     let commands = KNOWN_GROUPS.iter().map(|(name, group)| (*name, *group));
     let subcommands = KNOWN_SUBCOMMANDS.values().flatten();
     commands.chain(subcommands.map(|(name, _, group)| (name.as_str(), *group)))
+}
+
+fn find_key_flags(name: &str) -> Option<[&'static str; 2]> {
+    let places = match find_subcommand(name) {
+        Some((_, _, [.., places])) => places,
+        None => KNOWN_GROUPS.get(name)?[2],
+    };
+    let mut flags = places.split(' ').map(|place| place.split('@').next());
+    let first = flags.next()??;
+    Some([first, flags.next_back().flatten().unwrap_or(first)])
+}
+
+fn write_key(key: &[u8], flags: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+    let flags = flags.replace("+variable_flags", "");
+    let flags = flags.trim_end_matches("+incomplete");
+    replies.extend(b"*2\r\n");
+    bulk(key, replies)?;
+    write_flags(set_kind(protocol), "", flags, '+', replies);
+    Some(())
+}
+
+pub fn write_keys(
+    name: &str,
+    changed: Option<&'static str>,
+    keys: &[&Key],
+    protocol: i64,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    write_integer(b'*', keys.len() as i64, replies);
+    let [first, others] = changed
+        .map(|flags| [flags; 2])
+        .or_else(|| find_key_flags(name))?;
+    for (number, key) in keys.iter().enumerate() {
+        let flags = if number == 0 { first } else { others };
+        write_key(key, flags, protocol, replies)?;
+    }
+    Some(())
 }
 
 fn write_entry(
