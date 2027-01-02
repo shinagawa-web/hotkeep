@@ -3025,6 +3025,7 @@ fn start(mut stream: TcpStream, mut client: Client) {
 
 async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
     stream.set_nodelay(true)?;
+    listening::keep_alive(stream);
     let (input, output) = stream.split();
     let mut input = Reader::new(input, client.listed.clone());
     let mut output = Writer::new(output, client.listed.clone());

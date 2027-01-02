@@ -121,7 +121,6 @@ const UNUSED: &[&str] = &[
     "syslog-facility",
     "syslog-ident",
     "tcp-backlog",
-    "tcp-keepalive",
     "tls-alt-cert-file",
     "tls-alt-key-file",
     "tls-alt-key-file-pass",
