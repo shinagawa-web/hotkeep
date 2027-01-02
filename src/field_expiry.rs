@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::mem;
 
+use crate::counts::{self, EXPIRED_FIELDS};
 use crate::ends::{Due, change_due};
 use crate::hashes::{WRONG_COUNT, read_fields};
 use crate::replicas::field_time;
@@ -144,6 +145,7 @@ impl Hash {
         let has_ended = is_past(self.expiry(position), now);
         if has_ended && now != NEVER {
             events::add_ended_fields();
+            counts::add(EXPIRED_FIELDS, 1);
         }
         let is_new = replaced.is_none() || has_ended;
         if let Some(expiry) = expiry.or(is_new.then_some(NEVER)) {
@@ -329,6 +331,7 @@ impl Table {
                 group.remove_expired(now, most)
             }
         });
+        counts::add(EXPIRED_FIELDS, removed.len() as u64);
         let key = Key::from(item.key());
         change_stored(memory, item.memory());
         let after = item.value().first_expiry();
@@ -345,6 +348,8 @@ impl Table {
         let is_unexpired = self.rows.items[position].is_unexpired();
         let item = self.remove_known(position, is_unexpired);
         if is_unexpired {
+            let fields = item.value().hash().map_or(0, Hash::len);
+            counts::add(EXPIRED_FIELDS, fields as u64);
             events::tell_ended(events::ENDED_FIELDS, self.number, item.key());
             events::tell_ended(events::DELETED, self.number, item.key());
         }
@@ -457,6 +462,7 @@ pub fn expire(
             REFUSED
         } else if expiry <= now {
             hash.remove_at(position);
+            counts::add(EXPIRED_FIELDS, 1);
             events::add("hexpired");
             REMOVED
         } else {
