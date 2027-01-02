@@ -30,6 +30,7 @@ use crate::saving::Saving;
 use crate::tracking::{self, Tracker};
 use crate::users::{self, User};
 use crate::valkey_feed::{Announced, Asked};
+use crate::watch::Watched;
 use crate::{
     CLOSE_LIMIT, ERROR_LIMIT, Key, SYNTAX_ERROR, Transaction, bulk, check_client_name,
     database_count, help, importing, limits, listening, missing, parse_number, pause, shorten,
@@ -123,6 +124,7 @@ pub struct Listed {
     subscriptions: [AtomicU32; 3],
     queued: AtomicI32,
     watched: AtomicU32,
+    watching: OnceLock<Arc<Watched>>,
     is_killed: AtomicBool,
     is_protected: AtomicBool,
     can_redirect: AtomicBool,
@@ -387,6 +389,7 @@ impl Listed {
             subscriptions: Default::default(),
             queued: AtomicI32::new(-1),
             watched: AtomicU32::new(0),
+            watching: OnceLock::new(),
             is_killed: AtomicBool::new(false),
             is_protected: AtomicBool::new(false),
             can_redirect: AtomicBool::new(false),
@@ -489,6 +492,10 @@ impl Listed {
     pub fn note_kept(&self, queued: u64, watched: u64) {
         self.note(QUEUED_MEMORY, queued as usize);
         self.note(WATCHED_MEMORY, watched as usize);
+    }
+
+    pub fn note_watched(&self, watched: &Arc<Watched>) {
+        self.watching.get_or_init(|| watched.clone());
     }
 
     pub fn note_open(&self, queued: Option<usize>, watched: usize) {
@@ -897,16 +904,13 @@ pub fn find(id: u64) -> Option<Arc<Listed>> {
     hold(&CLIENTS).get(&id).cloned()
 }
 
-pub fn count_waiting() -> [usize; 2] {
+pub fn count_waiting() -> [usize; 3] {
     let clients = hold(&CLIENTS);
-    let count = |is_counted: fn(&Listed) -> bool| {
-        let counted = clients.values().filter(|client| is_counted(client));
-        counted.count()
-    };
-    [
-        count(|client| client.has(SUBSCRIBED)),
-        count(|client| client.watched.load(Relaxed) > 0),
-    ]
+    let subscribers = clients.values().filter(|client| client.has(SUBSCRIBED));
+    let mut keys = BTreeSet::new();
+    let watched = clients.values().filter_map(|client| client.watching.get());
+    let watchers = watched.filter(|watched| watched.add_to(&mut keys)).count();
+    [subscribers.count(), watchers, keys.len()]
 }
 
 /// The memory of the clients and that of the replicas.

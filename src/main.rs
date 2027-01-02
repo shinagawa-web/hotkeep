@@ -934,7 +934,7 @@ impl Transaction {
         let conditions = read.as_deref().unwrap_or_default();
         let keys = conditions.iter().map(|condition| condition.key);
         self.hold_shards(keys.map(|key| client.database * SHARDS + find_shard(hash_key(key))));
-        self.hold_shards(watching.shards());
+        self.hold_shards(watching.shards().into_iter());
         let mut is_held = false;
         let may_change = self.may_change();
         client.has_asked = self.is_asking;
@@ -3095,6 +3095,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
     let mut logged_in = !users::needs_login();
     let mut transaction = None::<Transaction>;
     let mut watching = Watching::default();
+    client.listed.note_watched(&watching.watched);
     let mut replies = Vec::new();
     let mut request = Vec::new();
     let mut meter = Meter::default();

@@ -116,7 +116,7 @@ fn describe_clients() -> Option<String> {
     let blocked = blocking::count() + pause::waiting();
     let [keys, for_groups] = blocking::awaited_keys();
     let [trackers, ..] = tracking::count();
-    let [subscribers, watchers] = clients::count_waiting();
+    let [subscribers, watchers, watched] = clients::count_waiting();
     let fields = [
         ("connected_clients", clients::count().to_string()),
         (
@@ -130,6 +130,7 @@ fn describe_clients() -> Option<String> {
         ("tracking_clients", trackers.to_string()),
         ("pubsub_clients", subscribers.to_string()),
         ("watching_clients", watchers.to_string()),
+        ("total_watched_keys", watched.to_string()),
     ];
     write_section("Clients", &[&fields[..], &pause::describe()].concat())
 }

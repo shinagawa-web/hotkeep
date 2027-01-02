@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 use std::mem;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 use crate::{
     CHANGES, Key, Locks, REQUEST_LIMIT, SHARDS, Table, copies, events, find_shard, find_table,
-    hash_key, lock_table, now, replicas, scripts, slot_moves, tracking,
+    hash_key, hold, lock_table, now, replicas, scripts, slot_moves, tracking,
 };
 
 const WATCH_MEMORY: u64 = 256;
@@ -13,10 +13,27 @@ const WATCH_MEMORY: u64 = 256;
 pub type Mark = (Arc<AtomicBool>, i64);
 
 #[derive(Default)]
-pub struct Watching {
+pub struct Watched {
     changed: Arc<AtomicBool>,
-    keys: BTreeSet<(usize, Key)>,
+    keys: Mutex<BTreeSet<(usize, Key)>>,
+}
+
+#[derive(Default)]
+pub struct Watching {
+    pub watched: Arc<Watched>,
+    count: usize,
     memory: u64,
+}
+
+impl Watched {
+    pub fn add_to(&self, all: &mut BTreeSet<(usize, Key)>) -> bool {
+        let keys = hold(&self.keys);
+        let is_watching = !keys.is_empty() && !self.changed.load(Relaxed);
+        if is_watching {
+            all.extend(keys.iter().cloned());
+        }
+        is_watching
+    }
 }
 
 impl Watching {
@@ -25,7 +42,7 @@ impl Watching {
             let hash = hash_key(key);
             let number = database * SHARDS + find_shard(hash);
             let watched = (number, mem::take(key));
-            if self.keys.contains(&watched) {
+            if hold(&self.watched.keys).contains(&watched) {
                 continue;
             }
             let key = &watched.1;
@@ -33,15 +50,16 @@ impl Watching {
             (self.memory <= REQUEST_LIMIT).then_some(())?;
             let table = find_table(number)?.wait();
             if scripts::REFUSED.take() {
-                self.changed.store(true, Relaxed);
+                self.watched.changed.store(true, Relaxed);
                 continue;
             }
             let mut table = table?;
             let start = now();
             let marks = table.watched.entry(key.clone()).or_default();
-            marks.push((self.changed.clone(), start));
+            marks.push((self.watched.changed.clone(), start));
             drop(table);
-            self.keys.insert(watched);
+            hold(&self.watched.keys).insert(watched);
+            self.count += 1;
         }
         Some(())
     }
@@ -51,16 +69,19 @@ impl Watching {
     }
 
     pub fn count(&self) -> usize {
-        self.keys.len()
+        self.count
     }
 
-    pub fn shards(&self) -> impl Iterator<Item = usize> {
-        self.keys.iter().map(|(number, _)| *number)
+    pub fn shards(&self) -> Vec<usize> {
+        let keys = hold(&self.watched.keys);
+        keys.iter().map(|(number, _)| *number).collect()
     }
 
     pub fn end(&mut self, held: &mut Locks) -> Option<bool> {
         let mut expired = false;
-        for (number, key) in mem::take(&mut self.keys) {
+        let keys = mem::take(&mut *hold(&self.watched.keys));
+        self.count = 0;
+        for (number, key) in keys {
             let hash = hash_key(&key);
             let mut table = lock_table(number, held)?;
             let position = table.find_expired(hash, &key);
@@ -68,17 +89,17 @@ impl Watching {
             if let Some(marks) = table.watched.get_mut(&key) {
                 let mut own = marks
                     .iter()
-                    .filter(|(mark, _)| Arc::ptr_eq(mark, &self.changed));
+                    .filter(|(mark, _)| Arc::ptr_eq(mark, &self.watched.changed));
                 let is_new = |start| expiry.is_some_and(|expiry| expiry > start);
                 expired |= own.any(|(_, start)| is_new(*start));
-                marks.retain(|(mark, _)| !Arc::ptr_eq(mark, &self.changed));
+                marks.retain(|(mark, _)| !Arc::ptr_eq(mark, &self.watched.changed));
                 if marks.is_empty() {
                     table.watched.remove(&key);
                 }
             }
         }
         self.memory = 0;
-        Some(self.changed.swap(false, Relaxed) || expired)
+        Some(self.watched.changed.swap(false, Relaxed) || expired)
     }
 }
 
