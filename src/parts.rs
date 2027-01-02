@@ -1,20 +1,19 @@
+use crate::field_expiry::is_past;
 use crate::stream::{Id, Stream};
 use crate::streams::{find_new_id, read_id, read_streams};
 use crate::{
     Group, Hash, Item, Key, Locks, NEVER, SHARDS, Table, View, commands, find_shard, hash_key,
-    keys, lists, parse_number, read_buffered,
+    keys, lists, now, parse_number, read_buffered,
     replicas::{self, write_request},
 };
 
 pub const PART_OF_GROUP: &[u8] = b"HOTKEEP.GROUP";
-const REPEATED: [&[u8]; 36] = [
+const REPEATED: [&[u8]; 34] = [
     PART_OF_GROUP,
     b"APPEND",
     b"BITFIELD",
     b"GEOADD",
-    b"HDEL",
     b"HSET",
-    b"HSETNX",
     b"LINSERT",
     b"LPOP",
     b"LPUSH",
@@ -45,7 +44,7 @@ const REPEATED: [&[u8]; 36] = [
     b"ZREMRANGEBYRANK",
     b"ZREMRANGEBYSCORE",
 ];
-const REWRITTEN: [&[u8]; 26] = [
+const REWRITTEN: [&[u8]; 28] = [
     b"BLMOVE",
     b"BLMPOP",
     b"BLPOP",
@@ -54,12 +53,14 @@ const REWRITTEN: [&[u8]; 26] = [
     b"BZMPOP",
     b"BZPOPMAX",
     b"BZPOPMIN",
+    b"HDEL",
     b"HGETDEL",
     b"HGETEX",
     b"HINCRBY",
     b"HINCRBYFLOAT",
     b"HPERSIST",
     b"HSETEX",
+    b"HSETNX",
     b"LMOVE",
     b"LMPOP",
     b"RPOPLPUSH",
@@ -93,6 +94,7 @@ struct Before {
     key: Key,
     expiry: i64,
     length: usize,
+    first_end: i64,
     last: Id,
 }
 
@@ -183,6 +185,7 @@ impl Before {
             key: key.clone(),
             expiry: item.expiry(),
             length: length(item.value()),
+            first_end: item.value().first_expiry(),
             last: last.flatten().unwrap_or_default(),
         })
     }
@@ -307,13 +310,15 @@ impl Command {
             name if FIELD_EXPIRING.contains(&name) => self.change_fields(key, value.hash()?, reply),
             b"HGETEX" => {
                 let fields = &words[find_fields(words)?..];
+                if length(value) < before.length {
+                    return write_removed(key, value.hash()?, fields);
+                }
                 write_ends(key, value.hash()?, fields.iter().collect())
             }
-            b"HGETDEL" => {
-                let fields = &words[find_fields(words)?..];
-                write_fields(&[b"HDEL", key], fields.iter())
-            }
-            b"HSETEX" => self.set_fields(key, value.hash()?),
+            b"HDEL" => write_removed(key, value.hash()?, &words[2..]),
+            b"HGETDEL" => write_removed(key, value.hash()?, &words[find_fields(words)?..]),
+            b"HSETEX" => self.set_fields(before, value.hash()?),
+            b"HSETNX" => join(b"HSET", &[key, &words[2], &words[3]]),
             b"XADD" => self.add_entry(stream(value)?),
             b"XTRIM" => {
                 let length = stream(value)?.length.to_string();
@@ -378,7 +383,8 @@ impl Command {
         write_ends(key, hash, changed.map(|(field, _)| field).collect())
     }
 
-    fn set_fields(&self, key: &[u8], hash: &Hash) -> Option<Vec<u8>> {
+    fn set_fields(&self, before: &Before, hash: &Hash) -> Option<Vec<u8>> {
+        let key: &[u8] = &before.key;
         let start = find_fields(&self.words)?;
         let (options, pairs) = self.words.split_at(start);
         let Some(place) = hash.find(&pairs[0]) else {
@@ -386,10 +392,12 @@ impl Command {
         };
         let keeps = |word: &Key| word.eq_ignore_ascii_case(b"KEEPTTL");
         let expiry = hash.expiry(place).to_string();
-        let time: &[&[u8]] = if options.iter().skip(2).any(keeps) {
-            &[b"KEEPTTL"]
-        } else if hash.expiry(place) == NEVER {
+        let mut fields = pairs.iter().step_by(2);
+        let time: &[&[u8]] = if fields.all(|field| expires_never(hash, field)) {
             &[]
+        } else if options.iter().skip(2).any(keeps) {
+            (!is_past(before.first_end, now())).then_some(())?;
+            &[b"KEEPTTL"]
         } else {
             &[b"PXAT", expiry.as_bytes()]
         };
@@ -461,23 +469,34 @@ fn write_fields<'a>(start: &[&'a [u8]], fields: impl Iterator<Item = &'a Key>) -
     join(start[0], &[&start[1..], &fields].concat())
 }
 
+fn write_removed(key: &[u8], hash: &Hash, fields: &[Key]) -> Option<Vec<u8>> {
+    let removed = fields.iter().filter(|field| hash.find(field).is_none());
+    write_fields(&[b"HDEL", key], removed)
+}
+
+fn expires_never(hash: &Hash, field: &[u8]) -> bool {
+    let place = hash.find(field);
+    place.is_some_and(|place| hash.expiry(place) == NEVER)
+}
+
 fn write_ends(key: &[u8], hash: &Hash, fields: Vec<&Key>) -> Option<Vec<u8>> {
-    let present = fields
-        .iter()
-        .copied()
-        .filter(|field| hash.find(field).is_some());
-    let present: Vec<_> = present.collect();
-    let Some(place) = present.first().and_then(|field| hash.find(field)) else {
+    let find_end = |field: &Key| Some(hash.expiry(hash.find(field)?));
+    let ends = || fields.iter().filter_map(|field| find_end(field));
+    let Some(last) = ends().find(|end| *end == NEVER).or_else(|| ends().max()) else {
         return write_fields(&[b"HDEL", key], fields.into_iter());
     };
-    let count = present.len().to_string();
-    let expiry = hash.expiry(place).to_string();
+    let changed = fields.iter().copied();
+    let changed: Vec<_> = changed
+        .filter(|field| find_end(field) == Some(last))
+        .collect();
+    let count = changed.len().to_string();
+    let expiry = last.to_string();
     let end = [b"FIELDS", count.as_bytes()];
-    let start = match hash.expiry(place) {
+    let start = match last {
         NEVER => [&[b"HPERSIST", key][..], &end].concat(),
         _ => [&[b"HPEXPIREAT", key, expiry.as_bytes()][..], &end].concat(),
     };
-    write_fields(&start, present.into_iter())
+    write_fields(&start, changed.into_iter())
 }
 
 fn pop(name: &[u8], before: &Before, value: View) -> Option<Vec<u8>> {
