@@ -1,5 +1,5 @@
 use crate::valkey_format::{add_up, read_array, read_length, read_text, read_value_of, takes_any};
-use crate::{Key, LENGTH_LIMIT, NEVER, Result, Value};
+use crate::{Key, NEVER, Result, Value};
 use Part::{Bytes, Each, Length, Text};
 
 const FREQUENCY: u8 = 0xf9;
@@ -233,7 +233,7 @@ fn measure_packed(rest: &mut &[u8]) -> Result<Option<usize>> {
 
 fn measure_limited(rest: &mut &[u8]) -> Result<Option<usize>> {
     let length = measure_length(rest)?;
-    match length.filter(|length| *length > LENGTH_LIMIT as u64) {
+    match length.filter(|length| *length > i64::MAX as u64) {
         Some(length) => Err(format!("a text of {length} bytes in the file is too long").into()),
         None => Ok(length.map(|length| length as usize)),
     }

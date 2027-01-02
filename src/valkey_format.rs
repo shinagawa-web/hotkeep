@@ -4,7 +4,7 @@ use crate::large_list::ListBuilder;
 use crate::sorted_set::{SortedSet, read_float};
 use crate::valkey_small::read_group;
 use crate::valkey_streams::read_stream;
-use crate::{Group, Hash, Key, LENGTH_LIMIT, NEVER, Outcome, Set, Value};
+use crate::{Group, Hash, Key, NEVER, Outcome, Set, Value};
 
 pub const DAMAGED: &str = "-ERR DUMP payload version or checksum are wrong\r\n";
 pub const BAD_DATA: &str = "-ERR Bad data format\r\n";
@@ -261,7 +261,7 @@ pub fn read_slice<'a>(length: u64, rest: &mut &'a [u8]) -> Option<&'a [u8]> {
 
 fn read_packed(rest: &mut &[u8]) -> Option<Key> {
     let packed_length = read_length(rest)?;
-    let length = read_length(rest).filter(|length| *length <= LENGTH_LIMIT as u64)?;
+    let length = read_length(rest)?;
     let mut packed = read_slice(packed_length, rest)?;
     (length <= packed_length * MOST_FROM_ONE_BYTE).then_some(())?;
     let mut text = Vec::with_capacity(length as usize);

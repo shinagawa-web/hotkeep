@@ -146,7 +146,6 @@ const ONLY: &[(&str, &[&str])] = &[
     ("enable-protected-configs", &["no"]),
     ("extended-redis-compatibility", &["no"]),
     ("locale-collate", &[""]),
-    ("proto-max-bulk-len", &["512mb", "536870912"]),
     ("rdma-port", &["0"]),
     ("socket-mark-id", &["0"]),
     ("supervised", &["no", "auto"]),
