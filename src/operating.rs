@@ -16,7 +16,7 @@ use crate::{
     bulks, calls, channels, cluster, commands, digests, events, hash_key, help, importing, keys,
     latency_graph, limits, lock_shard, missing, now, parse_number, read_memory_limit,
     read_memory_policy, replicas, set_kind, shorten, show_text, slot_stats, tracking, users, uses,
-    wrong_number,
+    valkey_format, wrong_number,
 };
 
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
@@ -50,7 +50,7 @@ const WITH_PUSH: &str = "$40\r\nSome real reply following the push reply\r\n\
     >2\r\n$16\r\nserver-cpu-usage\r\n:42\r\n";
 const BIG_NUMBER: &str = "1234567999999999999999999999999999999";
 const WRONG_CHANNELS: &str = "argument(s) must be one of the following: allchannels, resetchannels";
-const OTHER_SETTINGS: [&str; 20] = [
+const OTHER_SETTINGS: [&str; 21] = [
     "acl-pubsub-default",
     "cluster-allow-replica-migration",
     "cluster-forward-requests",
@@ -67,6 +67,7 @@ const OTHER_SETTINGS: [&str; 20] = [
     "primaryauth",
     "primaryuser",
     "priority-subnets",
+    valkey_format::SETTING,
     "repl-ping-slave-period",
     "requirepass",
     "slowlog-log-slower-than",
@@ -218,7 +219,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     let (mut chosen, mut imports, mut preferred, mut logins) = (None, None, None, Vec::new());
     let mut frees_later = None;
     let (mut switches, mut texts) = (Vec::new(), Vec::new());
-    let mut counts_slots = None;
+    let (mut counts_slots, mut is_relaxed) = (None, None);
     for pair in pairs.chunks(2) {
         let name = String::from_utf8_lossy(&pair[0]).to_lowercase();
         let value = pair.get(1);
@@ -280,6 +281,13 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
             starts_with_channels = Some(is_known.then_some(takes_all).ok_or(error)?);
             continue;
         }
+        if name == valkey_format::SETTING
+            && let Some(value) = value
+        {
+            let read = valkey_format::read_check(value);
+            is_relaxed = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
+            continue;
+        }
         if name == "requirepass" {
             password = value;
             continue;
@@ -339,6 +347,9 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     }
     if let Some(is_on) = counts_slots {
         slot_stats::switch(is_on);
+    }
+    if let Some(is_relaxed) = is_relaxed {
+        valkey_format::relax(is_relaxed);
     }
     if let Some(password) = password {
         *hold(&PASSWORD) = password.to_vec();
