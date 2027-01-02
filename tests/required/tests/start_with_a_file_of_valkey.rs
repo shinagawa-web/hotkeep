@@ -93,29 +93,29 @@ rdb-save-incremental-fsync yes
 jemalloc-bg-thread yes
 "#;
 const USED: &str = "\
-    acl-pubsub-default aclfile acllog-max-len availability-zone bind busy-reply-threshold \
-    client-output-buffer-limit client-query-buffer-limit cluster-allow-replica-migration \
-    cluster-announce-bus-port cluster-announce-hostname cluster-announce-human-nodename \
-    cluster-announce-ip cluster-announce-port cluster-config-file cluster-enabled \
-    cluster-node-timeout cluster-port cluster-preferred-endpoint-type cluster-replica-no-failover \
-    cluster-require-full-coverage cluster-slave-no-failover cluster-slot-migration-log-max-len \
-    cluster-slot-stats-enabled commandlog-execution-slower-than commandlog-large-reply-max-len \
-    commandlog-large-request-max-len commandlog-reply-larger-than commandlog-request-larger-than \
-    commandlog-slow-execution-max-len dbfilename dir enable-debug-command \
-    hotkeys-sampling-percentage hotkeys-top-k import-mode latency-monitor-threshold \
-    latency-tracking latency-tracking-info-percentiles lazyfree-lazy-expire \
-    lazyfree-lazy-server-del lfu-decay-time lfu-log-factor lua-time-limit masterauth masteruser \
-    maxclients maxclients-reserved maxmemory maxmemory-clients maxmemory-policy maxmemory-samples \
-    min-replicas-max-lag min-replicas-to-write min-slaves-max-lag min-slaves-to-write \
-    notify-keyspace-events port primaryauth primaryuser priority-subnets protected-mode \
-    rdb-version-check repl-backlog-size repl-backlog-ttl repl-ping-replica-period \
-    repl-ping-slave-period repl-timeout replica-announce-ip replica-announce-port \
-    replica-announced replica-ignore-maxmemory replica-priority replica-read-only \
-    replica-serve-stale-data replicaof requirepass save shutdown-timeout slave-announce-ip \
-    slave-announce-port slave-ignore-maxmemory slave-priority slave-read-only \
-    slave-serve-stale-data slaveof slowlog-log-slower-than slowlog-max-len \
-    stop-writes-on-bgsave-error stream-node-max-entries tcp-keepalive timeout \
-    tracking-table-max-keys";
+    acl-pubsub-default aclfile acllog-max-len availability-zone bind bind-source-addr \
+    busy-reply-threshold client-output-buffer-limit client-query-buffer-limit \
+    cluster-allow-replica-migration cluster-announce-bus-port cluster-announce-hostname \
+    cluster-announce-human-nodename cluster-announce-ip cluster-announce-port cluster-config-file \
+    cluster-enabled cluster-node-timeout cluster-port cluster-preferred-endpoint-type \
+    cluster-replica-no-failover cluster-require-full-coverage cluster-slave-no-failover \
+    cluster-slot-migration-log-max-len cluster-slot-stats-enabled commandlog-execution-slower-than \
+    commandlog-large-reply-max-len commandlog-large-request-max-len commandlog-reply-larger-than \
+    commandlog-request-larger-than commandlog-slow-execution-max-len dbfilename dir \
+    enable-debug-command hotkeys-sampling-percentage hotkeys-top-k import-mode \
+    latency-monitor-threshold latency-tracking latency-tracking-info-percentiles \
+    lazyfree-lazy-expire lazyfree-lazy-server-del lfu-decay-time lfu-log-factor lua-time-limit \
+    masterauth masteruser maxclients maxclients-reserved maxmemory maxmemory-clients \
+    maxmemory-policy maxmemory-samples min-replicas-max-lag min-replicas-to-write \
+    min-slaves-max-lag min-slaves-to-write notify-keyspace-events port primaryauth primaryuser \
+    priority-subnets protected-mode rdb-version-check repl-backlog-size repl-backlog-ttl \
+    repl-ping-replica-period repl-ping-slave-period repl-timeout replica-announce-ip \
+    replica-announce-port replica-announced replica-ignore-maxmemory replica-priority \
+    replica-read-only replica-serve-stale-data replicaof requirepass save shutdown-on-sigint \
+    shutdown-on-sigterm shutdown-timeout slave-announce-ip slave-announce-port \
+    slave-ignore-maxmemory slave-priority slave-read-only slave-serve-stale-data slaveof \
+    slowlog-log-slower-than slowlog-max-len stop-writes-on-bgsave-error stream-node-max-entries \
+    tcp-keepalive timeout tracking-table-max-keys unixsocket unixsocketgroup unixsocketperm";
 const UNUSED: &str = "\
     active-defrag-cycle-max active-defrag-cycle-min active-defrag-cycle-us \
     active-defrag-ignore-bytes active-defrag-max-scan-fields active-defrag-threshold-lower \
@@ -149,14 +149,12 @@ const UNUSED: &str = "\
     tls-ca-cert-dir tls-ca-cert-file tls-cert-file tls-ciphers tls-ciphersuites \
     tls-client-cert-file tls-client-key-file tls-client-key-file-pass tls-dh-params-file \
     tls-groups tls-key-file tls-key-file-pass tls-prefer-server-ciphers tls-protocols \
-    tls-session-cache-size tls-session-cache-timeout tls-session-caching unixsocketgroup \
-    unixsocketperm zset-max-listpack-entries zset-max-listpack-value zset-max-ziplist-entries \
-    zset-max-ziplist-value";
+    tls-session-cache-size tls-session-cache-timeout tls-session-caching zset-max-listpack-entries \
+    zset-max-listpack-value zset-max-ziplist-entries zset-max-ziplist-value";
 const OLD: &str = "\
     dynamic-hz io-threads-do-reads list-max-ziplist-entries list-max-ziplist-value \
     lua-replicate-commands";
 const ONLY: &[(&str, &str, &str)] = &[
-    ("bind-source-addr", "", "x"),
     ("cluster-allow-reads-when-down", "no", "yes"),
     ("cluster-announce-client-ipv4", "", "x"),
     ("cluster-announce-client-ipv6", "", "x"),
@@ -167,14 +165,11 @@ const ONLY: &[(&str, &str, &str)] = &[
     ("locale-collate", "", "x"),
     ("proto-max-bulk-len", "512mb", "1gb"),
     ("rdma-port", "0", "7"),
-    ("shutdown-on-sigint", "default", "nosave"),
-    ("shutdown-on-sigterm", "default", "nosave"),
     ("socket-mark-id", "0", "7"),
     ("supervised", "no", "yes"),
     ("tls-cluster", "no", "yes"),
     ("tls-port", "0", "7"),
     ("tls-replication", "no", "yes"),
-    ("unixsocket", "", "x"),
     ("appendonly", "no", "yes"),
     ("cluster-databases", "1", "2"),
     ("daemonize", "no", "yes"),
