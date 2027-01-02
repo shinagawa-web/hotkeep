@@ -248,3 +248,40 @@ fn no_key_leaves_at_the_memory_limit() {
     run(&mut other, "CONFIG SET maxmemory 0", OK);
     run(&mut other, "SET other 1", OK);
 }
+
+#[test]
+fn others_write_ended_keys_anew() {
+    let (_server, mut other, mut source) = start();
+    for (line, reply, read, shown) in [
+        ("INCR key", ONE, "GET key", VALUE),
+        ("APPEND key 1", ONE, "GET key", VALUE),
+        ("SETNX key 1", ONE, "GET key", VALUE),
+        ("SETRANGE key 0 1", ONE, "GET key", VALUE),
+        ("LPUSH key a", ONE, "LLEN key", ONE),
+        ("SADD key a", ONE, "SCARD key", ONE),
+        ("HSET key a 1", ONE, "HLEN key", ONE),
+        ("ZADD key 1 a", ONE, "ZCARD key", ONE),
+        ("PFADD key a", ONE, "PFCOUNT key", ONE),
+        ("SETBIT key 1 1", ZERO, "STRLEN key", ONE),
+    ] {
+        run(&mut other, "DEL key", ZERO);
+        let_end(&mut other, "key");
+        run(&mut other, line, reply);
+        for connection in [&mut other, &mut source] {
+            run(connection, read, shown);
+            run(connection, "TTL key", b":-1\r\n");
+        }
+        run(&mut other, "DBSIZE", ONE);
+        run(&mut other, "DEL key", ONE);
+    }
+    let_end(&mut other, "key");
+    for (line, reply) in [
+        ("EXPIRE key 100", ZERO),
+        ("PERSIST key", ZERO),
+        ("RENAME key new", b"-ERR no such key\r\n"),
+        ("LPUSHX key a", ZERO),
+        ("SET key 2 XX", MISSING),
+    ] {
+        run(&mut other, line, reply);
+    }
+}
