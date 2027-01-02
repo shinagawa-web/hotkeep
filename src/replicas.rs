@@ -1196,6 +1196,11 @@ impl Arrived {
     }
 }
 
+fn find_listed() -> Option<backlog::State> {
+    let replicas = REPLICAS.lock().ok()?;
+    backlog::state().filter(|_| replicas.is_empty())
+}
+
 pub fn describe() -> Option<String> {
     let mut lines = vec!["# Replication".to_string()];
     let mut name = NAME.clone();
@@ -1206,7 +1211,12 @@ pub fn describe() -> Option<String> {
             offset = primary.position;
             lines.extend(primary.describe());
         }
-        None => lines.push("role:master".into()),
+        None => {
+            lines.push("role:master".into());
+            if let Some(listed) = find_listed() {
+                (name, offset) = (listed.id, listed.last);
+            }
+        }
     }
     let replicas = REPLICAS.lock().ok()?;
     lines.push(format!(
@@ -1248,7 +1258,7 @@ pub fn describe_role(replies: &mut Vec<u8>) -> Option<()> {
         bulk(state.as_bytes(), replies)?;
         return write!(replies, ":{}\r\n", offset.unwrap_or(-1)).ok();
     }
-    let position = POSITION.load(Relaxed);
+    let position = find_listed().map_or(POSITION.load(Relaxed), |listed| listed.last);
     let replicas = REPLICAS.lock().ok()?;
     write!(
         replies,
