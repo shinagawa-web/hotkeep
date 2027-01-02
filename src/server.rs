@@ -12,7 +12,8 @@ use crate::{
     REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, channels, cluster, config_file, counts,
     database_count, descriptions, documents, events, functions, hash_key, help, importing, limits,
     lock_shard, measures, missing, operating, parse_number, replicas, saving, scan, scripts,
-    settings, shorten, slot_commands, slot_stats, user_file, users, uses, wrong_number,
+    settings, shorten, slot_commands, slot_stats, user_file, users, uses, valkey_format,
+    wrong_number,
 };
 
 const MANY: usize = usize::MAX;
@@ -38,6 +39,7 @@ const OTHER_SETTINGS: [&str; 24] = [
     "notify-keyspace-events",
     "primaryuser",
     "priority-subnets",
+    valkey_format::SETTING,
     "repl-ping-slave-period",
     "save",
     "slowlog-log-slower-than",
@@ -263,6 +265,7 @@ pub fn read_setting(name: &str) -> String {
         "import-mode" => ["no", "yes"][usize::from(importing::is_on())].into(),
         "notify-keyspace-events" => events::show(),
         "priority-subnets" => limits::show_preferred(),
+        valkey_format::SETTING => valkey_format::show_check(),
         _ => {
             let found = measures::find_setting(name);
             found.map_or_else(String::new, |setting| setting.get().to_string())

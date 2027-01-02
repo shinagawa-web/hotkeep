@@ -1,4 +1,4 @@
-use crate::valkey_format::{add_up, read_array, read_length, read_text, read_value_of};
+use crate::valkey_format::{add_up, read_array, read_length, read_text, read_value_of, takes_any};
 use crate::{Key, LENGTH_LIMIT, NEVER, Result, Value};
 use Part::{Bytes, Each, Length, Text};
 
@@ -325,5 +325,5 @@ fn check_version(start: &[u8]) -> Option<()> {
         3 => matches!(version, 80 | 81),
         _ => matches!(version, 9..=11),
     };
-    is_known.then_some(())
+    (is_known || takes_any(version)).then_some(())
 }
