@@ -5,7 +5,7 @@ use crate::clients::{self, Client};
 use crate::users::{self, CATEGORIES, Selector, User, has_category};
 use crate::{
     ERROR_LIMIT, Key, NOT_A_NUMBER, bulk, bulks, channels, commands, descriptions, missing,
-    parse_number, refusals, set_kind, shorten, write_integer,
+    parse_number, refusals, set_kind, shorten, user_file, write_integer,
 };
 
 const MOST_BITS: i64 = 4096;
@@ -165,6 +165,20 @@ fn answer(
         }
         (b"DELUSER", names) => {
             write_integer(b':', remove_users(names, client)?, replies);
+            Some(())
+        }
+        (b"LOAD", _) => {
+            for name in user_file::load_again()? {
+                clients::end_of_user(&name, |_| true, client);
+            }
+            let users = users::list();
+            users.iter().for_each(|user| end_listeners(user, client));
+            replies.extend(b"+OK\r\n");
+            Some(())
+        }
+        (b"SAVE", _) => {
+            user_file::save()?;
+            replies.extend(b"+OK\r\n");
             Some(())
         }
         (b"SETROLE", words) => {

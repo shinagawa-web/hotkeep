@@ -12,13 +12,14 @@ use crate::{
     POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, channels, cluster, counts,
     database_count, descriptions, documents, events, functions, hash_key, help, importing, limits,
     lock_shard, measures, missing, operating, parse_number, replicas, saving, scan, scripts,
-    settings, shorten, slot_commands, users, uses, wrong_number,
+    settings, shorten, slot_commands, user_file, users, uses, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 19] = [
+const OTHER_SETTINGS: [&str; 20] = [
     "acl-pubsub-default",
+    "aclfile",
     "appendonly",
     "cluster-allow-replica-migration",
     "cluster-databases",
@@ -121,7 +122,7 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
         (b"ACL", b"GETROLE" | b"GETUSER") => 3..=3,
         (b"ACL", b"DELROLE" | b"DELUSER" | b"SETROLE" | b"SETUSER") => 3..=MANY,
         (b"ACL", b"DRYRUN") => 4..=MANY,
-        (b"ACL", b"DIGEST" | b"HELP" | b"LIST" | b"ROLES" | b"USERS" | b"WHOAMI")
+        (b"ACL", b"DIGEST" | b"HELP" | b"LIST" | b"LOAD" | b"ROLES" | b"SAVE" | b"USERS" | b"WHOAMI")
         | (b"COMMAND", b"COUNT")
         | (b"COMMAND" | b"CONFIG" | b"MEMORY" | b"OBJECT" | b"PUBSUB", b"HELP")
         | (b"FUNCTION" | b"SCRIPT" | b"XGROUP" | b"XINFO", b"HELP")
@@ -243,6 +244,7 @@ fn read_setting(name: &str) -> String {
         "masteruser" | "primaryuser" => replicas::show_user(),
         "maxmemory" => MEMORY_LIMIT.load(Relaxed).to_string(),
         "maxmemory-policy" => POLICY_NAMES[usize::from(POLICY.load(Relaxed))].into(),
+        "aclfile" => user_file::PATH.get().cloned().unwrap_or_default(),
         "acl-pubsub-default" => {
             let takes_all = users::STARTS_WITH_CHANNELS.load(Relaxed);
             ["resetchannels", "allchannels"][usize::from(takes_all)].into()
