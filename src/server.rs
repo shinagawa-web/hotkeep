@@ -15,17 +15,18 @@ use crate::{
 };
 
 const MANY: usize = usize::MAX;
-const PASSWORD_SETTINGS: [&[u8]; 2] = [b"primaryauth", b"masterauth"];
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 9] = [
+const OTHER_SETTINGS: [&str; 11] = [
     "appendonly",
     "cluster-databases",
     "databases",
     "dir",
     "lua-time-limit",
+    "masteruser",
     "maxmemory",
     "maxmemory-policy",
     "notify-keyspace-events",
+    "primaryuser",
     "save",
 ];
 const NO_IDLE_TIME: &str = "-ERR An LFU maxmemory policy is selected, idle time not tracked. \
@@ -121,12 +122,6 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
         (b"FUNCTION", b"LOAD" | b"RESTORE") => 3..=MANY,
         (b"SCRIPT", b"LOAD" | b"SHOW") | (b"FUNCTION", b"DELETE") => 3..=3,
         (b"SCRIPT", b"EXISTS") => 3..=MANY,
-        (b"CONFIG", b"SET")
-            if let Some(setting) = request.get(2)
-                && PASSWORD_SETTINGS.contains(&&*setting.to_ascii_lowercase()) =>
-        {
-            4..=4
-        }
         (b"CONFIG", b"SET") => 4..=MANY,
         (b"CONFIG", b"GET") | (b"MEMORY", b"USAGE") | (b"XINFO", b"STREAM") => 3..=MANY,
         (b"XGROUP", b"CREATE" | b"SETID") => 5..=MANY,
@@ -229,6 +224,7 @@ fn read_setting(name: &str) -> String {
             let directory = env::current_dir().unwrap_or_default();
             directory.to_string_lossy().into()
         }
+        "masteruser" | "primaryuser" => replicas::show_user(),
         "maxmemory" => MEMORY_LIMIT.load(Relaxed).to_string(),
         "maxmemory-policy" => POLICY_NAMES[usize::from(POLICY.load(Relaxed))].into(),
         "notify-keyspace-events" => events::show(),
@@ -356,11 +352,6 @@ pub fn run(
             functions::manage(subcommand, request, protocol, replies)
         }
         (b"SCRIPT", subcommand, [_, _, words @ ..]) => scripts::manage(subcommand, words, replies)?,
-        (b"CONFIG", b"SET", [_, _, setting, password])
-            if PASSWORD_SETTINGS.contains(&&*setting.to_ascii_lowercase()) =>
-        {
-            replicas::set_password(password, replies)?
-        }
         (b"CONFIG", b"SET", [_, _, pairs @ ..]) => {
             let error = operating::change_settings(pairs, held).err();
             replies.extend(error.unwrap_or("+OK\r\n".into()).into_bytes());

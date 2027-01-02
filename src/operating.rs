@@ -34,11 +34,15 @@ const BAD_TIMEOUT: &str = "-ERR timeout is not an integer or out of range\r\n";
 const NEGATIVE_TIMEOUT: &str = "-ERR timeout is negative\r\n";
 const NO_KEY: &str = "-ERR no such key\r\n";
 const BIG_NUMBER: &str = "1234567999999999999999999999999999999";
-const OTHER_SETTINGS: [&str; 5] = [
+const OTHER_SETTINGS: [&str; 9] = [
     "lua-time-limit",
+    "masterauth",
+    "masteruser",
     "maxmemory",
     "maxmemory-policy",
     "notify-keyspace-events",
+    "primaryauth",
+    "primaryuser",
     "requirepass",
 ];
 
@@ -128,6 +132,8 @@ fn unknown_setting(name: &[u8]) -> String {
 }
 
 fn refuse_repeats(pairs: &[Key]) -> Result<(), String> {
+    let is_even = pairs.len().is_multiple_of(2);
+    is_even.then_some(()).ok_or(SYNTAX_ERROR)?;
     let mut before = Vec::new();
     for pair in pairs.chunks(2) {
         let shown = String::from_utf8_lossy(&pair[0]);
@@ -149,7 +155,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     refuse_repeats(pairs)?;
     let mut changes = Vec::new();
     let (mut password, mut memory_limit, mut memory_policy) = (None, None, None);
-    let mut chosen = None;
+    let (mut chosen, mut logins) = (None, Vec::new());
     for pair in pairs.chunks(2) {
         let mut name = String::from_utf8_lossy(&pair[0]).to_lowercase();
         let value = pair.get(1);
@@ -181,6 +187,12 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
             password = value;
             continue;
         }
+        if replicas::LOGIN_SETTINGS.contains(&&*name)
+            && let Some(value) = value
+        {
+            logins.push((name, value));
+            continue;
+        }
         let found = SETTINGS.iter().find(|setting| setting.name == name);
         let (setting, value) = found.zip(value).ok_or(unknown_setting(&pair[0]))?;
         let read = setting.read(value);
@@ -204,6 +216,9 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     }
     if let Some(password) = password {
         *hold(&PASSWORD) = password.to_vec();
+    }
+    for (name, value) in logins {
+        replicas::set_login(&name, value);
     }
     changes
         .iter()

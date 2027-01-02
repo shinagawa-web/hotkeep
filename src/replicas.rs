@@ -40,6 +40,7 @@ const BAD_PORT: &str = "-ERR Invalid master port\r\n";
 const NO_WAIT: &str = "-ERR WAIT cannot be used with replica instances. \
     Writes to a replica are refused, so that there is nothing to wait for.\r\n";
 pub const NOT_APPLIED: &str = "not applied";
+pub const LOGIN_SETTINGS: [&str; 4] = ["masteruser", "primaryuser", "masterauth", "primaryauth"];
 const WITH_WHOLE_VALUES: [&[u8]; 4] = [b"SET", b"MSET", b"RESTORE", b"FUNCTION"];
 const APPLIED_TOGETHER: u64 = 4 * PIECE as u64;
 const QUEUE_LIMIT: usize = 256 * 1024 * 1024;
@@ -62,7 +63,7 @@ static CONFIRMED: Notify = Notify::const_new();
 static ROUND: AtomicU64 = AtomicU64::new(0);
 static LAST_ROUND: AtomicU64 = AtomicU64::new(0);
 static PRIMARY: Mutex<Option<Primary>> = Mutex::new(None);
-static PASSWORD: Mutex<Option<Key>> = Mutex::new(None);
+static LOGIN: Mutex<[Vec<u8>; 2]> = Mutex::new([const { Vec::new() }; 2]);
 static ASKED: Notify = Notify::const_new();
 static CAUGHT_UP: Notify = Notify::const_new();
 static IS_ASKED: AtomicBool = AtomicBool::new(false);
@@ -654,10 +655,27 @@ pub fn wait(
     Some(())
 }
 
-pub fn set_password(password: &Key, replies: &mut Vec<u8>) -> Option<()> {
-    *PASSWORD.lock().ok()? = Some(password.clone()).filter(|password| !password.is_empty());
-    replies.extend(b"+OK\r\n");
-    Some(())
+pub fn set_login(name: &str, value: &[u8]) {
+    let place = LOGIN_SETTINGS.iter().position(|known| *known == name);
+    place.inspect(|place| hold(&LOGIN)[place / 2] = value.to_vec());
+}
+
+pub fn show_user() -> String {
+    String::from_utf8_lossy(&hold(&LOGIN)[0]).into()
+}
+
+fn list_login() -> Vec<Vec<u8>> {
+    let [user, password] = hold(&LOGIN).clone();
+    let own = hold(&crate::PASSWORD).clone();
+    let login = if password.is_empty() && cluster::is_on() {
+        vec![own]
+    } else if user.is_empty() {
+        vec![password]
+    } else {
+        vec![user, password]
+    };
+    let has_password = login.last().is_some_and(|password| !password.is_empty());
+    login.into_iter().filter(|_| has_password).collect()
 }
 
 fn read_primary(host: &[u8], port: &[u8]) -> Outcome<Option<Address>> {
@@ -865,17 +883,16 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     let mut stream = timeout(LINK_LIMIT, TcpStream::connect((&**host, *port))).await??;
     stream.set_nodelay(true)?;
     let address = stream.peer_addr()?;
-    let password = PASSWORD.lock().map_or(None, |password| password.clone());
-    let own = Some(hold(&crate::PASSWORD).clone());
-    let own = own.filter(|own| cluster::is_on() && !own.is_empty());
-    let password = password.or(own.as_deref().map(Key::from));
+    let login = list_login();
     let client = Client::new(&stream, address, usize::MAX).ok_or("refused")?;
     client.listed.set(FROM_PRIMARY, true);
     let socket = std::net::TcpStream::from(stream.as_fd().try_clone_to_owned()?);
     let (input, mut output) = stream.split();
     let mut input = BufReader::with_capacity(PIECE, Input::new(input));
-    if let Some(password) = &password {
-        ask(&[b"AUTH", password], b"+", &mut input, &mut output).await?;
+    if !login.is_empty() {
+        let login = login.iter().map(|word| &**word);
+        let words: Vec<_> = [&b"AUTH"[..]].into_iter().chain(login).collect();
+        ask(&words, b"+", &mut input, &mut output).await?;
     }
     if *hands_over {
         check_target(&mut input, &mut output).await?;
