@@ -1,8 +1,8 @@
 use std::ffi::{CStr, c_char};
 use std::sync::LazyLock;
 use std::sync::atomic::Ordering::Relaxed;
-use std::time::Duration;
-use std::{mem, process};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{env, mem, process};
 
 use libc::{RUSAGE_SELF, getrusage, timeval, uname};
 
@@ -10,9 +10,10 @@ use crate::counts::{self, shorten_size};
 use crate::{
     DATA, Key, MEMORY_LIMIT, POLICY, POLICY_NAMES, REDIS_VERSION, VALKEY_VERSION, blocking, calls,
     channels, clients, cluster, config_file, counted, database_count, ending, functions, limits,
-    mode, pause, refusals, replicas, saving, scripts, show_text, tracking, zone,
+    memory_reports, mode, pause, refusals, replicas, saving, scripts, show_text, tracking, zone,
 };
 
+const NO_TIME: &str = "0.000000";
 const DAY: u64 = 24 * 60 * 60;
 const GROUPS: [&[u8]; 3] = [b"all", b"everything", b"default"];
 const CERTIFICATES: [(&str, &str); 4] = [
@@ -33,6 +34,7 @@ const CERTIFICATES: [(&str, &str); 4] = [
 const NOT_IN_DEFAULT: [&[u8]; 3] = [b"commandstats", b"latencystats", b"tls"];
 
 static RUN_ID: LazyLock<String> = LazyLock::new(|| cluster::new_id().to_string());
+static PROGRAM: LazyLock<String> = LazyLock::new(find_program);
 static SYSTEM: LazyLock<String> = LazyLock::new(describe_system);
 
 type Describe = fn(bool) -> Option<String>;
@@ -64,6 +66,11 @@ fn read_text(text: &[c_char]) -> String {
     text.to_string_lossy().into()
 }
 
+fn find_program() -> String {
+    let path = env::current_exe().unwrap_or_default();
+    path.to_string_lossy().into()
+}
+
 fn describe_system() -> String {
     let mut system = unsafe { mem::zeroed() };
     unsafe { uname(&mut system) };
@@ -72,6 +79,7 @@ fn describe_system() -> String {
 }
 
 fn describe_server() -> Option<String> {
+    let time = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     let seconds = counts::STARTED.elapsed().as_secs();
     let mut fields = vec![
         ("redis_version", REDIS_VERSION.into()),
@@ -80,9 +88,13 @@ fn describe_server() -> Option<String> {
         ("hotkeep_version", env!("CARGO_PKG_VERSION").into()),
         ("server_mode", mode().into()),
         ("os", SYSTEM.clone()),
+        ("arch_bits", usize::BITS.to_string()),
+        ("multiplexing_api", "epoll".into()),
         ("process_id", process::id().to_string()),
         ("run_id", RUN_ID.clone()),
         ("tcp_port", replicas::PORT.load(Relaxed).to_string()),
+        ("server_time_usec", time.as_micros().to_string()),
+        ("executable", PROGRAM.clone()),
         ("config_file", config_file::show_path()),
         ("availability_zone", zone::show()),
         ("uptime_in_seconds", seconds.to_string()),
@@ -104,6 +116,7 @@ fn describe_clients() -> Option<String> {
     let blocked = blocking::count() + pause::waiting();
     let [keys, for_groups] = blocking::awaited_keys();
     let [trackers, ..] = tracking::count();
+    let [subscribers, watchers] = clients::count_waiting();
     let fields = [
         ("connected_clients", clients::count().to_string()),
         (
@@ -115,12 +128,15 @@ fn describe_clients() -> Option<String> {
         ("total_blocking_keys", keys.to_string()),
         ("total_blocking_keys_on_nokey", for_groups.to_string()),
         ("tracking_clients", trackers.to_string()),
+        ("pubsub_clients", subscribers.to_string()),
+        ("watching_clients", watchers.to_string()),
     ];
     write_section("Clients", &[&fields[..], &pause::describe()].concat())
 }
 
 fn describe_memory() -> Option<String> {
     let memory = counts::measure_memory()?;
+    let more = memory_reports::describe(&memory)?;
     let limit = MEMORY_LIMIT.load(Relaxed);
     let freed = counts::totals()[counts::FREED_LARGE];
     let policy = POLICY_NAMES[usize::from(POLICY.load(Relaxed))];
@@ -142,7 +158,10 @@ fn describe_memory() -> Option<String> {
         ("lazyfree_pending_objects", "0".into()),
         ("lazyfreed_objects", freed.to_string()),
     ];
-    write_section("Memory", &[&fields[..], &describe_scripts()?].concat())
+    write_section(
+        "Memory",
+        &[&fields[..], &more, &describe_scripts()?].concat(),
+    )
 }
 
 fn describe_scripts() -> Option<[(&'static str, String); 13]> {
@@ -184,15 +203,30 @@ fn describe_stats() -> Option<String> {
         rejected_preferred,
         too_long,
         evicted_clients,
+        reads,
+        writes,
+        whole_syncs,
+        short_syncs,
+        refused_syncs,
     ] = counts::totals().map(|total| total.to_string());
-    let [channels, patterns] = channels::count().map(|count| count.to_string());
+    let [channels, patterns, sharded] = channels::count().map(|count| count.to_string());
     let [_, read_keys, read_pairs, prefixes] = tracking::count().map(|count| count.to_string());
+    let [rate, input, output] = counts::rates();
+    let [input, output] = [input, output].map(|rate| format!("{:.2}", rate as f64 / 1024.0));
     let fields = [
         ("total_connections_received", connections),
         ("total_commands_processed", commands),
-        ("instantaneous_ops_per_sec", counts::rate().to_string()),
+        ("instantaneous_ops_per_sec", rate.to_string()),
+        ("instantaneous_input_kbps", input),
+        ("instantaneous_output_kbps", output),
         ("total_net_input_bytes", received),
         ("total_net_output_bytes", sent),
+        ("total_reads_processed", reads),
+        ("total_writes_processed", writes),
+        ("io_threads_active", "0".into()),
+        ("sync_full", whole_syncs),
+        ("sync_partial_ok", short_syncs),
+        ("sync_partial_err", refused_syncs),
         ("rejected_connections", rejected),
         ("rejected_priority_connections", rejected_preferred),
         ("expired_keys", expired),
@@ -204,6 +238,7 @@ fn describe_stats() -> Option<String> {
         ("keyspace_misses", misses),
         ("pubsub_channels", channels),
         ("pubsub_patterns", patterns),
+        ("pubsubshard_channels", sharded),
         ("tracking_total_keys", read_keys),
         ("tracking_total_items", read_pairs),
         ("tracking_total_prefixes", prefixes),
@@ -235,6 +270,8 @@ fn describe_processor() -> Option<String> {
     let fields = [
         ("used_cpu_sys", show_time(usage.ru_stime)),
         ("used_cpu_user", show_time(usage.ru_utime)),
+        ("used_cpu_sys_children", NO_TIME.into()),
+        ("used_cpu_user_children", NO_TIME.into()),
         ("used_active_time_main_thread", show_active_time()),
     ];
     write_section("CPU", &fields)

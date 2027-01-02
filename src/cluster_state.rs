@@ -1487,16 +1487,26 @@ impl Cluster {
         let assigned: usize = self.slots.values().map(|slots| slots.count).sum();
         let failed = count(|node| node.failed);
         let suspected = count(|node| node.suspected) - failed;
+        let voters = self.primaries();
+        let count_nodes = |is_counted: fn(&Node) -> bool| {
+            let counted = self.nodes.values().filter(|node| is_counted(node));
+            let voting = counted.clone().filter(|node| voters.contains(&node.id));
+            [counted.count(), voting.count()]
+        };
+        let [lost, lost_voters] = count_nodes(|node| node.failed);
+        let [doubted, doubted_voters] = count_nodes(|node| node.suspected && !node.failed);
         let state = ["fail", "ok"][usize::from(is_ok)];
         let my_epoch = self.nodes.get(&self.me).map_or(0, |node| node.epoch);
         format!(
             "cluster_state:{state}\r\ncluster_slots_assigned:{assigned}\r\n\
             cluster_slots_ok:{}\r\ncluster_slots_pfail:{suspected}\r\n\
-            cluster_slots_fail:{failed}\r\ncluster_known_nodes:{}\r\ncluster_size:{}\r\n\
-            cluster_current_epoch:{}\r\ncluster_my_epoch:{my_epoch}\r\n",
+            cluster_slots_fail:{failed}\r\ncluster_nodes_pfail:{doubted}\r\n\
+            cluster_nodes_fail:{lost}\r\ncluster_voting_nodes_pfail:{doubted_voters}\r\n\
+            cluster_voting_nodes_fail:{lost_voters}\r\ncluster_known_nodes:{}\r\n\
+            cluster_size:{}\r\ncluster_current_epoch:{}\r\ncluster_my_epoch:{my_epoch}\r\n",
             assigned - suspected - failed,
             self.nodes.len() + self.asked_meetings().count(),
-            self.primaries().len(),
+            voters.len(),
             self.epoch,
         )
     }
