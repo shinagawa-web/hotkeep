@@ -285,6 +285,7 @@ pub fn read_setting(name: &str) -> String {
         "maxmemory-clients" => limits::show_client_memory(),
         "port" => replicas::PORT.load(Relaxed).to_string(),
         "priority-subnets" => limits::show_preferred(),
+        "save" => saving::show_points(),
         zone::SETTING => zone::show(),
         valkey_format::SETTING => valkey_format::show_check(),
         _ => {

@@ -2523,13 +2523,13 @@ fn main() -> Result<()> {
     let handles = workers.iter().map(|runtime| runtime.handle().clone());
     scripts::WORKERS.get_or_init(|| handles.collect());
     listening::open(&addresses, port.get())?;
+    let entered = workers[0].enter();
+    ending::end_on_signal()?;
     if let Some([host, port]) = primary {
-        let entered = workers[0].enter();
         replicas::follow_from_start(&host, &port)?;
-        drop(entered);
     }
+    drop(entered);
     listening::start();
-    workers[0].spawn(ending::end_on_signal());
     if let Some(links) = links {
         thread::spawn(move || links.block_on(pending::<()>()));
     }
@@ -2578,6 +2578,9 @@ impl Arguments {
         let (name, values) = words.split_first()?;
         let name = str::from_utf8(name).ok()?.to_lowercase();
         let value = values.first().filter(|_| values.len() == 1);
+        if name == "save" {
+            return saving::add_points(values);
+        }
         if operating::is_changeable(&name) {
             self.change(settings::find_name(&name), value?);
             return Some(());
@@ -2744,6 +2747,7 @@ fn remove_expired() -> ! {
         copies::free_left();
         tracking::sweep();
         clients::evict();
+        saving::save_when_due();
         if !remove_due(operating::removal_time()) {
             counts::sample_rate();
             counts::note_peak(&mut seen);

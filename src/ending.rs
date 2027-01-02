@@ -11,7 +11,7 @@ use tokio::task::{spawn_blocking, yield_now};
 use tokio::time::{sleep, timeout};
 
 use crate::measures::{ENDING_TIME, SETTINGS};
-use crate::saving::{NOT_SAVED, Saving};
+use crate::saving::{self, NOT_SAVED, Saving};
 use crate::{Key, Outcome, SYNTAX_ERROR, failover, replicas, scripts};
 
 const NO_SHUTDOWN: &str = "-ERR No shutdown in progress.\r\n";
@@ -51,7 +51,7 @@ impl Ending {
         (!is_refused).then_some(()).ok_or(scripts::busy_reply())?;
         Ok(Some(Ending {
             gives_way,
-            saves: has(b"SAVE"),
+            saves: has(b"SAVE") || gives_way && saving::has_points(),
             waits: !has(b"NOW"),
         }))
     }
@@ -106,17 +106,20 @@ async fn stop(running: Sender<()>) {
     drop(STOP.read());
 }
 
-pub async fn end_on_signal() -> io::Result<()> {
+pub fn end_on_signal() -> io::Result<()> {
     let mut asked = signal(SignalKind::terminate())?;
-    loop {
-        asked.recv().await;
-        let ending = Ending {
-            gives_way: false,
-            saves: false,
-            waits: true,
-        };
-        ending.run(&mut Vec::new()).await;
-    }
+    tokio::spawn(async move {
+        loop {
+            asked.recv().await;
+            let ending = Ending {
+                gives_way: false,
+                saves: saving::has_points(),
+                waits: true,
+            };
+            ending.run(&mut Vec::new()).await;
+        }
+    });
+    Ok(())
 }
 
 fn abort() -> Outcome<()> {

@@ -75,21 +75,14 @@ const OTHER_SETTINGS: &[&str] = &[
     valkey_format::SETTING,
     "repl-ping-slave-period",
     "requirepass",
+    "save",
     "slowlog-log-slower-than",
     "slowlog-max-len",
 ];
 
-pub const FIXED_SETTINGS: [&str; 5] = [
-    "appendonly",
-    "cluster-databases",
-    "daemonize",
-    "databases",
-    "save",
-];
-const KEPT_SETTINGS: [(&str, &str); 2] = [
-    ("appendonly", "argument must be 'no'"),
-    ("save", "Invalid save parameters"),
-];
+pub const FIXED_SETTINGS: [&str; 4] = ["appendonly", "cluster-databases", "daemonize", "databases"];
+const KEPT_SETTINGS: [(&str, &str); 1] = [("appendonly", "argument must be 'no'")];
+const WRONG_POINTS: &str = "Invalid save parameters";
 const IMMUTABLE: &str = "can't set immutable config";
 const PROTECTED: &str = "can't set protected config";
 const REFUSED_SETTINGS: &[(&str, &str)] = &[
@@ -244,7 +237,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     let (mut password, mut memory_limit, mut memory_policy) = (None, None, None);
     let mut starts_with_channels = None;
     let (mut chosen, mut imports, mut preferred, mut logins) = (None, None, None, Vec::new());
-    let (mut frees_later, mut deletes_later) = (None, None);
+    let (mut frees_later, mut points, mut deletes_later) = (None, None, None);
     let (mut switches, mut texts) = (Vec::new(), Vec::new());
     let (mut counts_slots, mut is_relaxed, mut named) = (None, None, None);
     let mut listeners = listening::Change::default();
@@ -277,6 +270,11 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
         {
             let read = limits::read_preferred(value);
             preferred = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
+            continue;
+        }
+        if name == "save" {
+            let read = saving::read_points(value.as_slice());
+            points = Some(read.ok_or(format!("{start}{WRONG_POINTS}\r\n"))?);
             continue;
         }
         if name == "import-mode"
@@ -400,6 +398,9 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     }
     if let Some(deletes_later) = deletes_later {
         DELETES_LATER.store(deletes_later, Relaxed);
+    }
+    if let Some(points) = points {
+        saving::set_points(points);
     }
     if let Some(takes_all) = starts_with_channels {
         users::STARTS_WITH_CHANNELS.store(takes_all, Relaxed);
