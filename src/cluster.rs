@@ -81,6 +81,11 @@ pub static JOINS_TAKERS: Switch = Switch {
     name: "cluster-allow-replica-migration",
     is_on: AtomicBool::new(true),
 };
+/// Whether requests for other servers are passed on to them.
+pub static FORWARDS: Switch = Switch {
+    name: "cluster-forward-requests",
+    is_on: AtomicBool::new(false),
+};
 static OWNERS: [AtomicU8; SLOTS] = [const { AtomicU8::new(NOBODY) }; SLOTS];
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static WRITING: Mutex<()> = Mutex::new(());
@@ -197,7 +202,7 @@ impl Switch {
         self.is_on.store(is_on, Relaxed);
     }
 
-    fn is_on(&self) -> bool {
+    pub fn is_on(&self) -> bool {
         self.is_on.load(Relaxed)
     }
 
@@ -207,7 +212,7 @@ impl Switch {
 }
 
 pub fn find_switch(name: &str) -> Option<&'static Switch> {
-    let mut switches = [&NEEDS_ALL_SLOTS, &JOINS_TAKERS].into_iter();
+    let mut switches = [&NEEDS_ALL_SLOTS, &JOINS_TAKERS, &FORWARDS].into_iter();
     switches.find(|switch| switch.name == name)
 }
 
@@ -274,6 +279,10 @@ fn show_details(place: Place, name: &str, protocol: i64, replies: &mut Vec<u8>) 
 fn find_timeout() -> u64 {
     let timeout = SETTINGS[NODE_TIMEOUT].get() as u64;
     timeout.min(LONGEST_TIMEOUT)
+}
+
+pub fn time_limit() -> Duration {
+    Duration::from_millis(find_timeout())
 }
 
 pub fn follow_settings(held: &mut Locks) -> Option<()> {
