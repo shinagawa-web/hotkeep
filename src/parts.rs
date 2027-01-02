@@ -532,7 +532,12 @@ impl Command {
         } else {
             &[b"PXAT", expiry.as_bytes()]
         };
-        let start = [&[b"HSETEX", key], time, &[b"FIELDS", &*options[start - 1]]].concat();
+        let start = [
+            &[b"HSETEX", key],
+            time,
+            &[&*options[start - 2], &*options[start - 1]],
+        ]
+        .concat();
         write_fields(&start, pairs.iter())
     }
 
