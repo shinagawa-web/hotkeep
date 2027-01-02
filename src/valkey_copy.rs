@@ -108,7 +108,7 @@ async fn take_copy(link: &mut Link<'_>, id: Id, offset: u64) -> Result<Kept> {
         database: 0,
         is_whole: false,
     };
-    loading.read(&mut link.input).await?;
+    loading.read(&mut link.input, link.round).await?;
     let database = loading.finish(link.round, &mut link.client)?;
     Ok(Kept {
         id,
@@ -167,7 +167,7 @@ fn give_up(reason: &str) -> &'static str {
 }
 
 impl Loading {
-    async fn read(&mut self, input: &mut BufReader<Input<'_>>) -> Result<()> {
+    async fn read(&mut self, input: &mut BufReader<Input<'_>>, round: u64) -> Result<()> {
         let mut file = File::default();
         let mut reader = FileReader::new();
         loop {
@@ -176,6 +176,7 @@ impl Loading {
             let has_ended = self.take(&mut file, &mut reader, &mut rest)?;
             let used = length - rest.len();
             input.consume(used);
+            self.copy.wait(used, round).await;
             if has_ended {
                 return Ok(());
             }

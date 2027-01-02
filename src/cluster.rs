@@ -19,7 +19,7 @@ use tokio::task::{AbortHandle, spawn_blocking};
 use tokio::time::{sleep, timeout};
 
 use crate::cluster_state::{
-    Cluster, HOLD, Id, Letter, Message, Open, PUBLISHED, PUBLISHED_IN_SHARD, Place, find_type,
+    Cluster, HOLD, Id, Letter, Message, Node, Open, PUBLISHED, PUBLISHED_IN_SHARD, Place, find_type,
 };
 use crate::commands::TAKE_NO_KEYS;
 use crate::measures::{NODE_TIMEOUT, SETTINGS, hold};
@@ -1560,6 +1560,14 @@ fn set_epoch(cluster: &mut Cluster, words: &[Key]) -> Result<(), String> {
     Ok(cluster.set_epoch(u64::try_from(epoch).or(Err(error))?)?)
 }
 
+fn offset_of(cluster: &Cluster, node: &Node) -> u64 {
+    [node.offset, cluster.offset][usize::from(node.id == cluster.me)]
+}
+
+fn is_loading(cluster: &Cluster, node: &Node) -> bool {
+    node.primary.is_some() && offset_of(cluster, node) == 0
+}
+
 fn show_slots(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let ranges = cluster.known_places().flat_map(|(id, place)| {
         let ranges = cluster.ranges_of(id).iter();
@@ -1569,7 +1577,9 @@ fn show_slots(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Option
     ranges.sort_by_key(|(first, ..)| *first);
     write_integer(b'*', ranges.len() as i64, replies);
     for (first, last, id, place) in ranges {
-        let replicas = cluster.replicas_of(id).filter(|node| !node.failed);
+        let replicas = cluster
+            .replicas_of(id)
+            .filter(|node| !node.failed && !is_loading(cluster, node));
         let replicas = replicas.map(|node| (node.id, node.place));
         let nodes: Vec<_> = [(id, place)].into_iter().chain(replicas).collect();
         write_integer(b'*', nodes.len() as i64 + 2, replies);
@@ -1618,14 +1628,17 @@ fn show_shards(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Optio
             let (id, address) = (node.id.to_string(), node.place.show_address());
             let port = node.place.port;
             let role = ["master", "replica"][usize::from(node.primary.is_some())];
-            let health = ["online", "fail"][usize::from(node.failed)];
+            let health = match node.failed {
+                true => "fail",
+                false => ["online", "loading"][usize::from(is_loading(cluster, node))],
+            };
             bulks_alone(&["id", &id], replies)?;
             write!(replies, "$4\r\nport\r\n:{port}\r\n").ok()?;
             let endpoint = find_endpoint(node.place, &node.name).unwrap_or_default();
             bulks_alone(&["ip", &address, "endpoint", &endpoint], replies)?;
             bulks_alone(&["hostname", &node.name][..2 * has_name], replies)?;
             bulks_alone(&["role", role], replies)?;
-            let offset = [node.offset, cluster.offset][usize::from(node.id == cluster.me)];
+            let offset = offset_of(cluster, node);
             write!(replies, "$18\r\nreplication-offset\r\n:{offset}\r\n").ok()?;
             bulks_alone(&["health", health], replies)?;
         }

@@ -376,10 +376,9 @@ pub fn describe() -> String {
     let is_running = PHASE.load(Acquire) != IDLE;
     let seconds = (now() - STARTED_AT.load(Relaxed)) / 1000;
     let changes = unsaved_changes();
-    [
-        "# Persistence".into(),
-        "loading:0".into(),
-        "async_loading:0".into(),
+    let mut lines = vec!["# Persistence".into()];
+    lines.extend(replicas::describe_loading());
+    lines.extend([
         format!("rdb_changes_since_last_save:{changes}"),
         format!("rdb_bgsave_in_progress:{}", i32::from(is_running)),
         format!("rdb_last_save_time:{}", last_time()),
@@ -400,8 +399,8 @@ pub fn describe() -> String {
         "aof_current_rewrite_time_sec:-1".into(),
         "aof_last_bgrewrite_status:ok".into(),
         "aof_last_write_status:ok\r\n".into(),
-    ]
-    .join("\r\n")
+    ]);
+    lines.join("\r\n")
 }
 
 pub fn load() -> Result<()> {

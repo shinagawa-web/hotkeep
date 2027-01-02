@@ -1,10 +1,13 @@
 use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Duration;
 
 use tokio::sync::{Mutex as Turns, MutexGuard as Turn};
+use tokio::time::sleep;
 
 use crate::clients::Client;
+use crate::measures::{LOAD_DELAY, SETTINGS};
 use crate::replicas::Arrived;
 use crate::valkey_file::Entry;
 use crate::{
@@ -16,10 +19,16 @@ static TURNS: Turns<()> = Turns::const_new(());
 static LEFT: Mutex<Option<Turn<'static, ()>>> = Mutex::new(None);
 static IS_USED: AtomicBool = AtomicBool::new(false);
 
+const LONGEST_WAIT: i64 = 10_000;
+const LONG: usize = 2 << 20;
+
 pub struct Copy {
     turn: Option<Turn<'static, ()>>,
     functions: Vec<Vec<Key>>,
     arrived: Arrived,
+    unwaited: i64,
+    length: usize,
+    is_long: bool,
 }
 
 impl Copy {
@@ -32,6 +41,9 @@ impl Copy {
             turn,
             functions: Vec::new(),
             arrived: Arrived::new(BESIDE),
+            unwaited: 0,
+            length: 0,
+            is_long: false,
         }
     }
 
@@ -49,12 +61,17 @@ impl Copy {
                 }
             }
             b"FUNCTION" => self.functions.push(request),
-            _ => self.arrived.take(request, round, client)?,
+            name => {
+                let has_many = name == b"MSET";
+                self.unwaited += [1, request.len() as i64 / 2][usize::from(has_many)];
+                self.arrived.take(request, round, client)?;
+            }
         }
         Some(())
     }
 
     pub fn put(&mut self, entry: Entry) -> Option<()> {
+        self.unwaited += 1;
         let database = BESIDE + entry.database as usize;
         open(database);
         let hash = hash_key(&entry.key);
@@ -69,6 +86,24 @@ impl Copy {
             item.used.store(used, Relaxed);
         }
         Some(())
+    }
+
+    pub async fn wait(&mut self, length: usize, round: u64) {
+        self.length += length;
+        let waits = self.unwaited > 0 && SETTINGS[LOAD_DELAY].get() > 0;
+        if !self.is_long && (waits || self.length >= LONG) {
+            self.is_long = true;
+            replicas::note_long_copy(round);
+        }
+        while self.unwaited > 0 {
+            let delay = SETTINGS[LOAD_DELAY].get().max(0);
+            let most = LONGEST_WAIT.checked_div(delay).unwrap_or(i64::MAX);
+            let count = self.unwaited.min(most.max(1));
+            self.unwaited -= count;
+            if delay > 0 {
+                sleep(Duration::from_micros((count * delay) as u64)).await;
+            }
+        }
     }
 
     pub fn finish(mut self, round: u64, client: &mut Client) -> Option<()> {
