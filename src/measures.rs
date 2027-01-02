@@ -12,8 +12,8 @@ use crate::clients::{self, Client};
 use crate::commands::{self, Shards};
 use crate::counts::add_to_command;
 use crate::{
-    Key, NAME_LIMIT, PASSWORD, QUEUED, REPLIES_LIMIT, channels, parse_number, random,
-    read_memory_limit, settings, slot_stats,
+    Key, NAME_LIMIT, QUEUED, REPLIES_LIMIT, channels, parse_number, random, read_memory_limit,
+    settings, slot_stats,
 };
 
 pub const MONITORED: u8 = 1;
@@ -69,7 +69,7 @@ macro_rules! settings {
     };
 }
 
-pub static SETTINGS: [Setting; 17] = settings! {
+pub static SETTINGS: [Setting; 18] = settings! {
     "commandlog-execution-slower-than" => 10_000, -1..=i64::MAX;
     "commandlog-request-larger-than" => 1 << 20, -1..=i64::MAX;
     "commandlog-reply-larger-than" => 1 << 20, -1..=i64::MAX;
@@ -84,6 +84,7 @@ pub static SETTINGS: [Setting; 17] = settings! {
     "maxclients-reserved" => 0, 0..=0xffff_ffff;
     "cluster-node-timeout" => 15_000, 0..=i64::MAX;
     "tracking-table-max-keys" => 1_000_000, 0..=i64::MAX;
+    "acllog-max-len" => 128, 0..=i64::MAX;
     "repl-ping-replica-period" => 10, 1..=0x7fff_ffff;
     "repl-backlog-ttl" => 3600, 0..=i64::MAX;
     "repl-backlog-size" => 10 << 20, 1..=i64::MAX;
@@ -96,9 +97,10 @@ pub const MOST_CLIENTS: usize = 10;
 pub const RESERVED: usize = 11;
 pub const NODE_TIMEOUT: usize = 12;
 pub const TRACKED_KEYS: usize = 13;
-pub const PING_PERIOD: usize = 14;
-pub const BACKLOG_TIME: usize = 15;
-pub const BACKLOG_SIZE: usize = 16;
+pub const LOG_LENGTH: usize = 14;
+pub const PING_PERIOD: usize = 15;
+pub const BACKLOG_TIME: usize = 16;
+pub const BACKLOG_SIZE: usize = 17;
 
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];
@@ -278,10 +280,6 @@ pub fn sleep_for_all(time: Duration) {
     drop(held);
 }
 
-pub fn has_password() -> bool {
-    !hold(&PASSWORD).is_empty()
-}
-
 pub fn logs() -> MutexGuard<'static, [Log; 3]> {
     hold(&LOGS)
 }
@@ -315,7 +313,17 @@ fn count_hidden(name: &[u8], word: &[u8]) -> usize {
 }
 
 fn hide_passwords(name: &[u8], mut request: Vec<Key>) -> Vec<Key> {
-    if !matches!(name, b"AUTH" | b"CONFIG" | b"HELLO" | b"MIGRATE") {
+    if !matches!(name, b"ACL" | b"AUTH" | b"CONFIG" | b"HELLO" | b"MIGRATE") {
+        return request;
+    }
+    let names_user = |word: &Key| {
+        let names = [&b"DELUSER"[..], b"GETUSER", b"SETUSER"];
+        names.contains(&&*word.to_ascii_uppercase())
+    };
+    if name == b"ACL" {
+        let hidden = request.get(1).is_some_and(names_user);
+        let words = request.iter_mut().skip(2).filter(|_| hidden);
+        words.for_each(|word| *word = b"(redacted)".as_slice().into());
         return request;
     }
     let is_migrate = name == b"MIGRATE";

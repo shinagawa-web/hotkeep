@@ -15,7 +15,7 @@ use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
     bulks, calls, channels, cluster, commands, digests, events, hash_key, help, importing, keys,
     latency_graph, limits, lock_shard, missing, now, parse_number, read_memory_limit,
-    read_memory_policy, replicas, set_kind, shorten, show_text, slot_stats, tracking, uses,
+    read_memory_policy, replicas, set_kind, shorten, show_text, slot_stats, tracking, users, uses,
     wrong_number,
 };
 
@@ -48,8 +48,11 @@ const AFTER_ATTRIBUTE: &str = "$39\r\nSome real reply following the attribute\r\
 const WITH_PUSH: &str = "$40\r\nSome real reply following the push reply\r\n\
     >2\r\n$16\r\nserver-cpu-usage\r\n:42\r\n";
 const BIG_NUMBER: &str = "1234567999999999999999999999999999999";
-const OTHER_SETTINGS: [&str; 18] = [
+const WRONG_CHANNELS: &str = "argument(s) must be one of the following: allchannels, resetchannels";
+const OTHER_SETTINGS: [&str; 20] = [
+    "acl-pubsub-default",
     "cluster-allow-replica-migration",
+    "cluster-forward-requests",
     "cluster-require-full-coverage",
     "cluster-slot-stats-enabled",
     "import-mode",
@@ -71,7 +74,8 @@ const OTHER_SETTINGS: [&str; 18] = [
 
 const IMMUTABLE: &str = "can't set immutable config";
 const PROTECTED: &str = "can't set protected config";
-const REFUSED_SETTINGS: [(&str, &str); 3] = [
+const REFUSED_SETTINGS: [(&str, &str); 4] = [
+    ("aclfile", IMMUTABLE),
     ("cluster-databases", IMMUTABLE),
     ("databases", IMMUTABLE),
     ("dir", PROTECTED),
@@ -203,6 +207,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     refuse_repeats(pairs)?;
     let mut changes = Vec::new();
     let (mut password, mut memory_limit, mut memory_policy) = (None, None, None);
+    let mut starts_with_channels = None;
     let (mut chosen, mut imports, mut preferred, mut logins) = (None, None, None, Vec::new());
     let mut frees_later = None;
     let mut switches = Vec::new();
@@ -259,6 +264,15 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
             frees_later = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
             continue;
         }
+        if name == "acl-pubsub-default"
+            && let Some(value) = value
+        {
+            let takes_all = value.eq_ignore_ascii_case(b"allchannels");
+            let is_known = takes_all || value.eq_ignore_ascii_case(b"resetchannels");
+            let error = format!("{start}{WRONG_CHANNELS}\r\n");
+            starts_with_channels = Some(is_known.then_some(takes_all).ok_or(error)?);
+            continue;
+        }
         if name == "requirepass" {
             password = value;
             continue;
@@ -306,11 +320,15 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     if let Some(frees_later) = frees_later {
         FREES_LATER.store(frees_later, Relaxed);
     }
+    if let Some(takes_all) = starts_with_channels {
+        users::STARTS_WITH_CHANNELS.store(takes_all, Relaxed);
+    }
     if let Some(is_on) = counts_slots {
         slot_stats::switch(is_on);
     }
     if let Some(password) = password {
         *hold(&PASSWORD) = password.to_vec();
+        users::set_password(password);
     }
     for (name, value) in logins {
         replicas::set_login(&name, value);
