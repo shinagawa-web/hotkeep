@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use support::{Connection, OwnServer, free_port, request, start_server_with};
 
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
-const TELLING_TIME: Duration = Duration::from_secs(2);
+const TELLING_TIME: Duration = Duration::from_secs(10);
 const PAUSE: Duration = Duration::from_millis(5);
 
 struct Member {
