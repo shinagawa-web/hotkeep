@@ -10,9 +10,9 @@ use crate::measures::{self, SETTINGS, SPIKED, hold};
 use crate::saving::{self, After, Saving};
 use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
-    bulks, calls, channels, commands, digests, events, hash_key, help, keys, limits, lock_shard,
-    missing, now, parse_number, read_memory_limit, read_memory_policy, replicas, set_kind, shorten,
-    show_text, uses, wrong_number,
+    bulks, calls, channels, commands, digests, events, hash_key, help, keys, latency_graph, limits,
+    lock_shard, missing, now, parse_number, read_memory_limit, read_memory_policy, replicas,
+    set_kind, shorten, show_text, uses, wrong_number,
 };
 
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
@@ -74,7 +74,7 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
         | (b"MODULE", b"HELP" | b"LIST")
         | (b"HOTKEYS", b"GET" | b"HELP" | b"RESET") => 2..=2,
         (b"COMMANDLOG", b"GET") => 4..=4,
-        (b"COMMANDLOG", b"LEN" | b"RESET") | (b"LATENCY", b"HISTORY") => 3..=3,
+        (b"COMMANDLOG", b"LEN" | b"RESET") | (b"LATENCY", b"GRAPH" | b"HISTORY") => 3..=3,
         (b"SLOWLOG", b"GET") | (b"LATENCY", b"HISTOGRAM" | b"RESET") => 2..=MANY,
         (b"SLOWLOG" | b"LATENCY" | b"MODULE" | b"HOTKEYS" | b"COMMANDLOG", _) => {
             let shown = shorten(&request[1], ERROR_LIMIT);
@@ -323,6 +323,15 @@ fn latency(words: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()> {
         b"DOCTOR" => {
             let text = format!("{} slow commands were noted.\n", spikes.len());
             show_text(&text, protocol, replies).ok_or("")
+        }
+        b"GRAPH" if !is_named || spikes.is_empty() => {
+            replies.extend(b"-ERR No samples available for event '");
+            replies.extend([&shorten(&names[0], ERROR_LIMIT)[..], b"'\r\n"].concat());
+            Ok(())
+        }
+        b"GRAPH" => {
+            let graph = latency_graph::draw(spikes.make_contiguous(), now() as u64 / 1000);
+            show_text(&graph, protocol, replies).ok_or("")
         }
         b"RESET" => {
             let is_cleared = is_named && !spikes.is_empty();

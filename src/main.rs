@@ -93,6 +93,7 @@ mod item;
 mod keys;
 mod large_list;
 mod large_whole;
+mod latency_graph;
 mod lcs;
 mod limits;
 mod lists;

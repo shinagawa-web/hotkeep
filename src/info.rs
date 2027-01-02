@@ -13,15 +13,31 @@ use crate::{
 
 const DAY: u64 = 24 * 60 * 60;
 const GROUPS: [&[u8]; 3] = [b"all", b"everything", b"default"];
-const NOT_IN_DEFAULT: [&[u8]; 2] = [b"commandstats", b"latencystats"];
+const CERTIFICATES: [(&str, &str); 4] = [
+    (
+        "tls_server_cert_serial",
+        "tls_server_cert_expires_in_seconds",
+    ),
+    (
+        "tls_server_alt_cert_serial",
+        "tls_server_alt_cert_expires_in_seconds",
+    ),
+    (
+        "tls_client_cert_serial",
+        "tls_client_cert_expires_in_seconds",
+    ),
+    ("tls_ca_cert_serial", "tls_ca_cert_expires_in_seconds"),
+];
+const NOT_IN_DEFAULT: [&[u8]; 3] = [b"commandstats", b"latencystats", b"tls"];
 
 static RUN_ID: LazyLock<String> = LazyLock::new(|| cluster::new_id().to_string());
 static SYSTEM: LazyLock<String> = LazyLock::new(describe_system);
 
 type Describe = fn(bool) -> Option<String>;
 
-const SECTIONS: [(&[u8], Describe); 12] = [
+const SECTIONS: [(&[u8], Describe); 13] = [
     (b"server", |_| describe_server()),
+    (b"tls", |_| describe_certificates()),
     (b"clients", |_| describe_clients()),
     (b"memory", |_| describe_memory()),
     (b"persistence", |_| Some(saving::describe())),
@@ -57,6 +73,7 @@ fn describe_server() -> Option<String> {
     let seconds = counts::STARTED.elapsed().as_secs();
     let fields = [
         ("redis_version", REDIS_VERSION.into()),
+        ("redis_git_sha1", "00000000".into()),
         ("valkey_version", VALKEY_VERSION.into()),
         ("hotkeep_version", env!("CARGO_PKG_VERSION").into()),
         ("server_mode", mode().into()),
@@ -70,12 +87,23 @@ fn describe_server() -> Option<String> {
     write_section("Server", &fields)
 }
 
+fn describe_certificates() -> Option<String> {
+    let fields = CERTIFICATES.iter().flat_map(|(serial, seconds)| {
+        let serial = (*serial, "none".to_string());
+        [serial, (*seconds, "0".to_string())]
+    });
+    write_section("TLS", &fields.collect::<Vec<_>>())
+}
+
 fn describe_clients() -> Option<String> {
     let blocked = blocking::count() + pause::waiting();
+    let [keys, for_groups] = blocking::awaited_keys();
     let fields = [
         ("connected_clients", clients::count().to_string()),
         ("maxclients", limits::most_clients().to_string()),
         ("blocked_clients", blocked.to_string()),
+        ("total_blocking_keys", keys.to_string()),
+        ("total_blocking_keys_on_nokey", for_groups.to_string()),
     ];
     write_section("Clients", &[&fields[..], &pause::describe()].concat())
 }
@@ -130,6 +158,7 @@ fn describe_stats() -> Option<String> {
         ("pubsub_channels", channels),
         ("pubsub_patterns", patterns),
         ("latest_fork_usec", saving::last_hold().to_string()),
+        ("migrate_cached_sockets", "0".into()),
         ("total_error_replies", errors),
     ];
     write_section("Stats", &fields)

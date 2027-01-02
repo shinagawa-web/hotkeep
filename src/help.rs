@@ -166,6 +166,8 @@ RESET
         "\
 DOCTOR
     Describe the slow moments in words.
+GRAPH <event>
+    Draw the slow moments of an event.
 HISTOGRAM [COMMAND ...]
     Show how long calls took, of all commands or of the named ones.
 HISTORY <event>
