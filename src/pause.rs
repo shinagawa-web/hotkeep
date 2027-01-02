@@ -77,7 +77,18 @@ pub fn end() {
     ENDED.notify_waiters();
 }
 
+// A command that saw no pause may not have locked its keys yet. It ends before its worker takes up
+// another task.
+async fn wait_for_workers() {
+    let workers = scripts::WORKERS.get().into_iter().flatten();
+    let turns: Vec<_> = workers.map(|worker| worker.spawn(async {})).collect();
+    for turn in turns {
+        let _ = turn.await;
+    }
+}
+
 pub async fn wait_for_writes() {
+    wait_for_workers().await;
     if replicas::were_there() {
         drop(failover::hold_writes().await);
     } else {

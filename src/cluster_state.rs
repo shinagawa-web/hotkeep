@@ -425,6 +425,22 @@ impl Cluster {
         ids.find(|id| id.to_string().as_bytes() == name)
     }
 
+    pub fn known_places(&self) -> impl Iterator<Item = (Id, Place)> {
+        let nodes = self.nodes.values().map(|node| (node.id, node.place));
+        let meeting = self.asked_meetings();
+        nodes.chain(meeting.map(|(place, meeting)| (meeting.id, *place)))
+    }
+
+    pub fn find_place(&self, id: Id) -> Option<Place> {
+        let mut known = self.known_places();
+        known.find_map(|(known, place)| (known == id).then_some(place))
+    }
+
+    pub fn is_primary(&self, id: Id) -> bool {
+        let node = self.nodes.get(&id);
+        node.is_none_or(|node| node.primary.is_none())
+    }
+
     pub fn followed_shard(&self) -> Option<Id> {
         self.my_primary().map(|primary| primary.shard)
     }
@@ -436,7 +452,8 @@ impl Cluster {
 
     pub fn shards(&self) -> BTreeMap<Id, Vec<&Node>> {
         let mut shards = BTreeMap::<_, Vec<_>>::new();
-        for node in self.nodes.values() {
+        let nodes = self.nodes.values();
+        for node in nodes.filter(|node| node.unproven_until.is_none()) {
             shards.entry(node.shard).or_default().push(node);
         }
         for nodes in shards.values_mut() {
@@ -640,7 +657,8 @@ impl Cluster {
     }
 
     fn primaries(&self) -> BTreeSet<Id> {
-        self.slots.keys().copied().collect()
+        let owners = self.slots.keys().copied();
+        owners.filter(|id| self.nodes.contains_key(id)).collect()
     }
 
     fn show_open(&self) -> BTreeMap<u16, Open> {
@@ -858,7 +876,24 @@ impl Cluster {
     fn remove(&mut self, id: Id) {
         self.delete_slots(self.slots_of(id).collect::<Vec<_>>().into_iter());
         self.nodes.remove(&id);
+        self.meeting.retain(|_, meeting| meeting.id != id);
         self.open.retain(|_, open| open.other != id);
+    }
+
+    fn end_meetings(&mut self, now: u64) {
+        let meeting = self.meeting.values();
+        let late = meeting.filter(|meeting| meeting.until < now);
+        let ids: Vec<_> = late.map(|meeting| meeting.id).collect();
+        ids.into_iter().for_each(|id| self.remove(id));
+    }
+
+    fn name_met(&mut self, met: Id, id: Id) {
+        for slot in self.slots_of(met).collect::<Vec<_>>() {
+            self.set_owner(slot, Some(id));
+        }
+        let open = self.open.values_mut();
+        open.filter(|open| open.other == met)
+            .for_each(|open| open.other = id);
     }
 
     fn remove_unproven(&mut self, now: u64) {
@@ -1164,18 +1199,19 @@ impl Cluster {
             message.place.address = there;
         }
         let place = message.place;
-        let count = self.meeting.len();
         let met = self.met_primary().map(|(place, _)| *place);
         let is_followed = met.is_some_and(|met| met.is_at(&place));
-        self.meeting.retain(|met, _| !met.is_at(&place));
+        let meeting = self.meeting.extract_if(.., |met, _| met.is_at(&place));
+        let ended: Vec<_> = meeting.map(|(_, meeting)| meeting.id).collect();
         let has_left = self.left.get(&from) > Some(&now);
         let is_back = message.kind == PING && self.away.contains_key(&from);
-        let is_met = self.meeting.len() < count || message.kind == MEET && !has_left || is_back;
+        let is_met = !ended.is_empty() || message.kind == MEET && !has_left || is_back;
         if !is_met && !self.nodes.contains_key(&from) {
             return self
                 .answer_left(&message)
                 .or_else(|| self.note_replaced(&message));
         }
+        ended.into_iter().for_each(|met| self.name_met(met, from));
         let newer = self.find_newer(&message);
         let newer = newer.iter().filter(|_| message.kind != UPDATE);
         let newer = newer.filter_map(|id| self.nodes.get(id));
@@ -1256,7 +1292,7 @@ impl Cluster {
     }
 
     pub fn tick(&mut self, now: u64) -> Vec<Letter> {
-        self.meeting.retain(|_, meeting| meeting.until >= now);
+        self.end_meetings(now);
         self.held.retain(|_, until| now < *until);
         self.told_to_forget.retain(|_, until| now < *until);
         self.away.retain(|_, until| now < *until);
@@ -1286,7 +1322,10 @@ impl Cluster {
     }
 
     pub fn count_reports(&self, id: Id, now: u64) -> usize {
-        self.nodes[&id].count_reports(&self.primaries(), now, self.timeout)
+        let node = self.nodes.get(&id);
+        node.map_or(0, |node| {
+            node.count_reports(&self.primaries(), now, self.timeout)
+        })
     }
 
     pub fn contact_until(&self) -> u64 {
@@ -1312,12 +1351,25 @@ impl Cluster {
         meeting.filter(|(_, meeting)| meeting.is_asked)
     }
 
-    pub fn show_nodes(&self) -> String {
+    fn show_ranges(&self, id: Id) -> String {
+        let ranges = self.ranges_of(id).iter();
+        let ranges = ranges.map(|(first, last)| {
+            [format!(" {first}-{last}"), format!(" {first}")][usize::from(first == last)].clone()
+        });
+        ranges.collect()
+    }
+
+    pub fn show_nodes(&self, is_linked: impl Fn(&Place) -> bool) -> String {
         let nodes = self.nodes.values().map(|node| self.show(node));
         let meeting = self.asked_meetings().map(|(place, meeting)| {
             format!(
-                "{} {}:{}@{} handshake - 0 0 0 disconnected\n",
-                meeting.id, place.address, place.port, place.bus_port
+                "{} {}:{}@{} handshake - 0 0 0 {}{}\n",
+                meeting.id,
+                place.address,
+                place.port,
+                place.bus_port,
+                ["disconnected", "connected"][usize::from(is_linked(place))],
+                self.show_ranges(meeting.id)
             )
         });
         nodes.chain(meeting).collect()
@@ -1325,10 +1377,6 @@ impl Cluster {
 
     pub fn show(&self, node: &Node) -> String {
         let is_me = usize::from(node.id == self.me);
-        let slots = self.ranges_of(node.id).iter();
-        let slots = slots.map(|(first, last)| {
-            [format!(" {first}-{last}"), format!(" {first}")][usize::from(first == last)].clone()
-        });
         let open = self.open.iter().filter(|_| node.id == self.me);
         let open = open.map(|(slot, open)| {
             let arrow = ["->-", "-<-"][usize::from(open.is_taken)];
@@ -1338,6 +1386,7 @@ impl Cluster {
         let is_known = |id: &Id| self.nodes.contains_key(id) || met == Some(*id);
         let primary = node.primary.filter(is_known);
         let down = usize::from(node.suspected) + usize::from(node.failed);
+        let role = ["master", "slave"][usize::from(node.primary.is_some())];
         format!(
             "{} {}:{}@{} {}{}{} {} {} {} {} {}{}{}\n",
             node.id,
@@ -1345,14 +1394,14 @@ impl Cluster {
             node.place.port,
             node.place.bus_port,
             ["", "myself,"][is_me],
-            ["master", "slave"][usize::from(node.primary.is_some())],
+            [role, "handshake"][usize::from(node.unproven_until.is_some())],
             ["", ",fail?", ",fail"][down],
             primary.map_or("-".into(), |id| id.to_string()),
             node.pinged * u64::from(node.pinged > node.seen),
             [node.seen, 0][is_me],
             node.epoch,
             ["connected", "disconnected"][usize::from(node.suspected)],
-            slots.collect::<String>(),
+            self.show_ranges(node.id),
             open.collect::<String>()
         )
     }
@@ -1364,7 +1413,7 @@ impl Cluster {
             let counted = owners.clone().filter(|(node, _)| is_counted(node));
             counted.map(|(_, count)| count).sum()
         };
-        let assigned = count(|_| true);
+        let assigned: usize = self.slots.values().map(|slots| slots.count).sum();
         let failed = count(|node| node.failed);
         let suspected = count(|node| node.suspected) - failed;
         let state = ["fail", "ok"][usize::from(is_ok)];

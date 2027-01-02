@@ -76,6 +76,7 @@ mod due_blocks;
 mod encodings;
 mod ending;
 mod ends;
+mod events;
 mod failover;
 mod field_expiry;
 mod fields_with_options;
@@ -131,6 +132,7 @@ mod strings_with_options;
 mod unused;
 mod uses;
 mod valkey_format;
+mod valkey_small;
 mod values;
 mod watch;
 mod whole;
@@ -1975,6 +1977,10 @@ impl Table {
         if !was_present {
             self.note_move();
             self.note_replaced(found, &key);
+            if found.is_some() {
+                events::tell(events::EXPIRED, self.number / SHARDS, &key);
+            }
+            events::note_new(self.number, &key);
         }
         if before.is_none_or(|kind| kind == "stream") {
             self.note_ready(&key, before.unwrap_or(value.view().kind()));
@@ -2088,6 +2094,9 @@ impl Table {
         let removed = self.remove(hash, key);
         let was_present = removed.as_ref().is_some_and(Item::is_present);
         counts::add(EXPIRED, u64::from(was_present));
+        if was_present {
+            events::tell_ended(events::EXPIRED, self.number, key);
+        }
         removed
     }
 
@@ -2147,8 +2156,14 @@ impl Table {
         change_stored(memory, 0);
         if is_unexpired {
             self.mark_changed(item.key());
+            events::note_removed(self.number, item.key());
+            if item.value().has_ended() {
+                events::tell_ended(events::ENDED_FIELDS, self.number, item.key());
+                events::tell_ended(events::DELETED, self.number, item.key());
+            }
         } else {
             self.mark_removed(item.key(), item.expiry());
+            events::tell_ended(events::EXPIRED, self.number, item.key());
         }
         item
     }
@@ -2221,7 +2236,11 @@ impl Table {
         found.filter(|found| *found == uses::without_tie(rank, policy))?;
         let is_unexpired = self.rows.items[position].is_unexpired();
         counts::add(EVICTED, u64::from(is_unexpired));
-        Some(self.remove_known(position, is_unexpired))
+        let removed = self.remove_known(position, is_unexpired);
+        if is_unexpired {
+            events::tell_ended((b'e', "evicted"), self.number, removed.key());
+        }
+        Some(removed)
     }
 
     fn change_end(&mut self, position: usize, before: End, after: i64) -> End {
@@ -3358,6 +3377,7 @@ fn is_usual() -> bool {
         && !replicas::is_following()
         && !scripts::is_busy()
         && !pause::is_on()
+        && !events::is_on()
 }
 
 fn pass_on(name: &[u8], channel: &[u8], text: &[u8]) {
@@ -3494,6 +3514,7 @@ async fn answer(
         && transaction.is_none()
         && !cluster::is_on()
         && !client.leaves_idle_time
+        && !events::is_on()
     {
         counts::add(COMMANDS, 1);
         let mut is_sent = false;
@@ -3615,7 +3636,9 @@ fn run_noted(
     let start = replies.len();
     let command = parts::Command::read(name, request, held);
     let repeated = Repeated::read(name, request, held);
+    let watch = events::Watch::start(name, request, held);
     let done = run_command(name, request, client, held, replies);
+    watch.into_iter().for_each(events::Watch::end);
     command.and_then(|command| command.note(held, &replies[start..]));
     repeated.and_then(|repeated| repeated.note(held));
     done

@@ -6,7 +6,7 @@ use crate::hashes::{WRONG_COUNT, read_fields};
 use crate::replicas::field_time;
 use crate::{
     Group, Hash, Item, Key, Locks, NEVER, Outcome, REMOVED_TOGETHER, SYNTAX_ERROR, Table, Value,
-    View, WRONG_TYPE, allocated, change_group_at, change_stored, fitting, keys, lists, now,
+    View, WRONG_TYPE, allocated, change_group_at, change_stored, events, fitting, keys, lists, now,
     read_expiry, replicas, write_integer,
 };
 
@@ -366,6 +366,7 @@ impl Table {
             let after = item.value().first_expiry();
             self.change_field_end(position, before, after);
             self.mark_expired(&key, last);
+            events::tell_ended(events::ENDED_FIELDS, self.number, &key);
             if is_told {
                 self.note_ended(&key, names);
             }
@@ -479,6 +480,7 @@ pub fn expire(
             REFUSED
         } else if expiry <= now {
             hash.remove_at(position);
+            events::add("hexpired");
             REMOVED
         } else {
             hash.expire(position, expiry);

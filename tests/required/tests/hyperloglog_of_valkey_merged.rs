@@ -117,3 +117,13 @@ fn a_count_of_many_dense_values_is_the_count_of_the_merged_one() {
         run(connection, "PFCOUNT n:few n:none n:few", b":5\r\n");
     });
 }
+
+#[test]
+fn sparse_values_are_merged_into_a_short_new_key() {
+    on_connection(|connection| {
+        let (_, text) = sparse();
+        set(connection, b"s:few", &text);
+        run(connection, "PFMERGE s:new s:few s:none", OK);
+        expect_value(connection, "s:new", &text);
+    });
+}

@@ -5,7 +5,7 @@ use crate::blocking::{is_stream_awaited, nothing, read_milliseconds};
 use crate::stream::{Entry, Id, NewId, Rule, Stream, Trim};
 use crate::{
     Group, Key, Locks, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Table, WRONG_TYPE, bulk, change_group,
-    hash_key, lock_shard, missing, now, parse_number, server, stream_groups, wrong_number,
+    events, hash_key, lock_shard, missing, now, parse_number, server, stream_groups, wrong_number,
 };
 
 const INVALID_ID: &str = "-ERR Invalid stream ID specified as stream command argument\r\n";
@@ -27,6 +27,8 @@ const UNBALANCED_GROUP: &str = "-ERR Unbalanced 'xreadgroup' list of streams: \
     for each stream key an ID or '>' must be specified.\r\n";
 const GROUP_IN_XREAD: &str =
     "-ERR The GROUP option is only supported by XREADGROUP. You called XREAD instead.\r\n";
+const NOACK_IN_XREAD: &str =
+    "-ERR The NOACK option is only supported by XREADGROUP. You called XREAD instead.\r\n";
 const NEW_IN_XREAD: &str = "-ERR The > ID can be specified only when calling XREADGROUP \
     using the GROUP <group> <consumer> option.\r\n";
 pub const NO_KEY: &str = "-ERR no such key\r\n";
@@ -225,7 +227,8 @@ pub fn read_streams<'a>(name: &[u8], request: &'a [Key]) -> Outcome<Read<'a>> {
                 read.group = Some([group, consumer]);
                 after
             }
-            (b"NOACK", _) if has_group => {
+            (b"NOACK", _) => {
+                has_group.then_some(()).ok_or(NOACK_IN_XREAD)?;
                 read.acknowledges = false;
                 after
             }
@@ -315,7 +318,9 @@ fn add(
     let added = change(key, creates, held, |stream| {
         let id = stream.next_id(&wanted)?;
         stream.add(id, pairs);
-        stream.trim(&trim);
+        if stream.trim(&trim) > 0 {
+            events::add("xtrim");
+        }
         Ok((id, 1))
     })?;
     note_news(key, held);

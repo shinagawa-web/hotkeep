@@ -23,8 +23,8 @@ use crate::parts::Command;
 use crate::replicas::{first_of, is_following};
 use crate::sorted_set::read_float;
 use crate::{
-    Key, Locks, OUT_OF_MEMORY, Outcome, Table, hash_key, is_refused, keys, lists, lock_shard, now,
-    parse_number, sorted_set_algebra, stream_groups, streams, wrong_number,
+    Key, Locks, OUT_OF_MEMORY, Outcome, Table, events, hash_key, is_refused, keys, lists,
+    lock_shard, now, parse_number, sorted_set_algebra, stream_groups, streams, wrong_number,
 };
 
 const NOT_A_TIMEOUT: &str = "-ERR timeout is not a float or out of range\r\n";
@@ -249,7 +249,9 @@ fn answer(waiter: &Arc<Waiter>, mut held: Locks) -> Option<()> {
             reply.extend(OUT_OF_MEMORY.as_bytes());
         } else {
             let command = Command::read(name, request, &mut held);
+            let watch = events::Watch::start(name, request, &mut held);
             try_now(name, request, waiter.protocol, &mut held, &mut reply)?;
+            watch.into_iter().for_each(events::Watch::end);
             command.and_then(|command| command.note(&mut held, &reply));
         }
         drop(held);
