@@ -194,7 +194,9 @@ fn a_transaction_over_two_databases_arrives_as_a_whole() {
         &[b"exec"],
     ];
     let changes = changes.map(request);
-    link.write_apart([&*changes[..5].concat()]);
+    link.write(&changes[0]);
+    link.expect_confirmed(offset_after(&[&changes[0]]));
+    link.write_apart([&*changes[1..5].concat()]);
     link.expect_confirmed(offset_after(&[&changes[0]]));
     get(&mut replica, b"one", MISSING);
     link.write(&[&*changes[5], &request(&ASK)].concat());
