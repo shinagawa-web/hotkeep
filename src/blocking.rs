@@ -271,7 +271,7 @@ fn answer(waiter: &Arc<Waiter>, mut held: Locks) -> Option<()> {
             let watch = events::Watch::start(name, request, &mut held);
             try_now(name, request, waiter.protocol, &mut held, &mut reply)?;
             watch.into_iter().for_each(events::Watch::end);
-            command.and_then(|command| command.note(&mut held, &reply));
+            command.and_then(|command| command.note(name, &mut held, &reply));
         }
         drop(held);
         let _ = sender.send(reply);

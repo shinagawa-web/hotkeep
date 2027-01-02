@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Write};
+use std::ops::Range;
 use std::os::fd::AsFd;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -27,10 +28,10 @@ use crate::parts::PART_OF_GROUP;
 use crate::reader::Reader;
 use crate::{
     BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
-    Transaction, View, blocking, bulk, bulks, cluster, commands, database_count, failover,
+    Transaction, View, backlog, blocking, bulk, bulks, cluster, commands, database_count, failover,
     find_shard, functions, hash_key, hold, importing, keys, now, operating, parse_number, pause,
-    random, read_buffered, read_line, read_request, send, shard_count, valkey_copy, values,
-    write_integer,
+    random, read_buffered, read_line, read_request, send, shard_count, valkey_copy, valkey_feed,
+    valkey_words, values, write_integer,
 };
 
 pub const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
@@ -56,13 +57,12 @@ pub const LINK_LIMIT: Duration = Duration::from_secs(60);
 const CATCH_UP_LIMIT: Duration = Duration::from_secs(1);
 
 pub static PORT: AtomicU16 = AtomicU16::new(0);
-static NAME: LazyLock<String> =
-    LazyLock::new(|| format!("{:016x}{:016x}{:08x}", random(), random(), random() as u32));
+static NAME: LazyLock<String> = LazyLock::new(new_name);
 static ARE_THERE: AtomicBool = AtomicBool::new(false);
-static WERE_THERE: AtomicBool = AtomicBool::new(false);
+pub static WERE_THERE: AtomicBool = AtomicBool::new(false);
 static POSITION: AtomicU64 = AtomicU64::new(0);
 static REPLICAS: Mutex<BTreeMap<u64, Replica>> = Mutex::new(BTreeMap::new());
-static CONFIRMED: Notify = Notify::const_new();
+pub static CONFIRMED: Notify = Notify::const_new();
 static ROUND: AtomicU64 = AtomicU64::new(0);
 static LAST_ROUND: AtomicU64 = AtomicU64::new(0);
 static PRIMARY: Mutex<Option<Primary>> = Mutex::new(None);
@@ -85,7 +85,7 @@ struct Message {
     bytes: Vec<u8>,
 }
 
-struct Replica {
+pub struct Replica {
     host: String,
     port: String,
     queue: UnboundedSender<Arc<Message>>,
@@ -130,6 +130,7 @@ pub struct Wait {
     count: usize,
     limit: Duration,
     position: u64,
+    offset: u64,
     changed: Pin<Box<Notified<'static>>>,
     caller: Arc<Caller>,
     receiver: Receiver<Vec<u8>>,
@@ -142,6 +143,13 @@ pub struct Changes {
     databases: Option<[usize; 2]>,
     texts: Vec<u8>,
     text_count: usize,
+    for_valkey: Vec<Part>,
+}
+
+struct Part {
+    place: Range<usize>,
+    bytes: Vec<u8>,
+    count: usize,
 }
 
 pub struct Link<'a> {
@@ -189,6 +197,19 @@ impl Changes {
         write_request(words, &mut self.bytes);
     }
 
+    pub fn add_both(&mut self, mut for_valkey: Changes, add: impl FnOnce(&mut Changes)) {
+        self.write_texts();
+        let start = self.bytes.len();
+        add(self);
+        self.write_texts();
+        for_valkey.write_texts();
+        self.for_valkey.push(Part {
+            place: start..self.bytes.len(),
+            bytes: for_valkey.bytes,
+            count: for_valkey.count,
+        });
+    }
+
     fn add_text(&mut self, key: &[u8], text: &[u8]) {
         bulk(key, &mut self.texts);
         bulk(text, &mut self.texts);
@@ -209,22 +230,32 @@ impl Changes {
         }
     }
 
-    fn put(&mut self, item: &Item) {
-        let expiry = match item.expiry() {
-            NEVER => 0,
-            expiry => expiry.max(1),
-        };
-        match (item.value(), expiry) {
-            (View::Text(text), 0) => self.add_text(item.key(), text),
-            (View::Text(text), _) => {
+    pub fn put_text(&mut self, item: &Item, text: &[u8]) {
+        match end(item) {
+            0 => self.add_text(item.key(), text),
+            expiry => {
                 let expiry = expiry.to_string();
                 self.add(&[b"SET", item.key(), text, b"PXAT", expiry.as_bytes()]);
             }
-            (value, _) => {
-                let (expiry, value) = (expiry.to_string(), values::to_bytes(value));
+        }
+    }
+
+    pub fn put(&mut self, item: &Item) {
+        match item.value() {
+            View::Text(text) => self.put_text(item, text),
+            value => {
+                let (expiry, value) = (end(item).to_string(), values::to_bytes(value));
                 let words = [b"RESTORE", item.key(), expiry.as_bytes(), &value];
                 self.add(&[&words[..], &[b"ABSTTL", b"REPLACE"]].concat());
             }
+        }
+    }
+
+    fn put_changed(&mut self, item: &Item) {
+        if backlog::is_on() && valkey_words::has_own_form(item) {
+            self.add_both(valkey_words::put(item), |changes| changes.put(item));
+        } else {
+            self.put(item);
         }
     }
 
@@ -249,23 +280,51 @@ impl Changes {
         self.select(table.number / SHARDS);
         for key in dirty {
             match table.find(hash_key(&key), &key) {
-                Some(position) => self.put(&table.rows.items[position]),
+                Some(position) => self.put_changed(&table.rows.items[position]),
                 None => self.add(&[b"DEL", &key]),
             }
         }
     }
 
-    pub fn send(mut self) {
-        self.write_texts();
-        if self.count > 1 {
-            let mut bytes = Vec::with_capacity(self.bytes.len());
-            write_request(&[b"MULTI"], &mut bytes);
-            bytes.append(&mut self.bytes);
-            write_request(&[b"EXEC"], &mut bytes);
-            self.bytes = bytes;
+    fn take_for_valkey(&mut self) -> Vec<u8> {
+        let parts = mem::take(&mut self.for_valkey);
+        let mut changes = Changes {
+            count: self.count - parts.len(),
+            ..Changes::default()
+        };
+        let mut start = 0;
+        for mut part in parts {
+            changes.bytes.extend(&self.bytes[start..part.place.start]);
+            changes.bytes.append(&mut part.bytes);
+            changes.count += part.count;
+            start = part.place.end;
         }
+        changes.bytes.extend(&self.bytes[start..]);
+        if changes.count > 1 {
+            changes.join();
+        }
+        changes.bytes
+    }
+
+    fn join(&mut self) {
+        let mut bytes = Vec::with_capacity(self.bytes.len());
+        write_request(&[b"MULTI"], &mut bytes);
+        bytes.append(&mut self.bytes);
+        write_request(&[b"EXEC"], &mut bytes);
+        self.bytes = bytes;
+    }
+
+    pub fn send(&mut self) {
+        self.write_texts();
+        let databases = self.databases.take();
         if self.count > 0 {
-            send_to_all(self.bytes, self.databases);
+            let has_other_form = !self.for_valkey.is_empty();
+            let for_valkey = has_other_form.then(|| self.take_for_valkey());
+            if self.count > 1 {
+                self.join();
+            }
+            self.count = 0;
+            send_to_all(mem::take(&mut self.bytes), for_valkey, databases);
         }
     }
 }
@@ -453,26 +512,40 @@ impl Feed {
     }
 }
 
+pub fn end(item: &Item) -> i64 {
+    match item.expiry() {
+        NEVER => 0,
+        expiry => expiry.max(1),
+    }
+}
+
+pub fn new_name() -> String {
+    format!("{:016x}{:016x}{:08x}", random(), random(), random() as u32)
+}
+
 pub fn write_request(words: &[&[u8]], bytes: &mut Vec<u8>) {
     let lengths = words.iter().map(|word| word.len() + BULK_EXTRA);
     bytes.reserve(BULK_EXTRA + lengths.sum::<usize>());
     bulks('*', words.len(), words.iter(), bytes);
 }
 
-fn write_select(database: usize, bytes: &mut Vec<u8>) {
+pub fn write_select(database: usize, bytes: &mut Vec<u8>) {
     write_request(&[b"SELECT", database.to_string().as_bytes()], bytes);
 }
 
-fn change_replicas<T>(change: impl FnOnce(&mut BTreeMap<u64, Replica>) -> T) -> Option<T> {
+pub fn change_replicas<T>(change: impl FnOnce(&mut BTreeMap<u64, Replica>) -> T) -> Option<T> {
     let mut replicas = REPLICAS.lock().ok()?;
     let result = change(&mut replicas);
-    ARE_THERE.store(!replicas.is_empty(), Relaxed);
+    ARE_THERE.store(!replicas.is_empty() || backlog::is_on(), Relaxed);
     Some(result)
 }
 
-fn send_to_all(bytes: Vec<u8>, databases: Option<[usize; 2]>) {
+fn send_to_all(bytes: Vec<u8>, for_valkey: Option<Vec<u8>>, databases: Option<[usize; 2]>) {
     let length = bytes.len();
     change_replicas(|replicas| {
+        if backlog::is_on() {
+            backlog::add(databases, for_valkey.as_ref().unwrap_or(&bytes));
+        }
         let position = POSITION.fetch_add(length as u64, Relaxed) + length as u64;
         let message = Arc::new(Message {
             position,
@@ -487,6 +560,10 @@ fn send_to_all(bytes: Vec<u8>, databases: Option<[usize; 2]>) {
     });
 }
 
+pub fn are_connected() -> bool {
+    !hold(&REPLICAS).is_empty()
+}
+
 pub fn are_there() -> bool {
     ARE_THERE.load(Relaxed)
 }
@@ -496,6 +573,7 @@ pub fn are_copied() -> bool {
     replicas
         .values()
         .all(|replica| replica.is_copied.load(Relaxed))
+        && !valkey_feed::is_copying()
 }
 
 pub fn are_behind() -> bool {
@@ -563,7 +641,10 @@ pub fn is_current(round: u64) -> bool {
 }
 
 pub fn send_all_away() {
-    drop(change_replicas(mem::take));
+    drop(change_replicas(|replicas| {
+        backlog::turn_off();
+        mem::take(replicas)
+    }));
 }
 
 pub fn publish(name: &[u8], channel: &[u8], text: &[u8]) {
@@ -591,6 +672,13 @@ pub fn accept(port: &Key, client: &mut Client, replies: &mut Vec<u8>) -> Option<
     Some(())
 }
 
+pub fn has_whole(replies: &mut Vec<u8>) -> Option<bool> {
+    let primary = PRIMARY.lock().ok()?;
+    let is_whole = primary.as_ref().is_none_or(Primary::is_linked);
+    replies.extend([NO_LINK, ""][usize::from(is_whole)].as_bytes());
+    Some(is_whole)
+}
+
 pub async fn feed(
     port: &[u8],
     client: &Client,
@@ -614,12 +702,12 @@ pub async fn feed(
         .map_err(Into::into)
 }
 
-fn count_confirmed(position: u64) -> Option<usize> {
+fn count_confirmed(position: u64, offset: u64) -> Option<usize> {
     let replicas = REPLICAS.lock().ok()?;
     let same = replicas
         .values()
         .filter(|replica| replica.has_all(position));
-    Some(same.count())
+    Some(same.count() + valkey_feed::count_confirmed(offset))
 }
 
 pub fn find_same(target: &Option<Address>, position: u64) -> Option<Address> {
@@ -653,6 +741,7 @@ impl Wait {
             count,
             limit: limit.map_or(Duration::MAX, Duration::from_millis),
             position,
+            offset: backlog::last().filter(|_| position > 0).unwrap_or(0),
             changed,
             caller: Arc::new(Mutex::new(Some(sender))),
             receiver,
@@ -669,7 +758,7 @@ impl Wait {
         let waiting = async {
             loop {
                 let confirmed = CONFIRMED.notified();
-                if count_confirmed(self.position) >= Some(self.count) {
+                if count_confirmed(self.position, self.offset) >= Some(self.count) {
                     return Ok(None);
                 }
                 confirmed.await;
@@ -687,7 +776,7 @@ impl Wait {
         if let Some(reply) = told.or_else(|| self.receiver.try_recv().ok()) {
             return replies.write_all(&reply);
         }
-        let count = count_confirmed(self.position).unwrap_or_default();
+        let count = count_confirmed(self.position, self.offset).unwrap_or_default();
         write!(replies, ":{count}\r\n")
     }
 }
@@ -701,11 +790,12 @@ pub fn wait(
 ) -> Option<()> {
     match Wait::read(count, time, client.written) {
         Ok(wait) => {
-            let count = count_confirmed(wait.position)?;
+            let count = count_confirmed(wait.position, wait.offset)?;
             if held.in_multi || count >= wait.count {
                 write!(replies, ":{count}\r\n").ok()?;
             } else {
                 client.listed.note_caller(&wait.caller);
+                backlog::ask_for_offsets();
                 client.wait = Some(wait);
             }
         }
@@ -759,7 +849,7 @@ fn replace_primary(address: Option<Address>, hands_over: bool, keeps_position: b
     let kept = whole.filter(|_| keeps_position || address.is_none());
     let (is_whole, position) = (kept.is_some(), kept.map_or(0, |primary| primary.position));
     if POSITION.fetch_max(position, Relaxed) < position {
-        send_to_all(Vec::new(), None);
+        send_to_all(Vec::new(), None, None);
     }
     let round = address
         .as_ref()
@@ -1143,6 +1233,11 @@ impl Arrived {
     }
 }
 
+fn find_listed() -> Option<backlog::State> {
+    let replicas = REPLICAS.lock().ok()?;
+    backlog::state().filter(|_| replicas.is_empty())
+}
+
 pub fn describe() -> Option<String> {
     let mut lines = vec!["# Replication".to_string()];
     let mut name = NAME.clone();
@@ -1153,10 +1248,18 @@ pub fn describe() -> Option<String> {
             offset = primary.position;
             lines.extend(primary.describe());
         }
-        None => lines.push("role:master".into()),
+        None => {
+            lines.push("role:master".into());
+            if let Some(listed) = find_listed() {
+                (name, offset) = (listed.id, listed.last);
+            }
+        }
     }
     let replicas = REPLICAS.lock().ok()?;
-    lines.push(format!("connected_slaves:{}", replicas.len()));
+    lines.push(format!(
+        "connected_slaves:{}",
+        replicas.len() + valkey_feed::count_followers()
+    ));
     for (number, replica) in replicas.values().enumerate() {
         let (host, port) = (&replica.host, &replica.port);
         let state = ["send_bulk", "online"][usize::from(replica.is_copied.load(Relaxed))];
@@ -1165,6 +1268,15 @@ pub fn describe() -> Option<String> {
             "slave{number}:ip={host},port={port},state={state},offset={confirmed},lag=0"
         ));
     }
+    let mut number = replicas.len();
+    valkey_feed::visit_followers(|follower| {
+        let (host, port, offset) = (&follower.host, &follower.port, follower.offset);
+        let state = ["send_bulk", "online"][usize::from(follower.is_copied)];
+        lines.push(format!(
+            "slave{number}:ip={host},port={port},state={state},offset={offset},lag=0"
+        ));
+        number += 1;
+    });
     lines.push(format!("master_replid:{name}"));
     lines.push(format!("master_repl_offset:{offset}"));
     lines.push(format!("master_failover_state:{}", failover::state()));
@@ -1183,12 +1295,12 @@ pub fn describe_role(replies: &mut Vec<u8>) -> Option<()> {
         bulk(state.as_bytes(), replies)?;
         return write!(replies, ":{}\r\n", offset.unwrap_or(-1)).ok();
     }
-    let position = POSITION.load(Relaxed);
+    let position = find_listed().map_or(POSITION.load(Relaxed), |listed| listed.last);
     let replicas = REPLICAS.lock().ok()?;
     write!(
         replies,
         "*3\r\n$6\r\nmaster\r\n:{position}\r\n*{}\r\n",
-        replicas.len()
+        replicas.len() + valkey_feed::count_followers()
     )
     .ok()?;
     for replica in replicas.values() {
@@ -1200,5 +1312,14 @@ pub fn describe_role(replies: &mut Vec<u8>) -> Option<()> {
             replies,
         )?;
     }
+    valkey_feed::visit_followers(|follower| {
+        let offset = follower.offset.to_string();
+        bulks(
+            '*',
+            3,
+            [&follower.host, &follower.port, &offset].iter(),
+            replies,
+        );
+    });
     Some(())
 }

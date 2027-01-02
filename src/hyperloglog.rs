@@ -275,6 +275,18 @@ fn check(text: &[u8]) -> Outcome<&[u8]> {
     is_valid.then_some(text).ok_or(DAMAGED)
 }
 
+pub fn is_own(text: &[u8]) -> bool {
+    [MARK, COUNTED_BEFORE, COUNTED].contains(&&text[..text.len().min(MARK.len())])
+}
+
+pub fn for_valkey(text: &[u8]) -> Option<Vec<u8>> {
+    let is_valid = is_own(text) && (!text.starts_with(COUNTED) || kept_count(text).is_some());
+    let own = check(text).ok().filter(|_| is_valid)?;
+    let mut highest = vec![0; REGISTERS];
+    merge(own, &mut highest);
+    Some(shared::pack(&highest))
+}
+
 fn are_in_order(entries: &[Entry]) -> bool {
     let (mut next, mut is_right) = (0, true);
     for entry in entries {
