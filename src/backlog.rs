@@ -9,11 +9,13 @@ use tokio::task::AbortHandle;
 use tokio::time::sleep;
 
 use crate::replicas::{WERE_THERE, change_replicas, new_name, write_request, write_select};
+use crate::valkey_feed::count_followers;
 use crate::{PIECE, hold};
 
 const SIZE: usize = 10 * 1024 * 1024;
 const LIMIT: usize = 256 * 1024 * 1024;
 const PING_PAUSE: Duration = Duration::from_secs(10);
+const PAUSES_ALONE: usize = 3;
 
 static IS_ON: AtomicBool = AtomicBool::new(false);
 static BACKLOG: Mutex<Option<Backlog>> = Mutex::new(None);
@@ -183,8 +185,24 @@ pub async fn wait_and_read(id: &str, from: u64, bytes: &mut Vec<u8>) -> Option<(
 async fn ping() {
     let mut bytes = Vec::new();
     write_request(&[b"PING"], &mut bytes);
+    let mut alone = 0;
     loop {
         sleep(PING_PAUSE).await;
+        alone = [alone + 1, 0][usize::from(count_followers() > 0)];
+        if alone >= PAUSES_ALONE && end_alone() {
+            return;
+        }
         add(None, &bytes);
     }
+}
+
+fn end_alone() -> bool {
+    let end = |_: &mut _| {
+        let is_alone = count_followers() == 0;
+        if is_alone {
+            turn_off();
+        }
+        is_alone
+    };
+    change_replicas(end).unwrap_or(false)
 }
