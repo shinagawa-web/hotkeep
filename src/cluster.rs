@@ -22,9 +22,9 @@ use crate::commands::TAKE_NO_KEYS;
 use crate::measures::{NODE_TIMEOUT, SETTINGS, hold};
 use crate::slots::{SLOTS, find_slot};
 use crate::{
-    Key, Locks, NOT_A_NUMBER, Outcome, PASSWORD, SHARDS, SYNTAX_ERROR, Value, blocking, bulk,
-    bulks, channels, commands, hash_key, keys, lock_shard, migrate, missing, now, parse_number,
-    random, replicas, scripts, show_text, slot_moves, slot_stats, write_integer,
+    Key, Locks, NOT_A_NUMBER, Outcome, PASSWORD, SHARDS, SYNTAX_ERROR, blocking, bulk, bulks,
+    channels, commands, hash_key, keys, lock_shard, migrate, missing, now, parse_number, random,
+    replicas, scripts, show_text, slot_moves, slot_stats, write_integer,
 };
 
 pub const MESSAGE: &[u8] = b"HOTKEEPMESSAGE";
@@ -44,7 +44,6 @@ pub const HELD_BACK: &str = "";
 const TO_MYSELF: &str = "-ERR Target node is myself\r\n";
 const FORGET_MYSELF: &str = "-ERR I tried hard but I can't forget myself...\r\n";
 const FORGET_PRIMARY: &str = "-ERR Can't forget my master!\r\n";
-const NO_MOVES: &str = "-ERR No migrations ongoing\r\n";
 const NOT_ONE_NODE: &str = "-ERR unknown subcommand or wrong number of arguments for 'REPLICATE'. \
     Try CLUSTER HELP.\r\n";
 const FOLLOW_MYSELF: &str = "-ERR Can't replicate myself\r\n";
@@ -64,6 +63,7 @@ const PRIMARY_IS_DOWN: &str =
     "-ERR Master is down or failed, please use CLUSTER FAILOVER FORCE\r\n";
 const HAS_KEYS: &str = "-ERR CLUSTER RESET can't be called with master nodes containing keys\r\n";
 const NOT_EMPTY: &str = "-ERR DB must be empty to perform CLUSTER FLUSHSLOTS.\r\n";
+const EXPORTED: &str = "-ERR Slot export in progress.\r\n";
 const BAD_ACTION: &str = "-ERR Invalid CLUSTER SETSLOT action or number of arguments. \
     Try CLUSTER HELP\r\n";
 
@@ -989,11 +989,7 @@ pub fn end_hold(slots: &[usize], target: Option<Id>) -> Option<()> {
     Some(())
 }
 
-pub fn take_slots(
-    slots: &[usize],
-    staged: BTreeMap<Key, (Value, i64)>,
-    held: &mut Locks,
-) -> Option<()> {
+pub fn take_slots(slots: &[usize], staged: slot_moves::Staged, held: &mut Locks) -> Option<()> {
     let mut state = hold(STATE.get()?);
     slots.iter().for_each(|slot| {
         state.lost.remove(slot);
@@ -1003,7 +999,7 @@ pub fn take_slots(
     for slot in slots {
         keys::remove_from(*slot, usize::MAX, held)?;
     }
-    for (key, (value, expiry)) in staged {
+    for (key, (value, expiry, _)) in staged {
         let hash = hash_key(&key);
         lock_shard(hash, held)?.insert_unless_past(hash, key, value, expiry);
     }
@@ -1196,6 +1192,8 @@ fn set_slot(cluster: &mut Cluster, words: &[Key], count: usize) -> Result<(), St
     let is_primary = !cluster.is_replica();
     is_primary.then_some(()).ok_or(SET_BY_REPLICA)?;
     let slot = read_slot(&words[0], NOT_A_SLOT).or(Err(NOT_A_SLOT))?;
+    let is_moving = slot_moves::is_moving(slot);
+    (!is_moving).then_some(()).ok_or(EXPORTED)?;
     let is_mine = cluster.owners[slot] == Some(cluster.me);
     let action = words[1].to_ascii_uppercase();
     match (&*action, &words[2..]) {
@@ -1597,7 +1595,7 @@ pub fn run(
             })??,
             Err(error) => replies.extend(error.as_bytes()),
         },
-        (b"CANCELSLOTMIGRATIONS", _, true) => replies.extend(NO_MOVES.as_bytes()),
+        (b"CANCELSLOTMIGRATIONS", _, true) => replies.extend(slot_moves::cancel().as_bytes()),
         (_, _, is_on) => replies.extend([DISABLED, NOT_YET][usize::from(is_on)].as_bytes()),
     }
     Some(())

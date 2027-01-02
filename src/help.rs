@@ -62,6 +62,8 @@ ADDSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...]
     Give ranges of slots without an owner to this node.
 BUMPEPOCH
     Raise the config epoch of this node, if it is not the highest one.
+CANCELSLOTMIGRATIONS
+    End the moves of slots that run.
 COUNT-FAILURE-REPORTS <node-id>
     Count the nodes that report this node as failing.
 COUNTKEYSINSLOT <slot>
@@ -80,6 +82,8 @@ FORGET <node-id>
     Remove a node from those that this node knows.
 GETKEYSINSLOT <slot> <count>
     List up to this number of keys of a slot on this node.
+GETSLOTMIGRATIONS
+    Describe the moves of slots that run or are over, the newest first.
 INFO
     Describe the state of the cluster.
 KEYSLOT <key>
@@ -88,6 +92,8 @@ LINKS
     List the links between this node and the others.
 MEET <ip> <port> [<bus-port>]
     Connect this node with another one.
+MIGRATESLOTS SLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...] NODE <node-id> [...]
+    Move ranges of slots with their keys to another node.
 MYID
     Show the id of this node.
 MYSHARDID

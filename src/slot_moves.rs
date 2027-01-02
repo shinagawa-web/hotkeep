@@ -1,20 +1,24 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::poll_fn;
 use std::io::Write;
 use std::mem;
-use std::sync::Mutex;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
+use tokio::sync::Notify;
 use tokio::time::sleep;
 
 use crate::cluster::{self, map};
 use crate::cluster_state::{Cluster, Id};
-use crate::measures::hold;
+use crate::measures::{MOVES_KEPT, SETTINGS, hold};
 use crate::migrate::{self, Target, until_free};
 use crate::slots::{SLOTS, find_slot};
 use crate::{
-    Key, Locks, NOT_A_NUMBER, Outcome, PIECE, SHARDS, SYNTAX_ERROR, Value, bulk, bulks, hash_key,
-    keys, lock_shard, now, shorten, values, write_integer,
+    Key, Locks, NOT_A_NUMBER, Outcome, PIECE, POLICY, SHARDS, SYNTAX_ERROR, Value, bulk, bulks,
+    can_remove, change_texts, hash_key, keys, lock_shard, now, shorten, values, write_integer,
 };
 
 const ONLY_PRIMARIES: &str = "-ERR Slot migration can only be used on primary nodes.\r\n";
@@ -35,6 +39,9 @@ const ENDED: &str = "-ERR This move has ended\r\n";
 const STILL_TAKING: &str = "-TRYAGAIN The slots are being taken\r\n";
 const OK: &str = "+OK\r\n";
 const EMPTIED: &str = "The data was removed during the move";
+const NO_MOVES: &str = "-ERR No migrations ongoing\r\n";
+const NO_ROOM: &str = "Ran out of memory (OOM) during slot import";
+const GIVEN_UP: &str = "The source ended the move";
 const LOST: &str = "The slots belong to another server now";
 const SILENT: &str = "No message of the source came in time";
 const REFUSED: &str = "The target did not take the slots";
@@ -42,7 +49,7 @@ const COPYING: &str = "replicating";
 const TAKING: &str = "taking";
 const SUCCESS: &str = "success";
 const FAILED: &str = "failed";
-const MOST_MOVES: usize = 1000;
+const CANCELLED: &str = "cancelled";
 const MOST_ROUNDS: usize = 100;
 const FEW_KEYS: usize = 100;
 const ASK_PAUSE: Duration = Duration::from_millis(100);
@@ -56,7 +63,7 @@ static CHANGES: Mutex<Changes> = Mutex::new(Changes {
 
 type Range = (usize, usize);
 type Ranges = Vec<Range>;
-type Staged = BTreeMap<Key, (Value, i64)>;
+pub type Staged = BTreeMap<Key, (Value, i64, usize)>;
 
 struct Changes {
     keys: BTreeSet<(usize, Key)>,
@@ -75,6 +82,7 @@ struct Move {
     answer: &'static str,
     message: String,
     staged: Staged,
+    stop: Arc<Notify>,
 }
 
 struct Export {
@@ -98,6 +106,7 @@ impl Move {
             answer: ENDED,
             message: String::new(),
             staged: Staged::new(),
+            stop: Arc::default(),
         }
     }
 
@@ -112,7 +121,28 @@ impl Move {
     fn fail(&mut self, message: String) {
         self.change(FAILED, ENDED);
         self.message = message;
-        self.staged.clear();
+        self.take_staged();
+    }
+
+    fn take_staged(&mut self) -> Staged {
+        let size = self.staged.values().map(|(_, _, size)| size).sum();
+        let _ = change_texts(size, 0, false);
+        mem::take(&mut self.staged)
+    }
+
+    fn stage(&mut self, key: &Key, value: Option<(Value, i64)>, size: usize) -> Outcome<()> {
+        let before = self.staged.remove(key).map_or(0, |(_, _, size)| size);
+        let size = size * usize::from(value.is_some());
+        let is_limited = !can_remove(POLICY.load(Relaxed));
+        let counted = change_texts(before, size, is_limited);
+        if counted.is_err() {
+            let _ = change_texts(before, 0, false);
+            self.fail(NO_ROOM.into());
+        }
+        counted?;
+        let value = value.map(|(value, expiry)| (key.clone(), (value, expiry, size)));
+        self.staged.extend(value);
+        Ok(())
     }
 
     fn show(&self, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
@@ -159,7 +189,8 @@ fn write_numbers(numbers: &[(&str, i64)], replies: &mut Vec<u8>) -> Option<()> {
 }
 
 pub fn show(protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
-    let moves = hold(&MOVES);
+    let mut moves = hold(&MOVES);
+    forget_old(&mut moves);
     write!(replies, "*{}\r\n", moves.len()).ok()?;
     let mut moves = moves.iter().rev();
     moves.try_for_each(|known| known.show(protocol, replies))
@@ -225,7 +256,35 @@ fn read_moves(mut words: &[Key], moves: &[Move]) -> Result<Vec<Export>, String> 
 
 fn note_move(moves: &mut Vec<Move>, known: Move) {
     moves.push(known);
-    moves.drain(..moves.len().saturating_sub(MOST_MOVES));
+    forget_old(moves);
+}
+
+fn forget_old(moves: &mut Vec<Move>) {
+    let ended = moves.iter().filter(|known| !known.is_going_on()).count();
+    let mut extra = ended.saturating_sub(SETTINGS[MOVES_KEPT].get() as usize);
+    moves.retain(|known| {
+        let is_old = extra > 0 && !known.is_going_on();
+        extra -= usize::from(is_old);
+        !is_old
+    });
+}
+
+pub fn is_moving(slot: usize) -> bool {
+    MOVING[slot].load(Relaxed)
+}
+
+pub fn cancel() -> &'static str {
+    let mut moves = hold(&MOVES);
+    let moves = moves.iter_mut();
+    let running = moves.filter(|known| known.is_export && known.state == COPYING);
+    let cancelled = running.map(|known| {
+        known.change(CANCELLED, ENDED);
+        known.stop.notify_one();
+        let slots = list_slots(&known.ranges);
+        set_moving(&slots, false);
+        forget_changes(&slots);
+    });
+    [NO_MOVES, OK][usize::from(cancelled.count() > 0)]
 }
 
 pub fn start(words: &[Key], replies: &mut Vec<u8>) {
@@ -233,28 +292,79 @@ pub fn start(words: &[Key], replies: &mut Vec<u8>) {
     let exports = read_moves(words, &moves);
     let reply = exports.map(|exports| {
         for export in exports {
-            note_move(&mut moves, Move::new(&export, true));
+            let known = Move::new(&export, true);
+            let stop = known.stop.clone();
+            note_move(&mut moves, known);
             set_moving(&list_slots(&export.ranges), true);
-            cluster::run_beside(move_slots(export));
+            cluster::run_beside(move_slots(export, stop));
         }
         OK.to_string()
     });
     replies.extend(reply.unwrap_or_else(|error| error).into_bytes());
 }
 
-async fn move_slots(export: Export) {
+async fn until_stopped(
+    work: impl Future<Output = Result<(), String>>,
+    stop: &Notify,
+) -> Result<(), String> {
+    let (mut work, mut stopped) = (pin!(work), pin!(stop.notified()));
+    let step = poll_fn(|context| {
+        let is_stopped = stopped.as_mut().poll(context).is_ready();
+        let stopped = is_stopped.then(|| Poll::Ready(Err(CANCELLED.into())));
+        stopped.unwrap_or_else(|| work.as_mut().poll(context))
+    });
+    step.await
+}
+
+async fn move_slots(export: Export, stop: Arc<Notify>) {
     let slots = list_slots(&export.ranges);
-    let result = copy_and_give(&export, &slots).await;
-    set_moving(&slots, false);
-    forget_changes(&slots);
+    let result = until_stopped(copy_and_give(&export, &slots), &stop).await;
     let is_given = result.is_ok();
-    until_free(|| cluster::end_hold(&slots, is_given.then_some(export.target))).await;
+    if start_to_give(&export.name).is_some() {
+        until_free(|| cluster::end_hold(&slots, is_given.then_some(export.target))).await;
+        note_end(&export, &slots, result);
+    }
+    if !is_given {
+        end_at_target(&export).await;
+    }
+}
+
+fn note_end(export: &Export, slots: &[usize], result: Result<(), String>) {
     let mut moves = hold(&MOVES);
-    let known = moves.iter_mut().find(|known| known.name == export.name);
+    set_moving(slots, false);
+    forget_changes(slots);
+    let known = find_export(&mut moves, &export.name);
     known.into_iter().for_each(|known| match &result {
         Ok(()) => known.change(SUCCESS, OK),
         Err(message) => known.fail(message.trim_end().into()),
     });
+}
+
+fn find_export<'a>(moves: &'a mut [Move], name: &str) -> Option<&'a mut Move> {
+    let mut moves = moves.iter_mut().filter(|known| known.is_export);
+    moves.find(|known| known.name == name)
+}
+
+fn start_to_give(name: &str) -> Option<()> {
+    let mut moves = hold(&MOVES);
+    let known = find_export(&mut moves, name).filter(|known| known.is_going_on())?;
+    known.change(TAKING, ENDED);
+    Some(())
+}
+
+fn write_step(step: &str, name: &str) -> Vec<u8> {
+    let words = ["CLUSTER", "SYNCSLOTS", step, name];
+    let mut request = Vec::new();
+    bulks('*', words.len(), words.iter(), &mut request);
+    request
+}
+
+async fn end_at_target(export: &Export) {
+    if let Ok(mut target) = open(export).await {
+        target
+            .ask_once(&write_step("HOTKEEP.END", &export.name))
+            .await;
+    }
 }
 
 fn set_moving(slots: &[usize], is_moving: bool) {
@@ -277,7 +387,10 @@ fn forget_changes(slots: &[usize]) {
     changes.emptied = &changes.emptied - &slots;
 }
 
-fn take_changes(slots: &[usize]) -> Result<Vec<Key>, String> {
+fn take_changes(name: &str, slots: &[usize]) -> Result<Vec<Key>, String> {
+    let mut moves = hold(&MOVES);
+    let known = find_export(&mut moves, name).filter(|known| known.is_going_on());
+    known.ok_or(CANCELLED)?;
     let slots: BTreeSet<_> = slots.iter().copied().collect();
     let mut changes = hold(&CHANGES);
     let is_kept = changes.emptied.is_disjoint(&slots);
@@ -313,16 +426,22 @@ async fn copy_and_give(export: &Export, slots: &[usize]) -> Result<(), String> {
         .await?;
     }
     for _ in 0..MOST_ROUNDS {
-        let changed = take_changes(slots)?;
+        let changed = take_changes(&export.name, slots)?;
         let is_last = changed.len() <= FEW_KEYS;
         send_keys(&mut target, &export.name, changed).await?;
         if is_last {
             break;
         }
     }
+    start_to_give(&export.name).ok_or(CANCELLED)?;
     let is_held = until_free(|| cluster::hold_slots(slots)).await;
     is_held.then_some(()).ok_or(LOST)?;
-    send_keys(&mut target, &export.name, take_changes(slots)?).await?;
+    send_keys(
+        &mut target,
+        &export.name,
+        take_changes(&export.name, slots)?,
+    )
+    .await?;
     let is_taken = ask_until_known(export, slots).await;
     is_taken.then_some(()).ok_or(REFUSED.into())
 }
@@ -341,9 +460,7 @@ async fn ask_until_known(export: &Export, slots: &[usize]) -> bool {
 
 async fn ask_to_take(export: &Export) -> Option<bool> {
     let mut target = open(export).await.ok()?;
-    let words = ["CLUSTER", "SYNCSLOTS", "HOTKEEP.TAKE", &export.name];
-    let mut request = Vec::new();
-    bulks('*', words.len(), words.iter(), &mut request);
+    let request = write_step("HOTKEEP.TAKE", &export.name);
     let answer = target.ask_once(&request).await?;
     let error = answer.clone().err().unwrap_or_default();
     let is_early = migrate::is_error(&error, STILL_TAKING);
@@ -428,9 +545,7 @@ fn stage(name: &Key, key: &Key, [time, bytes]: [&Key; 2]) -> Result<(), String> 
     let is_inside = ranges.any(|(first, last)| (*first..=*last).contains(&slot));
     is_inside.then_some(()).ok_or(NOT_READY)?;
     known.updated = now();
-    known.staged.remove(key);
-    known.staged.extend(value.map(|value| (key.clone(), value)));
-    Ok(())
+    Ok(known.stage(key, value, key.len() + bytes.len())?)
 }
 
 fn start_to_take(name: &Key, slots: &[usize]) -> Result<Staged, &'static str> {
@@ -440,7 +555,15 @@ fn start_to_take(name: &Key, slots: &[usize]) -> Result<Staged, &'static str> {
     let is_ready = is_ready && cluster::can_take();
     is_ready.then_some(()).ok_or(known.answer)?;
     known.change(TAKING, STILL_TAKING);
-    Ok(mem::take(&mut known.staged))
+    Ok(known.take_staged())
+}
+
+fn give_up(name: &Key) {
+    let mut moves = hold(&MOVES);
+    let known = find_import(&mut moves, name).filter(|known| known.state == COPYING);
+    known
+        .into_iter()
+        .for_each(|known| known.fail(GIVEN_UP.into()));
 }
 
 fn end_import(name: &Key) {
@@ -465,6 +588,10 @@ pub fn receive(words: &[Key], held: &mut Locks, replies: &mut Vec<u8>) -> Option
     let done = match (&*words[0], &words[1..]) {
         (b"HOTKEEP.START", [name, source, ranges @ ..]) => begin(name, source, ranges),
         (b"HOTKEEP.KEY", [name, key, time, bytes]) => stage(name, key, [time, bytes]),
+        (b"HOTKEEP.END", [name]) => {
+            give_up(name);
+            Ok(())
+        }
         (_, words) => take(words, held)?,
     };
     replies.extend(done.map_or_else(|error| error, |()| OK.into()).into_bytes());

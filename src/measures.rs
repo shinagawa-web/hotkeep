@@ -69,7 +69,7 @@ macro_rules! settings {
     };
 }
 
-pub static SETTINGS: [Setting; 17] = settings! {
+pub static SETTINGS: [Setting; 18] = settings! {
     "commandlog-execution-slower-than" => 10_000, -1..=i64::MAX;
     "commandlog-request-larger-than" => 1 << 20, -1..=i64::MAX;
     "commandlog-reply-larger-than" => 1 << 20, -1..=i64::MAX;
@@ -87,6 +87,7 @@ pub static SETTINGS: [Setting; 17] = settings! {
     "repl-ping-replica-period" => 10, 1..=0x7fff_ffff;
     "repl-backlog-ttl" => 3600, 0..=i64::MAX;
     "repl-backlog-size" => 10 << 20, 1..=i64::MAX;
+    "cluster-slot-migration-log-max-len" => 1000, 0..=i64::MAX;
 };
 const LATENCY: usize = 6;
 const TOP: usize = 7;
@@ -99,6 +100,7 @@ pub const TRACKED_KEYS: usize = 13;
 pub const PING_PERIOD: usize = 14;
 pub const BACKLOG_TIME: usize = 15;
 pub const BACKLOG_SIZE: usize = 16;
+pub const MOVES_KEPT: usize = 17;
 
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];
