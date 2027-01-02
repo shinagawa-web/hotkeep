@@ -21,6 +21,7 @@ pub const ALL_TIMED: u8 = 2;
 pub const HOT_KEYS: u8 = 4;
 pub const ASLEEP: u8 = 8;
 pub const SLOTS_COUNTED: u8 = 16;
+pub const UNTIMED: u8 = 32;
 
 const SHOWN_ARGUMENTS: usize = 32;
 const SHOWN_LENGTH: usize = 128;
@@ -222,6 +223,7 @@ pub struct Meter {
     is_long: bool,
     is_left_out: bool,
     is_known: bool,
+    is_untimed: bool,
     known: Vec<Counted>,
     kept: Kept,
     watched: Option<Watched>,
@@ -302,6 +304,10 @@ pub fn change_flag(flag: u8, is_on: bool) {
 
 pub fn is_monitored() -> bool {
     FLAGS.load(Relaxed) & MONITORED != 0
+}
+
+pub fn is_timed() -> bool {
+    FLAGS.load(Relaxed) & UNTIMED == 0
 }
 
 pub fn counts_slots() -> bool {
@@ -686,7 +692,9 @@ impl Meter {
         self.started = Some(now);
         client.listed.note_use(now);
         let large = LARGE.load(Relaxed);
-        self.limit = match FLAGS.load(Relaxed) {
+        let flags = FLAGS.load(Relaxed);
+        self.is_untimed = flags & UNTIMED != 0;
+        self.limit = match flags & !UNTIMED {
             0 if large as u64 >= BUFFER as u64 => (large as usize).min(REPLIES_LIMIT),
             _ => 0,
         };
@@ -848,7 +856,7 @@ impl Meter {
         }
         self.limit = 0;
         self.last = 0;
-        let flags = FLAGS.load(Relaxed);
+        let flags = FLAGS.load(Relaxed) & !UNTIMED;
         if flags != 0 {
             drop(hold(&SLEEP));
             let shards = commands::find_shards(name, request);
@@ -966,10 +974,11 @@ impl Meter {
         let count = quick + u32::from(watched.is_some());
         let each = split_time(spent.as_nanos() as u64, count.into());
         let bucket = find_bucket(each);
+        let timed = u64::from(!self.is_untimed);
         for counted in self.known.iter_mut().filter(|counted| counted.count > 0) {
             let count = mem::take(&mut counted.count) - mem::take(&mut counted.left_out);
             client.listed.add_calls(count as usize);
-            counted.times[bucket].fetch_add(count.into(), Relaxed);
+            counted.times[bucket].fetch_add(u64::from(count) * timed, Relaxed);
             calls::add_time(counted.command, each, count.into());
         }
         if let Some(Watched { name, known, .. }) = watched
@@ -977,9 +986,9 @@ impl Meter {
         {
             client.listed.add_calls(1);
             if let Some(place) = *known {
-                self.known[place].times[bucket].fetch_add(1, Relaxed);
+                self.known[place].times[bucket].fetch_add(timed, Relaxed);
             } else if commands::find(&name.0[..name.1]).is_some() {
-                find_times(self.command)[bucket].fetch_add(1, Relaxed);
+                find_times(self.command)[bucket].fetch_add(timed, Relaxed);
             } else {
                 return;
             }
@@ -1005,10 +1014,11 @@ pub fn share_time(started: Instant, called: &[(usize, u64)]) {
     let spent = started.elapsed().as_nanos() as u64;
     let each = split_time(spent, called.iter().map(|(_, count)| count).sum());
     let bucket = find_bucket(each);
+    let timed = u64::from(is_timed());
     KNOWN_TIMES.with_borrow_mut(|known| {
         for &(command, count) in called {
             let times = known.entry(command).or_insert_with(|| find_times(command));
-            times[bucket].fetch_add(count, Relaxed);
+            times[bucket].fetch_add(count * timed, Relaxed);
             calls::add_time(command, each, count);
         }
     });

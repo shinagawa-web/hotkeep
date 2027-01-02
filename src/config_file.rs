@@ -10,8 +10,8 @@ use std::{fs, process};
 
 use crate::measures::{SETTINGS, hold};
 use crate::{
-    MEMORY_LIMIT, PASSWORD, limits, operating, random, replicas, saving, scan, server, settings,
-    slot_stats, valkey_format, zone,
+    MEMORY_LIMIT, PASSWORD, calls, limits, operating, random, replicas, saving, scan, server,
+    settings, slot_stats, valkey_format, zone,
 };
 
 const NO_FILE: &str = "-ERR The server is running without a config file\r\n";
@@ -26,6 +26,7 @@ const PLAIN: &[&str] = &[
     "cluster-require-full-coverage",
     slot_stats::SETTING,
     "import-mode",
+    calls::TRACKING,
     "lazyfree-lazy-expire",
     "lazyfree-lazy-server-del",
     "protected-mode",
@@ -273,6 +274,8 @@ fn list_settings() -> Vec<Written> {
     let outputs = outputs.join(&format!("\n{} ", limits::OUTPUT));
     let points = saving::show_points();
     let points = [&*points, "\"\""][usize::from(points.is_empty())].into();
+    let percentiles = calls::show_percentiles();
+    let percentiles = [&*percentiles, "\"\""][usize::from(percentiles.is_empty())].into();
     let first = [
         ("port", Some(port)),
         ("bind", Some(addresses)),
@@ -280,6 +283,7 @@ fn list_settings() -> Vec<Written> {
         ("maxmemory", Some(memory)),
         ("save", Some(points)),
         (limits::OUTPUT, Some(outputs.into_bytes())),
+        (calls::PERCENTILES, Some(percentiles)),
     ];
     first
         .into_iter()

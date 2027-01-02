@@ -61,6 +61,8 @@ const OTHER_SETTINGS: &[&str] = &[
     "cluster-slave-no-failover",
     "cluster-slot-stats-enabled",
     "import-mode",
+    calls::TRACKING,
+    calls::PERCENTILES,
     "lazyfree-lazy-expire",
     "lazyfree-lazy-server-del",
     "lua-time-limit",
@@ -247,6 +249,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     let (mut frees_later, mut points, mut deletes_later) = (None, None, None);
     let (mut switches, mut texts) = (Vec::new(), Vec::new());
     let (mut counts_slots, mut is_relaxed, mut named) = (None, None, None);
+    let (mut is_timed, mut percentiles) = (None, None);
     let mut listeners = listening::Change::default();
     for pair in pairs.chunks(2) {
         let name = String::from_utf8_lossy(&pair[0]).to_lowercase();
@@ -303,6 +306,20 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
         {
             let read = cluster::read_switch(value);
             counts_slots = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
+            continue;
+        }
+        if name == calls::TRACKING
+            && let Some(value) = value
+        {
+            let read = cluster::read_switch(value);
+            is_timed = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
+            continue;
+        }
+        if name == calls::PERCENTILES
+            && let Some(value) = value
+        {
+            let read = calls::read_percentiles(value);
+            percentiles = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
             continue;
         }
         if name == "lazyfree-lazy-expire"
@@ -410,6 +427,12 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     }
     if let Some(imports) = imports {
         importing::switch(imports);
+    }
+    if let Some(is_timed) = is_timed {
+        measures::change_flag(measures::UNTIMED, !is_timed);
+    }
+    if let Some(percentiles) = percentiles {
+        calls::choose_percentiles(percentiles);
     }
     if let Some(frees_later) = frees_later {
         FREES_LATER.store(frees_later, Relaxed);
