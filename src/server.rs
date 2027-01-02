@@ -12,12 +12,12 @@ use crate::{
     POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, channels, cluster, counts,
     database_count, descriptions, documents, events, functions, hash_key, help, importing, limits,
     lock_shard, measures, missing, operating, parse_number, replicas, saving, scan, scripts,
-    shorten, slot_commands, uses, wrong_number,
+    settings, shorten, slot_commands, uses, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 13] = [
+const OTHER_SETTINGS: [&str; 15] = [
     "appendonly",
     "cluster-databases",
     "databases",
@@ -31,6 +31,8 @@ const OTHER_SETTINGS: [&str; 13] = [
     "primaryuser",
     "priority-subnets",
     "save",
+    "slowlog-log-slower-than",
+    "slowlog-max-len",
 ];
 const NO_IDLE_TIME: &str = "-ERR An LFU maxmemory policy is selected, idle time not tracked. \
     Please note that when switching between policies at runtime LRU and LFU data \
@@ -126,7 +128,7 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
         (b"SCRIPT", b"LOAD" | b"SHOW") | (b"FUNCTION", b"DELETE") => 3..=3,
         (b"SCRIPT", b"EXISTS") => 3..=MANY,
         (b"CONFIG", b"SET") => 4..=MANY,
-        (b"CONFIG", b"GET") | (b"MEMORY", b"USAGE") | (b"XINFO", b"STREAM") => 3..=MANY,
+        (b"CONFIG", b"GET" | b"INFO") | (b"MEMORY", b"USAGE") | (b"XINFO", b"STREAM") => 3..=MANY,
         (b"XGROUP", b"CREATE" | b"SETID") => 5..=MANY,
         (b"XGROUP", b"CREATECONSUMER" | b"DELCONSUMER") => 5..=5,
         (b"XGROUP", b"DESTROY") | (b"XINFO", b"CONSUMERS") => 4..=4,
@@ -233,8 +235,8 @@ fn read_setting(name: &str) -> String {
         "import-mode" => ["no", "yes"][usize::from(importing::is_on())].into(),
         "notify-keyspace-events" => events::show(),
         "priority-subnets" => limits::show_preferred(),
-        "lua-time-limit" => measures::SETTINGS[measures::BUSY].get().to_string(),
         _ => {
+            let name = settings::find_name(name);
             let mut measured = measures::SETTINGS.iter();
             let found = measured.find(|setting| setting.name == name);
             found.map_or_else(String::new, |setting| setting.get().to_string())
@@ -242,16 +244,17 @@ fn read_setting(name: &str) -> String {
     }
 }
 
-fn settings(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
-    let is_wanted = |setting: &str| {
-        let setting = setting.as_bytes();
-        names.iter().any(|name| {
-            name.eq_ignore_ascii_case(setting)
-                || name.iter().any(|byte| PATTERN_BYTES.contains(byte))
-                    && scan::matches(&name.to_ascii_lowercase(), setting)
-        })
-    };
-    let found = SETTING_NAMES.iter().filter(|name| is_wanted(name));
+pub fn is_wanted(names: &[Key], setting: &str) -> bool {
+    let setting = setting.as_bytes();
+    names.iter().any(|name| {
+        name.eq_ignore_ascii_case(setting)
+            || name.iter().any(|byte| PATTERN_BYTES.contains(byte))
+                && scan::matches(&name.to_ascii_lowercase(), setting)
+    })
+}
+
+fn show_settings(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+    let found = SETTING_NAMES.iter().filter(|name| is_wanted(names, name));
     let found: Vec<_> = found
         .map(|name| [Cow::from(*name), read_setting(name).into()])
         .collect();
@@ -406,7 +409,10 @@ pub fn run(
             counts::reset();
             replies.extend(b"+OK\r\n");
         }
-        (b"CONFIG", _, [_, _, names @ ..]) => settings(names, protocol, replies)?,
+        (b"CONFIG", b"INFO", [_, _, names @ ..]) => {
+            settings::describe_all(names, protocol, replies)?
+        }
+        (b"CONFIG", _, [_, _, names @ ..]) => show_settings(names, protocol, replies)?,
         (b"MEMORY", _, [_, _, key, options @ ..]) => memory(key, options, protocol, held, replies)?,
         (b"OBJECT", subcommand, [_, _, key]) => {
             describe_key(subcommand, key, protocol, held, replies)?

@@ -137,6 +137,8 @@ RESET <type>
         "\
 GET <pattern>
     Show the settings with names that fit the pattern.
+INFO <pattern>
+    Describe the settings with names that fit the pattern: type, flags and limits.
 RESETSTAT
     Start the counts of INFO again.
 SET <directive> <value>

@@ -12,7 +12,7 @@ use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
     bulks, calls, channels, commands, digests, events, hash_key, help, importing, keys,
     latency_graph, limits, lock_shard, missing, now, parse_number, read_memory_limit,
-    read_memory_policy, replicas, set_kind, shorten, show_text, uses, wrong_number,
+    read_memory_policy, replicas, set_kind, settings, shorten, show_text, uses, wrong_number,
 };
 
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
@@ -42,7 +42,7 @@ const AFTER_ATTRIBUTE: &str = "$39\r\nSome real reply following the attribute\r\
 const WITH_PUSH: &str = "$40\r\nSome real reply following the push reply\r\n\
     >2\r\n$16\r\nserver-cpu-usage\r\n:42\r\n";
 const BIG_NUMBER: &str = "1234567999999999999999999999999999999";
-const OTHER_SETTINGS: [&str; 11] = [
+const OTHER_SETTINGS: [&str; 13] = [
     "import-mode",
     "lua-time-limit",
     "masterauth",
@@ -54,6 +54,8 @@ const OTHER_SETTINGS: [&str; 11] = [
     "primaryuser",
     "priority-subnets",
     "requirepass",
+    "slowlog-log-slower-than",
+    "slowlog-max-len",
 ];
 
 pub fn removal_time() -> i64 {
@@ -172,11 +174,8 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     let (mut password, mut memory_limit, mut memory_policy) = (None, None, None);
     let (mut chosen, mut imports, mut preferred, mut logins) = (None, None, None, Vec::new());
     for pair in pairs.chunks(2) {
-        let mut name = String::from_utf8_lossy(&pair[0]).to_lowercase();
+        let name = String::from_utf8_lossy(&pair[0]).to_lowercase();
         let value = pair.get(1);
-        if name == "lua-time-limit" {
-            name = SETTINGS[measures::BUSY].name.into();
-        }
         let start = format!("-ERR CONFIG SET failed (possibly related to argument '{name}') - ");
         if name == "maxmemory" {
             let limit = value.and_then(|value| read_memory_limit(str::from_utf8(value).ok()?));
@@ -224,7 +223,8 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
             logins.push((name, value));
             continue;
         }
-        let found = SETTINGS.iter().find(|setting| setting.name == name);
+        let measured = settings::find_name(&name);
+        let found = SETTINGS.iter().find(|setting| setting.name == measured);
         let (setting, value) = found.zip(value).ok_or(unknown_setting(&pair[0]))?;
         let read = setting.read(value);
         let read = read.map_err(|error| format!("{start}{error}\r\n"))?;

@@ -123,6 +123,7 @@ mod script_words;
 mod scripts;
 mod server;
 mod sets;
+mod settings;
 mod shared_hyperloglog;
 mod slot_commands;
 mod slots;

@@ -64,10 +64,10 @@ macro_rules! settings {
 }
 
 pub static SETTINGS: [Setting; 12] = settings! {
-    "slowlog-log-slower-than" => 10_000, -1..=i64::MAX;
+    "commandlog-execution-slower-than" => 10_000, -1..=i64::MAX;
     "commandlog-request-larger-than" => 1 << 20, -1..=i64::MAX;
     "commandlog-reply-larger-than" => 1 << 20, -1..=i64::MAX;
-    "slowlog-max-len" => 128, 0..=i64::MAX;
+    "commandlog-slow-execution-max-len" => 128, 0..=i64::MAX;
     "commandlog-large-request-max-len" => 128, 0..=i64::MAX;
     "commandlog-large-reply-max-len" => 128, 0..=i64::MAX;
     "latency-monitor-threshold" => 0, 0..=i64::MAX;
@@ -174,6 +174,10 @@ pub struct Meter {
 impl Setting {
     pub fn get(&self) -> i64 {
         self.value.load(Relaxed)
+    }
+
+    pub fn range(&self) -> [i64; 2] {
+        [self.least, self.most]
     }
 
     pub fn read(&self, text: &[u8]) -> Result<i64, String> {
