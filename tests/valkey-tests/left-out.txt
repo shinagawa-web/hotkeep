@@ -1,6 +1,4 @@
 # Checks what Valkey does at a limit for its encodings, which hotkeep does not have
-type/stream: XADD with LIMIT consecutive calls
-type/stream: XTRIM with LIMIT delete entries no more than limit
 type/path_hash: PHSCAN handles payload promotion between calls
 type/stream: XADD with ~ MAXLEN and LIMIT can propagate correctly
 type/stream: XADD with ~ MINID and LIMIT can propagate correctly
@@ -24,30 +22,21 @@ type/zset: ZADD overflows the maximum allowed elements in a listpack - single
 type/zset: ZADD overflows the maximum allowed elements in a listpack - multiple
 type/zset: ZADD overflows the maximum allowed elements in a listpack - single_multiple
 type/zset: Lex range commands agree across encodings on mixed-score sets
-type/stream: XTRIM with ~ is limited
 
 # Needs another DEBUG command that hotkeep does not have
 expire: Active expiration triggers hashtable shrink
 replybufsize: verify reply buffer limits
-cluster/cluster-multiple-meets: Multiple MEETs from Node 1 to Node 0 should work
 cluster/slot-ownership: Primary lost a slot during the manual failover pausing
 
 # Reads what is sent to a replica, with the command SYNC and settings that hotkeep does not have
 type/list: Command being unblocked cause another command to get unblocked execution order test
 type/string: MSETEX propagate as MSETEX with PXAT to replica
-type/set: SPOP new implementation: code path #1 propagate as DEL or UNLINK
-dump: RESTORE should not store key that are already expired, with REPLACE will propagate it as DEL or UNLINK
 expire: All TTL in commands are propagated as absolute timestamp in replication stream
-scripting: SPOP: We can call scripts rewriting client->argv from Lua
 
 # Reads the append only file of Valkey
 type/stream: XADD/XTRIM strip redundant LIMIT when rewriting for propagation
 type/stream: XADD/XTRIM strip every repeated LIMIT when rewriting for propagation
 other: EXPIRES after AOF reload (without rewrite)
-
-# Restores a payload in a format of Redis that hotkeep does not read
-type/stream-cgroups: Loading from legacy (Redis <= v6.2.x, rdb_ver < 10) persistence
-type/stream-cgroups: Loading from legacy (Redis <= v7.0.x, rdb_ver < 11) persistence
 
 # Checks the address of an object in memory
 type/incr: INCR can modify objects in-place
