@@ -33,6 +33,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("aclfile", "string", &["immutable"]),
     ("appendonly", "bool", &["deny-loading"]),
     (zone::SETTING, "string", &[]),
+    ("client-query-buffer-limit", "numeric", &["debug"]),
     ("cluster-allow-replica-migration", "bool", &[]),
     ("cluster-announce-hostname", "string", &[]),
     ("cluster-databases", "numeric", &["immutable"]),
@@ -70,6 +71,7 @@ fn list_names() -> Vec<&'static str> {
     let aliases = ALIASES.iter().map(|(alias, _)| *alias);
     let mut names: Vec<_> = measured.chain(others).chain(aliases).collect();
     names.sort_unstable();
+    names.dedup();
     names
 }
 

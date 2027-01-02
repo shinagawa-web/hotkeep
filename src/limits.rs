@@ -1,6 +1,7 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use libc::{RLIMIT_NOFILE, getrlimit, rlimit, setrlimit};
@@ -10,9 +11,13 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use crate::clients::Client;
-use crate::counts::{self, REJECTED, REJECTED_PREFERRED};
-use crate::measures::{MOST_CLIENTS, RESERVED, SETTINGS, Setting, hold};
-use crate::{Outcome, cluster, is_same, mode, start};
+use crate::counts::{self, REJECTED, REJECTED_PREFERRED, TOO_LONG};
+use crate::measures::{
+    CLIENT_MEMORY, MOST_CLIENTS, MOST_UNREAD, RESERVED, SETTINGS, Setting, hold,
+};
+use crate::{
+    MEMORY_LIMIT, Outcome, cluster, is_same, mode, parse_number, read_memory_limit, start,
+};
 
 const OWN_FILES: i64 = 32;
 const TOO_MANY: &str = "-ERR max number of clients reached\r\n";
@@ -21,6 +26,10 @@ const LINK: &[u8] = b"$14\r\nHOTKEEP";
 const LINK_START: usize = 128;
 const LOOK_LIMIT: Duration = Duration::from_millis(100);
 const WRONG_SUBNET: &str = "Invalid IP address or CIDR subnet in priority-subnets";
+
+const LEAST_CLIENT_MEMORY: usize = 128 << 10;
+const WRONG_MEMORY: &str = "argument must be a memory or percent value";
+const TOO_MANY_PERCENT: &str = "percentage argument must be less or equal to 100";
 
 static LOOKS: Semaphore = Semaphore::const_new(16);
 static PREFERRED: Mutex<Preferred> = Mutex::new(Preferred {
@@ -95,6 +104,45 @@ pub fn has_place(all: usize, preferred: usize, is_preferred: bool) -> bool {
 
 pub fn most_clients() -> usize {
     SETTINGS[MOST_CLIENTS].get() as usize
+}
+
+pub fn most_unread(queued: Option<usize>) -> usize {
+    let most = SETTINGS[MOST_UNREAD].get() as usize;
+    queued.map_or(usize::MAX - 1, |queued| most.saturating_sub(queued))
+}
+
+pub fn read_client_memory(text: &[u8]) -> Result<i64, &'static str> {
+    if let Some(percent) = text.strip_suffix(b"%") {
+        let percent = parse_number(percent, 0..=i64::MAX).ok_or(WRONG_MEMORY)?;
+        return (percent <= 100).then_some(-percent).ok_or(TOO_MANY_PERCENT);
+    }
+    let text = [text, b"0"][usize::from(text.is_empty())];
+    let size = str::from_utf8(text).ok().and_then(read_memory_limit);
+    i64::try_from(size.ok_or(WRONG_MEMORY)?).or(Err(TOO_MANY_PERCENT))
+}
+
+pub fn show_client_memory() -> String {
+    let limit = SETTINGS[CLIENT_MEMORY].get();
+    let sign = ["", "%"][usize::from(limit < 0)];
+    format!("{}{sign}", limit.abs())
+}
+
+pub fn most_client_memory() -> Option<usize> {
+    let limit = SETTINGS[CLIENT_MEMORY].get();
+    let size = limit.unsigned_abs() as usize;
+    let most = match limit {
+        0.. => size,
+        _ => MEMORY_LIMIT.load(Relaxed) / 100 * size,
+    };
+    (most > 0).then_some(most.max(LEAST_CLIENT_MEMORY))
+}
+
+pub fn check_unread(length: usize, most: usize) -> io::Result<()> {
+    if length > most {
+        counts::add(TOO_LONG, 1);
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
 }
 
 fn read_open_files() -> rlimit {

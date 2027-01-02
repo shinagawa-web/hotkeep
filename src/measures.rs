@@ -12,8 +12,8 @@ use crate::clients::{self, Client};
 use crate::commands::{self, Shards};
 use crate::counts::add_to_command;
 use crate::{
-    Key, NAME_LIMIT, QUEUED, REPLIES_LIMIT, channels, parse_number, random, read_memory_limit,
-    replicas, settings, slot_stats,
+    Key, NAME_LIMIT, QUEUED, REPLIES_LIMIT, channels, limits, parse_number, random,
+    read_memory_limit, replicas, settings, slot_stats,
 };
 
 pub const MONITORED: u8 = 1;
@@ -94,6 +94,8 @@ settings! {
     "stream-node-max-entries" => 100, 0..=i64::MAX;
     "lfu-decay-time" => 1, 0..=0x7fff_ffff;
     "shutdown-timeout" => 10, 0..=0x7fff_ffff;
+    "client-query-buffer-limit" => 1 << 30, 1_048_576..=i64::MAX;
+    "maxmemory-clients" => 0, -100..=i64::MAX;
 }
 const LATENCY: usize = 6;
 const TOP: usize = 7;
@@ -113,6 +115,8 @@ pub const MOVES_KEPT: usize = 20;
 pub const STREAM_ENTRIES: usize = 21;
 pub const DECAY_TIME: usize = 22;
 pub const ENDING_TIME: usize = 23;
+pub const MOST_UNREAD: usize = 24;
+pub const CLIENT_MEMORY: usize = 25;
 
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];
@@ -228,6 +232,9 @@ impl Setting {
     }
 
     pub fn read(&self, text: &[u8]) -> Result<i64, String> {
+        if self.name == SETTINGS[CLIENT_MEMORY].name {
+            return Ok(limits::read_client_memory(text)?);
+        }
         let (least, most) = (self.least, self.most);
         let number = self.read_number(text)?;
         i64::try_from(number)
@@ -239,7 +246,11 @@ impl Setting {
     }
 
     fn read_number(&self, text: &[u8]) -> Result<i128, &'static str> {
-        if self.name == SETTINGS[BACKLOG_SIZE].name {
+        if [BACKLOG_SIZE, MOST_UNREAD]
+            .map(|size| SETTINGS[size].name)
+            .contains(&self.name)
+        {
+            let text = [text, b"0"][usize::from(text.is_empty())];
             let size = str::from_utf8(text).ok().and_then(read_memory_limit);
             return size
                 .map(|size| size as i128)
