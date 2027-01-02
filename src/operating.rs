@@ -17,6 +17,7 @@ use crate::{
 
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
 static REMOVES_EXPIRED: AtomicBool = AtomicBool::new(true);
+static IN_SCRIPTS: AtomicBool = AtomicBool::new(false);
 
 const MANY: usize = usize::MAX;
 const POPULATE_LIMIT: i64 = 100_000_000;
@@ -33,6 +34,13 @@ const BAD_REPLICAS: &str = "-ERR value is out of range, value must between 0 and
 const BAD_TIMEOUT: &str = "-ERR timeout is not an integer or out of range\r\n";
 const NEGATIVE_TIMEOUT: &str = "-ERR timeout is negative\r\n";
 const NO_KEY: &str = "-ERR no such key\r\n";
+const NO_KIND: &str = "-ERR Wrong protocol type name. Please use one of the following: \
+    string|integer|double|bignum|null|array|set|map|attrib|push|verbatim|true|false\r\n";
+const NO_PUSH: &str = "-ERR RESP2 is not supported by this command\r\n";
+const ATTRIBUTE: &str = "|1\r\n$14\r\nkey-popularity\r\n*2\r\n$7\r\nkey:123\r\n:90\r\n";
+const AFTER_ATTRIBUTE: &str = "$39\r\nSome real reply following the attribute\r\n";
+const WITH_PUSH: &str = "$40\r\nSome real reply following the push reply\r\n\
+    >2\r\n$16\r\nserver-cpu-usage\r\n:42\r\n";
 const BIG_NUMBER: &str = "1234567999999999999999999999999999999";
 const OTHER_SETTINGS: [&str; 9] = [
     "lua-time-limit",
@@ -49,6 +57,10 @@ const OTHER_SETTINGS: [&str; 9] = [
 pub fn removal_time() -> i64 {
     let removes = REMOVES_EXPIRED.load(Relaxed) && !replicas::leaves_ended();
     [NEVER, now()][usize::from(removes)]
+}
+
+pub fn is_open_to_scripts(name: &[u8]) -> bool {
+    name == b"DEBUG" && IN_SCRIPTS.load(Relaxed)
 }
 
 pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
@@ -450,6 +462,7 @@ fn debug(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) 
             let time = Duration::try_from_secs_f64(seconds.unwrap_or_default());
             measures::sleep_for_all(time.unwrap_or_default());
         }
+        b"SET-DISABLE-DENY-SCRIPTS" => IN_SCRIPTS.store(**word != *b"0", Relaxed),
         b"POPULATE" => populate(word, &words[2..], held)?,
         _ => {
             let is_known = subcommand == b"SET-ACTIVE-EXPIRE";
@@ -494,8 +507,12 @@ fn show_kind(kind: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()> {
     let is_new = protocol == 3;
     let choose = |old: &str, new: &str| [old, new][usize::from(is_new)].to_string();
     let text = match &*kind.to_ascii_lowercase() {
+        b"string" => "$11\r\nHello World\r\n".into(),
+        b"integer" => ":12345\r\n".into(),
         b"double" => choose("$5\r\n3.141\r\n", ",3.141\r\n"),
+        b"array" => "*3\r\n:0\r\n:1\r\n:2\r\n".into(),
         b"true" => choose(":1\r\n", "#t\r\n"),
+        b"false" => choose(":0\r\n", "#f\r\n"),
         b"set" => format!("{}3\r\n:0\r\n:1\r\n:2\r\n", set_kind(protocol)),
         b"map" => {
             let (no, yes) = (choose(":0", "#f"), choose(":1", "#t"));
@@ -506,8 +523,13 @@ fn show_kind(kind: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()> {
             &format!("$37\r\n{BIG_NUMBER}\r\n"),
             &format!("({BIG_NUMBER}\r\n"),
         ),
+        b"attrib" => [choose("", ATTRIBUTE), AFTER_ATTRIBUTE.into()].concat(),
+        b"push" => is_new.then_some(WITH_PUSH).ok_or(NO_PUSH)?.into(),
+        b"verbatim" => {
+            return show_text("This is a verbatim\nstring", protocol, replies).ok_or("");
+        }
         kind => {
-            (kind == b"null").then_some(()).ok_or(SYNTAX_ERROR)?;
+            (kind == b"null").then_some(()).ok_or(NO_KIND)?;
             missing(protocol, replies);
             String::new()
         }
