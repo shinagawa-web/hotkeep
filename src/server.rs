@@ -10,8 +10,9 @@ use crate::slots::find_slot;
 use crate::{
     CLOCK, ERROR_LIMIT, Item, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome, POLICY,
     POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, channels, cluster, counts,
-    database_count, descriptions, events, functions, hash_key, help, lock_shard, measures, missing,
-    operating, parse_number, replicas, saving, scan, scripts, shorten, uses, wrong_number,
+    database_count, descriptions, documents, events, functions, hash_key, help, lock_shard,
+    measures, missing, operating, parse_number, replicas, saving, scan, scripts, shorten, uses,
+    wrong_number,
 };
 
 const MANY: usize = usize::MAX;
@@ -114,7 +115,7 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
         | (b"FUNCTION" | b"SCRIPT" | b"XGROUP" | b"XINFO", b"HELP")
         | (b"CONFIG", b"RESETSTAT")
         | (b"PUBSUB", b"NUMPAT") => 2..=2,
-        (b"COMMAND", b"INFO" | b"LIST")
+        (b"COMMAND", b"DOCS" | b"INFO" | b"LIST")
         | (b"FUNCTION", b"LIST")
         | (b"PUBSUB", b"CHANNELS" | b"NUMSUB" | b"SHARDCHANNELS" | b"SHARDNUMSUB") => 2..=MANY,
         (b"SCRIPT", b"KILL") | (b"FUNCTION", b"DUMP" | b"KILL" | b"STATS") => 2..=2,
@@ -413,6 +414,7 @@ pub fn run(
             Ok(names) => bulks('*', names.len(), names.into_iter(), replies)?,
             Err(error) => replies.extend(error.as_bytes()),
         },
+        (b"COMMAND", b"DOCS", [_, _, names @ ..]) => documents::write(names, protocol, replies)?,
         (b"COMMAND", _, [_, _, names @ ..]) if !names.is_empty() => {
             describe_commands(names.iter(), protocol, replies)?
         }

@@ -104,6 +104,8 @@ SLOTS
     Describe all commands.
 COUNT
     Count the commands.
+DOCS [<command-name> ...]
+    Show the group, arguments and subcommands of the named commands, or of all.
 GETKEYS <full-command>
     Find the keys in a command with its arguments.
 GETKEYSANDFLAGS <full-command>
