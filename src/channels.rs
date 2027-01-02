@@ -40,7 +40,7 @@ pub struct Inbox {
 
 struct Subscriber {
     queue: UnboundedSender<Message>,
-    waiting: Arc<AtomicUsize>,
+    waiting: Arc<[AtomicUsize; 2]>,
     task: Arc<OnceLock<AbortHandle>>,
 }
 
@@ -56,7 +56,9 @@ pub struct Subscriptions {
 impl Subscriber {
     fn send(&self, message: &Message) {
         let length = message.len() + MESSAGE_MEMORY;
-        if self.waiting.fetch_add(length, Relaxed) > WAITING_LIMIT {
+        let [count, memory] = &*self.waiting;
+        count.fetch_add(1, Relaxed);
+        if memory.fetch_add(length, Relaxed) > WAITING_LIMIT {
             self.task.get().inspect(|task| task.abort());
         } else {
             let _ = self.queue.send(message.clone());
@@ -162,7 +164,9 @@ impl Subscriptions {
         replies: &mut Vec<u8>,
     ) {
         let length = message.len() + MESSAGE_MEMORY;
-        self.subscriber.waiting.fetch_sub(length, Relaxed);
+        let [count, memory] = &*self.subscriber.waiting;
+        count.fetch_sub(1, Relaxed);
+        memory.fetch_sub(length, Relaxed);
         if let [ENDED, name @ ..] = &message[..] {
             self.end(name, protocol, replies);
             return;
