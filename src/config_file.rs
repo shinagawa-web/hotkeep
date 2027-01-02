@@ -234,7 +234,9 @@ fn fill(second: &Path, file: &File, text: &[u8]) -> io::Result<()> {
         opened.sync_all()?;
         fs::rename(second, &file.path)
     };
-    fill().inspect_err(|_| drop(fs::remove_file(second)))
+    let filled = fill();
+    let _ = fs::remove_file(second);
+    filled
 }
 
 fn replace(file: &File) -> io::Result<()> {
