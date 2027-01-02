@@ -2837,6 +2837,7 @@ fn remove_expired() -> ! {
         if looked != start.elapsed().as_secs() {
             looked = start.elapsed().as_secs();
             clients::end_idle();
+            clients::note_largest(looked);
         }
         saving::save_when_due();
         if !remove_due(operating::removal_time()) {

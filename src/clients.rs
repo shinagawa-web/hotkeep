@@ -91,6 +91,7 @@ const CALLS: usize = 10;
 const PEAK: usize = 11;
 const PEAK_START: usize = 12;
 const PEAK_SECONDS: usize = 5;
+const RECENT: usize = 8;
 const REPLY_BUFFER: usize = 16384;
 const KNOWN_FLAGS: &[u8] = b"bcdehirtuxABEHIMNOPRSTU";
 const END_PAUSE: Duration = Duration::from_millis(1);
@@ -102,6 +103,7 @@ const BAD_ID: &str = "-ERR client-id should be greater than 0\r\n";
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static CLIENTS: Mutex<BTreeMap<u64, Arc<Listed>>> = Mutex::new(BTreeMap::new());
+static LARGEST: Mutex<[[usize; 2]; RECENT]> = Mutex::new([[0; 2]; RECENT]);
 static PREFERRED: AtomicUsize = AtomicUsize::new(0);
 
 pub type Queued = [AtomicUsize; 3];
@@ -974,6 +976,20 @@ pub fn end_slow() {
             counts::add(TOO_SLOW, 1);
         }
     }
+}
+
+pub fn note_largest(second: u64) {
+    let mut largest = [0; 2];
+    for one in hold(&CLIENTS).values() {
+        let [unread, free, .., outside, _] = one.find_sizes();
+        largest = [largest[0].max(unread + free), largest[1].max(outside)];
+    }
+    hold(&LARGEST)[second as usize % RECENT] = largest;
+}
+
+pub fn recent_largest() -> [usize; 2] {
+    let largest = hold(&LARGEST);
+    [0, 1].map(|kind| largest.iter().map(|sizes| sizes[kind]).fold(0, usize::max))
 }
 
 pub fn end_idle() {
