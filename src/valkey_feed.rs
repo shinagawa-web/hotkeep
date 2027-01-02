@@ -7,7 +7,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use tokio::io::AsyncReadExt;
-use tokio::net::tcp::WriteHalf;
 use tokio::sync::Notify;
 use tokio::task::yield_now;
 
@@ -21,7 +20,7 @@ use crate::valkey_writer::{find_kind, write_content, write_length, write_text};
 use crate::{
     Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table, database_count,
     find_shard, find_table, functions, hash_key, hold, keys, parse_number, read_buffered,
-    read_request, send, shard_count,
+    read_request, send, shard_count, writer,
 };
 
 const START: &[u8] = b"VALKEY081";
@@ -212,7 +211,7 @@ pub async fn feed(
     asked: Asked,
     client: &Client,
     input: &mut Reader<'_>,
-    output: &mut WriteHalf<'_>,
+    output: &mut writer::Writer<'_>,
 ) -> Result<()> {
     let host = input.socket().peer_addr()?.ip().to_string();
     client.listed.set(REPLICA, true);
@@ -281,7 +280,7 @@ impl Feed {
         state: &State,
         announced: &Announced,
         copying: Copying,
-        output: &mut WriteHalf<'_>,
+        output: &mut writer::Writer<'_>,
     ) -> io::Result<()> {
         hold(&self.merge).note_start();
         backlog::note_place(self.client, state.last + 1);
@@ -320,7 +319,7 @@ impl Feed {
         &self,
         state: &State,
         takes_mark: bool,
-        output: &mut WriteHalf<'_>,
+        output: &mut writer::Writer<'_>,
     ) -> io::Result<()> {
         let mark = new_name();
         let mut writer = Writer::new(takes_mark)?;
@@ -357,7 +356,7 @@ impl Feed {
         Some(())
     }
 
-    async fn write_waiting(&self, output: &mut WriteHalf<'_>) -> io::Result<()> {
+    async fn write_waiting(&self, output: &mut writer::Writer<'_>) -> io::Result<()> {
         self.update(|follower| follower.is_copied = true);
         loop {
             let mut bytes = mem::take(&mut hold(&self.merge).ready);
@@ -607,7 +606,7 @@ impl Writer {
         self.summed = self.bytes.len();
     }
 
-    async fn pass(&mut self, output: &mut WriteHalf<'_>) -> io::Result<()> {
+    async fn pass(&mut self, output: &mut writer::Writer<'_>) -> io::Result<()> {
         self.add_up();
         self.summed = 0;
         match &mut self.spare {
@@ -628,7 +627,7 @@ impl Spare {
         Ok(Spare { name, file })
     }
 
-    async fn send(&self, output: &mut WriteHalf<'_>) -> io::Result<()> {
+    async fn send(&self, output: &mut writer::Writer<'_>) -> io::Result<()> {
         let mut file = File::open(&self.name)?;
         let length = file.metadata()?.len();
         send(output, &mut format!("${length}\r\n").into_bytes()).await?;
