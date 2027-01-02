@@ -58,6 +58,8 @@ use unused::{Candidate, SAMPLES};
 use watch::{Mark, Watching};
 use whole::{Whole, read_whole};
 
+#[allow(dead_code)]
+mod backlog;
 mod bit_fields;
 mod bit_operations;
 mod bits;
