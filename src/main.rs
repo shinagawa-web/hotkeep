@@ -2442,7 +2442,7 @@ fn main() -> Result<()> {
         users::set_password(&password);
         *hold(&PASSWORD) = password;
     }
-    if let Some(path) = user_file::PATH.get() {
+    if let Some(path) = user_file::find_path() {
         user_file::load(path)?;
     }
     let is_safe = users::needs_login() || addresses.iter().all(IpAddr::is_loopback);
@@ -2535,7 +2535,6 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
             "--maxmemory-policy" => {
                 POLICY.store(read_memory_policy(value.as_bytes()).ok()?, Relaxed);
             }
-            "--aclfile" if value.is_empty() => {}
             "--aclfile" => user_file::PATH.set(value.clone()).ok()?,
             "--cluster-config-file" => settings.file = value.clone(),
             "--repl-ping-replica-period"
