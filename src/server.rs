@@ -271,9 +271,7 @@ pub fn read_setting(name: &str) -> String {
         "cluster-databases" => "1".into(),
         "cluster-preferred-endpoint-type" => cluster::show_endpoint(),
         "cluster-forward-requests" => cluster::FORWARDS.show(),
-        "cluster-replica-no-failover" | "cluster-slave-no-failover" => {
-            cluster::STAYS_REPLICA.show()
-        }
+        "cluster-replica-no-failover" | "cluster-slave-no-failover" => cluster::show_failover(),
         "cluster-require-full-coverage" => cluster::NEEDS_ALL_SLOTS.show(),
         "databases" => database_count().to_string(),
         "dbfilename" => saving::show_file(),

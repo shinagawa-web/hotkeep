@@ -94,6 +94,7 @@ static HOST_NAME: Mutex<String> = Mutex::new(String::new());
 static ADDRESS: Mutex<Option<IpAddr>> = Mutex::new(None);
 static TITLE: Mutex<String> = Mutex::new(String::new());
 static ENDPOINT: AtomicU8 = AtomicU8::new(0);
+static STAYS_REPLICA: AtomicU8 = AtomicU8::new(0);
 static IS_ON: AtomicBool = AtomicBool::new(false);
 static IS_HOLDING: AtomicBool = AtomicBool::new(false);
 static HOLDS_SOME: AtomicBool = AtomicBool::new(false);
@@ -118,10 +119,6 @@ pub static JOINS_TAKERS: Switch = Switch {
     name: "cluster-allow-replica-migration",
     is_on: AtomicBool::new(true),
 };
-pub static STAYS_REPLICA: Switch = Switch {
-    name: "cluster-replica-no-failover",
-    is_on: AtomicBool::new(false),
-};
 /// Whether requests for other servers are passed on to them.
 pub static FORWARDS: Switch = Switch {
     name: "cluster-forward-requests",
@@ -138,13 +135,18 @@ static CLOSES_AT_DROPS: AtomicBool = AtomicBool::new(false);
 const NAME_SETTING: &str = "cluster-announce-hostname";
 const ADDRESS_SETTING: &str = "cluster-announce-ip";
 const TITLE_SETTING: &str = "cluster-announce-human-nodename";
-pub const TEXT_SETTINGS: [&str; 4] = [
+const FAILOVER_SETTING: &str = "cluster-replica-no-failover";
+pub const TEXT_SETTINGS: [&str; 5] = [
     NAME_SETTING,
     "cluster-preferred-endpoint-type",
     ADDRESS_SETTING,
     TITLE_SETTING,
+    FAILOVER_SETTING,
 ];
 pub const ENDPOINTS: [&str; 3] = ["ip", "hostname", "unknown-endpoint"];
+/// The last one is how hotkeep always does it: a replica without data never takes over by itself.
+pub const FAILOVERS: [&str; 3] = ["no", "yes", "if-empty"];
+const ALWAYS: u8 = 1;
 const BY_ADDRESS: u8 = 0;
 const BY_NAME: u8 = 1;
 const LONGEST_NAME: usize = 255;
@@ -152,7 +154,9 @@ const LONG_NAME: &str = "Hostnames must be less than 256 characters";
 const BAD_NAME: &str = "Hostnames may only contain alphanumeric characters, hyphens or dots";
 const BAD_ADDRESS: &str = "argument must be an IP address";
 const BAD_TITLE: &str = "Announced human node name contained invalid character";
-const NOT_IN_TITLES: &[u8] = b"!#$%&()*+:;<>?@[]^{|}~";
+const LAST_NOT_IN_TITLES: u8 = b',';
+const NOT_IN_TITLES: &[u8] = b";<=>?@[]^{|}~\\\x7f";
+const BAD_FAILOVER: &str = "argument(s) must be one of the following: no, yes, if-empty";
 const BAD_ENDPOINT: &str =
     "argument(s) must be one of the following: ip, hostname, unknown-endpoint";
 const NOBODY: u8 = 0;
@@ -186,6 +190,7 @@ pub enum Text {
     Name(String),
     Address(Option<IpAddr>),
     Title(String),
+    Failover(u8),
     Endpoint(u8),
 }
 
@@ -278,7 +283,6 @@ pub fn find_switch(name: &str) -> Option<&'static Switch> {
     let switches = [
         &NEEDS_ALL_SLOTS,
         &JOINS_TAKERS,
-        &STAYS_REPLICA,
         &FORWARDS,
         &SERVES_STALE,
         &STOPS_WRITES,
@@ -313,8 +317,8 @@ fn read_address(text: &[u8]) -> Result<Text, &'static str> {
 }
 
 fn read_title(text: &[u8]) -> Result<Text, &'static str> {
-    let is_wrong = text.iter().any(|byte| NOT_IN_TITLES.contains(byte));
-    (!is_wrong).then_some(()).ok_or(BAD_TITLE)?;
+    let is_wrong = |byte: &u8| *byte <= LAST_NOT_IN_TITLES || NOT_IN_TITLES.contains(byte);
+    (!text.iter().any(is_wrong)).then_some(()).ok_or(BAD_TITLE)?;
     Ok(Text::Title(String::from_utf8_lossy(text).into()))
 }
 
@@ -325,9 +329,14 @@ pub fn read_text(name: &str, text: &[u8]) -> Result<Text, &'static str> {
         TITLE_SETTING => return read_title(text),
         _ => {}
     }
-    let mut kinds = ENDPOINTS.iter();
-    let kind = kinds.position(|kind| text.eq_ignore_ascii_case(kind.as_bytes()));
-    Ok(Text::Endpoint(kind.ok_or(BAD_ENDPOINT)? as u8))
+    let find = |kinds: [&str; 3]| {
+        let is_same = |kind: &str| text.eq_ignore_ascii_case(kind.as_bytes());
+        kinds.into_iter().position(is_same).map(|kind| kind as u8)
+    };
+    if name == FAILOVER_SETTING {
+        return Ok(Text::Failover(find(FAILOVERS).ok_or(BAD_FAILOVER)?));
+    }
+    Ok(Text::Endpoint(find(ENDPOINTS).ok_or(BAD_ENDPOINT)?))
 }
 
 pub fn set_text(text: Text) {
@@ -335,6 +344,7 @@ pub fn set_text(text: Text) {
         Text::Name(name) => *hold(&HOST_NAME) = name,
         Text::Address(address) => *hold(&ADDRESS) = address,
         Text::Title(title) => *hold(&TITLE) = title,
+        Text::Failover(kind) => STAYS_REPLICA.store(kind, Relaxed),
         Text::Endpoint(kind) => ENDPOINT.store(kind, Relaxed),
     }
 }
@@ -350,6 +360,10 @@ pub fn show_announced_address() -> String {
 
 pub fn show_title() -> String {
     hold(&TITLE).clone()
+}
+
+pub fn show_failover() -> String {
+    FAILOVERS[usize::from(STAYS_REPLICA.load(Relaxed))].into()
 }
 
 pub fn show_endpoint() -> String {
@@ -476,7 +490,7 @@ impl State {
         let own = self.cluster.own;
         let me = self.cluster.nodes.get_mut(&self.cluster.me)?;
         me.name = show_name();
-        me.stays_replica = STAYS_REPLICA.is_on();
+        me.stays_replica = STAYS_REPLICA.load(Relaxed) == ALWAYS;
         me.place.port = [port as u16, own.port][usize::from(port == 0)];
         me.place.bus_port = [bus_port as u16, own.bus_port][usize::from(bus_port == 0)];
         let found = [me.place.address, own.address][usize::from(self.is_announced)];

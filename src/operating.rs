@@ -56,9 +56,7 @@ const OTHER_SETTINGS: &[&str] = &[
     zone::SETTING,
     "cluster-allow-replica-migration",
     "cluster-forward-requests",
-    "cluster-replica-no-failover",
     "cluster-require-full-coverage",
-    "cluster-slave-no-failover",
     "cluster-slot-stats-enabled",
     "import-mode",
     "lazyfree-lazy-expire",
@@ -357,10 +355,11 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
             switches.push((switch, read.map_err(|error| format!("{start}{error}\r\n"))?));
             continue;
         }
-        if cluster::TEXT_SETTINGS.contains(&&*name)
+        let newer = settings::find_name(&name);
+        if cluster::TEXT_SETTINGS.contains(&newer)
             && let Some(value) = value
         {
-            let read = cluster::read_text(&name, value);
+            let read = cluster::read_text(newer, value);
             texts.push(read.map_err(|error| format!("{start}{error}\r\n"))?);
             continue;
         }

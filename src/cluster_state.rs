@@ -372,7 +372,7 @@ fn write_name(name: &str, stays_replica: bool, bytes: &mut Vec<u8>) {
     let parts = name.len().div_ceil(NAME_PART);
     bytes.extend(name.as_bytes());
     bytes.resize(bytes.len() + parts * NAME_PART - name.len(), 0);
-    bytes.push(parts as u8 | STAYS_REPLICA * u8::from(stays_replica));
+    bytes.push(parts as u8 | [0, STAYS_REPLICA][usize::from(stays_replica)]);
 }
 
 fn find_ranges(owners: &[Option<Id>]) -> Ranges {

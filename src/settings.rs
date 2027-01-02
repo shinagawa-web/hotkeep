@@ -45,7 +45,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("cluster-databases", "numeric", &["immutable"]),
     ("cluster-preferred-endpoint-type", "enum", &[]),
     ("cluster-forward-requests", "bool", &[]),
-    ("cluster-replica-no-failover", "bool", &[]),
+    ("cluster-replica-no-failover", "enum", &[]),
     ("cluster-require-full-coverage", "bool", &[]),
     ("cluster-slot-stats-enabled", "bool", &[]),
     ("daemonize", "bool", &["immutable"]),
@@ -117,6 +117,7 @@ fn describe(shown: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let choices: &[&str] = match name {
         "acl-pubsub-default" => &CHANNELS,
         "cluster-preferred-endpoint-type" => &cluster::ENDPOINTS,
+        "cluster-replica-no-failover" => &cluster::FAILOVERS,
         valkey_format::SETTING => &valkey_format::CHECKS,
         _ => &POLICIES,
     };
