@@ -152,7 +152,10 @@ fn the_third_protocol_has_maps() {
     run(&mut connection, "ACL SETROLE reader +get", OK);
     ask(&mut connection, &["HELLO 3"]);
     let log = ask(&mut connection, &["ACL LOG"]);
-    assert!(log.starts_with("*1\r\n%10\r\n$5\r\ncount\r\n:1\r\n"), "{log}");
+    assert!(
+        log.starts_with("*1\r\n%10\r\n$5\r\ncount\r\n:1\r\n"),
+        "{log}"
+    );
     assert!(log.contains("\r\n$11\r\nage-seconds\r\n,"), "{log}");
     let role = ask(&mut connection, &["ACL GETROLE reader"]);
     assert!(role.starts_with("%6\r\n$8\r\ncommands\r\n"), "{role}");
@@ -165,8 +168,13 @@ fn wrong_values_of_the_setting_for_channels() {
     let error = "-ERR CONFIG SET failed (possibly related to argument 'acl-pubsub-default') - \
         argument(s) must be one of the following: ";
     let reply = ask(&mut connection, &["CONFIG SET acl-pubsub-default all"]);
-    let names = reply.strip_prefix(error).unwrap_or_else(|| panic!("{reply}"));
-    assert!(names.contains("allchannels") && names.contains("resetchannels"), "{reply}");
+    let names = reply
+        .strip_prefix(error)
+        .unwrap_or_else(|| panic!("{reply}"));
+    assert!(
+        names.contains("allchannels") && names.contains("resetchannels"),
+        "{reply}"
+    );
     let shown = b"*2\r\n$18\r\nacl-pubsub-default\r\n$13\r\nresetchannels\r\n";
     run(&mut connection, "CONFIG GET acl-pubsub-default", shown);
 }
