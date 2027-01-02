@@ -20,6 +20,7 @@ use crate::clients::{Client, Listed};
 use crate::commands::find_shards;
 use crate::measures::hold;
 use crate::parts::Command;
+use crate::repeated::Repeated;
 use crate::replicas::{find_redirect, first_of, is_following};
 use crate::sorted_set::read_float;
 use crate::users::{self, User};
@@ -285,10 +286,12 @@ fn answer(waiter: &Arc<Waiter>, mut held: Locks) -> Option<()> {
             reply.extend(OUT_OF_MEMORY.as_bytes());
         } else {
             let command = Command::read(name, request, &mut held);
+            let repeated = Repeated::read(name, request, &mut held);
             let watch = events::Watch::start(name, request, &mut held);
             try_now(name, request, waiter.protocol, &mut held, &mut reply)?;
             watch.into_iter().for_each(events::Watch::end);
             command.and_then(|command| command.note(name, &mut held, &reply));
+            repeated.and_then(|repeated| repeated.note(&mut held));
         }
         drop(held);
         let _ = sender.send(reply);

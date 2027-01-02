@@ -24,6 +24,7 @@ const PLAIN: &[&str] = &[
     slot_stats::SETTING,
     "import-mode",
     "lazyfree-lazy-expire",
+    "lazyfree-lazy-server-del",
     valkey_format::SETTING,
 ];
 const QUOTED: &[&str] = &[

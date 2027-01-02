@@ -1,6 +1,7 @@
 use crate::parts::lock;
 use crate::replicas::{self, Changes};
 use crate::valkey_words::is_hyperloglog;
+use crate::valkey_writer::write_dump;
 use crate::{
     Item, Key, Locks, NEVER, SHARDS, View, commands, find_shard, hash_key, now, parse_number,
 };
@@ -55,6 +56,19 @@ fn leave_out_times(request: &[Key]) -> Option<(Vec<Key>, Option<usize>)> {
 }
 
 impl Texts {
+    fn take_value(&mut self, item: &Item) -> Option<()> {
+        let mut bytes = Vec::new();
+        write_dump(item.value(), &mut bytes).ok()?;
+        let end = replicas::end(item);
+        self.words[2] = end.to_string().into_bytes().into();
+        self.words[3] = bytes.into();
+        let is_end = |word: &Key| is_one_of(word, &[b"ABSTTL"]);
+        if end > 0 && !self.words[4..].iter().any(is_end) {
+            self.words.push(b"ABSTTL"[..].into());
+        }
+        Some(())
+    }
+
     pub fn read(name: &[u8], request: &[Key], held: &mut Locks) -> Option<Texts> {
         if !replicas::are_all_of_valkey() {
             return None;
@@ -62,7 +76,7 @@ impl Texts {
         let (mut words, time) = match name {
             b"SET" => (leave_out_get(request)?, None),
             b"MSETEX" => leave_out_times(request)?,
-            b"SETNX" => (request.to_vec(), None),
+            b"RESTORE" | b"SETNX" => (request.to_vec(), None),
             _ if COUNTING.contains(&name) => (request.to_vec(), None),
             _ => return None,
         };
@@ -73,7 +87,6 @@ impl Texts {
             .map(place)
             .collect();
         lock(keys.iter().map(|(number, _)| *number), held)?;
-        (name != b"MSETEX" || replicas::are_copied()).then_some(())?;
         let is_known = |(number, key): &(usize, Key)| can_repeat(held, *number, key);
         keys.iter().all(is_known).then_some(())?;
         held.is_noted_later = true;
@@ -87,6 +100,9 @@ impl Texts {
         let end = items.first()?.expiry();
         let mut whole = Changes::default();
         items.iter().for_each(|item| whole.put(item));
+        if &*self.words[0] == b"RESTORE" {
+            self.take_value(items.first()?)?;
+        }
         if let Some(time) = self.time {
             if !is_one_of(&self.words[time], &[b"PXAT"]) {
                 self.words[time] = b"PXAT"[..].into();

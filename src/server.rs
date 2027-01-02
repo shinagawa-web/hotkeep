@@ -35,6 +35,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "dir",
     "import-mode",
     "lazyfree-lazy-expire",
+    "lazyfree-lazy-server-del",
     "lua-time-limit",
     "masteruser",
     "maxmemory",
@@ -260,6 +261,7 @@ pub fn read_setting(name: &str) -> String {
             directory.to_string_lossy().into()
         }
         "lazyfree-lazy-expire" => operating::show_switch(&operating::FREES_LATER),
+        "lazyfree-lazy-server-del" => operating::show_switch(&operating::DELETES_LATER),
         "masteruser" | "primaryuser" => replicas::show_user(),
         "maxmemory" => MEMORY_LIMIT.load(Relaxed).to_string(),
         "maxmemory-policy" => POLICY_NAMES[usize::from(POLICY.load(Relaxed))].into(),

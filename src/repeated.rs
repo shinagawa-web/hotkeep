@@ -26,11 +26,16 @@ pub struct Repeated {
     first_end: i64,
 }
 
+pub fn moves_as_one(name: &[u8]) -> bool {
+    let is_move = [&b"BLMOVE"[..], b"BRPOPLPUSH", b"LMOVE", b"RPOPLPUSH"].contains(&name);
+    is_move && replicas::are_all_of_valkey() && replicas::are_copied()
+}
+
 fn can_repeat(name: &[u8], request: &[Key]) -> bool {
     match name {
         b"RENAME" | b"RENAMENX" | b"COPY" | b"MOVE" => true,
         b"SORT" => request.len() > 3 && !sort::reads_other_keys(name, &request[1], &request[2..]),
-        _ => FROM_OTHER_KEYS.contains(&name),
+        _ => FROM_OTHER_KEYS.contains(&name) || moves_as_one(name),
     }
 }
 
@@ -44,6 +49,11 @@ fn rewrite(name: &[u8], request: &[Key], database: usize) -> Option<Vec<u8>> {
                 b"COPY",
                 &[&[&*request[1], &request[2]], &options[..]].concat(),
             )
+        }
+        b"BLMOVE" | b"BRPOPLPUSH" => {
+            let words = request[1..request.len() - 1].iter();
+            let words: Vec<_> = words.map(|word| &**word).collect();
+            join(&name[1..], &words)
         }
         b"MOVE" => join(b"MOVE", &[&request[1], &request[2], b"REPLACE"]),
         _ => Some(write(name, request)),

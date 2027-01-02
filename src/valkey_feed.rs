@@ -514,6 +514,10 @@ impl Merge {
                 self.pass_texts(bytes, &request[1..]);
                 return Ok(());
             }
+            b"MSETEX" => {
+                self.pass_texts_with_end(bytes, request);
+                return Ok(());
+            }
             _ => commands::find_shards(name, request).map_or(Vec::new(), Shards::list),
         };
         let held = shards.iter().filter(|shard| self.has_change(**shard));
@@ -529,17 +533,31 @@ impl Merge {
         self.copied[shard].is_none_or(|copied| self.next <= copied)
     }
 
-    fn pass_texts(&mut self, bytes: &[u8], texts: &[Key]) {
+    fn find_new<'a>(&self, texts: &'a [Key]) -> Vec<&'a [u8]> {
         let (pairs, _) = texts.as_chunks::<2>();
         let is_new = |[key, _]: &&[Key; 2]| !self.has_change(find_shard(hash_key(key)));
         let new = pairs.iter().filter(is_new).flatten();
-        let words: Vec<&[u8]> = [&b"MSET"[..]]
-            .into_iter()
-            .chain(new.map(|word| &**word))
-            .collect();
+        new.map(|word| &**word).collect()
+    }
+
+    fn pass_texts(&mut self, bytes: &[u8], texts: &[Key]) {
+        let new = self.find_new(texts);
+        self.pass_new(bytes, &[&b"MSET"[..]], &new, &[]);
+    }
+
+    fn pass_texts_with_end(&mut self, bytes: &[u8], request: &[Key]) {
+        let count = parse_number(&request[1], 1..=i64::MAX).unwrap_or_default() as usize;
+        let (texts, options) = request[2..].split_at(2 * count);
+        let new = self.find_new(texts);
+        let count = (new.len() / 2).to_string();
+        self.pass_new(bytes, &[b"MSETEX", count.as_bytes()], &new, options);
+    }
+
+    fn pass_new(&mut self, bytes: &[u8], start: &[&[u8]], new: &[&[u8]], options: &[Key]) {
         let before = self.ready.len();
-        if words.len() > 1 {
-            write_request(&words, &mut self.ready);
+        if !new.is_empty() {
+            let options: Vec<_> = options.iter().map(|word| &**word).collect();
+            write_request(&[start, new, &options].concat(), &mut self.ready);
         }
         self.debt += bytes.len() - (self.ready.len() - before);
     }

@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering::Relaxed;
+
 use crate::hyperloglog::{for_valkey, is_own};
 use crate::parts::{PART_OF_GROUP, lock};
 use crate::replicas::{Changes, are_all_of_valkey, end};
@@ -5,7 +7,8 @@ use crate::stream::Stream;
 use crate::stream_groups::Readers;
 use crate::valkey_writer::write_dump;
 use crate::{
-    Group, Item, Key, Locks, SHARDS, View, backlog, commands, find_shard, hash_key, read_buffered,
+    Group, Item, Key, Locks, SHARDS, View, backlog, commands, find_shard, hash_key, operating,
+    read_buffered,
 };
 
 const UNKNOWN: [&[u8]; 6] = [
@@ -21,11 +24,16 @@ const CLAIMING: [&[u8]; 2] = [b"XAUTOCLAIM", b"XCLAIM"];
 
 const DELETING: [&[u8]; 3] = [b"DEL", b"DELIFEQ", b"GETDEL"];
 
+fn is_deleting(name: &[u8]) -> bool {
+    let is_lazy = operating::DELETES_LATER.load(Relaxed);
+    DELETING.contains(&name) || (!is_lazy && [&b"RESTORE"[..], b"SPOP"].contains(&name))
+}
+
 pub struct Deleted(Vec<(usize, Key)>);
 
 impl Deleted {
     pub fn read(name: &[u8], request: &[Key], held: &mut Locks) -> Option<Deleted> {
-        if !backlog::is_on() || !DELETING.contains(&name) {
+        if !backlog::is_on() || !is_deleting(name) {
             return None;
         }
         let first = held.database * SHARDS;
