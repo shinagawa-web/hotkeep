@@ -202,7 +202,7 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--repl-backlog-size <bytes>] \
     [--min-replicas-to-write <number>] [--min-replicas-max-lag <seconds>] \
     [--replica-serve-stale-data yes|no] \
-    [--lfu-decay-time <minutes>] \
+    [--lfu-decay-time <minutes>] [--lfu-log-factor <number>] \
     [--latency-tracking yes|no] [--latency-tracking-info-percentiles <number> ...] \
     [--shutdown-timeout <seconds>] [--stop-writes-on-bgsave-error yes|no] \
     [--client-query-buffer-limit <bytes>] \

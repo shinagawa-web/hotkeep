@@ -103,6 +103,7 @@ settings! {
     "cluster-announce-bus-port" => 0, 0..=65_535;
     "timeout" => 0, 0..=0x7fff_ffff;
     "tcp-keepalive" => 300, 0..=0x7fff_ffff;
+    "lfu-log-factor" => 10, 0..=0x7fff_ffff;
 }
 const LATENCY: usize = 6;
 const TOP: usize = 7;
@@ -130,6 +131,7 @@ pub const ANNOUNCED_PORT: usize = 28;
 pub const ANNOUNCED_BUS_PORT: usize = 29;
 pub const IDLE_TIME: usize = 30;
 pub const ALIVE_TIME: usize = 31;
+pub const LOG_FACTOR: usize = 32;
 
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];
