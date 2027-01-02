@@ -661,7 +661,7 @@ fn add(key: &mut Key, elements: &[Key], held: &mut Locks) -> Option<Outcome<bool
     let is_new = shard.get(hash, key).is_none();
     let mut replaced = None;
     if is_new {
-        replaced = shard.insert(hash, key.clone(), Value::Text(MARK.into()), NEVER);
+        replaced = shard.insert(hash, key.clone(), Value::Text(shared::NEW.into()), NEVER);
     }
     let found = shard.find(hash, key)?;
     let item = &mut shard.rows.items[found];
@@ -792,7 +792,14 @@ fn merge_shared(hashes: &[u64], keys: &mut [Key], held: &mut Locks) -> Option<Op
     if merge_shared_in_place(hashes, keys, held).is_some() {
         return Some(None);
     }
-    let merged = shared::merge(find_texts(hashes, keys, held));
+    let texts = find_texts(hashes, keys, held);
+    let target = held[&find_shard(hashes[0])].get(hashes[0], &keys[0]);
+    let target = target.and_then(|item| match item.value() {
+        View::Text(text) if shared::is_shared(text) => Some(text),
+        _ => None,
+    });
+    let mut merged = target.unwrap_or(shared::NEW).to_vec();
+    shared::merge(&mut merged, &texts);
     store(&mut keys[0], &merged, held)
 }
 
