@@ -28,8 +28,8 @@ use crate::{
     BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, View, backlog, blocking, bulk, bulks, cluster, commands, database_count, failover,
     find_shard, functions, hash_key, hold, keys, now, operating, parse_number, pause, random,
-    read_buffered, read_line, read_request, send, shard_count, valkey_copy, valkey_words, values,
-    write_integer,
+    read_buffered, read_line, read_request, send, shard_count, valkey_copy, valkey_feed,
+    valkey_words, values, write_integer,
 };
 
 pub const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
@@ -546,6 +546,7 @@ pub fn are_copied() -> bool {
     replicas
         .values()
         .all(|replica| replica.is_copied.load(Relaxed))
+        && !valkey_feed::is_copying()
 }
 
 pub fn are_behind() -> bool {
@@ -638,6 +639,13 @@ pub fn accept(port: &Key, client: &mut Client, replies: &mut Vec<u8>) -> Option<
     client.follower = is_whole.then(|| port.clone());
     replies.extend([NO_LINK, "+OK\r\n"][usize::from(is_whole)].as_bytes());
     Some(())
+}
+
+pub fn has_whole(replies: &mut Vec<u8>) -> Option<bool> {
+    let primary = PRIMARY.lock().ok()?;
+    let is_whole = primary.as_ref().is_none_or(Primary::is_linked);
+    replies.extend([NO_LINK, ""][usize::from(is_whole)].as_bytes());
+    Some(is_whole)
 }
 
 pub async fn feed(
@@ -1198,7 +1206,10 @@ pub fn describe() -> Option<String> {
         None => lines.push("role:master".into()),
     }
     let replicas = REPLICAS.lock().ok()?;
-    lines.push(format!("connected_slaves:{}", replicas.len()));
+    lines.push(format!(
+        "connected_slaves:{}",
+        replicas.len() + valkey_feed::count_followers()
+    ));
     for (number, replica) in replicas.values().enumerate() {
         let (host, port) = (&replica.host, &replica.port);
         let state = ["send_bulk", "online"][usize::from(replica.is_copied.load(Relaxed))];
@@ -1207,6 +1218,15 @@ pub fn describe() -> Option<String> {
             "slave{number}:ip={host},port={port},state={state},offset={confirmed},lag=0"
         ));
     }
+    let mut number = replicas.len();
+    valkey_feed::visit_followers(|follower| {
+        let (host, port, offset) = (&follower.host, &follower.port, follower.offset);
+        let state = ["send_bulk", "online"][usize::from(follower.is_copied)];
+        lines.push(format!(
+            "slave{number}:ip={host},port={port},state={state},offset={offset},lag=0"
+        ));
+        number += 1;
+    });
     lines.push(format!("master_replid:{name}"));
     lines.push(format!("master_repl_offset:{offset}"));
     lines.push(format!("master_failover_state:{}", failover::state()));
@@ -1230,7 +1250,7 @@ pub fn describe_role(replies: &mut Vec<u8>) -> Option<()> {
     write!(
         replies,
         "*3\r\n$6\r\nmaster\r\n:{position}\r\n*{}\r\n",
-        replicas.len()
+        replicas.len() + valkey_feed::count_followers()
     )
     .ok()?;
     for replica in replicas.values() {
@@ -1242,5 +1262,14 @@ pub fn describe_role(replies: &mut Vec<u8>) -> Option<()> {
             replies,
         )?;
     }
+    valkey_feed::visit_followers(|follower| {
+        let offset = follower.offset.to_string();
+        bulks(
+            '*',
+            3,
+            [&follower.host, &follower.port, &offset].iter(),
+            replies,
+        );
+    });
     Some(())
 }
