@@ -658,9 +658,9 @@ pub fn note_settings() {
 fn count_good() -> usize {
     let first = now() - 1000 * SETTINGS[MOST_LAG].get();
     let replicas = hold(&REPLICAS);
-    let good = replicas.values().filter(|replica| {
-        replica.is_copied.load(Relaxed) && replica.heard.load(Relaxed) >= first
-    });
+    let good = replicas
+        .values()
+        .filter(|replica| replica.is_copied.load(Relaxed) && replica.heard.load(Relaxed) >= first);
     good.count() + valkey_feed::count_good(first)
 }
 

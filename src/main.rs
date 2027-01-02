@@ -920,8 +920,8 @@ impl Transaction {
             format!("-EXECABORT Transaction discarded because of: {reason}")
         });
         let redirect = find_redirect(client, || self.changes_data(), || self.reads_data());
-        client.is_refused = !is_changed
-            && (full.is_some() || refusal.is_some() || redirect.is_some());
+        client.is_refused =
+            !is_changed && (full.is_some() || refusal.is_some() || redirect.is_some());
         let refused = if is_changed {
             compared
         } else {
