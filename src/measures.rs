@@ -60,16 +60,16 @@ thread_local! {
 
 macro_rules! settings {
     ($($name:literal => $value:expr, $least:literal..=$most:expr;)*) => {
-        [$(Setting {
+        pub static SETTINGS: [Setting; [$($name),*].len()] = [$(Setting {
             name: $name,
             value: AtomicI64::new($value),
             least: $least,
             most: $most,
-        }),*]
+        }),*];
     };
 }
 
-pub static SETTINGS: [Setting; 21] = settings! {
+settings! {
     "commandlog-execution-slower-than" => 10_000, -1..=i64::MAX;
     "commandlog-request-larger-than" => 1 << 20, -1..=i64::MAX;
     "commandlog-reply-larger-than" => 1 << 20, -1..=i64::MAX;
@@ -91,7 +91,7 @@ pub static SETTINGS: [Setting; 21] = settings! {
     "min-replicas-to-write" => 0, 0..=0x7fff_ffff;
     "min-replicas-max-lag" => 10, 0..=0x7fff_ffff;
     "cluster-slot-migration-log-max-len" => 1000, 0..=i64::MAX;
-};
+}
 const LATENCY: usize = 6;
 const TOP: usize = 7;
 const PERCENTAGE: usize = 8;
