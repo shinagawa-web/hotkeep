@@ -31,7 +31,7 @@ const CERTIFICATES: [(&str, &str); 4] = [
     ),
     ("tls_ca_cert_serial", "tls_ca_cert_expires_in_seconds"),
 ];
-const NOT_IN_DEFAULT: [&[u8]; 3] = [b"commandstats", b"latencystats", b"tls"];
+const NOT_IN_DEFAULT: [&[u8]; 4] = [b"commandstats", b"latencystats", b"tls", b"cluster_info"];
 
 static RUN_ID: LazyLock<String> = LazyLock::new(|| cluster::new_id().to_string());
 static PROGRAM: LazyLock<String> = LazyLock::new(find_program);
@@ -39,7 +39,7 @@ static SYSTEM: LazyLock<String> = LazyLock::new(describe_system);
 
 type Describe = fn(bool) -> Option<String>;
 
-const SECTIONS: [(&[u8], Describe); 13] = [
+const SECTIONS: [(&[u8], Describe); 14] = [
     (b"server", |_| describe_server()),
     (b"tls", |_| describe_certificates()),
     (b"clients", |_| describe_clients()),
@@ -52,6 +52,7 @@ const SECTIONS: [(&[u8], Describe); 13] = [
     (b"errorstats", |_| calls::describe_errors()),
     (b"latencystats", |_| calls::describe_times()),
     (b"cluster", |_| describe_cluster()),
+    (b"cluster_info", |_| describe_details()),
     (b"keyspace", describe_keyspace),
 ];
 
@@ -290,6 +291,15 @@ fn describe_processor() -> Option<String> {
 fn describe_cluster() -> Option<String> {
     let is_on = i32::from(cluster::is_on()).to_string();
     write_section("Cluster", &[("cluster_enabled", is_on)])
+}
+
+fn describe_details() -> Option<String> {
+    let details = if cluster::is_on() {
+        cluster::describe()?
+    } else {
+        String::new()
+    };
+    Some(format!("# Cluster Info\r\n{details}"))
 }
 
 fn describe_keyspace(is_free: bool) -> Option<String> {
