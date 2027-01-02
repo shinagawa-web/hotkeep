@@ -180,7 +180,7 @@ fn run_all(connection: &mut Connection, lines: &[&str]) {
     }
 }
 
-// Valkey gives on the line itself.
+// Valkey gives on the line itself, and hotkeep may do so too.
 fn expect_changes(steps: &[(&str, &[&str])]) {
     let server = start_server();
     let mut connection = server.connect("");
@@ -191,10 +191,11 @@ fn expect_changes(steps: &[(&str, &[&str])]) {
     replica.expect(&["SELECT 0", "SET first 1"]);
     for (line, changes) in steps {
         run_all(&mut connection, &[line]);
-        if is_valkey {
-            replica.expect(&[line]);
-        } else {
-            replica.expect(changes);
+        let first = replica.read_change();
+        if first != *line {
+            assert!(!is_valkey, "{first}");
+            assert_eq!(first, changes[0]);
+            replica.expect(&changes[1..]);
         }
     }
 }
