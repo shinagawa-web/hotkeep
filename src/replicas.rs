@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::os::fd::AsFd;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{
-    AtomicBool, AtomicI64, AtomicU16, AtomicU64, AtomicUsize, Ordering::Relaxed,
+    AtomicBool, AtomicI64, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering::Relaxed,
 };
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::task::Poll;
@@ -34,10 +34,12 @@ use crate::{
     BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, View, backlog, blocking, bulk, bulks, cluster, commands, database_count, failover,
     find_shard, functions, hash_key, hold, importing, keys, measures, now, operating, parse_number,
-    pause, random, read_buffered, read_line, read_request, send, shard_count, slot_stats,
+    pause, random, read_buffered, read_line, read_request, saving, send, shard_count, slot_stats,
     valkey_copy, valkey_feed, valkey_words, values, write_integer,
 };
 
+const REPLICAS_THERE: u8 = 1;
+const SAVE_FAILED: u8 = 2;
 const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
 const TOO_FEW: &str = "-NOREPLICAS Not enough good replicas to write.\r\n";
 const NOT_IN_CLUSTER: &str = "-ERR REPLICAOF not allowed in cluster mode.\r\n";
@@ -66,7 +68,7 @@ static NAME: LazyLock<String> = LazyLock::new(new_name);
 static ARE_THERE: AtomicBool = AtomicBool::new(false);
 static WERE_THERE: AtomicBool = AtomicBool::new(false);
 // Whether writes may have to be refused or sent on, so that the short way is not enough.
-static ARE_NOTED: AtomicBool = AtomicBool::new(false);
+static NOTED: AtomicU8 = AtomicU8::new(0);
 static POSITION: AtomicU64 = AtomicU64::new(0);
 static REPLICAS: Mutex<BTreeMap<u64, Replica>> = Mutex::new(BTreeMap::new());
 pub static CONFIRMED: Notify = Notify::const_new();
@@ -638,11 +640,11 @@ pub fn are_behind() -> bool {
 
 pub fn note_there() {
     WERE_THERE.store(true, Relaxed);
-    ARE_NOTED.store(true, Relaxed);
+    NOTED.fetch_or(REPLICAS_THERE, Relaxed);
 }
 
 pub fn are_noted() -> bool {
-    ARE_NOTED.load(Relaxed)
+    NOTED.load(Relaxed) != 0
 }
 
 fn needs_good() -> bool {
@@ -652,7 +654,15 @@ fn needs_good() -> bool {
 }
 
 pub fn note_settings() {
-    ARE_NOTED.fetch_or(needs_good(), Relaxed);
+    NOTED.fetch_or(REPLICAS_THERE * u8::from(needs_good()), Relaxed);
+}
+
+pub fn note_save(is_saved: bool) {
+    if is_saved {
+        NOTED.fetch_and(!SAVE_FAILED, Relaxed);
+    } else {
+        NOTED.fetch_or(SAVE_FAILED, Relaxed);
+    }
 }
 
 /// The replicas that have everything and have answered lately.
@@ -671,7 +681,7 @@ pub fn find_refusal() -> Option<&'static str> {
         return Some(READ_ONLY);
     }
     let is_short = needs_good() && (count_good() as i64) < SETTINGS[FEWEST_REPLICAS].get();
-    is_short.then_some(TOO_FEW)
+    saving::find_refusal().or(is_short.then_some(TOO_FEW))
 }
 
 pub fn were_there() -> bool {

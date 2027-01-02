@@ -195,7 +195,7 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--repl-backlog-size <bytes>] \
     [--min-replicas-to-write <number>] [--min-replicas-max-lag <seconds>] \
     [--lfu-decay-time <minutes>] \
-    [--shutdown-timeout <seconds>] \
+    [--shutdown-timeout <seconds>] [--stop-writes-on-bgsave-error yes|no] \
     [--client-query-buffer-limit <bytes>] \
     [--maxmemory-clients <bytes>|<percent>%] \
     [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
@@ -2523,13 +2523,13 @@ fn main() -> Result<()> {
     let handles = workers.iter().map(|runtime| runtime.handle().clone());
     scripts::WORKERS.get_or_init(|| handles.collect());
     listening::open(&addresses, port.get())?;
+    let entered = workers[0].enter();
+    ending::end_on_signal()?;
     if let Some([host, port]) = primary {
-        let entered = workers[0].enter();
         replicas::follow_from_start(&host, &port)?;
-        drop(entered);
     }
+    drop(entered);
     listening::start();
-    workers[0].spawn(ending::end_on_signal());
     if let Some(links) = links {
         thread::spawn(move || links.block_on(pending::<()>()));
     }
@@ -2578,6 +2578,9 @@ impl Arguments {
         let (name, values) = words.split_first()?;
         let name = str::from_utf8(name).ok()?.to_lowercase();
         let value = values.first().filter(|_| values.len() == 1);
+        if name == "save" {
+            return saving::add_points(values);
+        }
         if operating::is_changeable(&name) {
             self.change(settings::find_name(&name), value?);
             return Some(());
@@ -2744,6 +2747,7 @@ fn remove_expired() -> ! {
         copies::free_left();
         tracking::sweep();
         clients::evict();
+        saving::save_when_due();
         if !remove_due(operating::removal_time()) {
             counts::sample_rate();
             counts::note_peak(&mut seen);
@@ -3922,7 +3926,9 @@ async fn answer(
         return Some(());
     }
     let is_write = || commands::is_valid_write(name, request) || scripts::is_write(name, request);
-    if let Some(refusal) = replicas::find_refusal().filter(|_| is_write()) {
+    let is_ping = |refusal| refusal == saving::NOT_KEPT && name == b"PING";
+    let refusal = replicas::find_refusal();
+    if let Some(refusal) = refusal.filter(|refusal| is_write() || is_ping(*refusal)) {
         if let Some(open) = transaction {
             open.failed = true;
         }
@@ -4225,7 +4231,10 @@ fn run_command(
         (b"DBSIZE", [_]) => keys::count(held, replies)?,
         (b"RANDOMKEY", [_]) => keys::choose(*protocol, held, replies)?,
         (b"FLUSHALL" | b"FLUSHDB", [_, options @ ..]) => {
-            keys::remove_all(name, options, held, replies)?
+            keys::remove_all(name, options, held, replies)?;
+            if name == b"FLUSHALL" && options.iter().all(keys::is_mode) && options.len() < 2 {
+                saving::save_emptied(held);
+            }
         }
         _ if kind.is_some() => wrong_number(name, replies),
         _ => replies.extend(unknown_command(&request[0], &request[1..])),

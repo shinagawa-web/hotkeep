@@ -54,6 +54,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "slaveof",
     "slowlog-log-slower-than",
     "slowlog-max-len",
+    "stop-writes-on-bgsave-error",
 ];
 const NO_IDLE_TIME: &str = "-ERR An LFU maxmemory policy is selected, idle time not tracked. \
     Please note that when switching between policies at runtime LRU and LFU data \
@@ -285,6 +286,8 @@ pub fn read_setting(name: &str) -> String {
         "maxmemory-clients" => limits::show_client_memory(),
         "port" => replicas::PORT.load(Relaxed).to_string(),
         "priority-subnets" => limits::show_preferred(),
+        "save" => saving::show_points(),
+        "stop-writes-on-bgsave-error" => cluster::STOPS_WRITES.show(),
         zone::SETTING => zone::show(),
         valkey_format::SETTING => valkey_format::show_check(),
         _ => {

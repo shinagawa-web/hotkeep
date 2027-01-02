@@ -2,17 +2,18 @@ use std::io;
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{self, RecvTimeoutError::Disconnected, Sender};
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Mutex, PoisonError, RwLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, RwLockWriteGuard};
-use tokio::task::{spawn_blocking, yield_now};
+use tokio::task::{JoinHandle, spawn_blocking, yield_now};
 use tokio::time::{sleep, timeout};
 
 use crate::measures::{ENDING_TIME, SETTINGS};
-use crate::saving::{NOT_SAVED, Saving};
-use crate::{Key, Outcome, SYNTAX_ERROR, failover, replicas, scripts};
+use crate::saving::{self, NOT_SAVED, Saving};
+use crate::{Key, LOCK_PAUSE, Outcome, SYNTAX_ERROR, failover, hold, replicas, scripts};
 
 const NO_SHUTDOWN: &str = "-ERR No shutdown in progress.\r\n";
 const ABORTED_REPLY: &[u8] = b"-ERR Errors trying to SHUTDOWN. Check logs.\r\n";
@@ -24,12 +25,14 @@ static WAITING: AtomicUsize = AtomicUsize::new(0);
 static ABORTED: Notify = Notify::const_new();
 static IS_STOPPING: AtomicBool = AtomicBool::new(false);
 static STOP: RwLock<()> = RwLock::new(());
+static TURN: Mutex<()> = Mutex::new(());
 
 type Held = RwLockWriteGuard<'static, ()>;
 
 pub struct Ending {
     gives_way: bool,
     saves: bool,
+    forces: bool,
     waits: bool,
 }
 
@@ -51,22 +54,41 @@ impl Ending {
         (!is_refused).then_some(()).ok_or(scripts::busy_reply())?;
         Ok(Some(Ending {
             gives_way,
-            saves: has(b"SAVE"),
+            saves: has(b"SAVE") || gives_way && saving::has_points(),
+            forces: has(b"FORCE"),
             waits: !has(b"NOW"),
         }))
     }
 
     pub async fn run(self, replies: &mut Vec<u8>) {
+        let gives_way = self.gives_way;
         let mut held = Some(None);
         if self.waits && replicas::are_there() {
             held = wait_for_replicas().await;
         }
         if held.is_some() {
-            let _ = spawn_blocking(move || end(self.saves, self.gives_way)).await;
+            let _ = spawn_blocking(move || self.end()).await;
         }
-        let is_late = self.gives_way && scripts::is_busy();
+        let is_late = gives_way && scripts::is_busy();
         let failed = [NOT_SAVED.as_bytes(), scripts::busy_reply().as_bytes()][usize::from(is_late)];
         replies.extend([failed, ABORTED_REPLY][usize::from(held.is_none())]);
+    }
+
+    fn end(self) {
+        let _turn = hold(&TURN);
+        let held = STOP.write().unwrap_or_else(PoisonError::into_inner);
+        IS_STOPPING.store(true, Relaxed);
+        let stopped = stop_workers();
+        let is_refused = self.gives_way && scripts::is_busy();
+        let save = || Saving::start_instead().is_some_and(Saving::save);
+        if !is_refused && (!self.saves || save() || self.forces) {
+            process::exit(0);
+        }
+        IS_STOPPING.store(false, Relaxed);
+        drop(held);
+        while !stopped.iter().all(JoinHandle::is_finished) && !scripts::is_busy() {
+            thread::sleep(LOCK_PAUSE);
+        }
     }
 }
 
@@ -74,28 +96,18 @@ pub fn is_stopping() -> bool {
     IS_STOPPING.load(Relaxed)
 }
 
-fn end(saves: bool, gives_way: bool) {
-    let _held = STOP.write().unwrap_or_else(PoisonError::into_inner);
-    IS_STOPPING.store(true, Relaxed);
-    stop_workers();
-    let is_refused = gives_way && scripts::is_busy();
-    if !is_refused && (!saves || Saving::start_instead().is_some_and(Saving::save)) {
-        process::exit(0);
-    }
-    IS_STOPPING.store(false, Relaxed);
-}
-
-fn stop_workers() {
+fn stop_workers() -> Vec<JoinHandle<()>> {
     let start = Instant::now();
     let (running, stopped) = mpsc::channel();
-    for worker in scripts::WORKERS.get().into_iter().flatten() {
-        worker.spawn(stop(running.clone()));
-    }
+    let workers = scripts::WORKERS.get().into_iter().flatten();
+    let tasks = workers.map(|worker| worker.spawn(stop(running.clone())));
+    let tasks = tasks.collect();
     drop(running);
     while !scripts::is_busy()
         && start.elapsed() < LONGEST_WAIT
         && stopped.recv_timeout(PAUSE) != Err(Disconnected)
     {}
+    tasks
 }
 
 async fn stop(running: Sender<()>) {
@@ -106,17 +118,21 @@ async fn stop(running: Sender<()>) {
     drop(STOP.read());
 }
 
-pub async fn end_on_signal() -> io::Result<()> {
+pub fn end_on_signal() -> io::Result<()> {
     let mut asked = signal(SignalKind::terminate())?;
-    loop {
-        asked.recv().await;
-        let ending = Ending {
-            gives_way: false,
-            saves: false,
-            waits: true,
-        };
-        ending.run(&mut Vec::new()).await;
-    }
+    tokio::spawn(async move {
+        loop {
+            asked.recv().await;
+            let ending = Ending {
+                gives_way: false,
+                saves: saving::has_points(),
+                forces: false,
+                waits: true,
+            };
+            ending.run(&mut Vec::new()).await;
+        }
+    });
+    Ok(())
 }
 
 fn abort() -> Outcome<()> {

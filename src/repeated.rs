@@ -19,6 +19,8 @@ const FROM_OTHER_KEYS: [&[u8]; 12] = [
     b"ZUNIONSTORE",
 ];
 
+const MOVING: [&[u8]; 5] = [b"BLMOVE", b"BRPOPLPUSH", b"LMOVE", b"RPOPLPUSH", b"SMOVE"];
+
 pub struct Repeated {
     written: Vec<u8>,
     is_unknown: bool,
@@ -27,8 +29,7 @@ pub struct Repeated {
 }
 
 pub fn moves_as_one(name: &[u8]) -> bool {
-    let is_move = [&b"BLMOVE"[..], b"BRPOPLPUSH", b"LMOVE", b"RPOPLPUSH"].contains(&name);
-    is_move && replicas::are_all_of_valkey() && replicas::are_copied()
+    MOVING.contains(&name) && replicas::are_all_of_valkey() && replicas::are_copied()
 }
 
 fn can_repeat(name: &[u8], request: &[Key]) -> bool {
@@ -41,6 +42,9 @@ fn can_repeat(name: &[u8], request: &[Key]) -> bool {
 
 fn rewrite(name: &[u8], request: &[Key], database: usize) -> Option<Vec<u8>> {
     match name {
+        b"COPY" | b"MOVE" | b"RENAMENX" if replicas::are_all_of_valkey() => {
+            Some(write(name, request))
+        }
         b"RENAME" | b"RENAMENX" => join(b"RENAME", &[&request[1], &request[2]]),
         b"COPY" => {
             let number = database.to_string();

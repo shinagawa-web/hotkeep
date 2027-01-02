@@ -30,6 +30,7 @@ impl AsyncWrite for Writer<'_> {
         context: &mut Context,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
+        self.listed.note_replies(bytes.len());
         let written = Pin::new(&mut self.output).poll_write(context, bytes);
         if let Poll::Ready(Ok(length)) = written {
             self.sent += length;
