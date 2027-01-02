@@ -9,6 +9,8 @@ const LIST: u8 = 1;
 const SET: u8 = 2;
 const HASH: u8 = 4;
 const SORTED_SET: u8 = 5;
+const EXPIRING_HASH: u8 = 22;
+const WITHOUT_EXPIRY: i64 = -1;
 const POLYNOMIAL: u64 = 0xad93d23594c935a9_u64.reverse_bits();
 
 static SUMS: [u64; 256] = {
@@ -50,7 +52,7 @@ fn read_value(rest: &mut &[u8]) -> Option<Value> {
         return read_text(rest).map(Value::Text);
     }
     let group = match kind {
-        LIST | SET | HASH | SORTED_SET => read_plain(kind, rest)?,
+        LIST | SET | HASH | SORTED_SET | EXPIRING_HASH => read_plain(kind, rest)?,
         _ => read_group(kind, rest)?,
     };
     Some(Value::Group(Box::new(group)))
@@ -61,7 +63,8 @@ fn read_plain(kind: u8, rest: &mut &[u8]) -> Option<Group> {
     let group = match kind {
         LIST => read_list(count, rest)?,
         SET => read_set(count, rest)?,
-        HASH => read_hash(count, rest)?,
+        HASH => read_hash(count, rest, |_| Some(NEVER))?,
+        EXPIRING_HASH => read_hash(count, rest, read_expiry)?,
         _ => read_sorted_set(count, rest)?,
     };
     (group.len() as u64 == count).then_some(group)
@@ -82,13 +85,24 @@ fn read_set(count: u64, rest: &mut &[u8]) -> Option<Group> {
     Some(Group::Set(set))
 }
 
-fn read_hash(count: u64, rest: &mut &[u8]) -> Option<Group> {
+fn read_hash(
+    count: u64,
+    rest: &mut &[u8],
+    read_expiry: fn(&mut &[u8]) -> Option<i64>,
+) -> Option<Group> {
     let mut hash = Hash::default();
     for _ in 0..count {
         let mut pair = [read_text(rest)?, read_text(rest)?];
-        hash.set(&mut pair, None, NEVER);
+        hash.set(&mut pair, Some(read_expiry(rest)?), NEVER);
     }
     Some(Group::Hash(hash))
+}
+
+fn read_expiry(rest: &mut &[u8]) -> Option<i64> {
+    match i64::from_le_bytes(read_array(rest)?) {
+        WITHOUT_EXPIRY => Some(NEVER),
+        expiry => (expiry >= 0).then_some(expiry.max(1)),
+    }
 }
 
 fn read_sorted_set(count: u64, rest: &mut &[u8]) -> Option<Group> {
