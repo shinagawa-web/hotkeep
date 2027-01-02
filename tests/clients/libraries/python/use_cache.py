@@ -1,14 +1,14 @@
-"""Uses the cache inside of redis-py, which the server tells about changes."""
+"""Uses the cache inside of valkey-py, which the server tells about changes."""
 
 import time
 
-import redis
-from redis.cache import CacheConfig
+import valkey
+from valkey.cache import CacheConfig
 
 from common import check, expect, until
 
-cached = redis.Redis(protocol=3, decode_responses=True, cache_config=CacheConfig())
-other = redis.Redis(decode_responses=True)
+cached = valkey.Valkey(protocol=3, decode_responses=True, cache_config=CacheConfig())
+other = valkey.Valkey(decode_responses=True)
 
 
 def reads():
