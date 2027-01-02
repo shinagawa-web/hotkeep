@@ -163,7 +163,7 @@ introspection: CLIENT KILL with IPv6 filter
 # Needs CLIENT TRACKING and CLIENT CACHING
 introspection: CLIENT command unhappy path coverage
 
-# Needs an address of IPv6 in start-as-valkey.sh, the sizes of buffers in CLIENT LIST and CLIENT INFO, or the redirects that CLIENT CAPA asks for
+# Needs an address of IPv6 in start-as-valkey.sh, or the sizes of buffers in CLIENT LIST and CLIENT INFO
 introspection: CLIENT LIST with IPv6 filter
 introspection: CLIENT LIST with IPv6 negative filter
 introspection: CLIENT LIST
@@ -173,10 +173,6 @@ introspection: CLIENT INFO tot-mem includes pubsub channel/pattern memory - subs
 introspection: CLIENT INFO tot-mem includes pubsub channel/pattern memory - psubscribe punsubscribe
 introspection: CLIENT INFO tot-mem includes pubsub channel/pattern memory - ssubscribe sunsubscribe
 introspection: client input output and command process statistics
-cluster/replica-redirect: keyless commands are redirected with redirect capa
-cluster/replica-redirect: keyless commands inside MULTI are individually redirected with redirect capa
-cluster/replica-redirect: EXEC with all-keyless commands is redirected after failover with redirect capa
-cluster/replica-redirect: redirect capa handles both keyed and keyless redirects
 
 # Needs CONFIG REWRITE
 introspection-2: COMMAND LIST FILTERBY PATTERN - list all commands/subcommands
