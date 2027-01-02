@@ -250,6 +250,8 @@ const SUBCOMMANDS: &str = "\
         history:3 latest:2 reset:-2\n\
     loading stale|slow||memory help:2\n\
     readonly|read slow|RO@2|memory usage:-3\n\
+    |slow||memory doctor:2 stats:2\n\
+    loading|slow||memory malloc-stats:2 purge:2\n\
     loading stale|slow||module help:2\n\
     admin noscript|admin slow dangerous||module list:2\n\
     readonly|keyspace read slow|RO@2|object encoding:3 freq:3 idletime:3 refcount:3\n\
@@ -300,7 +302,10 @@ const TIPS: &str = "\
     nondeterministic_output request_policy:all_nodes response_policy:special|latency|doctor \
         latency|histogram latency|history latency|latest\n\
     request_policy:all_nodes response_policy:agg_sum|latency|reset\n\
-    request_policy:all_shards response_policy:agg_logical_and|script|exists";
+    request_policy:all_shards response_policy:agg_logical_and|script|exists\n\
+    nondeterministic_output request_policy:all_shards response_policy:special|memory|doctor \
+        memory|malloc-stats memory|stats\n\
+    request_policy:all_shards response_policy:all_succeeded|memory|purge";
 
 fn write_flags(kind: char, start: &str, flags: &str, separator: char, replies: &mut Vec<u8>) {
     let flags = flags.split(separator).filter(|flag| !flag.is_empty());

@@ -109,6 +109,7 @@ mod lists;
 mod long_float;
 mod lua_patterns;
 mod measures;
+mod memory_reports;
 mod migrate;
 mod numbers;
 mod operating;
@@ -2451,6 +2452,7 @@ fn main() -> Result<()> {
     let links = links.transpose()?;
     slot_stats::switch(slot_stats::is_on());
     open(0);
+    memory_reports::note_start();
     saving::load()?;
     cluster::remove_unowned();
     let mut listeners = Vec::new();
