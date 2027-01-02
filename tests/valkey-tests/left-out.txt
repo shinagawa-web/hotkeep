@@ -34,26 +34,14 @@ cluster/slot-ownership: Primary lost a slot during the manual failover pausing
 
 # Reads what is sent to a replica, with the command SYNC and settings that hotkeep does not have
 type/list: Command being unblocked cause another command to get unblocked execution order test
-type/string: MSETEX with past EXAT/PXAT - key stored but logically expired
 type/string: MSETEX propagate as MSETEX with PXAT to replica
 type/set: SPOP new implementation: code path #1 propagate as DEL or UNLINK
 dump: RESTORE should not store key that are already expired, with REPLACE will propagate it as DEL or UNLINK
 expire: All TTL in commands are propagated as absolute timestamp in replication stream
-expire: RANDOMKEY: Lazy-expire should not be wrapped in MULTI/EXEC
-multi: MULTI / EXEC is propagated correctly (multiple commands)
-multi: MULTI / EXEC is propagated correctly (multiple commands with SELECT)
-multi: MULTI propagation of PUBLISH
-multi: MULTI propagation of XREADGROUP
 scripting: SPOP: We can call scripts rewriting client->argv from Lua
 
 # Needs a field of INFO that hotkeep does not have
-info-command: info command includes used_active_time_main_thread field
 lazyfree: lazy free a stream with all types of metadata
-
-# Needs summaries in COMMAND DOCS, or ACL DELUSER
-type/path_hash: Path Hash commands are registered with the PH prefix
-type/path_hash: Path Hash ACL category grants and revokes access to PH commands
-type/path_hash: Command metadata, ACL category, RESP3, and transactions expose the native type
 
 # Reads the append only file of Valkey
 type/stream: XADD/XTRIM strip redundant LIMIT when rewriting for propagation
@@ -63,10 +51,6 @@ other: EXPIRES after AOF reload (without rewrite)
 # Restores a payload in a format of Redis that hotkeep does not read
 type/stream-cgroups: Loading from legacy (Redis <= v6.2.x, rdb_ver < 10) persistence
 type/stream-cgroups: Loading from legacy (Redis <= v7.0.x, rdb_ver < 11) persistence
-
-# Uses the value or the setting of a test that is left out
-cluster/cluster-shards: Verify information about the shards
-expire: Import mode should forbid active expiration
 
 # Checks the address of an object in memory
 type/incr: INCR can modify objects in-place
@@ -78,7 +62,6 @@ type/list: BLPOP unblock but the key is expired and then block again - reprocess
 other: Same dataset digest if saving/reloading as AOF?
 functions: FUNCTION - lazy free of restored-over functions does not touch a recreated Lua state
 functions: FUNCTION RESTORE applies the load timeout
-dump: RESTORE key with future RDB version, relaxed version check
 expire: SET - use KEEPTTL option, TTL should not be removed after loadaof
 expire: GETEX use of PERSIST option should remove TTL after loadaof
 introspection: CONFIG sanity
@@ -88,7 +71,6 @@ introspection: CONFIG SET rollback on apply error
 introspection: CONFIG SET set immutable
 introspection: CONFIG GET hidden configs
 introspection: CONFIG GET multiple args
-cluster/cluster-shards: Set cluster hostnames and verify they are propagated
 cluster/cluster-shards: Test the replica reports a loading state while it's loading
 cluster/manual-takeover: Replica resyncs when its primary changes while it loads a full sync
 cluster/consistency-check: Slave expired keys is loaded when restarted: appendonly=no
@@ -99,29 +81,12 @@ cluster/replica-in-sync: Replica in loading state is hidden
 # Other reply: hotkeep does not let a script call MIGRATE
 commandlog: COMMANDLOG slow - Redaction is applied to commands executed from scripts
 
-# Needs ACL SETUSER
-commandlog: COMMANDLOG slow - Certain commands are omitted that contain sensitive information
-commandlog: COMMANDLOG slow - Redaction does not leak to later commands in a MULTI
-acl: Deprecated ACL flags skip-sanitize-payload and sanitize-payload are accepted as no-ops
-other: RESET clears authenticated state
-scripting: Script ACL check
-scripting: Script ACL check #2
-scripting: Script ACL check #3
-scripting: Script ACL check #4
-introspection: CLIENT KILL maxAGE will kill old clients
-
 # Needs an address of IPv6 in start-as-valkey.sh
 introspection: CLIENT KILL with IPv6 filter
-
-# Needs CLIENT TRACKING and CLIENT CACHING
-introspection: CLIENT command unhappy path coverage
 
 # Needs an address of IPv6 in start-as-valkey.sh, or the sizes of buffers in CLIENT LIST and CLIENT INFO
 introspection: CLIENT LIST with IPv6 filter
 introspection: CLIENT LIST with IPv6 negative filter
-
-# Needs the event expire-cycle of LATENCY, with the setting lazyfree-lazy-expire
-latency-monitor: LATENCY of expire events are correctly collected
 
 # Needs PFDEBUG or PFSELFTEST
 hyperloglog: HyperLogLogs are promote from sparse to dense
@@ -137,9 +102,7 @@ hyperloglog: PFDEBUG GETREG returns the HyperLogLog raw registers
 type/path_hash: RESTORE rejects malformed path hash payloads without destabilizing the server
 hyperloglog: PFADD propagates elements applied before a corrupted sparse HLL error
 hyperloglog: PFADD / PFCOUNT cache invalidation works
-dump: RESTORE rejects stream with shared NACK across consumers
 hyperloglog: Corrupted dense HyperLogLogs are detected: Wrong length
-hashexpire: RESTORE rejects a hash payload that repeats an expired field
 
 # Needs the field qbuf of CLIENT LIST
 querybuf: query buffer resized correctly when not idle
@@ -147,9 +110,7 @@ querybuf: query buffer resized correctly
 querybuf: query buffer resized correctly with fat argv
 
 # Needs replicas, with settings hotkeep does not have
-multi: exec with write commands and state change
 multi: exec with read commands and stale replica state change
-scripting: not enough good replicas
 
 # Describes a setting that hotkeep does not have
 other: CONFIG INFO with config name - enum type
@@ -159,85 +120,9 @@ other: CONFIG INFO alias for config with alias
 other: CONFIG INFO looking up by alias name includes alias flag and points back to primary name
 
 # Needs a setting of CONFIG SET that hotkeep does not have
-protocol: HELLO and availability-zone
 slowlog: SLOWLOG - Certain commands are omitted that contain sensitive information
 socket-prioritization: Verify replication connection upgrade (io-threads=1)
 socket-prioritization: Verify replication connection upgrade (io-threads=4)
-
-# Needs CLIENT TRACKING
-other: RESET clears client state
-tracking: Client tracking prefixes memory overhead
-tracking: Clients are able to enable tracking and redirect it
-tracking: The other connection is able to get invalidations
-tracking: Clients can enable the BCAST mode with the empty prefix
-tracking: The connection gets invalidation messages about all the keys
-tracking: Clients can enable the BCAST mode with prefixes
-tracking: Adding prefixes to BCAST mode works
-tracking: Tracking NOLOOP mode in standard mode works
-tracking: Tracking NOLOOP mode in BCAST mode works
-tracking: Tracking gets notification of expired keys
-tracking: Tracking gets notification of lazy expired keys
-tracking: RESP3 based basic invalidation
-tracking: RESP3 tracking redirection
-tracking: Invalidations of previous keys can be redirected after switching to RESP3
-tracking: Invalidations of new keys can be redirected after switching to RESP3
-tracking: Invalid keys should not be tracked for scripts in NOLOOP mode
-tracking: Tracking only occurs for scripts when a command calls a read-only command
-tracking: RESP3 Client gets tracking-redir-broken push message after cached key changed when redirection client is terminated
-tracking: Different clients can redirect to the same connection
-tracking: Different clients using different protocols can track the same key
-tracking: No invalidation message when using OPTIN option
-tracking: Invalidation message sent when using OPTIN option with CLIENT CACHING yes
-tracking: Invalidation message sent when using OPTOUT option
-tracking: No invalidation message when using OPTOUT option with CLIENT CACHING no
-tracking: Able to redirect to a RESP3 client
-tracking: After switching from normal tracking to BCAST mode, no invalidation message is produced for pre-BCAST keys
-tracking: BCAST with prefix collisions throw errors
-tracking: BCAST self-collision at later index is rejected
-tracking: BCAST identical prefix at later index is rejected
-tracking: BCAST empty prefix collides with any prefix
-tracking: BCAST prefix removed after a matching write in the same event loop cycle
-tracking: hdel deliver invalidate message after response in the same connection
-tracking: Tracking invalidation message is not interleaved with multiple keys response
-tracking: Tracking invalidation message is not interleaved with transaction response
-tracking: Tracking invalidation message of eviction keys should be before response
-tracking: Unblocked BLMOVE gets notification after response
-tracking: Tracking gets notification on tracking table key eviction
-tracking: Invalidation message received for flushall
-tracking: Invalidation message received for flushdb
-tracking: Invalidation message received for swapdb
-tracking: Test ASYNC flushall
-tracking: flushdb tracking invalidation message is not interleaved with transaction response
-tracking: Server is able to evacuate enough keys when num of keys surpasses limit by more than defined initial effort
-tracking: Tracking info is correct
-tracking: Live tracking IDs are never reclaimed by the sweeper (resp 2, noloop 0, 1 clients)
-tracking: Live tracking IDs are never reclaimed by the sweeper (resp 2, noloop 0, 8 clients)
-tracking: Live tracking IDs are never reclaimed by the sweeper (resp 2, noloop 1, 1 clients)
-tracking: Live tracking IDs are never reclaimed by the sweeper (resp 2, noloop 1, 8 clients)
-tracking: Live tracking IDs are never reclaimed by the sweeper (resp 3, noloop 0, 1 clients)
-tracking: Live tracking IDs are never reclaimed by the sweeper (resp 3, noloop 0, 8 clients)
-tracking: Live tracking IDs are never reclaimed by the sweeper (resp 3, noloop 1, 1 clients)
-tracking: Live tracking IDs are never reclaimed by the sweeper (resp 3, noloop 1, 8 clients)
-tracking: Sweeper reclaims the whole table after all tracking clients disconnect
-tracking: Modify/delete frees inner IDs and decrements tracking_total_items
-tracking: BCAST tracking does not populate inner table and delivery is unchanged
-tracking: CLIENT GETREDIR provides correct client id
-tracking: CLIENT TRACKINGINFO provides reasonable results when tracking off
-tracking: CLIENT TRACKINGINFO provides reasonable results when tracking on
-tracking: CLIENT TRACKINGINFO provides reasonable results when tracking on with options
-tracking: CLIENT TRACKINGINFO provides reasonable results when tracking optin
-tracking: CLIENT TRACKINGINFO provides reasonable results when tracking optout
-tracking: CLIENT TRACKINGINFO provides reasonable results when tracking bcast mode
-tracking: CLIENT TRACKINGINFO provides reasonable results when tracking redir broken
-tracking: Regression test for #11715
-tracking: RESP3 based basic invalidation with client reply off
-tracking: RESP2 based basic invalidation with client reply off
-tracking: RESP3 based basic redirect invalidation with client reply off
-tracking: RESP3 based basic tracking-redir-broken with client reply off
-tracking: CLIENT TRACKINGINFO when start
-tracking: Coverage: Basic CLIENT CACHING
-tracking: Coverage: Basic CLIENT TRACKINGINFO
-tracking: Coverage: Basic CLIENT GETREDIR
 
 # Needs the fields qbuf and obl of CLIENT LIST
 protocol: Stale argc with DONT_PARSE should not crash
@@ -264,3 +149,13 @@ scripting: EVAL does not leak in the Lua stack
 scripting: EVAL does not leak in the Lua stack #2
 scripting: EVAL does not leak in the Lua stack #3
 scripting: EVAL does not leak in the Lua stack #4
+
+# Not run: wants a cycle that ends keys to take long, which hotkeep does by chance only
+latency-monitor: LATENCY of expire events are correctly collected
+
+# Needs the summaries of COMMAND DOCS
+type/path_hash: Path Hash commands are registered with the PH prefix
+type/path_hash: Command metadata, ACL category, RESP3, and transactions expose the native type
+
+# Needs the settings of TLS
+commandlog: COMMANDLOG slow - Certain commands are omitted that contain sensitive information

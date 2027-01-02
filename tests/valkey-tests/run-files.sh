@@ -23,7 +23,7 @@ run_file() {
   awk -v file="$file: " '/^# / { skip = /^# Not run: / } skip && index($0, file) == 1 { print substr($0, length(file) + 1) }' \
     "$left_out" >"$output/$file.skip"
   case $file in
-    cluster/* | pubsubshard)
+    cluster/* | pubsubshard | acl | acl-v2)
       run_suite "$file" --clients 1 --baseport "$port"
       return
       ;;
