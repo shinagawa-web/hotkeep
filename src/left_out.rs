@@ -33,7 +33,6 @@ const UNUSED: &[&str] = &[
     "cluster-config-save-behavior",
     "cluster-link-sendbuf-limit",
     "cluster-migration-barrier",
-    "cluster-replica-priority",
     "crash-log-enabled",
     "crash-memcheck-enabled",
     "disable-thp",

@@ -111,6 +111,7 @@ settings! {
     "cluster-replica-validity-factor" => 10, 0..=0x7fff_ffff;
     "proto-max-bulk-len" => 512 << 20, 1_048_576..=i64::MAX;
     "cluster-announce-client-port" => 0, 0..=65_535;
+    "cluster-replica-priority" => 0, 0..=0x7fff_ffff;
 }
 const LATENCY: usize = 6;
 const TOP: usize = 7;
@@ -146,6 +147,7 @@ pub const BY_HAND_TIME: usize = 36;
 pub const VALIDITY: usize = 37;
 pub const LONGEST_TEXT: usize = 38;
 pub const SEEN_PORT: usize = 39;
+pub const REPLICA_ORDER: usize = 40;
 
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];

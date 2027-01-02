@@ -25,8 +25,8 @@ use crate::cluster_state::{
 };
 use crate::commands::TAKE_NO_KEYS;
 use crate::measures::{
-    ANNOUNCED_BUS_PORT, ANNOUNCED_PORT, BY_HAND_TIME, NODE_TIMEOUT, PING_PERIOD, SEEN_PORT,
-    SETTINGS, VALIDITY, hold,
+    ANNOUNCED_BUS_PORT, ANNOUNCED_PORT, BY_HAND_TIME, NODE_TIMEOUT, PING_PERIOD, REPLICA_ORDER,
+    SEEN_PORT, SETTINGS, VALIDITY, hold,
 };
 use crate::slots::{SLOTS, find_slot};
 use crate::{
@@ -561,6 +561,7 @@ impl State {
             port: SETTINGS[SEEN_PORT].get() as u16,
             v4: show_seen(V4_SETTING).parse().ok(),
             v6: show_seen(V6_SETTING).parse().ok(),
+            priority: SETTINGS[REPLICA_ORDER].get() as u32,
         };
         me.stays_replica = STAYS_REPLICA.load(Relaxed) == ALWAYS;
         me.place.port = [port as u16, own.port][usize::from(port == 0)];
