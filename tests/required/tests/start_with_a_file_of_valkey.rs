@@ -291,7 +291,10 @@ fn the_file_of_valkey() {
         .collect();
     assert_eq!(found, wanted);
     assert_eq!(told.len(), wanted.len(), "{told:?}");
-    let place = format!("always-show-logo in line 13 of {}/main.conf", folder.0.display());
+    let place = format!(
+        "always-show-logo in line 13 of {}/main.conf",
+        folder.0.display()
+    );
     assert!(told.contains(&place), "{told:?}");
 }
 
