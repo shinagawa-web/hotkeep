@@ -4,6 +4,7 @@ use std::io::Write;
 use std::iter::successors;
 use std::ops::Range;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
 use std::{mem, thread};
 
 use crate::clients::Client;
@@ -773,11 +774,20 @@ fn remove_all_due(held: &mut Locks) -> Option<()> {
     }
     let now = operating::removal_time();
     let due = &DUE[held.database][..shard_count()];
+    let mut spent = Duration::ZERO;
     for (shard, due) in due.iter().enumerate() {
         if due.load(Relaxed) <= now {
-            read_present_at(shard, now, held, |_| ())?;
+            let mut table = lock_shard((shard as u64) << 32, held)?;
+            let start = Instant::now();
+            let mut removed = table.remove_due(now);
+            drop(table);
+            if !operating::FREES_LATER.load(Relaxed) {
+                removed.clear();
+            }
+            spent += start.elapsed();
         }
     }
+    measures::note_spike("expire-cycle", spent);
     Some(())
 }
 
