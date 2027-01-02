@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 use std::mem;
-use std::sync::atomic::Ordering::Relaxed;
 
 use crate::ends::{Due, change_due};
 use crate::hashes::{WRONG_COUNT, read_fields};
@@ -313,26 +312,19 @@ impl Group {
 
 impl Table {
     pub fn end_fields(&mut self, hash: u64, key: &[u8]) {
+        let now = field_time();
         if replicas::leaves_ended() || self.find_expired(hash, key).is_some() {
             return;
         }
-        let used = self.look_at(key).map(|item| item.used.load(Relaxed));
-        if let Some((item, used)) = self.get_current(hash, key).zip(used) {
-            item.used.store(used, Relaxed);
+        if let Some(position) = self.find(hash, key)
+            && is_past(self.rows.items[position].value().first_expiry(), now)
+        {
+            let most = [REMOVED_TOGETHER, usize::MAX][usize::from(replicas::are_there())];
+            self.remove_fields(position, now, most);
         }
     }
 
-    pub fn get_current(&mut self, hash: u64, key: &[u8]) -> Option<&Item> {
-        let (position, _) = self.find_current(hash, key, None)?;
-        self.rows.items.get(position)
-    }
-
-    pub fn find_current(
-        &mut self,
-        hash: u64,
-        key: &[u8],
-        time: Option<i64>,
-    ) -> Option<(usize, i64)> {
+    pub fn find_current(&self, hash: u64, key: &[u8], time: Option<i64>) -> Option<(usize, i64)> {
         let position = self.find(hash, key)?;
         let item = &self.rows.items[position];
         let first = item.value().first_expiry();
@@ -344,12 +336,13 @@ impl Table {
                 item.mark_used();
                 return Some((position, now));
             }
-            if first <= now && item.is_present() {
-                let most = [REMOVED_TOGETHER, usize::MAX][usize::from(replicas::are_there())];
-                self.remove_fields(position, now, most);
-            }
         }
         self.item_at(position).map(|_| (position, time_read))
+    }
+
+    pub fn has_ended_at(&self, position: usize, now: i64) -> bool {
+        let hash = self.rows.items[position].value().hash();
+        hash.is_some_and(|hash| hash.has_ended(|| now))
     }
 
     fn remove_fields(&mut self, position: usize, now: i64, most: usize) -> Vec<Value> {
