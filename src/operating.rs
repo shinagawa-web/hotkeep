@@ -24,6 +24,7 @@ static REMOVES_EXPIRED: AtomicBool = AtomicBool::new(true);
 static IN_SCRIPTS: AtomicBool = AtomicBool::new(false);
 pub static IS_PAUSED: AtomicBool = AtomicBool::new(false);
 pub static FREES_LATER: AtomicBool = AtomicBool::new(true);
+pub static DELETES_LATER: AtomicBool = AtomicBool::new(true);
 
 const MANY: usize = usize::MAX;
 const POPULATE_LIMIT: i64 = 100_000_000;
@@ -59,6 +60,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "cluster-slot-stats-enabled",
     "import-mode",
     "lazyfree-lazy-expire",
+    "lazyfree-lazy-server-del",
     "lua-time-limit",
     "masterauth",
     "masteruser",
@@ -239,7 +241,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     let (mut password, mut memory_limit, mut memory_policy) = (None, None, None);
     let mut starts_with_channels = None;
     let (mut chosen, mut imports, mut preferred, mut logins) = (None, None, None, Vec::new());
-    let mut frees_later = None;
+    let (mut frees_later, mut deletes_later) = (None, None);
     let (mut switches, mut texts) = (Vec::new(), Vec::new());
     let (mut counts_slots, mut is_relaxed, mut named) = (None, None, None);
     for pair in pairs.chunks(2) {
@@ -292,6 +294,13 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
         {
             let read = cluster::read_switch(value);
             frees_later = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
+            continue;
+        }
+        if name == "lazyfree-lazy-server-del"
+            && let Some(value) = value
+        {
+            let read = cluster::read_switch(value);
+            deletes_later = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
             continue;
         }
         if name == "acl-pubsub-default"
@@ -374,6 +383,9 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     }
     if let Some(frees_later) = frees_later {
         FREES_LATER.store(frees_later, Relaxed);
+    }
+    if let Some(deletes_later) = deletes_later {
+        DELETES_LATER.store(deletes_later, Relaxed);
     }
     if let Some(takes_all) = starts_with_channels {
         users::STARTS_WITH_CHANNELS.store(takes_all, Relaxed);

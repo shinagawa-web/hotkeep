@@ -3,7 +3,7 @@ use crate::stream::{Id, Stream};
 use crate::streams::{find_new_id, read_id, read_streams};
 use crate::{
     Group, Hash, Item, Key, Locks, NEVER, SHARDS, Table, View, backlog, commands, find_shard,
-    hash_key, keys, lists, now, parse_number, read_buffered,
+    hash_key, keys, lists, now, parse_number, read_buffered, repeated,
     replicas::{self, write_request},
     valkey_words,
 };
@@ -75,14 +75,19 @@ const REWRITTEN: [&[u8]; 28] = [
     b"ZMPOP",
     b"XTRIM",
 ];
-const EMPTYING: [&[u8]; 15] = [
+const EMPTYING: [&[u8]; 20] = [
     b"BLMPOP",
+    b"BLPOP",
+    b"BRPOP",
     b"BZMPOP",
+    b"BZPOPMAX",
+    b"BZPOPMIN",
     b"LMPOP",
     b"LPOP",
     b"LREM",
     b"LTRIM",
     b"RPOP",
+    b"SPOP",
     b"SREM",
     b"ZMPOP",
     b"ZPOPMAX",
@@ -119,6 +124,7 @@ struct Before {
 
 fn is_short(name: &[u8], request: &[Key]) -> bool {
     match name {
+        _ if repeated::moves_as_one(name) => false,
         b"XADD" => request.get(2..).and_then(find_new_id).is_some(),
         _ => [&REPEATED[..], &REWRITTEN, &EXPIRING, &FIELD_EXPIRING]
             .iter()
@@ -265,6 +271,10 @@ fn read_members(reply: &[u8]) -> Option<Vec<Key>> {
     Some(members)
 }
 
+fn remove_members(key: &Key, reply: &[u8]) -> Option<Vec<u8>> {
+    write_fields(&[b"SREM", key], read_members(reply)?.iter())
+}
+
 fn find_pop(words: &[Key]) -> Option<&'static [u8]> {
     let first = 1 + usize::from(words[0].starts_with(b"B"));
     let count = parse_number(&words[first], 1..=i64::MAX)? as usize;
@@ -321,7 +331,7 @@ impl Command {
             }
             let Some(position) = table.find(hash, &before.key) else {
                 if before.was_emptied(name)
-                    && let Some(request) = self.empty(before, &mut written)
+                    && let Some(request) = self.empty(before, reply, &mut written)
                 {
                     table.dirty.remove(&before.key);
                     held.changes.select(held.database);
@@ -348,10 +358,22 @@ impl Command {
         Some(())
     }
 
-    fn empty(&self, before: &Before, written: &mut Option<Vec<u8>>) -> Option<Vec<u8>> {
-        let pop = || {
-            let count = before.length.to_string();
-            join(find_pop(&self.words)?, &[&before.key, count.as_bytes()])
+    fn empty(
+        &self,
+        before: &Before,
+        reply: &[u8],
+        written: &mut Option<Vec<u8>>,
+    ) -> Option<Vec<u8>> {
+        let pop = || match &*self.words[0] {
+            b"SPOP" if self.words.len() > 2 => None,
+            b"SPOP" => remove_members(&before.key, reply),
+            b"BLPOP" | b"BRPOP" | b"BZPOPMAX" | b"BZPOPMIN" => {
+                join(&self.words[0][1..], &[&before.key])
+            }
+            _ => {
+                let count = before.length.to_string();
+                join(find_pop(&self.words)?, &[&before.key, count.as_bytes()])
+            }
         };
         written.take().or_else(pop)
     }
@@ -403,14 +425,7 @@ impl Command {
                 [&words[2], &words[3]],
                 &read_claimed(reply)?,
             ),
-            b"SPOP" => {
-                let members = read_members(reply)?;
-                let members = members.iter().map(|member| &**member);
-                join(
-                    b"SREM",
-                    &[&**key].into_iter().chain(members).collect::<Vec<_>>(),
-                )
-            }
+            b"SPOP" => remove_members(key, reply),
             b"SMOVE" => {
                 let name = [&b"SADD"[..], b"SREM"][usize::from(*key == words[1])];
                 join(name, &[key, &words[3]])
@@ -427,7 +442,7 @@ impl Command {
             b"ZINCRBY" => join(b"ZADD", &[key, &find_new(value, words, false)?, &words[3]]),
             b"LMOVE" | b"BLMOVE" | b"RPOPLPUSH" | b"BRPOPLPUSH" => self.move_value(key, value),
             b"LMPOP" | b"BLMPOP" | b"ZMPOP" | b"BZMPOP" => pop(find_pop(words)?, before, value),
-            name => pop(&name[1..], before, value),
+            name => join(&name[1..], &[key]),
         }
     }
 

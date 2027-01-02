@@ -45,6 +45,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("dir", "special", &["protected", "deny-loading"]),
     ("import-mode", "bool", &["debug"]),
     ("lazyfree-lazy-expire", "bool", &[]),
+    ("lazyfree-lazy-server-del", "bool", &[]),
     ("maxmemory", "numeric", &[]),
     ("maxmemory-policy", "enum", &[]),
     ("notify-keyspace-events", "special", &[]),
