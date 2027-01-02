@@ -12,17 +12,18 @@ use crate::{
     POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, channels, cluster, counts,
     database_count, descriptions, documents, events, functions, hash_key, help, importing, limits,
     lock_shard, measures, missing, operating, parse_number, replicas, saving, scan, scripts,
-    settings, shorten, slot_commands, users, uses, wrong_number,
+    settings, shorten, slot_commands, slot_stats, users, uses, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 19] = [
+const OTHER_SETTINGS: [&str; 21] = [
     "acl-pubsub-default",
     "appendonly",
     "cluster-allow-replica-migration",
     "cluster-databases",
     "cluster-require-full-coverage",
+    "cluster-slot-stats-enabled",
     "databases",
     "dir",
     "import-mode",
@@ -34,6 +35,7 @@ const OTHER_SETTINGS: [&str; 19] = [
     "notify-keyspace-events",
     "primaryuser",
     "priority-subnets",
+    "repl-ping-slave-period",
     "save",
     "slowlog-log-slower-than",
     "slowlog-max-len",
@@ -247,13 +249,12 @@ fn read_setting(name: &str) -> String {
             let takes_all = users::STARTS_WITH_CHANNELS.load(Relaxed);
             ["resetchannels", "allchannels"][usize::from(takes_all)].into()
         }
+        slot_stats::SETTING => ["no", "yes"][usize::from(slot_stats::is_on())].into(),
         "import-mode" => ["no", "yes"][usize::from(importing::is_on())].into(),
         "notify-keyspace-events" => events::show(),
         "priority-subnets" => limits::show_preferred(),
         _ => {
-            let name = settings::find_name(name);
-            let mut measured = measures::SETTINGS.iter();
-            let found = measured.find(|setting| setting.name == name);
+            let found = measures::find_setting(name);
             found.map_or_else(String::new, |setting| setting.get().to_string())
         }
     }

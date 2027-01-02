@@ -15,7 +15,7 @@ use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
     bulks, calls, channels, cluster, commands, digests, events, hash_key, help, importing, keys,
     latency_graph, limits, lock_shard, missing, now, parse_number, read_memory_limit,
-    read_memory_policy, replicas, set_kind, settings, shorten, show_text, tracking, users, uses,
+    read_memory_policy, replicas, set_kind, shorten, show_text, slot_stats, tracking, users, uses,
     wrong_number,
 };
 
@@ -29,7 +29,6 @@ const POPULATE_LIMIT: i64 = 100_000_000;
 const NO_DEBUG: &str = "-ERR DEBUG command not allowed. Start the server with \
     --enable-debug-command yes to allow it.\r\n";
 const SWITCH: [&str; 2] = ["no", "yes"];
-const BAD_SWITCH: &str = "argument must be 'yes' or 'no'";
 const NO_TYPE: &str =
     "-ERR type should be one of the following: slow, large-request, large-reply\r\n";
 const BAD_COUNT: &str = "-ERR count should be greater than or equal to -1\r\n";
@@ -50,10 +49,11 @@ const WITH_PUSH: &str = "$40\r\nSome real reply following the push reply\r\n\
     >2\r\n$16\r\nserver-cpu-usage\r\n:42\r\n";
 const BIG_NUMBER: &str = "1234567999999999999999999999999999999";
 const WRONG_CHANNELS: &str = "argument(s) must be one of the following: allchannels, resetchannels";
-const OTHER_SETTINGS: [&str; 17] = [
+const OTHER_SETTINGS: [&str; 19] = [
     "acl-pubsub-default",
     "cluster-allow-replica-migration",
     "cluster-require-full-coverage",
+    "cluster-slot-stats-enabled",
     "import-mode",
     "lazyfree-lazy-expire",
     "lua-time-limit",
@@ -65,6 +65,7 @@ const OTHER_SETTINGS: [&str; 17] = [
     "primaryauth",
     "primaryuser",
     "priority-subnets",
+    "repl-ping-slave-period",
     "requirepass",
     "slowlog-log-slower-than",
     "slowlog-max-len",
@@ -196,13 +197,6 @@ fn refuse_repeats(pairs: &[Key]) -> Result<(), String> {
     Ok(())
 }
 
-fn read_switch(value: &[u8]) -> Option<bool> {
-    let place = SWITCH
-        .iter()
-        .position(|word| value.eq_ignore_ascii_case(word.as_bytes()));
-    place.map(|place| place == 1)
-}
-
 pub fn show_switch(switch: &AtomicBool) -> String {
     SWITCH[usize::from(switch.load(Relaxed))].into()
 }
@@ -215,6 +209,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     let (mut chosen, mut imports, mut preferred, mut logins) = (None, None, None, Vec::new());
     let mut frees_later = None;
     let mut switches = Vec::new();
+    let mut counts_slots = None;
     for pair in pairs.chunks(2) {
         let name = String::from_utf8_lossy(&pair[0]).to_lowercase();
         let value = pair.get(1);
@@ -249,17 +244,22 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
         if name == "import-mode"
             && let Some(value) = value
         {
-            let is_on = value.eq_ignore_ascii_case(b"yes");
-            let is_known = is_on || value.eq_ignore_ascii_case(b"no");
-            let error = format!("{start}argument must be 'yes' or 'no'\r\n");
-            imports = Some(is_known.then_some(is_on).ok_or(error)?);
+            let read = cluster::read_switch(value);
+            imports = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
+            continue;
+        }
+        if name == slot_stats::SETTING
+            && let Some(value) = value
+        {
+            let read = cluster::read_switch(value);
+            counts_slots = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
             continue;
         }
         if name == "lazyfree-lazy-expire"
             && let Some(value) = value
         {
-            let read = read_switch(value).ok_or(format!("{start}{BAD_SWITCH}\r\n"))?;
-            frees_later = Some(read);
+            let read = cluster::read_switch(value);
+            frees_later = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
             continue;
         }
         if name == "acl-pubsub-default"
@@ -288,8 +288,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
             logins.push((name, value));
             continue;
         }
-        let measured = settings::find_name(&name);
-        let found = SETTINGS.iter().find(|setting| setting.name == measured);
+        let found = measures::find_setting(&name);
         let (setting, value) = found.zip(value).ok_or(unknown_setting(&pair[0]))?;
         let read = setting.read(value);
         let read = read.map_err(|error| format!("{start}{error}\r\n"))?;
@@ -321,6 +320,9 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     }
     if let Some(takes_all) = starts_with_channels {
         users::STARTS_WITH_CHANNELS.store(takes_all, Relaxed);
+    }
+    if let Some(is_on) = counts_slots {
+        slot_stats::switch(is_on);
     }
     if let Some(password) = password {
         *hold(&PASSWORD) = password.to_vec();

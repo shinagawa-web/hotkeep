@@ -14,10 +14,11 @@ const POLICIES: [&str; 8] = [
     "allkeys-random",
     "noeviction",
 ];
-const ALIASES: [(&str, &str); 5] = [
+const ALIASES: [(&str, &str); 6] = [
     ("lua-time-limit", "busy-reply-threshold"),
     ("masterauth", "primaryauth"),
     ("masteruser", "primaryuser"),
+    ("repl-ping-slave-period", "repl-ping-replica-period"),
     (
         "slowlog-log-slower-than",
         "commandlog-execution-slower-than",
@@ -25,12 +26,13 @@ const ALIASES: [(&str, &str); 5] = [
     ("slowlog-max-len", "commandlog-slow-execution-max-len"),
 ];
 const CHANNELS: [&str; 2] = ["allchannels", "resetchannels"];
-const OTHERS: [(&str, &str, &[&str]); 17] = [
+const OTHERS: [(&str, &str, &[&str]); 18] = [
     ("acl-pubsub-default", "enum", &[]),
     ("appendonly", "bool", &["deny-loading"]),
     ("cluster-allow-replica-migration", "bool", &[]),
     ("cluster-databases", "numeric", &["immutable"]),
     ("cluster-require-full-coverage", "bool", &[]),
+    ("cluster-slot-stats-enabled", "bool", &[]),
     ("databases", "numeric", &["immutable"]),
     ("dir", "special", &["protected", "deny-loading"]),
     ("import-mode", "bool", &["debug"]),
