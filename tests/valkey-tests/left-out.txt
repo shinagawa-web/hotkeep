@@ -191,6 +191,3 @@ type/path_hash: Command metadata, ACL category, RESP3, and transactions expose t
 
 # Needs the settings of TLS
 commandlog: COMMANDLOG slow - Certain commands are omitted that contain sensitive information
-
-# Needs CONFIG REWRITE
-acl: ACL from config file and config rewrite

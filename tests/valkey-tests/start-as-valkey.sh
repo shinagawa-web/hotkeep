@@ -13,24 +13,15 @@ if [[ $1 == --* ]]; then
   exec "$server" --port 6379 "$@"
 fi
 
-arguments=()
-while read -r name value; do
-  case $name in
-    dir) dir=$value ;;
-    requirepass) export PASSWORD=$value ;;
-    aclfile | acl-pubsub-default) arguments+=("--$name" "$value") ;;
-    user | rename-command)
-      read -ra words <<<"$value"
-      arguments+=("--$name" "${words[@]}")
-      ;;
-    port) port=$value ;;&
-    port | enable-debug-command | cluster-enabled | cluster-node-timeout | cluster-config-file | \
-      cluster-require-full-coverage | cluster-allow-replica-migration)
-      arguments+=("--$name" "$value")
-      ;;
-  esac
-done <"$1"
-cd "$dir"
+# Keeps only the settings that hotkeep knows. A file that hotkeep wrote itself stays as it is.
+mark='# Only settings of hotkeep'
+if ! grep -qxF "$mark" "$1"; then
+  known='dir|port|user|requirepass|aclfile|acl-pubsub-default|rename-command|enable-debug-command'
+  known+='|cluster-(enabled|node-timeout|config-file|require-full-coverage|allow-replica-migration)'
+  lines=$(grep -E "^($known) " "$1" || true)
+  printf '%s\n' "$mark" "$lines" >"$1"
+fi
+port=$(awk '$1 == "port" { port = $2 } END { print port }' "$1")
 
 echo "1:M PID: $$ Server initialized"
 (
@@ -40,4 +31,4 @@ echo "1:M PID: $$ Server initialized"
   done
   echo 'Ready to accept connections'
 ) &
-exec "$server" "${arguments[@]}"
+exec "$server" "$1"
