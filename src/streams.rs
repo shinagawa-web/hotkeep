@@ -195,7 +195,11 @@ pub fn show_keys<'a>(name: &[u8], request: &'a [Key]) -> Option<&'a [Key]> {
     let first = if name == b"XREADGROUP" { 4 } else { 1 };
     let mut parts = request[first..].splitn(2, |word| word.eq_ignore_ascii_case(b"STREAMS"));
     let after = parts.nth(1)?;
-    Some(&after[..after.len() / 2]).filter(|keys| !keys.is_empty())
+    match after {
+        [] => None,
+        [_] => find_keys(request).filter(|keys| !keys.is_empty()),
+        _ => Some(&after[..after.len() / 2]),
+    }
 }
 
 pub fn read_streams<'a>(name: &[u8], request: &'a [Key]) -> Outcome<Read<'a>> {
