@@ -475,17 +475,23 @@ impl Shard {
         wait_for(&self.0, false)?.map(Locked::new)
     }
 
-    fn remove_ended(&'static self, now: i64) -> bool {
+    fn remove_ended(&'static self, now: i64, held: &mut Duration) -> bool {
         let removed = self.lock().map(|mut table| {
+            let start = Instant::now();
             let replaced = mem::take(&mut table.replaced);
-            let items = table.remove_expired(now);
-            let fields = table.remove_expired_fields(now);
+            let mut items = table.remove_expired(now);
+            let mut fields = table.remove_expired_fields(now);
+            if !operating::FREES_LATER.load(Relaxed) {
+                items.clear();
+                fields.clear();
+            }
             let first = table.first_due();
             table.due().store(first, Relaxed);
             table.group_due().fetch_min(first, Release);
             if table.is_unused() {
                 room::note_unused(table.number);
             }
+            *held += start.elapsed();
             (first <= now, items, fields, replaced)
         });
         removed.is_some_and(|(has_more, ..)| has_more)
@@ -2652,9 +2658,16 @@ fn find_due_in(
 }
 
 fn remove_due(now: i64) -> bool {
+    let mut held = Duration::ZERO;
+    let has_more = remove_in_rounds(now, &mut held);
+    measures::note_spike("expire-cycle", held);
+    has_more
+}
+
+fn remove_in_rounds(now: i64, held: &mut Duration) -> bool {
     let mut due = find_due(now);
     for _ in 0..REMOVE_ROUNDS {
-        due.retain(|shard| (0..REMOVED_IN_TURN).all(|_| shard.remove_ended(now)));
+        due.retain(|shard| (0..REMOVED_IN_TURN).all(|_| shard.remove_ended(now, held)));
         if due.is_empty() {
             return false;
         }
@@ -2669,17 +2682,21 @@ fn is_over_limit() -> bool {
 }
 
 async fn make_room() {
+    let start = Instant::now();
     let mut tried = 0;
     while is_over_limit() && !pause::is_on() {
         let policy = POLICY.load(Relaxed);
         if !can_remove(policy) {
-            return;
+            break;
         }
         unused::remove(policy);
         tried += 1;
         if tried % REMOVED_TOGETHER == 0 {
             let_others_read().await;
         }
+    }
+    if tried > 0 {
+        measures::note_spike("eviction-cycle", start.elapsed());
     }
 }
 

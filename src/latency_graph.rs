@@ -29,7 +29,7 @@ fn draw_columns(columns: &[Vec<char>]) -> String {
     (0..height).map(show).collect()
 }
 
-pub fn draw(spikes: &[(u64, u64)], now: u64) -> String {
+pub fn draw(event: &str, spikes: &[(u64, u64)], now: u64) -> String {
     let times = spikes.iter().map(|(_, millis)| *millis);
     let high = times.clone().max().unwrap_or_default();
     let low = times.min().unwrap_or_default();
@@ -41,6 +41,6 @@ pub fn draw(spikes: &[(u64, u64)], now: u64) -> String {
     let columns: Vec<_> = columns.collect();
     let graph: Vec<_> = columns.chunks(WIDTH).map(draw_columns).collect();
     let graph = graph.join("\n");
-    let title = format!("command - high {high} ms, low {low} ms (all time high {high} ms)");
+    let title = format!("{event} - high {high} ms, low {low} ms (all time high {high} ms)");
     format!("{title}\n{}\n{graph}", "-".repeat(WIDTH))
 }

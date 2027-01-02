@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -6,7 +7,7 @@ use std::time::Duration;
 use crate::blocking::TOO_LONG;
 use crate::clients::Client;
 use crate::ending::Ending;
-use crate::measures::{self, SETTINGS, SPIKED, hold};
+use crate::measures::{self, SETTINGS, SPIKED, Spike, hold};
 use crate::saving::{self, After, Saving};
 use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
@@ -18,11 +19,14 @@ use crate::{
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
 static REMOVES_EXPIRED: AtomicBool = AtomicBool::new(true);
 static IN_SCRIPTS: AtomicBool = AtomicBool::new(false);
+pub static FREES_LATER: AtomicBool = AtomicBool::new(true);
 
 const MANY: usize = usize::MAX;
 const POPULATE_LIMIT: i64 = 100_000_000;
 const NO_DEBUG: &str = "-ERR DEBUG command not allowed. Start the server with \
     --enable-debug-command yes to allow it.\r\n";
+const SWITCH: [&str; 2] = ["no", "yes"];
+const BAD_SWITCH: &str = "argument must be 'yes' or 'no'";
 const NO_TYPE: &str =
     "-ERR type should be one of the following: slow, large-request, large-reply\r\n";
 const BAD_COUNT: &str = "-ERR count should be greater than or equal to -1\r\n";
@@ -42,8 +46,9 @@ const AFTER_ATTRIBUTE: &str = "$39\r\nSome real reply following the attribute\r\
 const WITH_PUSH: &str = "$40\r\nSome real reply following the push reply\r\n\
     >2\r\n$16\r\nserver-cpu-usage\r\n:42\r\n";
 const BIG_NUMBER: &str = "1234567999999999999999999999999999999";
-const OTHER_SETTINGS: [&str; 13] = [
+const OTHER_SETTINGS: [&str; 14] = [
     "import-mode",
+    "lazyfree-lazy-expire",
     "lua-time-limit",
     "masterauth",
     "masteruser",
@@ -168,11 +173,23 @@ fn refuse_repeats(pairs: &[Key]) -> Result<(), String> {
     Ok(())
 }
 
+fn read_switch(value: &[u8]) -> Option<bool> {
+    let place = SWITCH
+        .iter()
+        .position(|word| value.eq_ignore_ascii_case(word.as_bytes()));
+    place.map(|place| place == 1)
+}
+
+pub fn show_switch(switch: &AtomicBool) -> String {
+    SWITCH[usize::from(switch.load(Relaxed))].into()
+}
+
 pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     refuse_repeats(pairs)?;
     let mut changes = Vec::new();
     let (mut password, mut memory_limit, mut memory_policy) = (None, None, None);
     let (mut chosen, mut imports, mut preferred, mut logins) = (None, None, None, Vec::new());
+    let mut frees_later = None;
     for pair in pairs.chunks(2) {
         let name = String::from_utf8_lossy(&pair[0]).to_lowercase();
         let value = pair.get(1);
@@ -213,6 +230,13 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
             imports = Some(is_known.then_some(is_on).ok_or(error)?);
             continue;
         }
+        if name == "lazyfree-lazy-expire"
+            && let Some(value) = value
+        {
+            let read = read_switch(value).ok_or(format!("{start}{BAD_SWITCH}\r\n"))?;
+            frees_later = Some(read);
+            continue;
+        }
         if name == "requirepass" {
             password = value;
             continue;
@@ -250,6 +274,9 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     }
     if let Some(imports) = imports {
         importing::switch(imports);
+    }
+    if let Some(frees_later) = frees_later {
+        FREES_LATER.store(frees_later, Relaxed);
     }
     if let Some(password) = password {
         *hold(&PASSWORD) = password.to_vec();
@@ -341,49 +368,60 @@ fn latency(words: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()> {
     if subcommand == b"HISTOGRAM" {
         return histograms(&words[1..], protocol, replies);
     }
-    let mut spikes = hold(&SPIKED);
+    let mut spiked = hold(&SPIKED);
     let names = &words[1..];
-    let is_named = names.is_empty() || names.iter().any(|name| **name == *b"command");
+    let is_named = |event: &str| names.iter().any(|name| **name == *event.as_bytes());
     match &*subcommand {
-        b"DOCTOR" => {
-            let text = format!("{} slow commands were noted.\n", spikes.len());
-            show_text(&text, protocol, replies).ok_or("")
-        }
-        b"GRAPH" if !is_named || spikes.is_empty() => {
-            replies.extend(b"-ERR No samples available for event '");
-            replies.extend([&shorten(&names[0], ERROR_LIMIT)[..], b"'\r\n"].concat());
-            Ok(())
-        }
+        b"DOCTOR" => show_text(&count_spikes(&spiked), protocol, replies).ok_or(""),
         b"GRAPH" => {
-            let graph = latency_graph::draw(spikes.make_contiguous(), now() as u64 / 1000);
+            let Some((event, spikes)) = spiked.iter_mut().find(|(event, _)| is_named(event)) else {
+                replies.extend(b"-ERR No samples available for event '");
+                replies.extend([&shorten(&names[0], ERROR_LIMIT)[..], b"'\r\n"].concat());
+                return Ok(());
+            };
+            let graph = latency_graph::draw(event, spikes.make_contiguous(), now() as u64 / 1000);
             show_text(&graph, protocol, replies).ok_or("")
         }
         b"RESET" => {
-            let is_cleared = is_named && !spikes.is_empty();
-            spikes.retain(|_| !is_named);
-            write!(replies, ":{}\r\n", u8::from(is_cleared)).map_err(|_| "")
+            let before = spiked.len();
+            spiked.retain(|event, _| !names.is_empty() && !is_named(event));
+            write!(replies, ":{}\r\n", before - spiked.len()).map_err(|_| "")
         }
         b"HISTORY" => {
-            let shown = spikes.len() * usize::from(is_named);
-            write!(replies, "*{shown}\r\n").map_err(|_| "")?;
-            for (time, millis) in spikes.iter().take(shown) {
+            let named = spiked.iter().filter(|(event, _)| is_named(event));
+            let shown: Vec<_> = named.flat_map(|(_, spikes)| spikes).collect();
+            write!(replies, "*{}\r\n", shown.len()).map_err(|_| "")?;
+            for (time, millis) in shown {
                 write!(replies, "*2\r\n:{time}\r\n:{millis}\r\n").map_err(|_| "")?;
             }
             Ok(())
         }
         _ => {
-            let Some((time, last)) = spikes.back() else {
-                replies.extend(b"*0\r\n");
-                return Ok(());
-            };
-            let times = spikes.iter().map(|(_, millis)| *millis);
-            let (most, count) = (times.clone().fold(0, u64::max), spikes.len());
-            let sum = times.sum::<u64>();
-            let start = "*1\r\n*6\r\n$7\r\ncommand\r\n";
-            let numbers = format!(":{time}\r\n:{last}\r\n:{most}\r\n:{sum}\r\n:{count}\r\n");
-            write!(replies, "{start}{numbers}").map_err(|_| "")
+            write!(replies, "*{}\r\n", spiked.len()).map_err(|_| "")?;
+            let mut events = spiked.iter();
+            events.try_for_each(|(event, spikes)| show_latest(event, spikes, replies))
         }
     }
+}
+
+fn count_spikes(spiked: &BTreeMap<&str, VecDeque<Spike>>) -> String {
+    let commands = spiked.get("command").map_or(0, VecDeque::len);
+    let others = spiked.iter().filter(|(event, _)| **event != "command");
+    let others = others.map(|(event, spikes)| format!("{} of {event}.\n", spikes.len()));
+    let others = others.collect::<String>();
+    format!("{commands} slow commands were noted.\n{others}")
+}
+
+fn show_latest(event: &str, spikes: &VecDeque<Spike>, replies: &mut Vec<u8>) -> Outcome<()> {
+    let (time, last) = spikes.back().ok_or("")?;
+    let times = spikes.iter().map(|(_, millis)| *millis);
+    let (most, count) = (times.clone().fold(0, u64::max), spikes.len());
+    let sum = times.sum::<u64>();
+    replies.extend(b"*6\r\n");
+    bulk(event.as_bytes(), replies).ok_or("")?;
+    let numbers = format!(":{time}\r\n:{last}\r\n:{most}\r\n:{sum}\r\n:{count}\r\n");
+    replies.extend(numbers.into_bytes());
+    Ok(())
 }
 
 fn histograms(names: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()> {
