@@ -12,16 +12,18 @@ use crate::{
     POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, channels, cluster, counts,
     database_count, descriptions, documents, events, functions, hash_key, help, importing, limits,
     lock_shard, measures, missing, operating, parse_number, replicas, saving, scan, scripts,
-    settings, shorten, slot_commands, slot_stats, users, uses, wrong_number,
+    settings, shorten, slot_commands, slot_stats, user_file, users, uses, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 21] = [
+const OTHER_SETTINGS: [&str; 23] = [
     "acl-pubsub-default",
+    "aclfile",
     "appendonly",
     "cluster-allow-replica-migration",
     "cluster-databases",
+    "cluster-forward-requests",
     "cluster-require-full-coverage",
     "cluster-slot-stats-enabled",
     "databases",
@@ -119,11 +121,15 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
             b"ADDSLOTSRANGE" | b"DELSLOTSRANGE" | b"MEET" | b"MIGRATESLOTS" | b"SETSLOT"
             | b"SLOT-STATS",
         ) => 4..=MANY,
-        (b"ACL", b"CAT" | b"GENPASS" | b"LOG") => 2..=3,
+        (b"ACL", b"CAT") => 2..=MANY,
+        (b"ACL", b"GENPASS" | b"LOG") => 2..=3,
         (b"ACL", b"GETROLE" | b"GETUSER") => 3..=3,
         (b"ACL", b"DELROLE" | b"DELUSER" | b"SETROLE" | b"SETUSER") => 3..=MANY,
         (b"ACL", b"DRYRUN") => 4..=MANY,
-        (b"ACL", b"DIGEST" | b"HELP" | b"LIST" | b"ROLES" | b"USERS" | b"WHOAMI")
+        (
+            b"ACL",
+            b"DIGEST" | b"HELP" | b"LIST" | b"LOAD" | b"ROLES" | b"SAVE" | b"USERS" | b"WHOAMI",
+        )
         | (b"COMMAND", b"COUNT")
         | (b"COMMAND" | b"CONFIG" | b"MEMORY" | b"OBJECT" | b"PUBSUB", b"HELP")
         | (b"FUNCTION" | b"SCRIPT" | b"XGROUP" | b"XINFO", b"HELP")
@@ -235,6 +241,7 @@ fn read_setting(name: &str) -> String {
         "appendonly" => "no".into(),
         "cluster-allow-replica-migration" => cluster::JOINS_TAKERS.show(),
         "cluster-databases" => "1".into(),
+        "cluster-forward-requests" => cluster::FORWARDS.show(),
         "cluster-require-full-coverage" => cluster::NEEDS_ALL_SLOTS.show(),
         "databases" => database_count().to_string(),
         "dir" => {
@@ -245,6 +252,7 @@ fn read_setting(name: &str) -> String {
         "masteruser" | "primaryuser" => replicas::show_user(),
         "maxmemory" => MEMORY_LIMIT.load(Relaxed).to_string(),
         "maxmemory-policy" => POLICY_NAMES[usize::from(POLICY.load(Relaxed))].into(),
+        "aclfile" => user_file::find_path().cloned().unwrap_or_default(),
         "acl-pubsub-default" => {
             let takes_all = users::STARTS_WITH_CHANNELS.load(Relaxed);
             ["resetchannels", "allchannels"][usize::from(takes_all)].into()

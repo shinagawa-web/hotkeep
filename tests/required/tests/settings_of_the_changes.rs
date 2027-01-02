@@ -1,6 +1,6 @@
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use support::{Connection, OK, OwnServer, array, run, start_server, start_server_with};
+use support::{Connection, OK, OwnServer, array, request, run, start_server, start_server_with};
 
 const SECOND: Duration = Duration::from_secs(1);
 const PINGS_IN: Duration = Duration::from_secs(5);
@@ -30,6 +30,20 @@ fn attach(server: &OwnServer) -> (Connection, String) {
     let length = read_line(&mut replica)[1..].parse().unwrap();
     replica.receive_exactly(length);
     (replica, format!("PSYNC {id} {next}\r\n"))
+}
+
+fn wait_for_no_replica(client: &mut Connection) {
+    let deadline = Instant::now() + 20 * SECOND;
+    loop {
+        client.send(&request(&[b"INFO", b"replication"]));
+        let length = read_line(client)[1..].parse::<usize>().unwrap();
+        let info = client.receive_exactly(length + 2);
+        if String::from_utf8_lossy(&info).contains("connected_slaves:0") {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the replica has not left");
+        sleep(SECOND / 50);
+    }
 }
 
 fn expect_answer(server: &OwnServer, psync: &str, expected: &str) {
@@ -171,6 +185,8 @@ fn only_the_last_changes_are_kept() {
         );
         let (replica, psync) = attach(&server);
         drop(replica);
+        // The changes that a replica still reads are kept beyond the size.
+        wait_for_no_replica(&mut client);
         write_much(&server);
         expect_answer(&server, &psync, expected);
     }
