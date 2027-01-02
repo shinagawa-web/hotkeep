@@ -43,8 +43,9 @@ fn find() -> Option<Pause> {
     *pause
 }
 
+#[inline(always)]
 pub fn is_on() -> bool {
-    find().is_some()
+    IS_ON.load(Relaxed) && find().is_some()
 }
 
 pub fn waiting() -> usize {

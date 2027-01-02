@@ -103,6 +103,7 @@ impl Table {
         self.dirty.iter().all(is_removed)
     }
 
+    #[inline(always)]
     pub fn note_dirty(&mut self, key: &[u8]) {
         slot_moves::note_change(self.number, key);
         if replicas::are_there() && !copies::is_beside(self.number / SHARDS) {
