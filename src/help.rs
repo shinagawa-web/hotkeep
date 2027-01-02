@@ -22,10 +22,14 @@ GETUSER <username>
     Describe one user.
 LIST
     Show all roles and users with their rules.
+LOAD
+    Take the users of the file that the setting aclfile names.
 LOG [<count>|RESET]
     Show the newest refused commands and logins, or forget them.
 ROLES
     List the names of all roles.
+SAVE
+    Write all users to the file that the setting aclfile names.
 SETROLE <rolename> [<rule> ...]
     Change the rules of a role, which is made if missing.
 SETUSER <username> [<rule> ...]

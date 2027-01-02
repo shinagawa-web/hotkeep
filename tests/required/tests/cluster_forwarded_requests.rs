@@ -258,11 +258,13 @@ fn a_server_that_is_gone_or_silent() {
     first.expect_reply_within(error, LIMIT);
     servers[1].go_on();
     let deadline = Instant::now() + LIMIT;
-    while ask(first, "GET {foo}") != "$1\r\n2\r\n" {
-        assert!(
-            Instant::now() < deadline,
-            "the other server is not reached again"
-        );
+    // The server may also have refused the request, if it still missed the others then.
+    loop {
+        let reply = ask(first, "GET {foo}");
+        if ["$1\r\n1\r\n", "$1\r\n2\r\n"].contains(&reply.as_str()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{reply}");
         sleep(PAUSE);
     }
     servers[1].kill();
