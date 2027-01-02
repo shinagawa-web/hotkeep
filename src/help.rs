@@ -96,6 +96,8 @@ SETSLOT <slot> (IMPORTING <node-id>|MIGRATING <node-id>|STABLE|NODE <node-id>)
     Change the state or the owner of a slot.
 SHARDS
     Describe the shards with their slots and nodes.
+SLOT-STATS (SLOTSRANGE <start slot> <end slot>|ORDERBY key-count [LIMIT <count>] [ASC|DESC])
+    Count the keys of slots of this node, in a range or in the order of these counts.
 SLOTS
     List the ranges of slots with their nodes.",
     ),
