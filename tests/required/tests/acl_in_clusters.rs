@@ -53,7 +53,11 @@ fn servers_meet_and_follow_when_the_default_user_is_limited() {
     let [first, second] = &mut connections;
     run(first, "CLUSTER ADDSLOTSRANGE 0 16383", OK);
     let port = servers[1].port();
-    run(first, &format!("CLUSTER MEET 127.0.0.1 {port} {}", bus_ports[1]), OK);
+    run(
+        first,
+        &format!("CLUSTER MEET 127.0.0.1 {port} {}", bus_ports[1]),
+        OK,
+    );
     for connection in [&mut *first, &mut *second] {
         wait_for(connection, "CLUSTER INFO", "cluster_known_nodes:2");
         wait_for(connection, "CLUSTER INFO", "cluster_state:ok");
