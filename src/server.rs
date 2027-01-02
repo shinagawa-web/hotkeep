@@ -18,7 +18,7 @@ use crate::{
 
 const MANY: usize = usize::MAX;
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 27] = [
+const OTHER_SETTINGS: &[&str] = &[
     "acl-pubsub-default",
     "aclfile",
     "appendonly",
@@ -38,6 +38,8 @@ const OTHER_SETTINGS: [&str; 27] = [
     "masteruser",
     "maxmemory",
     "maxmemory-policy",
+    "min-slaves-max-lag",
+    "min-slaves-to-write",
     "notify-keyspace-events",
     "primaryuser",
     "priority-subnets",
@@ -73,7 +75,7 @@ const OBJECT_HELP: &str = "*15\r\n\
 static DESCRIBED: [OnceLock<Vec<u8>>; 2] = [const { OnceLock::new() }; 2];
 static SETTING_NAMES: LazyLock<Vec<&str>> = LazyLock::new(|| {
     let measured = measures::SETTINGS.iter().map(|setting| setting.name);
-    let mut names: Vec<_> = measured.chain(OTHER_SETTINGS).collect();
+    let mut names: Vec<_> = measured.chain(OTHER_SETTINGS.iter().copied()).collect();
     names.sort_unstable();
     names
 });

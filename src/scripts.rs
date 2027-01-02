@@ -859,7 +859,7 @@ pub fn adds_data(name: &[u8], text: &[u8]) -> bool {
 }
 
 pub fn is_write(name: &[u8], request: &[Key]) -> bool {
-    if !replicas::is_following() || !commands::is_script(name) || request.len() < 3 {
+    if replicas::find_refusal().is_none() || !commands::is_script(name) || request.len() < 3 {
         return false;
     }
     let text = &request[1];
@@ -1537,8 +1537,8 @@ impl Run<'_> {
         if self.reads_only {
             return Err(ONLY_READS);
         }
-        if replicas::is_following() {
-            return Err(replicas::READ_ONLY.trim_start_matches('-').trim_end());
+        if let Some(refusal) = replicas::find_refusal() {
+            return Err(refusal.trim_start_matches('-').trim_end());
         }
         let limit = MEMORY_LIMIT.load(Relaxed);
         let added = ENTRY_MEMORY + request.iter().map(|part| part.len()).sum::<usize>();

@@ -191,6 +191,7 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--rename-command <name> <new name>] \
     [--repl-ping-replica-period <seconds>] [--repl-backlog-ttl <seconds>] \
     [--repl-backlog-size <bytes>] \
+    [--min-replicas-to-write <number>] [--min-replicas-max-lag <seconds>] \
     [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
     volatile-random|volatile-ttl|noeviction] [--notify-keyspace-events <letters>]";
 const REDIS_VERSION: &str = "7.2.4";
@@ -262,8 +263,6 @@ const NO_PASSWORD: &str = "-ERR AUTH <password> called without any password conf
 
 const OUT_OF_MEMORY: &str = "-OOM command not allowed when used memory > 'maxmemory'.\r\n";
 const DISCARDED: &str = "-EXECABORT Transaction discarded because of previous errors.\r\n";
-const EXEC_READ_ONLY: &str = "-EXECABORT Transaction discarded because of: \
-    READONLY You can't write against a read only replica.\r\n";
 const EXEC_OUT_OF_MEMORY: &str = "-EXECABORT Transaction discarded because of: \
     OOM command not allowed when used memory > 'maxmemory'.\r\n";
 const POLICY_NAMES: [&str; 8] = [
@@ -930,13 +929,18 @@ impl Transaction {
         client.listed.note_open(Some(self.requests.len()), 0);
         let [compared, used] = errors;
         let full = self.is_refused().then(|| EXEC_OUT_OF_MEMORY.into());
-        let reads_only = replicas::is_following() && self.changes_data();
+        let refusal = replicas::find_refusal().filter(|_| self.changes_data());
+        let refusal = refusal.map(|error| {
+            let reason = error.trim_start_matches('-');
+            format!("-EXECABORT Transaction discarded because of: {reason}")
+        });
         let redirect = find_redirect(client, || self.changes_data(), || self.reads_data());
-        client.is_refused = !is_changed && (full.is_some() || reads_only || redirect.is_some());
-        let refused = match (is_changed, reads_only) {
-            (true, _) => compared,
-            (_, true) => used.or(redirect).or(Some(EXEC_READ_ONLY.into())),
-            _ => used.or(redirect).or(full),
+        client.is_refused =
+            !is_changed && (full.is_some() || refusal.is_some() || redirect.is_some());
+        let refused = if is_changed {
+            compared
+        } else {
+            used.or(redirect).or(refusal).or(full)
         };
         let error = match (refused, read) {
             (Some(error), _) => Some(error),
@@ -3643,7 +3647,7 @@ fn is_redirected(request: &[Key], client: &Client) -> bool {
 #[inline(always)]
 fn is_usual() -> bool {
     !cluster::is_holding(b"")
-        && !replicas::were_there()
+        && !replicas::are_noted()
         && !replicas::is_following()
         && !scripts::is_busy()
         && !pause::is_on()
@@ -3891,18 +3895,13 @@ async fn answer(
         return Some(());
     }
     let is_write = || commands::is_valid_write(name, request) || scripts::is_write(name, request);
-    if replicas::is_following() && is_write() {
+    if let Some(refusal) = replicas::find_refusal().filter(|_| is_write()) {
         if let Some(open) = transaction {
             open.failed = true;
         }
         client.is_refused = true;
         let redirect = redirect_request(name, request, client);
-        replies.extend(
-            redirect
-                .as_deref()
-                .unwrap_or(replicas::READ_ONLY)
-                .as_bytes(),
-        );
+        replies.extend(redirect.as_deref().unwrap_or(refusal).as_bytes());
         return Some(());
     }
     if let Some(open) = transaction {
