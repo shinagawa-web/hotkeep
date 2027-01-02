@@ -4,6 +4,34 @@ const TEXTS: [(&str, &str); 14] = [
     (
         "ACL",
         "\
+CAT [<category>]
+    List the categories of commands, or the commands of one.
+DELROLE <rolename> [<rolename> ...]
+    Remove these roles, which no user may have.
+DELUSER <username> [<username> ...]
+    Remove these users and close their connections.
+DIGEST
+    Show a text that is the same as long as all rules are the same.
+DRYRUN <username> <command> [<arg> ...]
+    Show if the user may run the command, which is not run.
+GENPASS [<bits>]
+    Make a password of random digits, with 256 bits if no number is given.
+GETROLE <rolename>
+    Describe one role and name its users.
+GETUSER <username>
+    Describe one user.
+LIST
+    Show all roles and users with their rules.
+LOG [<count>|RESET]
+    Show the newest refused commands and logins, or forget them.
+ROLES
+    List the names of all roles.
+SETROLE <rolename> [<rule> ...]
+    Change the rules of a role, which is made if missing.
+SETUSER <username> [<rule> ...]
+    Change the rules of a user, who is made if missing.
+USERS
+    List the names of all users.
 WHOAMI
     Show the name of the user of this connection.",
     ),

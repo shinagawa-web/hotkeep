@@ -427,6 +427,17 @@ pub fn publish_sharded(channel: &[u8], text: &[u8], replies: &mut Vec<u8>) -> Op
     write!(replies, ":{receivers}\r\n").ok()
 }
 
+/// The clients that listen to a channel or a pattern for which the check is true.
+pub fn find_listeners(is_found: impl Fn(&[u8], bool) -> bool) -> BTreeSet<u64> {
+    let channels = hold(&CHANNELS);
+    let groups = channels.iter().enumerate();
+    let names = groups.flat_map(|(group, names)| names.iter().map(move |name| (group, name)));
+    let found = names.filter(|(group, (name, _))| is_found(name, *group == 1));
+    found
+        .flat_map(|(_, (_, one))| one.keys().copied())
+        .collect()
+}
+
 pub fn count() -> [usize; 2] {
     let [names, patterns, _] = &*hold(&CHANNELS);
     [names.len(), patterns.len()]
