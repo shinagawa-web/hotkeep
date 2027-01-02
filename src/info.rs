@@ -8,8 +8,8 @@ use libc::{RUSAGE_SELF, getrusage, timeval, uname};
 use crate::counts::{self, shorten_size};
 use crate::{
     DATA, Key, MEMORY_LIMIT, POLICY, POLICY_NAMES, REDIS_VERSION, VALKEY_VERSION, blocking, calls,
-    channels, clients, cluster, database_count, functions, limits, mode, pause, refusals, replicas,
-    saving, scripts, show_text, tracking,
+    channels, clients, cluster, counted, database_count, functions, limits, mode, pause, refusals,
+    replicas, saving, scripts, show_text, tracking,
 };
 
 const DAY: u64 = 24 * 60 * 60;
@@ -121,6 +121,8 @@ fn describe_memory() -> Option<String> {
     let freed = counts::totals()[counts::FREED_LARGE];
     let policy = POLICY_NAMES[usize::from(POLICY.load(Relaxed))];
     let ratio = memory.resident as f64 / memory.used as f64;
+    // Only the data counts against the limit.
+    let uncounted = memory.used.saturating_sub(counted());
     let fields = [
         ("used_memory", memory.used.to_string()),
         ("used_memory_human", shorten_size(memory.used)),
@@ -131,6 +133,7 @@ fn describe_memory() -> Option<String> {
         ("maxmemory", limit.to_string()),
         ("maxmemory_human", shorten_size(limit)),
         ("maxmemory_policy", policy.into()),
+        ("mem_not_counted_for_evict", uncounted.to_string()),
         ("mem_fragmentation_ratio", format!("{ratio:.2}")),
         ("lazyfree_pending_objects", "0".into()),
         ("lazyfreed_objects", freed.to_string()),
@@ -138,13 +141,12 @@ fn describe_memory() -> Option<String> {
     write_section("Memory", &[&fields[..], &describe_scripts()?].concat())
 }
 
-fn describe_scripts() -> Option<[(&'static str, String); 14]> {
+fn describe_scripts() -> Option<[(&'static str, String); 13]> {
     let lua = scripts::lua_memory();
     let [cached, for_scripts] = scripts::count_known()?;
     let [libraries, functions, for_functions] = functions::count_known()?;
     let both = for_scripts + for_functions;
     Some([
-        ("mem_not_counted_for_evict", "0".into()),
         ("used_memory_lua", lua.to_string()),
         ("used_memory_vm_eval", lua.to_string()),
         ("used_memory_lua_human", shorten_size(lua)),
