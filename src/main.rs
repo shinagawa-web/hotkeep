@@ -547,6 +547,7 @@ impl Drop for Locked {
         room::count_keys(self.number / SHARDS, self.count_new());
         if !self.dirty.is_empty() || !self.ended.is_empty() {
             let mut changes = Changes::default();
+            changes.is_apart = backlog::is_on() && self.has_only_removed();
             changes.collect(self);
             changes.send();
         }
@@ -611,6 +612,9 @@ impl Locks {
     fn finish(&mut self) {
         if self.tables.is_empty() && self.changes.is_empty() {
             return;
+        }
+        if replicas::are_all_of_valkey() {
+            self.tables.values_mut().for_each(Table::remove_past);
         }
         self.collect();
         self.changes.send();
@@ -3821,6 +3825,7 @@ async fn answer(
         && !client.is_silent()
         && client.tracker.is_none()
         && !events::is_on()
+        && !replicas::are_all_of_valkey()
     {
         counts::add(COMMANDS, 1);
         let mut is_sent = false;
@@ -3963,6 +3968,7 @@ fn run_noted(
     let repeated = Repeated::read(name, request, held);
     let deleted = Deleted::read(name, request, held);
     let texts = Texts::read(name, request, held);
+    let holds_ended = valkey_words::hold_ended(name, request, held).is_some();
     let watch = events::Watch::start(name, request, held);
     let done = run_command(name, request, client, held, replies);
     watch.into_iter().for_each(events::Watch::end);
@@ -3970,6 +3976,7 @@ fn run_noted(
     repeated.and_then(|repeated| repeated.note(held));
     deleted.and_then(|deleted| deleted.note(held));
     texts.and_then(|texts| texts.note(held));
+    held.is_noted_later &= !holds_ended;
     done
 }
 
