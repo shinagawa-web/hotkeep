@@ -70,6 +70,7 @@ const OTHER_SETTINGS: &[&str] = &[
     calls::PERCENTILES,
     "lazyfree-lazy-expire",
     "lazyfree-lazy-server-del",
+    log_file::LEVEL,
     "lazyfree-lazy-user-del",
     "lua-time-limit",
     "masterauth",
@@ -276,7 +277,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     let (mut frees_later, mut points, mut deletes_later) = (None, None, None);
     let (mut switches, mut texts) = (Vec::new(), Vec::new());
     let (mut counts_slots, mut is_relaxed, mut named) = (None, None, None);
-    let (mut is_timed, mut percentiles) = (None, None);
+    let (mut is_timed, mut percentiles, mut level) = (None, None, None);
     let (mut origin, mut link_memory) = (None, None);
     let mut listeners = listening::Change::default();
     let mut endings = Vec::new();
@@ -372,6 +373,13 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
         {
             let read = cluster::read_switch(value);
             deletes_later = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
+            continue;
+        }
+        if name == log_file::LEVEL
+            && let Some(value) = value
+        {
+            let read = log_file::read_level(value);
+            level = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
             continue;
         }
         if name == "acl-pubsub-default"
@@ -495,6 +503,9 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     }
     if let Some(deletes_later) = deletes_later {
         DELETES_LATER.store(deletes_later, Relaxed);
+    }
+    if let Some(level) = level {
+        log_file::choose(level);
     }
     if let Some(points) = points {
         saving::set_points(points);

@@ -32,6 +32,7 @@ const PLAIN: &[&str] = &[
     calls::TRACKING,
     "lazyfree-lazy-expire",
     "lazyfree-lazy-server-del",
+    log_file::LEVEL,
     "lazyfree-lazy-user-del",
     "protected-mode",
     "replica-announced",

@@ -16,7 +16,7 @@ pub fn write() {
     let written = (!path.is_empty()).then(|| fs::write(&path, format!("{}\n", process::id())));
     if let Some(Err(error)) = written {
         let line = format!("cannot write the number of the process to {path}: {error}");
-        log_file::write(&line);
+        log_file::write(log_file::WARNING, &line);
     }
 }
 

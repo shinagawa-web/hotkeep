@@ -189,7 +189,8 @@ fn write(path: &str) -> io::Result<()> {
 pub fn save() -> Result<(), Vec<u8>> {
     let path = find_path().ok_or(NO_FILE)?;
     write(path).map_err(|error| {
-        log_file::write(&format!("cannot save the users in {path}: {error}"));
+        let line = format!("cannot save the users in {path}: {error}");
+        log_file::write(log_file::WARNING, &line);
         NOT_SAVED.into()
     })
 }
