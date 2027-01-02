@@ -335,6 +335,11 @@ fn a_short_filler_waits_for_a_ping() {
     let change = replica.read_change();
     let change = [change, replica.read_change()].join(" ");
     assert_eq!(change, format!("SELECT 0 MSET {first} 2"));
+    run(
+        &mut connection,
+        "CONFIG SET repl-ping-replica-period 1",
+        b"+OK\r\n",
+    );
     replica.read_until("PING 0");
     run_all(&mut connection, &["SET end 1"]);
     assert_eq!(replica.read_change(), "SET end 1");

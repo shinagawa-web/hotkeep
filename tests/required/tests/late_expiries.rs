@@ -2,7 +2,8 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use support::{Connection, MISSING, OK, OwnServer, request, run, start_server};
 
-const LATE: Duration = Duration::from_millis(1500);
+/// The keys end at most 1100 milliseconds after the change that comes before this wait.
+const LATE: Duration = Duration::from_millis(1200);
 
 struct Pair {
     first: OwnServer,
