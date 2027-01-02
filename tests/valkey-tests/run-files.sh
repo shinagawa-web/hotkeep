@@ -16,7 +16,7 @@ run_suite() {
 }
 
 run_file() {
-  local file=$1 port=$2 pid
+  local file=$1 port=$2 addresses=(127.0.0.1) pid
   mkdir -p "$output/$file.data"
   cd "$output/$file.data"
   # The names of this file under the reasons that start with "Not run: ".
@@ -28,8 +28,12 @@ run_file() {
       return
       ;;
   esac
+  # Some tests connect to ::1, and the suite leaves them out on a machine without IPv6.
+  if grep -q '^0*1 ' /proc/net/if_inet6 2>/dev/null; then
+    addresses+=(::1)
+  fi
   # The tests expect the policy that Valkey starts with.
-  "$server" --port "$port" --enable-debug-command yes --maxmemory-policy noeviction >"$output/$file.server" 2>&1 &
+  "$server" --port "$port" --bind "${addresses[@]}" --enable-debug-command yes --maxmemory-policy noeviction >"$output/$file.server" 2>&1 &
   pid=$!
   for _ in {1..100}; do
     (: <"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break
