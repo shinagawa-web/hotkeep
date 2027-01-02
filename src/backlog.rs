@@ -9,7 +9,7 @@ use tokio::task::AbortHandle;
 use tokio::time::sleep;
 
 use crate::measures::{BACKLOG_SIZE, BACKLOG_TIME, PING_PERIOD, SETTINGS};
-use crate::replicas::{WERE_THERE, change_replicas, new_name, write_request, write_select};
+use crate::replicas::{change_replicas, new_name, note_there, write_request, write_select};
 use crate::valkey_feed::count_followers;
 use crate::{PIECE, hold};
 
@@ -105,7 +105,7 @@ pub fn is_on() -> bool {
 }
 
 pub fn turn_on() {
-    WERE_THERE.store(true, Relaxed);
+    note_there();
     change_replicas(|_| start());
 }
 

@@ -1536,8 +1536,8 @@ impl Run<'_> {
         if self.reads_only {
             return Err(ONLY_READS);
         }
-        if replicas::is_following() {
-            return Err(replicas::READ_ONLY.trim_start_matches('-').trim_end());
+        if let Some(refusal) = replicas::find_refusal() {
+            return Err(refusal.trim_start_matches('-').trim_end());
         }
         let limit = MEMORY_LIMIT.load(Relaxed);
         let added = ENTRY_MEMORY + request.iter().map(|part| part.len()).sum::<usize>();
