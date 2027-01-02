@@ -53,7 +53,13 @@ fn requests_are_not_passed_on_unless_it_is_turned_on() {
     if is_valkey(&mut connection) {
         return;
     }
-    let shown = |value: &str| [b"*2\r\n".to_vec(), bulk(SETTING.as_bytes()), bulk(value.as_bytes())];
+    let shown = |value: &str| {
+        [
+            b"*2\r\n".to_vec(),
+            bulk(SETTING.as_bytes()),
+            bulk(value.as_bytes()),
+        ]
+    };
     let question = format!("CONFIG GET {SETTING}");
     run(&mut connection, &question, &shown("no").concat());
     run(&mut connection, &format!("CONFIG SET {SETTING} yes"), OK);
@@ -87,8 +93,15 @@ fn any_server_answers_for_all_keys() {
             let both = format!("MGET {} {}", key("number"), key("missing"));
             run(connection, &both, b"*2\r\n$1\r\n6\r\n$-1\r\n");
             let script = format!("EVAL return{{1,{{KEYS[1]}},false}} 1 {}", key("number"));
-            let answer = [b"*3\r\n:1\r\n*1\r\n".to_vec(), bulk(key("number").as_bytes())];
-            run(connection, &script, &[answer.concat(), b"$-1\r\n".to_vec()].concat());
+            let answer = [
+                b"*3\r\n:1\r\n*1\r\n".to_vec(),
+                bulk(key("number").as_bytes()),
+            ];
+            run(
+                connection,
+                &script,
+                &[answer.concat(), b"$-1\r\n".to_vec()].concat(),
+            );
             let long_key = key("long");
             connection.send(&request(&[b"SET", long_key.as_bytes(), &long]));
             connection.expect_reply(OK);
@@ -105,7 +118,9 @@ fn replies_keep_their_order() {
         return;
     };
     let keys: Vec<_> = (0..COUNT).map(|number| format!("key:{number}")).collect();
-    let sets = keys.iter().map(|key| request(&[b"SET", key.as_bytes(), key.as_bytes()]));
+    let sets = keys
+        .iter()
+        .map(|key| request(&[b"SET", key.as_bytes(), key.as_bytes()]));
     connections[0].send(&sets.collect::<Vec<_>>().concat());
     connections[0].expect_reply(&OK.repeat(COUNT));
     for connection in &mut connections {
@@ -115,7 +130,9 @@ fn replies_keep_their_order() {
             connection.expect_reply(&bulk(key.as_bytes()));
         }
     }
-    let counts = connections.iter_mut().map(|connection| ask(connection, "DBSIZE"));
+    let counts = connections
+        .iter_mut()
+        .map(|connection| ask(connection, "DBSIZE"));
     let counts = counts.map(|count| count[1..].trim_end().parse::<usize>().unwrap());
     assert_eq!(counts.sum::<usize>(), COUNT);
 }
@@ -129,9 +146,17 @@ fn replies_have_the_protocol_of_the_client() {
     run(first, "HSET {foo}hash field value", b":1\r\n");
     run(first, "ZADD {foo}scores 1.5 member", b":1\r\n");
     let fields = "$5\r\nfield\r\n$5\r\nvalue\r\n";
-    run(first, "HGETALL {foo}hash", format!("*2\r\n{fields}").as_bytes());
+    run(
+        first,
+        "HGETALL {foo}hash",
+        format!("*2\r\n{fields}").as_bytes(),
+    );
     assert!(ask(first, "HELLO 3").starts_with('%'));
-    run(first, "HGETALL {foo}hash", format!("%1\r\n{fields}").as_bytes());
+    run(
+        first,
+        "HGETALL {foo}hash",
+        format!("%1\r\n{fields}").as_bytes(),
+    );
     run(first, "GET {foo}missing", b"_\r\n");
     run(first, "ZSCORE {foo}scores member", b",1.5\r\n");
     assert!(ask(first, "HELLO 2").starts_with('*'));
@@ -177,7 +202,13 @@ fn a_slot_that_moves_is_followed() {
     };
     let ids: Vec<_> = connections
         .iter_mut()
-        .map(|connection| ask(connection, "CLUSTER MYID").split("\r\n").nth(1).unwrap().to_string())
+        .map(|connection| {
+            ask(connection, "CLUSTER MYID")
+                .split("\r\n")
+                .nth(1)
+                .unwrap()
+                .to_string()
+        })
         .collect();
     run(&mut connections[0], "SET {foo}stays 1", OK);
     let importing = format!("CLUSTER SETSLOT {FOO} IMPORTING {}", ids[1]);
@@ -205,7 +236,11 @@ fn servers_that_point_at_each_other() {
     run(&mut connections[1], &line, OK);
     let sent_back = [moved(FOO, &servers[0]), moved(FOO, &servers[1])];
     let reply = ask(&mut connections[0], "GET {foo}").into_bytes();
-    assert!(sent_back.contains(&reply) || reply == MISSING, "{}", String::from_utf8_lossy(&reply));
+    assert!(
+        sent_back.contains(&reply) || reply == MISSING,
+        "{}",
+        String::from_utf8_lossy(&reply)
+    );
 }
 
 #[test]
@@ -217,22 +252,33 @@ fn a_server_that_is_gone_or_silent() {
     run(first, "CONFIG SET cluster-require-full-coverage no", OK);
     run(first, "SET {foo} 1", OK);
     servers[1].pause();
-    let error = b"-ERR No answer from the server of the hash slot, which may have run the command\r\n";
+    let error =
+        b"-ERR No answer from the server of the hash slot, which may have run the command\r\n";
     first.send(&request(&[b"INCR", b"{foo}"]));
     first.expect_reply_within(error, LIMIT);
     servers[1].go_on();
     let deadline = Instant::now() + LIMIT;
     while ask(first, "GET {foo}") != "$1\r\n2\r\n" {
-        assert!(Instant::now() < deadline, "the other server is not reached again");
+        assert!(
+            Instant::now() < deadline,
+            "the other server is not reached again"
+        );
         sleep(PAUSE);
     }
     servers[1].kill();
-    run(first, "GET {foo}", b"-CLUSTERDOWN The server of the hash slot cannot be reached\r\n");
+    run(
+        first,
+        "GET {foo}",
+        b"-CLUSTERDOWN The server of the hash slot cannot be reached\r\n",
+    );
     run(first, "PING", PONG);
     servers[1].start_again();
     let deadline = Instant::now() + LIMIT;
     while ask(first, "GET {foo}") != "$-1\r\n" {
-        assert!(Instant::now() < deadline, "the other server is not reached again");
+        assert!(
+            Instant::now() < deadline,
+            "the other server is not reached again"
+        );
         sleep(PAUSE);
     }
 }
@@ -256,7 +302,11 @@ fn servers_with_a_password_and_limited_users() {
     run(first, "CLUSTER ADDSLOTSRANGE 0 8191", OK);
     run(second, "CLUSTER ADDSLOTSRANGE 8192 16383", OK);
     run(second, "CLUSTER SET-CONFIG-EPOCH 2", OK);
-    let meet = format!("CLUSTER MEET 127.0.0.1 {} {}", servers[1].port(), bus_ports[1]);
+    let meet = format!(
+        "CLUSTER MEET 127.0.0.1 {} {}",
+        servers[1].port(),
+        bus_ports[1]
+    );
     run(first, &meet, OK);
     let deadline = Instant::now() + LIMIT;
     for connection in [&mut *first, second] {
@@ -269,10 +319,18 @@ fn servers_with_a_password_and_limited_users() {
     run(first, "SET {foo}a 1", OK);
     run(first, "ACL SETUSER alice on nopass ~{foo}a +get", OK);
     let mut alice = servers[0].connect("alice: ");
-    run(&mut alice, "GET {foo}a", b"-NOAUTH Authentication required.\r\n");
+    run(
+        &mut alice,
+        "GET {foo}a",
+        b"-NOAUTH Authentication required.\r\n",
+    );
     run(&mut alice, "AUTH alice any", OK);
     run(&mut alice, "GET {foo}a", b"$1\r\n1\r\n");
-    run(&mut alice, "GET {foo}b", b"-NOPERM No permissions to access a key\r\n");
+    run(
+        &mut alice,
+        "GET {foo}b",
+        b"-NOPERM No permissions to access a key\r\n",
+    );
     let error = b"-NOPERM User alice has no permissions to run the 'set' command\r\n";
     run(&mut alice, "SET {foo}a 2", error);
 }
