@@ -295,11 +295,12 @@ impl Client {
     }
 
     pub fn leave(&mut self) {
-        tracking::leave(self);
         let mut clients = hold(&CLIENTS);
         if let Some(listed) = clients.remove(&self.id) {
             PREFERRED.fetch_sub(listed.is_preferred.into(), Relaxed);
         }
+        drop(clients);
+        tracking::leave(self);
     }
 }
 
