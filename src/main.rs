@@ -12,7 +12,7 @@ use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
 use std::pin::pin;
 use std::sync::atomic::{
     AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
-    Ordering::{Acquire, Relaxed, Release},
+    Ordering::{Relaxed, Release, SeqCst},
 };
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::task::Poll;
@@ -331,6 +331,7 @@ static DUE: [[AtomicI64; SHARDS]; DATABASES] =
     [const { [const { AtomicI64::new(0) }; SHARDS] }; DATABASES];
 static GROUPS_DUE: [[AtomicI64; SHARDS / GROUP]; DATABASES] =
     [const { [const { AtomicI64::new(0) }; SHARDS / GROUP] }; DATABASES];
+static DUE_TURNS: AtomicUsize = AtomicUsize::new(0);
 static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 static MEMORY_LIMIT: AtomicUsize = AtomicUsize::new(0);
 static POLICY: AtomicU8 = AtomicU8::new(ALL_KEYS);
@@ -2828,17 +2829,25 @@ fn find_due_in(
     now: i64,
     found: &mut Vec<&'static Shard>,
 ) {
-    first.swap(i64::MAX, Acquire);
+    DUE_TURNS.fetch_add(1, SeqCst);
+    first.swap(i64::MAX, SeqCst);
     let mut next = i64::MAX;
     for (shard, due) in shards.iter().zip(dues) {
         let due = due.load(Relaxed);
         if due <= now {
             found.push(shard);
-        } else {
-            next = next.min(due);
         }
+        next = next.min(due);
     }
-    first.fetch_min(next, Relaxed);
+    first.fetch_min(next, SeqCst);
+    DUE_TURNS.fetch_add(1, SeqCst);
+}
+
+fn has_due(database: usize, now: i64) -> bool {
+    let turns = DUE_TURNS.load(SeqCst);
+    let mut firsts = GROUPS_DUE[database][..shard_count() / GROUP].iter();
+    let is_due = firsts.any(|first| first.load(SeqCst) <= now);
+    is_due || turns % 2 == 1 || DUE_TURNS.load(SeqCst) != turns
 }
 
 fn remove_due(now: i64) -> bool {
