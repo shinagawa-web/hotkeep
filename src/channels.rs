@@ -9,7 +9,7 @@ use std::task::Poll;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
 
-use crate::clients::{Client, MONITOR};
+use crate::clients::{Client, MONITOR, NAMES_MEMORY};
 use crate::measures::{MONITORED, change_flag, hold};
 use crate::slots::find_slot;
 use crate::{ERROR_LIMIT, Key, REPLIES_LIMIT, bulk, bulks, missing, scan, shorten};
@@ -28,7 +28,7 @@ static MONITORS: Mutex<BTreeMap<u64, Arc<Subscriber>>> = Mutex::new(BTreeMap::ne
 
 struct Subscriber {
     queue: UnboundedSender<Message>,
-    waiting: AtomicUsize,
+    waiting: Arc<AtomicUsize>,
     task: Arc<OnceLock<AbortHandle>>,
 }
 
@@ -37,6 +37,7 @@ pub struct Subscriptions {
     subscriber: Arc<Subscriber>,
     queue: UnboundedReceiver<Message>,
     names: [BTreeSet<Key>; 3],
+    memory: usize,
 }
 
 impl Subscriber {
@@ -55,14 +56,16 @@ impl Subscriptions {
         let (sender, queue) = unbounded_channel();
         let subscriber = Subscriber {
             queue: sender,
-            waiting: AtomicUsize::new(0),
+            waiting: Arc::default(),
             task: client.task.clone(),
         };
+        client.listed.note_messages(&subscriber.waiting);
         Box::new(Subscriptions {
             id: client.id,
             subscriber: Arc::new(subscriber),
             queue,
             names: Default::default(),
+            memory: 0,
         })
     }
 
@@ -81,6 +84,7 @@ impl Subscriptions {
 
     fn join(&mut self, group: usize, name: &Key) -> Option<()> {
         if self.names[group].insert(name.clone()) {
+            self.memory += find_memory(name);
             let mut channels = CHANNELS.lock().ok()?;
             let subscribers = channels[group].entry(name.clone()).or_default();
             subscribers.insert(self.id, self.subscriber.clone());
@@ -90,6 +94,7 @@ impl Subscriptions {
 
     fn leave(&mut self, group: usize, name: &Key) -> Option<()> {
         if self.names[group].remove(name) {
+            self.memory -= find_memory(name);
             let mut channels = CHANNELS.lock().ok()?;
             let subscribers = channels[group].get_mut(name)?;
             subscribers.remove(&self.id);
@@ -160,6 +165,7 @@ impl Client {
             }
             let counts = subscriptions.names.each_ref().map(BTreeSet::len);
             self.listed.note_subscriptions(counts);
+            self.listed.note(NAMES_MEMORY, subscriptions.memory);
             if !self.is_monitor && subscriptions.is_over() {
                 self.subscriptions = None;
             }
@@ -184,6 +190,10 @@ impl Client {
         })
         .await
     }
+}
+
+fn find_memory(name: &Key) -> usize {
+    name.len() + size_of::<Key>()
 }
 
 fn start(protocol: i64) -> u8 {
@@ -244,6 +254,7 @@ pub fn change(
     client
         .listed
         .note_subscriptions(all.names.each_ref().map(BTreeSet::len));
+    client.listed.note(NAMES_MEMORY, all.memory);
     client.subscriptions = subscriptions;
     client.keep_pushed(&replies[start..]);
     Some(())

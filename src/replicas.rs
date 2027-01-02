@@ -25,6 +25,7 @@ use crate::copies::Copy;
 use crate::counts::Input;
 use crate::parts::PART_OF_GROUP;
 use crate::reader::Reader;
+use crate::writer::Writer;
 use crate::{
     BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, View, blocking, bulk, bulks, cluster, commands, database_count, failover,
@@ -412,7 +413,7 @@ impl Feed {
         &mut self,
         shard: usize,
         bytes: &mut Vec<u8>,
-        output: &mut WriteHalf<'_>,
+        output: &mut Writer<'_>,
     ) -> io::Result<()> {
         let (mut earlier, copied) = self.copy(shard).ok_or(ErrorKind::Other)?;
         loop {
@@ -428,7 +429,7 @@ impl Feed {
         }
     }
 
-    async fn write(mut self, output: &mut WriteHalf<'_>) -> io::Result<()> {
+    async fn write(mut self, output: &mut Writer<'_>) -> io::Result<()> {
         let mut bytes = Vec::new();
         write_select(self.database, &mut bytes);
         write_request(&[b"FLUSHALL"], &mut bytes);
@@ -595,7 +596,7 @@ pub async fn feed(
     port: &[u8],
     client: &Client,
     input: &mut Reader<'_>,
-    output: &mut WriteHalf<'_>,
+    output: &mut Writer<'_>,
 ) -> Result<()> {
     let host = input.socket().peer_addr()?.ip().to_string();
     client.listed.set(REPLICA, true);
@@ -662,7 +663,7 @@ impl Wait {
     pub async fn run(
         mut self,
         input: &mut Reader<'_>,
-        output: &mut WriteHalf<'_>,
+        output: &mut Writer<'_>,
         replies: &mut Vec<u8>,
     ) -> io::Result<()> {
         send(output, replies).await?;

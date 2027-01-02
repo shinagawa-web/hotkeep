@@ -1,11 +1,13 @@
 use std::cell::Cell;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
 use tokio::net::tcp::ReadHalf;
 
+use crate::clients::{FREE, Listed, RECEIVED, UNREAD};
 use crate::counts::Input;
 
 const ROOM: usize = 8192;
@@ -21,15 +23,21 @@ pub struct Reader<'a> {
     room: Option<Room>,
     start: usize,
     end: usize,
+    received: usize,
+    done: usize,
+    listed: Arc<Listed>,
 }
 
 impl<'a> Reader<'a> {
-    pub fn new(input: ReadHalf<'a>) -> Reader<'a> {
+    pub fn new(input: ReadHalf<'a>, listed: Arc<Listed>) -> Reader<'a> {
         Reader {
             input: Input::new(input),
             room: None,
             start: 0,
             end: 0,
+            received: 0,
+            done: 0,
+            listed,
         }
     }
 
@@ -49,6 +57,23 @@ impl<'a> Reader<'a> {
         }
     }
 
+    pub fn start_request(&mut self) {
+        self.done = self.received - self.buffer().len();
+        self.note_unread();
+    }
+
+    fn note_unread(&self) {
+        let free = self.room.as_ref().map_or(0, |room| room.len());
+        self.listed.note(UNREAD, self.received - self.done);
+        self.listed.note(FREE, free - self.buffer().len());
+    }
+
+    fn note_received(&mut self, length: usize) {
+        self.received += length;
+        self.listed.note(RECEIVED, self.received);
+        self.note_unread();
+    }
+
     fn leave_room(&mut self) {
         (self.start, self.end) = (0, 0);
         if let Some(room) = self.room.take() {
@@ -65,6 +90,7 @@ impl<'a> Reader<'a> {
         if self.end == 0 {
             self.leave_room();
         }
+        self.note_received(self.end);
         read
     }
 }
@@ -76,7 +102,10 @@ impl AsyncRead for Reader<'_> {
         buffer: &mut ReadBuf,
     ) -> Poll<io::Result<()>> {
         if self.room.is_none() && buffer.remaining() >= ROOM {
-            return Pin::new(&mut self.input).poll_read(context, buffer);
+            let before = buffer.filled().len();
+            let read = Pin::new(&mut self.input).poll_read(context, buffer);
+            self.note_received(buffer.filled().len() - before);
+            return read;
         }
         let filled = ready!(self.as_mut().poll_fill_buf(context))?;
         let length = filled.len().min(buffer.remaining());

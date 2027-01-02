@@ -1,0 +1,51 @@
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, ready};
+
+use tokio::io::AsyncWrite;
+use tokio::net::tcp::WriteHalf;
+
+use crate::clients::{Listed, SENT, UNSENT};
+
+pub struct Writer<'a> {
+    output: WriteHalf<'a>,
+    listed: Arc<Listed>,
+    sent: usize,
+}
+
+impl<'a> Writer<'a> {
+    pub fn new(output: WriteHalf<'a>, listed: Arc<Listed>) -> Writer<'a> {
+        Writer {
+            output,
+            listed,
+            sent: 0,
+        }
+    }
+}
+
+impl AsyncWrite for Writer<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.output).poll_write(context, bytes);
+        if let Poll::Ready(Ok(length)) = written {
+            self.sent += length;
+            self.listed.note(SENT, self.sent);
+        }
+        let unsent = bytes.len() * usize::from(written.is_pending());
+        self.listed.note(UNSENT, unsent);
+        written
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.output).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context) -> Poll<io::Result<()>> {
+        ready!(self.as_mut().poll_flush(context))?;
+        Pin::new(&mut self.output).poll_shutdown(context)
+    }
+}
