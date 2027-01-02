@@ -96,11 +96,12 @@ impl Repeated {
         let items: Vec<_> = find_items(&keys, held).collect();
         let first_end = items.iter().map(|item| item.expiry());
         let first_end = first_end.filter(|expiry| *expiry != NEVER).min();
+        let has_counts = items.iter().any(|item| valkey_words::is_hyperloglog(item));
         held.collect();
         held.is_noted_later = true;
         Some(Repeated {
             written: rewrite(name, request, target)?,
-            is_unknown: name == b"PFMERGE",
+            is_unknown: name == b"PFMERGE" || (name == b"BITOP" && has_counts),
             keys,
             first_end: first_end.unwrap_or(i64::MAX),
         })
