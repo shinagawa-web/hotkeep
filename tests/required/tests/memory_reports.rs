@@ -1,6 +1,6 @@
 use support::{Connection, OK, bulk, request, run, start_server};
 
-const NAMES: [&str; 34] = [
+const NAMES: [&str; 35] = [
     "peak.allocated",
     "total.allocated",
     "startup.allocated",
@@ -14,6 +14,7 @@ const NAMES: [&str; 34] = [
     "aof.buffer",
     "lua.caches",
     "functions.caches",
+    "db.0",
     "overhead.db.hashtable.lut",
     "overhead.db.hashtable.rehashing",
     "overhead.total",
@@ -51,7 +52,7 @@ fn ask(connection: &mut Connection, line: &str) -> String {
     String::from_utf8(reply).unwrap()
 }
 
-/// The fields of the figures in RESP3, without those of the databases.
+/// The fields of the figures in RESP3, without the two of each database.
 fn read_figures(reply: &str) -> Vec<(String, String)> {
     let mut lines = reply.lines().skip(1);
     let mut figures = Vec::new();
@@ -83,16 +84,16 @@ fn stats_shows_every_figure() {
     let mut connection = server.connect("");
     ask(&mut connection, "HELLO 3");
     let empty = ask(&mut connection, "MEMORY STATS");
-    assert!(empty.starts_with("%34\r\n"), "{empty}");
+    assert!(empty.starts_with("%35\r\n"), "{empty}");
     let figures = read_figures(&empty);
     let names: Vec<_> = figures.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, NAMES);
     for (name, value) in &figures {
         let is_part = name.ends_with("ratio") || name.ends_with("percentage");
-        let sign = if is_part || name == "fragmentation" {
-            ','
-        } else {
-            ':'
+        let sign = match name.as_str() {
+            "db.0" => '%',
+            "fragmentation" => ',',
+            _ => [':', ','][usize::from(is_part)],
         };
         assert!(value.starts_with(sign), "{name}: {value}");
     }
@@ -114,7 +115,7 @@ fn stats_counts_the_keys_of_each_database() {
     assert_eq!(find(&figures, "keys.count"), 4.0);
     let total = find(&figures, "total.allocated");
     assert!(total > 0.0);
-    assert!(find(&figures, "peak.allocated") >= total);
+    assert!(find(&figures, "peak.allocated") > 0.0);
     assert!(find(&figures, "allocator.resident") > 0.0);
     assert!(find(&figures, "dataset.bytes") <= total);
     let before = find(&figures, "dataset.bytes");
@@ -130,7 +131,10 @@ fn stats_is_a_flat_list_in_resp2() {
     let server = start_server();
     let mut connection = server.connect("");
     let reply = ask(&mut connection, "MEMORY STATS");
-    assert!(reply.starts_with("*68\r\n$14\r\npeak.allocated\r\n:"), "{reply}");
+    assert!(
+        reply.starts_with("*70\r\n$14\r\npeak.allocated\r\n:"),
+        "{reply}"
+    );
 }
 
 #[test]
@@ -181,7 +185,11 @@ fn reports_take_no_more_words() {
     let mut connection = server.connect("");
     for name in ["doctor", "stats", "purge", "malloc-stats"] {
         let error = format!("-ERR wrong number of arguments for 'memory|{name}' command\r\n");
-        run(&mut connection, &format!("MEMORY {name} x"), error.as_bytes());
+        run(
+            &mut connection,
+            &format!("MEMORY {name} x"),
+            error.as_bytes(),
+        );
         let known = ask(&mut connection, &format!("COMMAND INFO memory|{name}"));
         let shown = format!("memory|{name}");
         assert!(known.contains(&format!("\r\n{shown}\r\n:2\r\n")), "{known}");

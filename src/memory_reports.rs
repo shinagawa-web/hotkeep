@@ -77,7 +77,7 @@ impl Figures {
             clients: clients::memory(),
             scripts: scripts::count_known()?,
             functions,
-            databases: counted.filter(|(_, [keys, _])| *keys > 0).collect(),
+            databases: counted.collect(),
         })
     }
 
