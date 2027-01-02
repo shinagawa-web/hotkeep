@@ -31,45 +31,25 @@ type/stream: XADD with MAXLEN > xlen can propagate correctly
 type/stream: XADD with MINID > lastid can propagate correctly
 type/stream: Empty stream can be rewrite into AOF correctly
 type/stream: Stream can be rewrite into AOF correctly after XDEL lastid
-type/list: Test LPUSH and LPOP on plain nodes
-type/list: Test LPUSH and LPOP on plain nodes #2
 type/stream-cgroups: XREADGROUP with NOACK creates consumer
 type/stream-cgroups: Consumer without PEL is present in AOF after AOFRW
 type/stream-cgroups: Empty stream with no lastid can be rewrite into AOF correctly
 type/stream-cgroups: AOF rewrite keeps PEL entries whose stream entry was deleted
 type/path_hash: RESTORE rejects malformed path hash payloads without destabilizing the server
 type/path_hash: AOF rewrite and reload preserve populated Path Hash values and final deletion
-functions: FUNCTION - function stats reloaded correctly from rdb
 dump: RESTORE rejects zipmap with overlong field length encoding (CVE-2026-25243)
 hashexpire: Hash is skipped when all fields are expired during RDB load on primary
 introspection-2: Operations in no-touch mode do not alter the last access time of a key
-keyspace: COPY basic usage for list - quicklist
-keyspace: COPY basic usage for list - listpack
-keyspace: COPY basic usage for $type set
-keyspace: COPY basic usage for $type set #2
-keyspace: COPY basic usage for $type set #3
-keyspace: COPY basic usage for listpack sorted set
-keyspace: COPY basic usage for listpack hash
-keyspace: COPY basic usage for stream
 expire: Active expiration triggers hashtable shrink
 other: Same dataset digest if saving/reloading as AOF?
-protocol: RESP3 attributes
-protocol: RESP3 attributes readraw
-protocol: RESP3 attributes on RESP2
-protocol: test bool parsing
-protocol: test verbatim str parsing
 querybuf: query buffer resized correctly when not idle
 replybufsize: verify reply buffer limits
-cluster/replica-in-sync: Check digest and replica state
 cluster/cluster-multiple-meets: Multiple MEETs from Node 1 to Node 0 should work
 cluster/slot-ownership: Primary lost a slot during the manual failover pausing
 cluster/replica-detach: Replica survives CLUSTER REPLICATE sent by its primary
 cluster/replica-detach: Replica full syncs after CLUSTER REPLICATE NO ONE sent by its primary
 type/stream: XADD with ~ MAXLEN can propagate correctly
 type/stream: XADD with ~ MINID can propagate correctly
-type/list: List encoding conversion when RDB loading
-keyspace: COPY basic usage for skiplist sorted set
-keyspace: COPY basic usage for hashtable hash
 
 # Reads what is sent to a replica, with the command SYNC and settings that hotkeep does not have
 type/zset: ZMPOP propagate as pop with count command to replica
@@ -115,16 +95,10 @@ type/string: MSETEX active expire with all expiration options
 # Needs a field of INFO that hotkeep does not have
 functions: FUNCTION - test function flush will re-create the lua engine
 info-command: info command includes used_active_time_main_thread field
-lazyfree: UNLINK can reclaim memory in background
-lazyfree: FLUSHDB ASYNC can reclaim memory in background
 lazyfree: lazy free a stream with all types of metadata
 scripting: SCRIPTING FLUSH ASYNC
-lazyfree: lazy free a stream with deleted cgroup
-hashexpire: Conversion carries an expired-but-unreaped field into the hashtable
-hashexpire: Conversion tracks every expired-but-unreaped field (live volatile fields: 0)
-hashexpire: Conversion tracks every expired-but-unreaped field (live volatile fields: 3)
 
-# Needs COMMAND DOCS or ACL DELUSER
+# Needs summaries in COMMAND DOCS, or ACL DELUSER
 type/path_hash: Path Hash commands are registered with the PH prefix
 type/path_hash: Path Hash ACL category grants and revokes access to PH commands
 type/path_hash: Command metadata, ACL category, RESP3, and transactions expose the native type
@@ -213,14 +187,7 @@ cluster/replica-redirect: keyless commands inside MULTI are individually redirec
 cluster/replica-redirect: EXEC with all-keyless commands is redirected after failover with redirect capa
 cluster/replica-redirect: redirect capa handles both keyed and keyless redirects
 
-# Needs COMMAND DOCS or CONFIG REWRITE
-introspection-2: COMMAND DOCS marks sorted-set numeric arguments as doubles
-introspection-2: COMMAND DOCS allows XX with GT or LT for expiry commands
-introspection-2: COMMAND DOCS marks absolute expiry timestamps as unix-time
-introspection-2: COMMAND DOCS marks RESTORE eviction metadata as mutually exclusive
-introspection-2: COMMAND DOCS allows XX with GT or LT for ZADD
-introspection-2: COMMAND DOCS marks LCS LEN and IDX as mutually exclusive
-introspection-2: COMMAND DOCS does not mark hash field counts as keys
+# Needs CONFIG REWRITE
 introspection-2: COMMAND LIST FILTERBY PATTERN - list all commands/subcommands
 introspection-2: fuzzy traffic generator covers every data type
 
