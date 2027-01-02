@@ -235,7 +235,8 @@ const SUBCOMMANDS: &str = "\
     loading stale|slow connection||command count:2 docs:-2 getkeys:-3 getkeysandflags:-3 help:2 \
         info:-2 list:-2\n\
     loading stale|slow||config help:2\n\
-    admin noscript loading stale|admin slow dangerous||config get:-3 info:-3 resetstat:2 set:-4\n\
+    admin noscript loading stale|admin slow dangerous||config get:-3 info:-3 resetstat:2 \
+        rewrite:2 set:-4\n\
     write noscript|write slow scripting||function delete:3 flush:-2\n\
     noscript|slow scripting||function dump:2 list:-2\n\
     loading stale|slow scripting||function help:2\n\
@@ -289,7 +290,8 @@ const TIPS: &str = "\
     request_policy:multi_shard response_policy:agg_sum|del exists touch unlink\n\
     request_policy:multi_shard response_policy:all_succeeded|mset msetex\n\
     request_policy:all_nodes response_policy:all_succeeded|client|setinfo client|setname \
-        commandlog|reset config|resetstat config|set script|flush script|load slowlog|reset\n\
+        commandlog|reset config|resetstat config|rewrite config|set script|flush \
+        script|load slowlog|reset\n\
     nondeterministic_output request_policy:all_shards|cluster|slot-stats\n\
     request_policy:all_nodes nondeterministic_output|commandlog|get slowlog|get\n\
     request_policy:all_nodes response_policy:agg_sum nondeterministic_output|commandlog|len \

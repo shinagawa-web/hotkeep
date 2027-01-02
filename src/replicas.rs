@@ -835,6 +835,10 @@ pub fn set_login(name: &str, value: &[u8]) {
     place.inspect(|place| hold(&LOGIN)[place / 2] = value.to_vec());
 }
 
+pub fn login() -> [Vec<u8>; 2] {
+    hold(&LOGIN).clone()
+}
+
 pub fn show_user() -> String {
     String::from_utf8_lossy(&hold(&LOGIN)[0]).into()
 }
