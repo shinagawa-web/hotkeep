@@ -865,7 +865,10 @@ pub fn adds_data(name: &[u8], text: &[u8]) -> bool {
 }
 
 pub fn is_write(name: &[u8], request: &[Key]) -> bool {
-    if replicas::find_refusal().is_none() || !commands::is_script(name) || request.len() < 3 {
+    if !commands::is_script(name) || request.len() < 3 {
+        return false;
+    }
+    if replicas::find_refusal().is_none() && !cluster::is_down_for(request.get(3)) {
         return false;
     }
     let text = &request[1];
@@ -1404,8 +1407,14 @@ fn refuse(named: &Named, request: &[Key]) -> Reply {
 
 fn explain(error: &str, name: &[u8]) -> String {
     let name = String::from_utf8_lossy(name).to_ascii_lowercase();
-    let down = format!("ERR Can not execute a command '{name}' while the cluster is down");
-    [NOT_LOCAL, &down][usize::from(error == cluster::DOWN)].into()
+    let start = "ERR Can not execute a";
+    match error {
+        cluster::DOWN => format!("{start} command '{name}' while the cluster is down"),
+        cluster::ONLY_READS => {
+            format!("{start} write command '{name}' while the cluster is down and readonly")
+        }
+        _ => NOT_LOCAL.into(),
+    }
 }
 
 impl Run<'_> {

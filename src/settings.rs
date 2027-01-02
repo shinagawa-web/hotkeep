@@ -47,6 +47,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     (limits::OUTPUT, "special", &["multi-arg"]),
     ("bind", "special", &["multi-arg"]),
     (source::SETTING, "string", &[]),
+    ("cluster-allow-reads-when-down", "bool", &[]),
     ("cluster-allow-replica-migration", "bool", &[]),
     ("cluster-announce-hostname", "string", &[]),
     ("cluster-announce-human-nodename", "string", &[]),
