@@ -1039,9 +1039,16 @@ pub fn time_event<T>(event: &'static str, action: impl FnOnce() -> T) -> T {
     result
 }
 
+#[inline(always)]
 pub fn note_spike(event: &'static str, spent: Duration) {
-    let (millis, limit) = (spent.as_millis() as u64, SETTINGS[LATENCY].get() as u64);
-    if limit > 0 && millis >= limit {
+    let limit = SETTINGS[LATENCY].get() as u64;
+    if limit > 0 {
+        note_long(event, spent.as_millis() as u64, limit);
+    }
+}
+
+fn note_long(event: &'static str, millis: u64, limit: u64) {
+    if millis >= limit {
         let mut spiked = hold(&SPIKED);
         let spikes = spiked.entry(event).or_default();
         spikes.push_back((time().as_secs(), millis));

@@ -196,6 +196,7 @@ pub fn show(protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     moves.try_for_each(|known| known.show(protocol, replies))
 }
 
+#[inline(always)]
 pub fn note_change(number: usize, key: &[u8]) {
     let slot = number % SHARDS;
     if MOVING[slot].load(Relaxed) {
