@@ -123,6 +123,7 @@ fn a_unix_socket_has_the_same_length() {
     let path = std::env::temp_dir().join(format!("hotkeep-{NAME}-{}", free_port().unwrap()));
     let words = ["--unixsocket", path.to_str().unwrap(), "--tcp-backlog", "0"];
     let server = start_server_with(&words, &[]);
+    run(&mut server.connect(""), "PING", b"+PONG\r\n");
     let connect = || std::os::unix::net::UnixStream::connect(&path).unwrap();
     server.pause();
     let _first = connect();
