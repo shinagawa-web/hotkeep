@@ -102,6 +102,8 @@ COUNT
     Count the commands.
 GETKEYS <full-command>
     Find the keys in a command with its arguments.
+GETKEYSANDFLAGS <full-command>
+    Find the keys in a command, each with flags that tell how it is used.
 INFO [<command-name> ...]
     Describe the named commands, or all without a name.
 LIST [FILTERBY (ACLCAT <category>|PATTERN <pattern>|MODULE <module-name>)]

@@ -776,6 +776,30 @@ pub fn show_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
     }
 }
 
+fn only_reads_fields(mut words: &[Key]) -> bool {
+    while let [word, after @ ..] = words {
+        let used = match &*word.to_ascii_uppercase() {
+            b"GET" => 2,
+            b"OVERFLOW" => 1,
+            _ => return false,
+        };
+        let Some(rest) = after.get(used..) else {
+            return false;
+        };
+        words = rest;
+    }
+    true
+}
+
+pub fn find_changed_flags(request: &[Key]) -> Option<&'static str> {
+    let has_get = |words: &[Key]| words.iter().any(|word| word.eq_ignore_ascii_case(b"GET"));
+    match &*request[0].to_ascii_uppercase() {
+        b"SET" if !has_get(&request[3..]) => Some("OW+update"),
+        b"BITFIELD" if only_reads_fields(&request[2..]) => Some("RO+access"),
+        _ => None,
+    }
+}
+
 pub fn list_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
     let name = request[0].to_ascii_uppercase();
     if name == b"EXEC" {

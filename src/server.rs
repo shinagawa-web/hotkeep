@@ -101,7 +101,7 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
             | b"SLAVES",
         ) => 3..=3,
         (b"CLUSTER", b"ADDSLOTS" | b"DELSLOTS" | b"FLUSHSLOT" | b"REPLICATE" | b"SYNCSLOTS")
-        | (b"COMMAND", b"GETKEYS") => 3..=MANY,
+        | (b"COMMAND", b"GETKEYS" | b"GETKEYSANDFLAGS") => 3..=MANY,
         (b"CLUSTER", b"GETKEYSINSLOT") => 4..=4,
         (
             b"CLUSTER",
@@ -331,6 +331,19 @@ fn find_names(filter: &[Key]) -> Outcome<Vec<&'static str>> {
     Ok(found.map(|(name, _)| name).collect())
 }
 
+fn show_keys_and_flags(words: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+    match commands::show_keys(words) {
+        Ok(keys) => {
+            let name = commands::show_name(&words[0].to_ascii_uppercase(), words);
+            let name = String::from_utf8_lossy(&name);
+            let changed = commands::find_changed_flags(words);
+            descriptions::write_keys(&name, changed, &keys, protocol, replies)?;
+        }
+        Err(error) => replies.extend(error.as_bytes()),
+    }
+    Some(())
+}
+
 fn describe_all(protocol: i64, replies: &mut Vec<u8>) {
     let described = &DESCRIBED[usize::from(protocol == 3)];
     let all = described.get_or_init(|| {
@@ -393,6 +406,9 @@ pub fn run(
             Ok(keys) => bulks('*', keys.len(), keys.into_iter(), replies)?,
             Err(error) => replies.extend(error.as_bytes()),
         },
+        (b"COMMAND", b"GETKEYSANDFLAGS", [_, _, words @ ..]) => {
+            show_keys_and_flags(words, protocol, replies)?
+        }
         (b"COMMAND", b"LIST", [_, _, filter @ ..]) => match find_names(filter) {
             Ok(names) => bulks('*', names.len(), names.into_iter(), replies)?,
             Err(error) => replies.extend(error.as_bytes()),
