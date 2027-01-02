@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use crate::measures::SETTINGS;
 use crate::server::is_wanted;
-use crate::{Key, bulk, bulks, cluster, valkey_format, write_integer};
+use crate::{Key, bulk, bulks, cluster, valkey_format, write_integer, zone};
 
 const POLICIES: [&str; 8] = [
     "volatile-lru",
@@ -26,10 +26,11 @@ const ALIASES: [(&str, &str); 6] = [
     ("slowlog-max-len", "commandlog-slow-execution-max-len"),
 ];
 pub const CHANNELS: [&str; 2] = ["allchannels", "resetchannels"];
-const OTHERS: [(&str, &str, &[&str]); 23] = [
+const OTHERS: [(&str, &str, &[&str]); 24] = [
     ("acl-pubsub-default", "enum", &[]),
     ("aclfile", "string", &["immutable"]),
     ("appendonly", "bool", &["deny-loading"]),
+    (zone::SETTING, "string", &[]),
     ("cluster-allow-replica-migration", "bool", &[]),
     ("cluster-announce-hostname", "string", &[]),
     ("cluster-databases", "numeric", &["immutable"]),

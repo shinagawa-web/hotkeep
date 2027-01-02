@@ -13,15 +13,16 @@ use crate::{
     counts, database_count, descriptions, documents, events, functions, hash_key, help, importing,
     limits, lock_shard, measures, memory_reports, missing, operating, parse_number, replicas,
     saving, scan, scripts, settings, shorten, slot_commands, slot_stats, user_file, users, uses,
-    valkey_format, wrong_number,
+    valkey_format, wrong_number, zone,
 };
 
 const MANY: usize = usize::MAX;
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 26] = [
+const OTHER_SETTINGS: [&str; 27] = [
     "acl-pubsub-default",
     "aclfile",
     "appendonly",
+    zone::SETTING,
     "cluster-allow-replica-migration",
     "cluster-announce-hostname",
     "cluster-databases",
@@ -268,6 +269,7 @@ pub fn read_setting(name: &str) -> String {
         "import-mode" => ["no", "yes"][usize::from(importing::is_on())].into(),
         "notify-keyspace-events" => events::show(),
         "priority-subnets" => limits::show_preferred(),
+        zone::SETTING => zone::show(),
         valkey_format::SETTING => valkey_format::show_check(),
         _ => {
             let found = measures::find_setting(name);
