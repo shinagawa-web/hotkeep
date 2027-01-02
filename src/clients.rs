@@ -19,6 +19,7 @@ use tokio::time::{sleep, timeout};
 use crate::blocking::{Caller, UNBLOCKED, Waiting};
 use crate::channels::{Inbox, Subscriptions};
 use crate::ending::Ending;
+use crate::forwarding::Forwarding;
 use crate::measures::hold;
 use crate::migrate::Migration;
 use crate::replicas::Wait;
@@ -147,6 +148,7 @@ pub struct Client {
     pub leaves_idle_time: bool,
     pub waiting: Option<Waiting>,
     pub migration: Option<Box<Migration>>,
+    pub forwarding: Option<Box<Forwarding>>,
     pub stopped: Option<Box<Transaction>>,
     pub follower: Option<Key>,
     pub announced: Announced,
@@ -195,6 +197,7 @@ impl Client {
             leaves_idle_time: false,
             waiting: None,
             migration: None,
+            forwarding: None,
             stopped: None,
             follower: None,
             announced: Announced::default(),

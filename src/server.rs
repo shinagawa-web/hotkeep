@@ -17,10 +17,11 @@ use crate::{
 
 const MANY: usize = usize::MAX;
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 18] = [
+const OTHER_SETTINGS: [&str; 19] = [
     "appendonly",
     "cluster-allow-replica-migration",
     "cluster-databases",
+    "cluster-forward-requests",
     "cluster-require-full-coverage",
     "databases",
     "dir",
@@ -228,6 +229,7 @@ fn read_setting(name: &str) -> String {
         "appendonly" => "no".into(),
         "cluster-allow-replica-migration" => cluster::JOINS_TAKERS.show(),
         "cluster-databases" => "1".into(),
+        "cluster-forward-requests" => cluster::FORWARDS.show(),
         "cluster-require-full-coverage" => cluster::NEEDS_ALL_SLOTS.show(),
         "databases" => database_count().to_string(),
         "dir" => {

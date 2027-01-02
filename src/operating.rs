@@ -49,8 +49,9 @@ const AFTER_ATTRIBUTE: &str = "$39\r\nSome real reply following the attribute\r\
 const WITH_PUSH: &str = "$40\r\nSome real reply following the push reply\r\n\
     >2\r\n$16\r\nserver-cpu-usage\r\n:42\r\n";
 const BIG_NUMBER: &str = "1234567999999999999999999999999999999";
-const OTHER_SETTINGS: [&str; 16] = [
+const OTHER_SETTINGS: [&str; 17] = [
     "cluster-allow-replica-migration",
+    "cluster-forward-requests",
     "cluster-require-full-coverage",
     "import-mode",
     "lazyfree-lazy-expire",

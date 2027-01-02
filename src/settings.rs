@@ -24,10 +24,11 @@ const ALIASES: [(&str, &str); 5] = [
     ),
     ("slowlog-max-len", "commandlog-slow-execution-max-len"),
 ];
-const OTHERS: [(&str, &str, &[&str]); 16] = [
+const OTHERS: [(&str, &str, &[&str]); 17] = [
     ("appendonly", "bool", &["deny-loading"]),
     ("cluster-allow-replica-migration", "bool", &[]),
     ("cluster-databases", "numeric", &["immutable"]),
+    ("cluster-forward-requests", "bool", &[]),
     ("cluster-require-full-coverage", "bool", &[]),
     ("databases", "numeric", &["immutable"]),
     ("dir", "special", &["protected", "deny-loading"]),
