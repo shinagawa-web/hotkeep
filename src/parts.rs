@@ -2,9 +2,10 @@ use crate::field_expiry::is_past;
 use crate::stream::{Id, Stream};
 use crate::streams::{find_new_id, read_id, read_streams};
 use crate::{
-    Group, Hash, Item, Key, Locks, NEVER, SHARDS, Table, View, commands, find_shard, hash_key,
-    keys, lists, now, parse_number, read_buffered,
-    replicas::{self, write_request},
+    Group, Hash, Item, Key, Locks, NEVER, SHARDS, Table, View, backlog, commands, find_shard,
+    hash_key, keys, lists, now, parse_number, read_buffered,
+    replicas::{self, Changes, write_request},
+    valkey_words,
 };
 
 pub const PART_OF_GROUP: &[u8] = b"HOTKEEP.GROUP";
@@ -88,6 +89,7 @@ pub struct Command {
     words: Vec<Key>,
     written: Option<Vec<u8>>,
     keys: Vec<Before>,
+    is_unknown: bool,
 }
 
 struct Before {
@@ -264,6 +266,7 @@ impl Command {
                 words,
                 written,
                 keys,
+                is_unknown: valkey_words::is_unknown(name),
             }
         })
     }
@@ -284,7 +287,14 @@ impl Command {
                 held.changes.collect_ended(table);
                 table.dirty.remove(&before.key);
                 held.changes.select(held.database);
-                held.changes.add_written(request);
+                if self.is_unknown && backlog::is_on() {
+                    let item = &table.rows.items[position];
+                    let for_valkey = valkey_words::change(item, &request);
+                    let add = |changes: &mut Changes| changes.add_written(request);
+                    held.changes.add_both(for_valkey, add);
+                } else {
+                    held.changes.add_written(request);
+                }
             }
         }
         Some(())
