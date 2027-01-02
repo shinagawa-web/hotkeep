@@ -53,7 +53,7 @@ static HOT: Mutex<Hot> = Mutex::new(Hot {
     counts: BTreeMap::new(),
     last: Vec::new(),
 });
-pub static SPIKED: Mutex<BTreeMap<&str, VecDeque<Spike>>> = Mutex::new(BTreeMap::new());
+pub static SPIKED: Mutex<BTreeMap<&str, Spikes>> = Mutex::new(BTreeMap::new());
 
 thread_local! {
     static KNOWN_TIMES: RefCell<BTreeMap<usize, Arc<Times>>> = const { RefCell::new(BTreeMap::new()) };
@@ -162,8 +162,15 @@ pub const TENACITY: usize = 45;
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];
 pub type Histogram = [u64; BUCKETS];
-pub type Spike = (u64, u64);
 type HotKey = (usize, Key);
+
+#[derive(Default)]
+pub struct Spikes {
+    pub places: VecDeque<(u64, u64)>,
+    pub most: u64,
+    pub sum: u64,
+    pub count: u64,
+}
 
 pub struct Setting {
     pub name: &'static str,
@@ -1097,8 +1104,15 @@ fn note_long(event: &'static str, millis: u64, limit: u64) {
     if millis >= limit {
         let mut spiked = hold(&SPIKED);
         let spikes = spiked.entry(event).or_default();
-        spikes.push_back((time().as_secs(), millis));
-        let extra = spikes.len().saturating_sub(SPIKES);
-        spikes.drain(..extra);
+        spikes.most = spikes.most.max(millis);
+        spikes.sum += millis;
+        spikes.count += 1;
+        let second = time().as_secs();
+        match spikes.places.back_mut() {
+            Some((last, high)) if *last == second => *high = millis.max(*high),
+            _ => spikes.places.push_back((second, millis)),
+        }
+        let extra = spikes.places.len().saturating_sub(SPIKES);
+        spikes.places.drain(..extra);
     }
 }
