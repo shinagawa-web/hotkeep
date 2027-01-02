@@ -1,3 +1,4 @@
+use std::array;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::io;
@@ -31,7 +32,8 @@ use crate::users::{self, User};
 use crate::valkey_feed::{Announced, Asked};
 use crate::{
     CLOSE_LIMIT, ERROR_LIMIT, Key, SYNTAX_ERROR, Transaction, bulk, check_client_name,
-    database_count, help, importing, limits, missing, parse_number, pause, shorten, show_text,
+    database_count, help, importing, limits, listening, missing, parse_number, pause, shorten,
+    show_text,
 };
 
 const SUBCOMMANDS: [(&str, usize); 20] = [
@@ -57,7 +59,9 @@ const SUBCOMMANDS: [(&str, usize); 20] = [
     ("unpause", 2),
 ];
 
-const FLAGS: [char; 12] = ['O', 'S', 'M', 'P', 'x', 'b', 't', 'R', 'B', 'r', 'e', 'I'];
+const FLAGS: [char; 13] = [
+    'O', 'S', 'M', 'P', 'x', 'b', 't', 'R', 'B', 'U', 'r', 'e', 'I',
+];
 pub const MONITOR: usize = 0;
 pub const REPLICA: usize = 1;
 pub const PRIMARY: usize = 2;
@@ -67,9 +71,10 @@ pub const BLOCKED: usize = 5;
 pub const TRACKING: usize = 6;
 pub const BROKEN: usize = 7;
 pub const BROADCASTING: usize = 8;
-pub const READING: usize = 9;
-pub const EXEMPT: usize = 10;
-pub const IMPORTING: usize = 11;
+const UNIX: usize = 9;
+pub const READING: usize = 10;
+pub const EXEMPT: usize = 11;
+pub const IMPORTING: usize = 12;
 pub const NO_REDIRECTION: i64 = -1;
 pub const UNREAD: usize = 0;
 pub const FREE: usize = 1;
@@ -114,7 +119,7 @@ pub struct Listed {
     database: AtomicU8,
     last_use: AtomicU32,
     command: [AtomicU64; 4],
-    flags: [AtomicBool; 12],
+    flags: [AtomicBool; 13],
     subscriptions: [AtomicU32; 3],
     queued: AtomicI32,
     watched: AtomicU32,
@@ -378,7 +383,7 @@ impl Listed {
             database: AtomicU8::new(0),
             last_use: AtomicU32::new(0),
             command: Default::default(),
-            flags: Default::default(),
+            flags: array::from_fn(|flag| (flag == UNIX && listening::is_unix(address)).into()),
             subscriptions: Default::default(),
             queued: AtomicI32::new(-1),
             watched: AtomicU32::new(0),
@@ -682,8 +687,8 @@ impl Listed {
              redir={} resp={} lib-name={library} lib-ver={version} tot-net-in={} \
              tot-net-out={} tot-cmds={}",
             self.id,
-            self.address,
-            self.local_address,
+            listening::show_client(self.address),
+            listening::show_client(self.local_address),
             self.file,
             self.age(),
             self.idle(),
@@ -705,8 +710,9 @@ impl Listed {
 
     fn field(&self, option: &[u8]) -> Vec<u8> {
         match option {
-            b"ADDR" => self.address.to_string().into(),
-            b"LADDR" => self.local_address.to_string().into(),
+            b"ADDR" => listening::show_client(self.address).into(),
+            b"LADDR" => listening::show_client(self.local_address).into(),
+            b"IP" if listening::is_unix(self.address) => Vec::new(),
             b"IP" => self.address.ip().to_string().into(),
             b"DB" => self.database.load(Relaxed).to_string().into(),
             b"TYPE" => self.kind().into(),

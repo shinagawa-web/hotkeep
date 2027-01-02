@@ -137,8 +137,6 @@ const UNUSED: &[&str] = &[
     "tls-session-cache-size",
     "tls-session-cache-timeout",
     "tls-session-caching",
-    "unixsocketgroup",
-    "unixsocketperm",
     "zset-max-listpack-entries",
     "zset-max-listpack-value",
     "zset-max-ziplist-entries",
@@ -161,7 +159,6 @@ const ONLY: &[(&str, &[&str])] = &[
     ("tls-cluster", &["no"]),
     ("tls-port", &["0"]),
     ("tls-replication", &["no"]),
-    ("unixsocket", &[""]),
 ];
 
 pub fn read(name: &str, values: &[Vec<u8>], place: &str) -> Result<bool, String> {

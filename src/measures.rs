@@ -12,7 +12,7 @@ use crate::clients::{self, Client};
 use crate::commands::{self, Shards};
 use crate::counts::add_to_command;
 use crate::{
-    Key, NAME_LIMIT, QUEUED, REPLIES_LIMIT, channels, limits, parse_number, random,
+    Key, NAME_LIMIT, QUEUED, REPLIES_LIMIT, channels, limits, listening, parse_number, random,
     read_memory_limit, replicas, settings, slot_stats,
 };
 
@@ -917,7 +917,7 @@ impl Meter {
         if is_hidden {
             client.line.clear();
         }
-        show_line(client, client.database, client.address);
+        show_line(client, client.database, listening::Watched(client.address));
         if client.waiting.is_some() {
             self.before_wait = self.started.map(|started| started.elapsed());
             self.pause();
@@ -1046,7 +1046,7 @@ fn log(client: &Client, name: &[u8], values: [u64; 3], arguments: &[Key]) {
                 time: time().as_secs(),
                 value,
                 arguments: arguments.to_vec(),
-                address: client.address.to_string(),
+                address: listening::show_client(client.address),
                 client: client.name(),
             });
             log.next += 1;

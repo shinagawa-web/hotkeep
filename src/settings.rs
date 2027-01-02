@@ -84,6 +84,9 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     (ending::SIGNALS[0], "enum", &["multi-arg"]),
     (ending::SIGNALS[1], "enum", &["multi-arg"]),
     ("stop-writes-on-bgsave-error", "bool", &[]),
+    ("unixsocket", "string", &["immutable"]),
+    ("unixsocketgroup", "string", &["immutable"]),
+    ("unixsocketperm", "numeric", &["immutable"]),
 ];
 
 /// The newer name of a setting that has two.
@@ -108,8 +111,9 @@ fn find_range(name: &str) -> [String; 2] {
     if let Some(setting) = measured {
         return setting.range().map(|limit| limit.to_string());
     }
-    if name == "port" {
-        return [0, u16::MAX].map(|limit| limit.to_string());
+    let mut small = [("port", u16::MAX), ("unixsocketperm", 0o777)].into_iter();
+    if let Some((_, most)) = small.find(|(known, _)| *known == name) {
+        return [0, most].map(|limit| limit.to_string());
     }
     let most = [i32::MAX as u64, u64::MAX][usize::from(name == "maxmemory")];
     let least = u8::from(name != "maxmemory");

@@ -37,6 +37,7 @@ const PLAIN: &[&str] = &[
     ending::SIGNALS[0],
     ending::SIGNALS[1],
     "stop-writes-on-bgsave-error",
+    "unixsocketperm",
     valkey_format::SETTING,
 ];
 const QUOTED: &[&str] = &[
@@ -47,6 +48,8 @@ const QUOTED: &[&str] = &[
     "notify-keyspace-events",
     "priority-subnets",
     "replica-announce-ip",
+    "unixsocket",
+    "unixsocketgroup",
 ];
 const OWNER_ONLY: u32 = 0o600;
 const SECRETS: [&str; 3] = ["requirepass", "primaryuser", "primaryauth"];

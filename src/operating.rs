@@ -112,6 +112,9 @@ const REFUSED_SETTINGS: &[(&str, &str)] = &[
     ("dir", PROTECTED),
     ("replicaof", IMMUTABLE),
     ("slaveof", IMMUTABLE),
+    ("unixsocket", IMMUTABLE),
+    ("unixsocketgroup", IMMUTABLE),
+    ("unixsocketperm", IMMUTABLE),
 ];
 
 pub fn removal_time() -> i64 {

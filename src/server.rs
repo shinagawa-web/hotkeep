@@ -78,6 +78,9 @@ const OTHER_SETTINGS: &[&str] = &[
     "slowlog-log-slower-than",
     "slowlog-max-len",
     "stop-writes-on-bgsave-error",
+    "unixsocket",
+    "unixsocketgroup",
+    "unixsocketperm",
 ];
 const NO_IDLE_TIME: &str = "-ERR An LFU maxmemory policy is selected, idle time not tracked. \
     Please note that when switching between policies at runtime LRU and LFU data \
@@ -327,6 +330,7 @@ pub fn read_setting(name: &str) -> String {
         "save" => saving::show_points(),
         "shutdown-on-sigint" | "shutdown-on-sigterm" => ending::show_choice(name),
         "stop-writes-on-bgsave-error" => cluster::STOPS_WRITES.show(),
+        "unixsocket" | "unixsocketgroup" | "unixsocketperm" => listening::show_unix_socket(name),
         zone::SETTING => zone::show(),
         valkey_format::SETTING => valkey_format::show_check(),
         _ => {
