@@ -1,0 +1,111 @@
+use std::borrow::Cow;
+
+use crate::measures::SETTINGS;
+use crate::server::is_wanted;
+use crate::{Key, bulk, bulks, write_integer};
+
+const POLICIES: [&str; 8] = [
+    "volatile-lru",
+    "volatile-lfu",
+    "volatile-random",
+    "volatile-ttl",
+    "allkeys-lru",
+    "allkeys-lfu",
+    "allkeys-random",
+    "noeviction",
+];
+const ALIASES: [(&str, &str); 5] = [
+    ("lua-time-limit", "busy-reply-threshold"),
+    ("masterauth", "primaryauth"),
+    ("masteruser", "primaryuser"),
+    (
+        "slowlog-log-slower-than",
+        "commandlog-execution-slower-than",
+    ),
+    ("slowlog-max-len", "commandlog-slow-execution-max-len"),
+];
+const OTHERS: [(&str, &str, &[&str]); 13] = [
+    ("appendonly", "bool", &["deny-loading"]),
+    ("cluster-databases", "numeric", &["immutable"]),
+    ("databases", "numeric", &["immutable"]),
+    ("dir", "special", &["protected", "deny-loading"]),
+    ("import-mode", "bool", &["debug"]),
+    ("maxmemory", "numeric", &[]),
+    ("maxmemory-policy", "enum", &[]),
+    ("notify-keyspace-events", "special", &[]),
+    ("primaryauth", "string", &["sensitive"]),
+    ("primaryuser", "string", &["sensitive"]),
+    ("priority-subnets", "string", &[]),
+    ("requirepass", "string", &["sensitive"]),
+    ("save", "special", &["multi-arg"]),
+];
+
+/// The newer name of a setting that has two.
+pub fn find_name(name: &str) -> &str {
+    let mut aliases = ALIASES.iter();
+    let found = aliases.find(|(alias, _)| *alias == name);
+    found.map_or(name, |(_, name)| name)
+}
+
+fn list_names() -> Vec<&'static str> {
+    let measured = SETTINGS.iter().map(|setting| setting.name);
+    let others = OTHERS.iter().map(|(name, ..)| *name);
+    let aliases = ALIASES.iter().map(|(alias, _)| *alias);
+    let mut names: Vec<_> = measured.chain(others).chain(aliases).collect();
+    names.sort_unstable();
+    names
+}
+
+fn find_range(name: &str) -> [String; 2] {
+    let measured = SETTINGS.iter().find(|setting| setting.name == name);
+    if let Some(setting) = measured {
+        return setting.range().map(|limit| limit.to_string());
+    }
+    let most = [i32::MAX as u64, u64::MAX][usize::from(name == "maxmemory")];
+    let least = u8::from(name != "maxmemory");
+    [least.to_string(), most.to_string()]
+}
+
+fn describe(shown: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+    let name = find_name(shown);
+    let other = OTHERS.iter().find(|(other, ..)| *other == name);
+    let (kind, flags) = other.map_or(("numeric", &[][..]), |(_, kind, flags)| (*kind, *flags));
+    let mut flags = flags.to_vec();
+    flags.extend((shown != name).then_some("alias"));
+    let mut aliases = ALIASES.iter();
+    let second = aliases.find_map(|(alias, newer)| match shown {
+        _ if shown == *alias => Some(*newer),
+        _ if shown == *newer => Some(*alias),
+        _ => None,
+    });
+    let values: Option<(&str, Vec<Cow<str>>)> = match kind {
+        "enum" => Some(("values", POLICIES.map(Cow::from).into())),
+        "numeric" => Some(("range", find_range(name).map(Cow::from).into())),
+        _ => None,
+    };
+    let count = 3 + usize::from(second.is_some()) + usize::from(values.is_some());
+    let (start, length) = [(b'*', count * 2), (b'%', count)][usize::from(protocol == 3)];
+    write_integer(start, length as i64, replies);
+    for text in ["name", shown, "type", kind, "flags"] {
+        bulk(text.as_bytes(), replies)?;
+    }
+    bulks('*', flags.len(), flags.iter(), replies)?;
+    for text in second.iter().flat_map(|second| ["alias", second]) {
+        bulk(text.as_bytes(), replies)?;
+    }
+    for (name, values) in values {
+        bulk(name.as_bytes(), replies)?;
+        let texts = values.iter().map(|value| value.as_bytes());
+        bulks('*', values.len(), texts, replies)?;
+    }
+    Some(())
+}
+
+pub fn describe_all(patterns: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+    let mut names = list_names();
+    names.retain(|name| is_wanted(patterns, name));
+    write_integer(b'*', names.len() as i64, replies);
+    names
+        .iter()
+        .try_for_each(|name| describe(name, protocol, replies))
+}

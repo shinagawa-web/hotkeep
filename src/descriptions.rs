@@ -235,7 +235,7 @@ const SUBCOMMANDS: &str = "\
     loading stale|slow connection||command count:2 docs:-2 getkeys:-3 getkeysandflags:-3 help:2 \
         info:-2 list:-2\n\
     loading stale|slow||config help:2\n\
-    admin noscript loading stale|admin slow dangerous||config get:-3 resetstat:2 set:-4\n\
+    admin noscript loading stale|admin slow dangerous||config get:-3 info:-3 resetstat:2 set:-4\n\
     write noscript|write slow scripting||function delete:3 flush:-2\n\
     noscript|slow scripting||function dump:2 list:-2\n\
     loading stale|slow scripting||function help:2\n\
