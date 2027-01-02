@@ -657,6 +657,10 @@ pub fn list() -> Vec<Arc<User>> {
     hold(&USERS).values().cloned().collect()
 }
 
+pub fn is_open() -> bool {
+    find_default().is_open
+}
+
 pub fn needs_login() -> bool {
     let user = find_default();
     !user.is_on || !user.is_open

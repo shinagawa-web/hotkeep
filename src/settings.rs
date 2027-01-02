@@ -56,6 +56,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("primaryauth", "string", &["sensitive"]),
     ("primaryuser", "string", &["sensitive"]),
     ("priority-subnets", "string", &[]),
+    ("protected-mode", "bool", &[]),
     (valkey_format::SETTING, "enum", &[]),
     ("replicaof", "special", &["immutable", "multi-arg"]),
     ("requirepass", "string", &["sensitive"]),

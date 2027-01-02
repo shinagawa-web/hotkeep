@@ -21,6 +21,19 @@ const NO_ADDRESS: &str = "Failed to bind to specified addresses.";
 const PORT_STAYS: &str = "the port cannot change in a cluster";
 const PASSWORD_NEEDED: &str = "set a password to listen on an address that is not loopback";
 
+pub const DENIED: &str = "-DENIED Running in protected mode because protected mode is enabled and \
+    no password is set for the default user. In this mode connections are only accepted from the \
+    loopback interface. If you want to connect from external computers, you may adopt one of the \
+    following solutions: 1) Just disable protected mode sending the command 'CONFIG SET \
+    protected-mode no' from the loopback interface by connecting from the same host the server is \
+    running, however MAKE SURE it's not publicly accessible from internet if you do so. Use CONFIG \
+    REWRITE to make this change permanent. 2) Alternatively you can just disable the protected \
+    mode by editing the configuration file, and setting the protected mode option to 'no', and \
+    then restarting the server. 3) If you started the server manually just for testing, restart it \
+    with the '--protected-mode no' option. 4) Set up an authentication password for the default \
+    user. NOTE: You only need to do one of the above things in order for the server to start \
+    accepting connections from the outside.\r\n";
+
 static OPEN: Mutex<Vec<Listener>> = Mutex::new(Vec::new());
 static TURN: Mutex<()> = Mutex::new(());
 
@@ -79,6 +92,10 @@ pub fn open(addresses: &[IpAddr], port: u16) -> crate::Result<()> {
 
 pub fn start() {
     hold(&OPEN).iter_mut().for_each(Listener::start);
+}
+
+pub fn denies(address: IpAddr) -> bool {
+    users::is_open() && cluster::PROTECTS.is_on() && !address.to_canonical().is_loopback()
 }
 
 pub fn show_addresses() -> String {
