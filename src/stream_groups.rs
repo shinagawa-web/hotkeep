@@ -72,23 +72,23 @@ type Answer<T> = Result<T, Vec<u8>>;
 #[derive(Clone, Default)]
 pub struct Readers {
     last: Id,
-    read: Option<i64>,
-    pending: BTreeMap<Id, Pending>,
-    consumers: BTreeMap<Arc<[u8]>, Consumer>,
+    pub read: Option<i64>,
+    pub pending: BTreeMap<Id, Pending>,
+    pub consumers: BTreeMap<Arc<[u8]>, Consumer>,
     names_memory: usize,
 }
 
 #[derive(Clone)]
-struct Pending {
-    consumer: Arc<[u8]>,
-    time: i64,
-    count: u64,
+pub struct Pending {
+    pub consumer: Arc<[u8]>,
+    pub time: i64,
+    pub count: u64,
 }
 
 #[derive(Clone)]
-struct Consumer {
-    seen: i64,
-    active: Option<i64>,
+pub struct Consumer {
+    pub seen: i64,
+    pub active: Option<i64>,
     pending: usize,
 }
 
