@@ -12,6 +12,7 @@ const TIMES: [&[u8]; 4] = [b"EX", b"EXAT", b"PX", b"PXAT"];
 pub struct Texts {
     words: Vec<Key>,
     time: Option<usize>,
+    is_counted: bool,
     keys: Vec<(usize, Key)>,
 }
 
@@ -34,6 +35,13 @@ fn leave_out_get(request: &[Key]) -> Option<Vec<Key>> {
         (!is_one_of(option, &TIMES)).then_some(())?;
     }
     Some(words)
+}
+
+fn count_up(name: &[u8], request: &[Key]) -> Option<Vec<Key>> {
+    let changes_time = |word: &Key| is_one_of(word, &TIMES) || is_one_of(word, &[b"PERSIST"]);
+    let is_plain = name == b"INCRBYFLOAT" || !request.get(2..)?.iter().any(changes_time);
+    let start = [request.first()?.clone(), request.get(1)?.clone()];
+    is_plain.then(|| [&start[..], &[Key::default(), b"KEEPTTL"[..].into()]].concat())
 }
 
 fn leave_out_times(request: &[Key]) -> Option<(Vec<Key>, Option<usize>)> {
@@ -76,11 +84,13 @@ impl Texts {
         let (mut words, time) = match name {
             b"SET" => (leave_out_get(request)?, None),
             b"MSETEX" => leave_out_times(request)?,
+            b"INCRBYFLOAT" | b"INCREX" => (count_up(name, request)?, None),
             b"MSETNX" | b"RESTORE" | b"SETNX" => (request.to_vec(), None),
             _ if COUNTING.contains(&name) => (request.to_vec(), None),
             _ => return None,
         };
-        words[0] = name.into();
+        let is_counted = is_one_of(name, &[b"INCRBYFLOAT", b"INCREX"]);
+        words[0] = [name, b"SET"][usize::from(is_counted)].into();
         let first = held.database * SHARDS;
         let place = |key: &Key| (first + find_shard(hash_key(key)), key.clone());
         let keys: Vec<_> = commands::find_valid_keys(name, request)?
@@ -91,7 +101,12 @@ impl Texts {
         keys.iter().all(is_known).then_some(())?;
         (name != b"MSETNX" || replicas::are_copied()).then_some(())?;
         held.is_noted_later = true;
-        Some(Texts { words, time, keys })
+        Some(Texts {
+            words,
+            time,
+            is_counted,
+            keys,
+        })
     }
 
     pub fn note(mut self, held: &mut Locks) -> Option<()> {
@@ -103,6 +118,9 @@ impl Texts {
         items.iter().for_each(|item| whole.put(item));
         if &*self.words[0] == b"RESTORE" {
             self.take_value(items.first()?)?;
+        }
+        if let (true, View::Text(text)) = (self.is_counted, items.first()?.value()) {
+            self.words[2] = text.into();
         }
         if let Some(time) = self.time {
             if !is_one_of(&self.words[time], &[b"PXAT"]) {
