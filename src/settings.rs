@@ -14,13 +14,14 @@ const POLICIES: [&str; 8] = [
     "allkeys-random",
     "noeviction",
 ];
-const ALIASES: [(&str, &str); 8] = [
+const ALIASES: [(&str, &str); 9] = [
     ("lua-time-limit", "busy-reply-threshold"),
     ("masterauth", "primaryauth"),
     ("masteruser", "primaryuser"),
     ("min-slaves-max-lag", "min-replicas-max-lag"),
     ("min-slaves-to-write", "min-replicas-to-write"),
     ("repl-ping-slave-period", "repl-ping-replica-period"),
+    ("slaveof", "replicaof"),
     (
         "slowlog-log-slower-than",
         "commandlog-execution-slower-than",
@@ -34,6 +35,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("appendonly", "bool", &["deny-loading"]),
     (zone::SETTING, "string", &[]),
     ("client-query-buffer-limit", "numeric", &["debug"]),
+    ("bind", "special", &["multi-arg"]),
     ("cluster-allow-replica-migration", "bool", &[]),
     ("cluster-announce-hostname", "string", &[]),
     ("cluster-databases", "numeric", &["immutable"]),
@@ -50,10 +52,12 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("maxmemory", "numeric", &[]),
     ("maxmemory-policy", "enum", &[]),
     ("notify-keyspace-events", "special", &[]),
+    ("port", "numeric", &[]),
     ("primaryauth", "string", &["sensitive"]),
     ("primaryuser", "string", &["sensitive"]),
     ("priority-subnets", "string", &[]),
     (valkey_format::SETTING, "enum", &[]),
+    ("replicaof", "special", &["immutable", "multi-arg"]),
     ("requirepass", "string", &["sensitive"]),
     ("save", "special", &["multi-arg"]),
 ];
@@ -79,6 +83,9 @@ fn find_range(name: &str) -> [String; 2] {
     let measured = SETTINGS.iter().find(|setting| setting.name == name);
     if let Some(setting) = measured {
         return setting.range().map(|limit| limit.to_string());
+    }
+    if name == "port" {
+        return [0, u16::MAX].map(|limit| limit.to_string());
     }
     let most = [i32::MAX as u64, u64::MAX][usize::from(name == "maxmemory")];
     let least = u8::from(name != "maxmemory");

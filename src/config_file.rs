@@ -182,10 +182,25 @@ fn list_settings() -> Vec<Written> {
     let secrets = [hold(&PASSWORD).clone(), user, password];
     let secrets = SECRETS.into_iter().zip(secrets);
     let secrets = secrets.map(|(name, text)| (name, (!text.is_empty()).then(|| quote(&text))));
-    let port = replicas::PORT.load(Relaxed).to_string().into_bytes();
+    let port = server::read_setting("port").into_bytes();
+    let addresses = server::read_setting("bind").into_bytes();
+    let primary = replicas::find_followed().map(|(host, port)| {
+        let port = format!(" {port}").into_bytes();
+        [quote(host.as_bytes()), port].concat()
+    });
     let memory = show_memory().into_bytes();
-    let port = [("port", Some(port)), ("maxmemory", Some(memory))].into_iter();
-    port.chain(plain).chain(quoted).chain(secrets).collect()
+    let first = [
+        ("port", Some(port)),
+        ("bind", Some(addresses)),
+        ("replicaof", primary),
+        ("maxmemory", Some(memory)),
+    ];
+    first
+        .into_iter()
+        .chain(plain)
+        .chain(quoted)
+        .chain(secrets)
+        .collect()
 }
 
 fn name_of(line: &[u8]) -> Option<String> {
