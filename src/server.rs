@@ -12,8 +12,9 @@ use crate::{
     POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, calls, channels, cluster,
     config_file, counts, database_count, descriptions, documents, ending, events, functions,
     hash_key, help, importing, limits, listening, lock_shard, log_file, measures, memory_reports,
-    missing, operating, parse_number, pid_file, replicas, saving, scan, scripts, settings, shorten,
-    slot_commands, slot_stats, source, user_file, users, uses, valkey_format, wrong_number, zone,
+    missing, operating, order, parse_number, pid_file, replicas, saving, scan, scripts, settings,
+    shorten, slot_commands, slot_stats, source, user_file, users, uses, valkey_format,
+    wrong_number, zone,
 };
 
 const MANY: usize = usize::MAX;
@@ -95,6 +96,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "unixsocketperm",
     pid_file::SETTING,
     log_file::SETTING,
+    order::SETTING,
 ];
 const NO_IDLE_TIME: &str = "-ERR An LFU maxmemory policy is selected, idle time not tracked. \
     Please note that when switching between policies at runtime LRU and LFU data \
@@ -337,6 +339,7 @@ pub fn read_setting(name: &str) -> String {
         "maxmemory-clients" => limits::show_client_memory(),
         log_file::LEVEL => log_file::show_level(),
         log_file::SETTING => log_file::show(),
+        order::SETTING => order::show(),
         pid_file::SETTING => pid_file::show(),
         "port" => replicas::PORT.load(Relaxed).to_string(),
         "priority-subnets" => limits::show_preferred(),
