@@ -38,6 +38,7 @@ use commands::Kind::{
 use commands::Shards;
 use conditions::Condition;
 use counts::{COMMANDS, CONNECTIONS, EVICTED, EXPIRED, SENT};
+use due_blocks::DueBlocks;
 use encodings::{LONGEST, MOST_FIELDS, MOST_MEMBERS};
 use ends::{Due, End, change_due, move_due};
 use field_expiry::ExpiringHash;
@@ -71,6 +72,7 @@ mod conditions;
 mod copies;
 mod counts;
 mod descriptions;
+mod due_blocks;
 mod encodings;
 mod ending;
 mod ends;
@@ -297,7 +299,7 @@ struct Table {
     past: RefCell<BTreeSet<u32>>,
     dirty: BTreeSet<Key>,
     ended: Vec<(Key, Vec<Key>)>,
-    expiries: BTreeSet<Due>,
+    expiries: DueBlocks,
     field_expiries: BTreeSet<Due>,
     watched: BTreeMap<Key, Vec<Mark>>,
     waiting: BTreeMap<Key, Vec<Arc<Waiter>>>,
