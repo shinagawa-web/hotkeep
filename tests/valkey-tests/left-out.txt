@@ -219,47 +219,7 @@ lazyfree: lazy free a stream with all types of metadata
 scripting: SCRIPTING FLUSH ASYNC
 tls: INFO tls reports empty values when TLS disabled
 lazyfree: lazy free a stream with deleted cgroup
-
-# Needs keyspace notifications
-type/string: MSETEX keyspace notifications
-type/incr: INCREX keyspace notifications
-type/path_hash: Path hash keyspace notifications use the p class
-type/path_hash: Partial Path Hash deletions do not emit a generic del notification
-hashexpire: HGETEX EX generates hexpire keyspace notification
-hashexpire: HGETEX EX with multiple fields generates single notification
-hashexpire: HGETEX EX on non-existent field generates no notification
-hashexpire: HGETEX PX generates hexpire keyspace notification
-hashexpire: HGETEX PX with multiple fields generates single notification
-hashexpire: HGETEX PX on non-existent field generates no notification
-hashexpire: HGETEX EXAT generates hexpire keyspace notification
-hashexpire: HGETEX EXAT with multiple fields generates single notification
-hashexpire: HGETEX EXAT on non-existent field generates no notification
-hashexpire: HGETEX PXAT generates hexpire keyspace notification
-hashexpire: HGETEX PXAT with multiple fields generates single notification
-hashexpire: HGETEX PXAT on non-existent field generates no notification
-hashexpire: HEXPIRE on a non-existent field (should not issue notifications)
 hashexpire: expired_fields metric tracks multiple field expirations with keyspace notifications
-hashexpire: Key TTL expires before field TTL: entire hash should be deleted timeunit: s,
-hashexpire: Key TTL expires before field TTL: entire hash should be deleted timeunit: ms
-keyspace: MOVE REPLACE emits move keyspace notifications
-pubsub: Keyspace notifications: we receive keyspace notifications
-pubsub: Keyspace notifications: we receive keyevent notifications
-pubsub: Keyspace notifications: we can receive both kind of events
-pubsub: Keyspace notifications: events with no subscribers
-pubsub: Keyspace notifications: K/E bitmask selects emitted channels
-pubsub: Keyspace notifications: we are able to mask events
-pubsub: Keyspace notifications: general events test
-pubsub: Keyspace notifications: list events test
-pubsub: Keyspace notifications: set events test
-pubsub: Keyspace notifications: zset events test
-pubsub: Keyspace notifications: hash events test
-pubsub: Keyspace notifications: stream events test
-pubsub: Keyspace notifications: expired events (triggered expire)
-pubsub: Keyspace notifications: expired events (background expire)
-pubsub: Keyspace notification: expired event (Expiration time is already expired)
-pubsub: Keyspace notifications: evicted events
-pubsub: Keyspace notifications: test CONFIG GET/SET of event flags
-pubsub: Keyspace notifications: new key test
 hashexpire: HGETEX EX 0/past time works correctly with 1 field
 hashexpire: HGETEX PX 0/past time works correctly with 1 field
 hashexpire: HGETEX EXAT 0/past time works correctly with 1 field
@@ -272,9 +232,6 @@ hashexpire: HSETEX HEXPIRE 0/past time works correctly with 1 field
 hashexpire: HSETEX HPEXPIRE 0/past time works correctly with 1 field
 hashexpire: HSETEX HEXPIREAT 0/past time works correctly with 1 field
 hashexpire: HSETEX HPEXPIREAT 0/past time works correctly with 1 field
-hashexpire: HGETEX PERSIST generates hpersist keyspace notification
-hashexpire: Field TTL expires before key TTL: only the specific field should expire: s,
-hashexpire: Field TTL expires before key TTL: only the specific field should expire: ms
 
 # Needs CLIENT UNBLOCK
 pause: CLIENT UNBLOCK is not allow to unblock client blocked by CLIENT PAUSE
@@ -365,6 +322,9 @@ multi: MULTI is rejected when CLIENT REPLY is ON/OFF/SKIP
 multi: CLIENT REPLY OFF/SKIP: multi command
 pubsub: PubSub messages with CLIENT REPLY OFF
 tracking: Coverage: Basic CLIENT REPLY
+pubsub: Keyspace notifications: we receive keyspace notifications
+pubsub: Keyspace notifications: we receive keyevent notifications
+pubsub: Keyspace notifications: we can receive both kind of events
 
 # Needs CLIENT TRACKING and CLIENT CACHING
 introspection: CLIENT command unhappy path coverage
