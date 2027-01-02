@@ -128,6 +128,19 @@ impl Libraries {
         self.all.values().map(|library| library.memory()).sum()
     }
 
+    fn count(&self) -> [usize; 2] {
+        let libraries = self.all.values();
+        let functions = libraries.map(|library| library.functions.len());
+        [self.all.len(), functions.sum()]
+    }
+
+    fn are_all_in(&self, others: &Libraries) -> bool {
+        self.all.iter().all(|(name, library)| {
+            let other = others.all.get(name);
+            other.is_some_and(|other| Arc::ptr_eq(library, other))
+        })
+    }
+
     fn check_name(&self, name: &str, replaces: bool, quote: &str) -> Loaded<()> {
         (replaces || !self.all.contains_key(name))
             .then_some(())
@@ -193,6 +206,7 @@ fn change(is_limited: bool, update: impl FnOnce(&mut Libraries) -> Loaded<()>) -
     let mut next = libraries.clone();
     update(&mut next)?;
     change_texts(libraries.memory(), next.memory(), is_limited)?;
+    let removes = !libraries.are_all_in(&next);
     *libraries = next;
     count_changes(0, 1);
     if replicas::are_there() {
@@ -201,8 +215,16 @@ fn change(is_limited: bool, update: impl FnOnce(&mut Libraries) -> Loaded<()>) -
         changes.send();
     }
     drop(libraries);
-    scripts::give_memory_back();
+    if removes {
+        scripts::give_memory_back();
+    }
     Ok(())
+}
+
+pub fn count_known() -> Option<[usize; 3]> {
+    let known = LIBRARIES.lock().ok()?;
+    let [libraries, functions] = known.count();
+    Some([libraries, functions, known.memory()])
 }
 
 pub fn dump() -> Option<Vec<u8>> {
@@ -366,12 +388,8 @@ fn describe_run(protocol: i64, replies: &mut Vec<u8>) -> Loaded<()> {
         None => missing(protocol, replies),
     }
     let libraries = LIBRARIES.lock().ok().ok_or(NO_LIBRARIES)?;
-    let functions = libraries
-        .all
-        .values()
-        .map(|library| library.functions.len());
+    let [count, functions] = libraries.count();
     let (one, two) = (map(protocol, 1), map(protocol, 2));
-    let (count, functions) = (libraries.all.len(), functions.sum::<usize>());
     write!(
         replies,
         "$7\r\nengines\r\n{one}$3\r\nLUA\r\n{two}$15\r\nlibraries_count\r\n:{count}\r\n\

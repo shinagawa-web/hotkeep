@@ -7,7 +7,7 @@ use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 use std::{mem, thread};
 
@@ -226,6 +226,7 @@ static LONG: AtomicUsize = AtomicUsize::new(0);
 static LONG_FUNCTION: AtomicBool = AtomicBool::new(false);
 static LONG_RUNS: Mutex<Vec<Long>> = Mutex::new(Vec::new());
 static SCRIPTS: LazyLock<Mutex<Scripts>> = LazyLock::new(Mutex::default);
+static LUA_MEMORY: Mutex<Vec<Weak<AtomicUsize>>> = Mutex::new(Vec::new());
 
 thread_local! {
     pub static REFUSED: Cell<bool> = const { Cell::new(false) };
@@ -285,6 +286,7 @@ pub struct State {
     fields: [mlua::LuaString; 7],
     compiled: BTreeMap<String, Function>,
     protocol: Arc<AtomicU8>,
+    memory: Arc<AtomicUsize>,
 }
 
 struct Answer<'a> {
@@ -657,7 +659,12 @@ impl State {
             load,
             compiled: BTreeMap::new(),
             protocol,
+            memory: share_memory(),
         })
+    }
+
+    fn note_memory(&self) {
+        self.memory.store(self.lua.used_memory(), Relaxed);
     }
 
     fn compile(&mut self, hash: &str, text: &[u8]) -> Result<Function, Vec<u8>> {
@@ -737,6 +744,26 @@ fn skip_first_line(text: &[u8]) -> &[u8] {
     &text[end.unwrap_or(text.len())..]
 }
 
+fn share_memory() -> Arc<AtomicUsize> {
+    let memory = Arc::default();
+    let mut all = measures::hold(&LUA_MEMORY);
+    all.retain(|other| other.strong_count() > 0);
+    all.push(Arc::downgrade(&memory));
+    memory
+}
+
+pub fn lua_memory() -> usize {
+    let all = measures::hold(&LUA_MEMORY);
+    let states = all.iter().filter_map(Weak::upgrade);
+    states.map(|memory| memory.load(Relaxed)).sum()
+}
+
+pub fn count_known() -> Option<[usize; 2]> {
+    let scripts = SCRIPTS.lock().ok()?;
+    let sizes = scripts.known.values().map(|known| known.script.memory());
+    Some([scripts.known.len(), sizes.sum()])
+}
+
 pub fn is_straying() -> bool {
     AWAITED.load(Relaxed) != NOT_AWAITED
 }
@@ -747,6 +774,7 @@ pub fn use_state<T>(action: impl FnOnce(&mut State) -> T) -> Option<T> {
             *state = State::new().ok();
         }
         let result = action(state.as_mut()?);
+        state.as_ref()?.note_memory();
         state.take_if(|state| state.lua.used_memory() > MEMORY / 2);
         Some(result)
     })
@@ -769,6 +797,7 @@ fn forget_removed(always_collects: bool) {
             state.compiled.retain(|hash, _| is_stored(hash));
             if always_collects || state.compiled.len() < before {
                 collect(&state.lua);
+                state.note_memory();
             }
         }
     });
