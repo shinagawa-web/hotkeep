@@ -92,7 +92,7 @@ impl Subscriptions {
             id: client.id,
             client: client.listed.clone(),
             subscriber,
-            queue: queue.unwrap_or_else(|| unbounded_channel().1),
+            queue: queue.unwrap_or(unbounded_channel().1),
             names: Default::default(),
             memory: 0,
         })
