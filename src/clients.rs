@@ -540,7 +540,7 @@ impl Listed {
         kind.map_or("normal", |(_, kind)| kind)
     }
 
-    fn describe_sizes(&self) -> String {
+    fn find_sizes(&self) -> [usize; 8] {
         let sizes = [UNREAD, FREE, WORDS, QUEUED_MEMORY, UNSENT, ROOM];
         let [unread, free, words, queued, unsent, room] = sizes.map(|size| self.size(size));
         let room = room.max(unsent);
@@ -549,6 +549,11 @@ impl Listed {
         let kept = self.size(WATCHED_MEMORY) + self.size(NAMES_MEMORY);
         let own = size_of::<Client>() + size_of::<Listed>();
         let total = own + unread + free + words + queued + kept + room + messages;
+        [unread, free, words, queued, unsent, room, messages, total]
+    }
+
+    fn describe_sizes(&self) -> String {
+        let [unread, free, words, queued, unsent, room, messages, total] = self.find_sizes();
         let events = ["r", "rw"][usize::from(unsent > 0)];
         format!(
             "qbuf={unread} qbuf-free={free} argv-mem={words} multi-mem={queued} rbs={room} rbp=0 \
@@ -772,6 +777,16 @@ pub fn count_preferred() -> usize {
 
 pub fn find(id: u64) -> Option<Arc<Listed>> {
     hold(&CLIENTS).get(&id).cloned()
+}
+
+/// The memory of the clients and that of the replicas.
+pub fn memory() -> [usize; 2] {
+    let mut total = [0; 2];
+    for client in hold(&CLIENTS).values() {
+        let [.., size] = client.find_sizes();
+        total[usize::from(client.has(REPLICA))] += size;
+    }
+    total
 }
 
 pub fn list_ids() -> BTreeSet<u64> {

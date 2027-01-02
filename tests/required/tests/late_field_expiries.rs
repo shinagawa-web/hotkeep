@@ -2,7 +2,8 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use support::{Connection, OK, OwnServer, request, run, start_server, start_server_with};
 
-const LATE: Duration = Duration::from_millis(2500);
+/// The fields end 2 seconds after the change that comes before this wait.
+const LATE: Duration = Duration::from_millis(2100);
 
 struct Pair {
     first: OwnServer,

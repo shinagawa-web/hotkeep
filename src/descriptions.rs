@@ -237,7 +237,8 @@ const SUBCOMMANDS: &str = "\
     loading stale|slow connection||command count:2 docs:-2 getkeys:-3 getkeysandflags:-3 help:2 \
         info:-2 list:-2\n\
     loading stale|slow||config help:2\n\
-    admin noscript loading stale|admin slow dangerous||config get:-3 info:-3 resetstat:2 set:-4\n\
+    admin noscript loading stale|admin slow dangerous||config get:-3 info:-3 resetstat:2 \
+        rewrite:2 set:-4\n\
     write noscript|write slow scripting||function delete:3 flush:-2\n\
     noscript|slow scripting||function dump:2 list:-2\n\
     loading stale|slow scripting||function help:2\n\
@@ -250,6 +251,8 @@ const SUBCOMMANDS: &str = "\
         history:3 latest:2 reset:-2\n\
     loading stale|slow||memory help:2\n\
     readonly|read slow|RO@2|memory usage:-3\n\
+    |slow||memory doctor:2 stats:2\n\
+    loading|slow||memory malloc-stats:2 purge:2\n\
     loading stale|slow||module help:2\n\
     admin noscript|admin slow dangerous||module list:2\n\
     readonly|keyspace read slow|RO@2|object encoding:3 freq:3 idletime:3 refcount:3\n\
@@ -290,8 +293,9 @@ const TIPS: &str = "\
     request_policy:multi_shard|mget\n\
     request_policy:multi_shard response_policy:agg_sum|del exists touch unlink\n\
     request_policy:multi_shard response_policy:all_succeeded|mset msetex\n\
-    request_policy:all_nodes response_policy:all_succeeded|acl|delrole acl|deluser acl|save acl|setrole acl|setuser client|setinfo client|setname \
-        commandlog|reset config|resetstat config|set script|flush script|load slowlog|reset\n\
+    request_policy:all_nodes response_policy:all_succeeded|acl|delrole acl|deluser acl|save \
+        acl|setrole acl|setuser client|setinfo client|setname commandlog|reset \
+        config|resetstat config|rewrite config|set script|flush script|load slowlog|reset\n\
     nondeterministic_output request_policy:all_shards|cluster|slot-stats\n\
     request_policy:all_nodes nondeterministic_output|commandlog|get slowlog|get\n\
     request_policy:all_nodes response_policy:agg_sum nondeterministic_output|commandlog|len \
@@ -300,7 +304,10 @@ const TIPS: &str = "\
     nondeterministic_output request_policy:all_nodes response_policy:special|latency|doctor \
         latency|histogram latency|history latency|latest\n\
     request_policy:all_nodes response_policy:agg_sum|latency|reset\n\
-    request_policy:all_shards response_policy:agg_logical_and|script|exists";
+    request_policy:all_shards response_policy:agg_logical_and|script|exists\n\
+    nondeterministic_output request_policy:all_shards response_policy:special|memory|doctor \
+        memory|malloc-stats memory|stats\n\
+    request_policy:all_shards response_policy:all_succeeded|memory|purge";
 
 fn write_flags(kind: char, start: &str, flags: &str, separator: char, replies: &mut Vec<u8>) {
     let flags = flags.split(separator).filter(|flag| !flag.is_empty());

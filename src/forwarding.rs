@@ -13,7 +13,7 @@ use crate::{Key, Outcome, cluster, commands, parse_number, replicas};
 /// How many servers are asked one after another for the same request.
 const MOST_SERVERS: usize = 5;
 /// How many links to one server wait for the next request, in each thread.
-const MOST_IDLE: usize = 16;
+const MOST_IDLE: usize = 256;
 const UNREACHED: &str = "-CLUSTERDOWN The server of the hash slot cannot be reached\r\n";
 const NOT_ANSWERED: &str = "-ERR No answer from the server of the hash slot, which may have run \
     the command\r\n";

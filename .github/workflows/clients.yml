@@ -2,13 +2,9 @@ name: Clients
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    # These tests run in the workflow Tests and change nothing here.
-    paths-ignore:
-      - bench/**
-      - tests/pending/**
-      - tests/required/**
+  # Once an hour, as a run for each merge keeps the machines from the pull requests.
+  schedule:
+    - cron: "7 * * * *"
   pull_request:
     paths:
       - .github/workflows/clients.yml

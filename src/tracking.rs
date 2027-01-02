@@ -232,9 +232,7 @@ fn tell_changed() {
 }
 
 pub fn note_all_changed() {
-    if !is_on() {
-        return;
-    }
+    // Keys may be left from clients that no longer track.
     let mut read = hold(&READ);
     read.keys.clear();
     read.pairs = 0;
@@ -295,9 +293,12 @@ pub fn forget_some() {
 
 /// Forgets clients that are gone.
 pub fn sweep() {
-    if !HAS_LEFT.swap(false, Relaxed) {
-        return;
+    if HAS_LEFT.swap(false, Relaxed) {
+        sweep_all();
     }
+}
+
+pub fn sweep_all() {
     let mut last = None::<Key>;
     loop {
         let mut read = hold(&READ);

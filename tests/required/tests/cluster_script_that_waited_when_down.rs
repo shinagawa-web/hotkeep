@@ -1,13 +1,15 @@
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use support::{Connection, OK, exchange, request, run, start_cluster};
+use support::{Connection, OK, OwnServer, exchange, request, run, start_cluster};
 
 const LONGEST_WAIT: Duration = Duration::from_secs(20);
 const PAUSE: Duration = Duration::from_millis(200);
 const TRIES: usize = 5;
 const DOWN: &[u8] = b"-CLUSTERDOWN The cluster is down\r\n";
 const LONG: &str = "redis.call('SET', KEYS[1] .. '', '1') local start = os.clock() \
-    while os.clock() - start < tonumber(ARGV[1]) do end return redis.call('GET', KEYS[1])";
+    while os.clock() - start < tonumber(ARGV[1]) \
+    and redis.call('PUBSUB', 'NUMSUB', 'end')[2] == 0 do end \
+    return redis.call('GET', KEYS[1])";
 const SHORT: &str = "redis.call('GET', KEYS[1]) return redis.call('SET', KEYS[1] .. '', ARGV[1])";
 
 fn eval(script: &str, key: &str, value: &str) -> Vec<u8> {
@@ -21,6 +23,26 @@ fn receive_line(connection: &mut Connection) -> Vec<u8> {
         line.extend(connection.receive_exactly(1));
     }
     line
+}
+
+fn is_down(server: &OwnServer) -> bool {
+    let mut connection = server.connect("state: ");
+    connection.send(&request(&[b"CLUSTER", b"INFO"]));
+    receive_line(&mut connection);
+    receive_line(&mut connection) == b"cluster_state:fail\r\n"
+}
+
+// The long script sees the subscription and ends, before it has used all of its time.
+fn end_when_down(server: &OwnServer) -> Connection {
+    let start = Instant::now();
+    while !is_down(server) {
+        assert!(start.elapsed() < LONGEST_WAIT, "the cluster is not down");
+        sleep(PAUSE);
+    }
+    let mut end = server.connect("end: ");
+    let reply = b"*3\r\n$9\r\nsubscribe\r\n$3\r\nend\r\n:1\r\n";
+    exchange(&mut end, &request(&[b"SUBSCRIBE", b"end"]), reply);
+    end
 }
 
 fn run_beside_a_long_script(time: &str, pauses: bool) -> Vec<u8> {
@@ -42,6 +64,7 @@ fn run_beside_a_long_script(time: &str, pauses: bool) -> Vec<u8> {
         }
     }
     short.send(&eval(SHORT, "{a}1", "2"));
+    let _end = pauses.then(|| end_when_down(&servers[2]));
     long.expect_reply_within(b"$1\r\n1\r\n", LONGEST_WAIT);
     receive_line(&mut short)
 }
