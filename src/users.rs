@@ -5,7 +5,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 use crate::measures::hold;
 use crate::sha256::sha256;
 use crate::{
-    Key, NO_PASSWORD, Outcome, SYNTAX_ERROR, WRONG_LOGIN, descriptions, is_same, shorten, split_words,
+    Key, NO_PASSWORD, Outcome, SYNTAX_ERROR, WRONG_LOGIN, descriptions, is_same, shorten,
+    split_words,
 };
 
 pub const READ: u8 = 1;

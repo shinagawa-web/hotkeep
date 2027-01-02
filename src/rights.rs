@@ -80,9 +80,7 @@ impl Selector {
     fn allows_key(&self, key: &[u8], rights: u8) -> bool {
         let mut known = self.keys.iter();
         self.takes_all_keys
-            || known.any(|(pattern, given)| {
-                given & rights == rights && scan::matches(pattern, key)
-            })
+            || known.any(|(pattern, given)| given & rights == rights && scan::matches(pattern, key))
     }
 
     fn allows_channel(&self, channel: &[u8], is_pattern: bool) -> bool {
@@ -126,9 +124,8 @@ impl User {
             let Err(denied) = selector.check(&needed) else {
                 return Ok(());
             };
-            let is_nearer = |before: &Denied| {
-                (&denied.kind, denied.place) > (&before.kind, before.place)
-            };
+            let is_nearer =
+                |before: &Denied| (&denied.kind, denied.place) > (&before.kind, before.place);
             if nearest.as_ref().is_none_or(is_nearer) {
                 nearest = Some(denied);
             }

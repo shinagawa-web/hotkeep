@@ -59,8 +59,8 @@ use watch::{Mark, Watching};
 use whole::{Whole, read_whole};
 use writer::Writer;
 
-mod backlog;
 mod acl;
+mod backlog;
 mod bit_fields;
 mod bit_operations;
 mod bits;
@@ -4804,10 +4804,7 @@ fn select(number: &[u8]) -> Outcome<usize> {
 
 type Hello<'a> = (i64, Option<Arc<users::User>>, Option<&'a Key>);
 
-fn read_hello<'a>(
-    version: &[u8],
-    options: &'a [Key],
-) -> std::result::Result<Hello<'a>, Vec<u8>> {
+fn read_hello<'a>(version: &[u8], options: &'a [Key]) -> std::result::Result<Hello<'a>, Vec<u8>> {
     let version = parse_number(version, i64::MIN..=i64::MAX)
         .ok_or("-ERR Protocol version is not an integer or out of range\r\n")?;
     if !(2..=3).contains(&version) {

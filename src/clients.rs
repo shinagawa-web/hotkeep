@@ -704,7 +704,9 @@ fn read_wanted(option: &[u8], value: &[u8]) -> Result<Wanted, Vec<u8>> {
         b"TYPE" => read_kind(value)
             .map(|kind| Wanted::Text(kind.into()))
             .ok_or([b"-ERR Unknown client type '", &*shown, b"'\r\n"].concat()),
-        b"USER" if users::find(value).is_none() => Err([b"-ERR No such user '", &*shown, b"'\r\n"].concat()),
+        b"USER" if users::find(value).is_none() => {
+            Err([b"-ERR No such user '", &*shown, b"'\r\n"].concat())
+        }
         b"FLAGS" if !value.iter().all(|flag| KNOWN_FLAGS.contains(flag)) => {
             let place = ["NOT-FLAGS", "provided"][usize::from(stem == option)];
             let start = format!("-ERR Unknown flags found in the {place} filter: ");
@@ -906,9 +908,7 @@ fn kill(words: &[Key], client: &mut Client) -> Result<Vec<u8>, Vec<u8>> {
 
 pub fn end_of_user(name: &[u8], is_ended: impl Fn(u64) -> bool, client: &mut Client) {
     let mut found: Vec<_> = hold(&CLIENTS).values().cloned().collect();
-    found.retain(|one| {
-        **hold(&one.user) == *name && one.task.get().is_some() && is_ended(one.id)
-    });
+    found.retain(|one| **hold(&one.user) == *name && one.task.get().is_some() && is_ended(one.id));
     end(&found, client);
 }
 

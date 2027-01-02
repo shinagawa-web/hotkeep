@@ -33,7 +33,16 @@ fn add_block(sums: &mut [u32; 8], block: &[u8; 64]) {
         let first = added.into_iter().fold(h, u32::wrapping_add);
         let turned = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
         let second = turned.wrapping_add((a & b) ^ (a & c) ^ (b & c));
-        state = [first.wrapping_add(second), a, b, c, d.wrapping_add(first), e, f, g];
+        state = [
+            first.wrapping_add(second),
+            a,
+            b,
+            c,
+            d.wrapping_add(first),
+            e,
+            f,
+            g,
+        ];
     }
     for (sum, added) in sums.iter_mut().zip(state) {
         *sum = sum.wrapping_add(added);

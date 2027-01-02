@@ -64,9 +64,8 @@ fn show_user(user: &User, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
 fn set_user(words: &[Key], client: &mut Client) -> Reply {
     let (before, user) = users::change(&words[0], &words[1..])?;
     if before.is_some() {
-        let lost = channels::find_listeners(|name, is_pattern| {
-            !user.allows_channel(name, is_pattern)
-        });
+        let lost =
+            channels::find_listeners(|name, is_pattern| !user.allows_channel(name, is_pattern));
         clients::end_of_user(&user.name, |id| lost.contains(&id), client);
     }
     Ok(())
@@ -124,10 +123,17 @@ fn try_command(name: &[u8], request: &[Key]) -> Result<Option<Vec<u8>>, Vec<u8>>
     }
     let upper = request[0].to_ascii_uppercase();
     commands::find_mistake(&upper, request).map_or(Ok(()), Err)?;
-    Ok(user.check(request).err().map(|denied| user.explain(&denied)))
+    Ok(user
+        .check(request)
+        .err()
+        .map(|denied| user.explain(&denied)))
 }
 
-fn answer(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Result<Option<()>, Vec<u8>> {
+fn answer(
+    request: &[Key],
+    client: &mut Client,
+    replies: &mut Vec<u8>,
+) -> Result<Option<()>, Vec<u8>> {
     let protocol = client.protocol;
     Ok(match (&*request[1].to_ascii_uppercase(), &request[2..]) {
         (b"SETUSER", words) => {
