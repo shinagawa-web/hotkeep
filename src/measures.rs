@@ -252,7 +252,9 @@ fn find_name(first: &[u8]) -> Name {
 
 fn count_hidden(name: &[u8], word: &[u8]) -> usize {
     match (name, &*word.to_ascii_uppercase()) {
-        (b"CONFIG", b"REQUIREPASS" | b"MASTERAUTH" | b"PRIMARYAUTH") | (b"MIGRATE", b"AUTH") => 1,
+        (b"CONFIG", b"REQUIREPASS" | b"MASTERAUTH" | b"PRIMARYAUTH")
+        | (b"CONFIG", b"MASTERUSER" | b"PRIMARYUSER")
+        | (b"MIGRATE", b"AUTH") => 1,
         (b"MIGRATE", b"AUTH2") | (b"HELLO", b"AUTH") => 2,
         _ => 0,
     }

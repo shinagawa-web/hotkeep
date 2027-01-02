@@ -150,7 +150,7 @@ const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--cluster-enabled yes|no] [--cluster-port <port>] [--cluster-config-file <name>] \
     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
     [--cluster-allow-replica-migration yes|no] [--enable-debug-command yes|no] \
-    [--replicaof <host> <port>] \
+    [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \
     [--maxmemory-policy allkeys-lru|noeviction|volatile-lru|volatile-ttl|allkeys-lfu]";
 const REDIS_VERSION: &str = "7.2.4";
 const VALKEY_VERSION: &str = "9.2.2";
@@ -2444,6 +2444,9 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
                 POLICY.store(read_memory_policy(value.as_bytes()).ok()?, Relaxed);
             }
             "--cluster-config-file" => settings.file = value.clone(),
+            "--masteruser" | "--primaryuser" | "--masterauth" | "--primaryauth" => {
+                replicas::set_login(&name[2..], value.as_bytes());
+            }
             name => {
                 let switches = [
                     "--cluster-enabled",
