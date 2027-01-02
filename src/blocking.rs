@@ -16,15 +16,17 @@ use tokio::sync::futures::Notified;
 use tokio::sync::oneshot::{self, Receiver, Sender};
 use tokio::time::{sleep, timeout};
 
-use crate::clients::Client;
+use crate::clients::{Client, Listed};
 use crate::commands::find_shards;
 use crate::measures::hold;
 use crate::parts::Command;
 use crate::replicas::{find_redirect, first_of, is_following};
 use crate::sorted_set::read_float;
+use crate::users::{self, User};
 use crate::{
     Key, Locks, OUT_OF_MEMORY, Outcome, Table, events, hash_key, is_refused, keys, lists,
-    lock_shard, now, parse_number, sorted_set_algebra, stream_groups, streams, wrong_number,
+    lock_shard, now, parse_number, rights, sorted_set_algebra, stream_groups, streams,
+    wrong_number,
 };
 
 const NOT_A_TIMEOUT: &str = "-ERR timeout is not a float or out of range\r\n";
@@ -59,6 +61,8 @@ pub struct Waiter {
     is_reader: bool,
     can_redirect: bool,
     caller: Arc<Caller>,
+    listed: Arc<Listed>,
+    user: Arc<User>,
 }
 
 pub struct Waiting {
@@ -270,7 +274,14 @@ fn answer(waiter: &Arc<Waiter>, mut held: Locks) -> Option<()> {
     if let Some(sender) = waiter.leave(&mut held) {
         let mut reply = Vec::new();
         let (name, request) = (&waiter.name, &waiter.request);
-        if is_refused(name, request) {
+        let user = users::find(&waiter.user.name);
+        let error = user.and_then(|user| {
+            let listed = &waiter.listed;
+            rights::refuse_waiting(listed, &user, request, waiter.database)
+        });
+        if let Some(error) = error {
+            reply.extend(error);
+        } else if is_refused(name, request) {
             reply.extend(OUT_OF_MEMORY.as_bytes());
         } else {
             let command = Command::read(name, request, &mut held);
@@ -423,6 +434,8 @@ pub fn run(
         kind,
         protocol: client.protocol,
         database: held.database,
+        listed: client.listed.clone(),
+        user: client.user.clone(),
         is_reader: client.is_reading && kind == "stream",
         can_redirect: client.listed.can_redirect(),
         caller: Arc::new(Mutex::new(Some(sender))),

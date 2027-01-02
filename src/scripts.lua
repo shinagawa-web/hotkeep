@@ -241,7 +241,7 @@ server.set_repl = function(...)
     end
 end
 
-local is_known = isknown
+local is_known, is_allowed = isknown, isallowed
 server.acl_check_cmd = function(...)
     local words = { ... }
     if select('#', ...) == 0 then refuse('Please specify at least one argument for this call') end
@@ -252,7 +252,7 @@ server.acl_check_cmd = function(...)
         end
     end
     if not is_known(words) then refuse('Invalid command passed to server.acl_check_cmd()') end
-    return true
+    return is_allowed(words)
 end
 
 local function number_of(version)

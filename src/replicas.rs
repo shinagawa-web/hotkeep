@@ -853,7 +853,7 @@ pub fn show_user() -> String {
     String::from_utf8_lossy(&hold(&LOGIN)[0]).into()
 }
 
-fn list_login() -> Vec<Vec<u8>> {
+pub fn list_login() -> Vec<Vec<u8>> {
     let [user, password] = hold(&LOGIN).clone();
     let own = hold(&crate::PASSWORD).clone();
     let login = if password.is_empty() && cluster::is_on() {
@@ -1084,7 +1084,8 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     stream.set_nodelay(true)?;
     let address = stream.peer_addr()?;
     let login = list_login();
-    let client = Client::new(&stream, address, true).ok_or("refused")?;
+    let mut client = Client::new(&stream, address, true).ok_or("refused")?;
+    client.trust();
     client.listed.set(FROM_PRIMARY, true);
     let socket = std::net::TcpStream::from(stream.as_fd().try_clone_to_owned()?);
     let (input, mut output) = stream.split();

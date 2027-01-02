@@ -12,7 +12,7 @@ use tokio::time::timeout;
 use crate::clients::Client;
 use crate::counts::{self, REJECTED, REJECTED_PREFERRED};
 use crate::measures::{MOST_CLIENTS, RESERVED, SETTINGS, Setting, hold};
-use crate::{Outcome, PASSWORD, cluster, is_same, mode, start};
+use crate::{Outcome, cluster, is_same, mode, start};
 
 const OWN_FILES: i64 = 32;
 const TOO_MANY: &str = "-ERR max number of clients reached\r\n";
@@ -131,9 +131,7 @@ pub fn check(setting: &Setting, clients: i64) -> Result<(), String> {
 }
 
 async fn is_link(stream: &TcpStream) -> bool {
-    let password = hold(&PASSWORD).clone();
-    let login = cluster::build(&[b"AUTH", &password]);
-    let login = login.filter(|_| !password.is_empty()).unwrap_or_default();
+    let login = cluster::build_login();
     let mut start = vec![0; login.len() + LINK_START];
     let read = timeout(LOOK_LIMIT, stream.peek(&mut start)).await;
     let length = read.map_or(0, |read| read.unwrap_or(0));

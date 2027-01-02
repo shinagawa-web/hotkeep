@@ -44,7 +44,7 @@ use ends::{Due, End, change_due, move_due};
 use field_expiry::ExpiringHash;
 use item::{Item, View};
 use large_list::LargeList;
-use measures::{Meter, has_password, hold};
+use measures::{Meter, hold};
 use numbers::{Entry, MOST, Numbers};
 use packed::{Packed, Spot};
 use path_hashes::PathHash;
@@ -62,6 +62,7 @@ use watch::{Mark, Watching};
 use whole::{Whole, read_whole};
 use writer::Writer;
 
+mod acl;
 mod backlog;
 mod bit_fields;
 mod bit_operations;
@@ -87,6 +88,7 @@ mod events;
 mod failover;
 mod field_expiry;
 mod fields_with_options;
+mod forwarding;
 mod functions;
 mod geo;
 mod geo_search;
@@ -116,8 +118,10 @@ mod path_hashes;
 mod pause;
 mod places;
 mod reader;
+mod refusals;
 mod repeated;
 mod replicas;
+mod rights;
 mod room;
 mod run;
 mod saving;
@@ -129,6 +133,7 @@ mod scripts;
 mod server;
 mod sets;
 mod settings;
+mod sha256;
 mod shared_hyperloglog;
 mod slot_commands;
 mod slot_moves;
@@ -144,6 +149,8 @@ mod strings;
 mod strings_with_options;
 mod tracking;
 mod unused;
+mod user_file;
+mod users;
 mod uses;
 mod valkey_copy;
 mod valkey_feed;
@@ -168,9 +175,12 @@ type Outcome<T> = std::result::Result<T, &'static str>;
 const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--cluster-enabled yes|no] [--cluster-port <port>] [--cluster-config-file <name>] \
     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
+    [--cluster-forward-requests yes|no] \
     [--cluster-allow-replica-migration yes|no] [--cluster-slot-stats-enabled yes|no] \
     [--enable-debug-command yes|no] \
     [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \
+    [--aclfile <name>] [--acl-pubsub-default allchannels|resetchannels] \
+    [--user <name> <rule> ...] [--role <name> <rule> ...] \
     [--repl-ping-replica-period <seconds>] [--repl-backlog-ttl <seconds>] \
     [--repl-backlog-size <bytes>] \
     [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
@@ -965,7 +975,10 @@ impl Transaction {
             let inner = measures::watch_inner(&name, &request, size, client);
             let before = replies.len();
             let command = calls::find_place(&name, &request);
-            run(&name, &mut request, client, &mut held, replies)?;
+            match rights::refuse_queued(client, &request, held.database) {
+                Some(error) => replies.extend(error.as_bytes()),
+                None => run(&name, &mut request, client, &mut held, replies)?,
+            }
             calls::note(command, &request, &replies[before..], client);
             if replicas::is_applying() {
                 replicas::note_reply(&name, &replies[before..])?;
@@ -2424,9 +2437,12 @@ fn main() -> Result<()> {
         MEMORY_LIMIT.store(limit, Relaxed);
     }
     if let Some(password) = env::var_os("PASSWORD").filter(|password| !password.is_empty()) {
-        *hold(&PASSWORD) = password.into_encoded_bytes();
+        let password = password.into_encoded_bytes();
+        users::set_password(&password);
+        *hold(&PASSWORD) = password;
     }
-    let is_safe = has_password() || addresses.iter().all(IpAddr::is_loopback);
+    user_file::load_first()?;
+    let is_safe = users::needs_login() || addresses.iter().all(IpAddr::is_loopback);
     is_safe.then_some(()).ok_or(PASSWORD_NEEDED)?;
     replicas::PORT.store(port.get(), Relaxed);
     let links = settings.map(|settings| cluster::start(port.get(), settings));
@@ -2505,6 +2521,11 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
             primary = Some(values.to_vec().try_into().ok()?);
             continue;
         }
+        if ["--user", "--role"].contains(&name.as_str()) {
+            let values = values.iter().map(String::as_str);
+            user_file::give([&name[2..]].into_iter().chain(values));
+            continue;
+        }
         let value = values.first().filter(|_| values.len() == 1)?;
         match name.as_str() {
             "--port" => port = Some(value.parse().ok()?),
@@ -2516,6 +2537,11 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
             "--maxmemory-policy" => {
                 POLICY.store(read_memory_policy(value.as_bytes()).ok()?, Relaxed);
             }
+            "--acl-pubsub-default" => {
+                let place = settings::CHANNELS.iter().position(|known| known == value)?;
+                users::STARTS_WITH_CHANNELS.store(place == 0, Relaxed);
+            }
+            "--aclfile" => user_file::PATH.set(value.clone()).ok()?,
             "--cluster-config-file" => settings.file = value.clone(),
             "--repl-ping-replica-period"
             | "--repl-ping-slave-period"
@@ -2530,6 +2556,7 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
             name => {
                 let switches = [
                     "--cluster-enabled",
+                    "--cluster-forward-requests",
                     "--cluster-require-full-coverage",
                     "--cluster-allow-replica-migration",
                     "--cluster-slot-stats-enabled",
@@ -2901,7 +2928,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
     let (input, output) = stream.split();
     let mut input = Reader::new(input, client.listed.clone());
     let mut output = Writer::new(output, client.listed.clone());
-    let mut logged_in = !has_password();
+    let mut logged_in = !users::needs_login();
     let mut transaction = None::<Transaction>;
     let mut watching = Watching::default();
     let mut replies = Vec::new();
@@ -2954,6 +2981,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             };
             read.map(|read| request = meter.expect_length(read))
         };
+        client.follow_users();
         let mut writing = None;
         let mut is_plain = false;
         let mut answered = match read {
@@ -2961,7 +2989,12 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 client.end_skip();
                 continue;
             }
-            Ok(()) if logged_in && cluster::is_on() && *request[0] == *cluster::MESSAGE => {
+            Ok(())
+                if logged_in
+                    && client.is_unlimited
+                    && cluster::is_on()
+                    && *request[0] == *cluster::MESSAGE =>
+            {
                 cluster::receive(&request[1..], input.socket().as_ref(), &mut link)
             }
             Ok(()) => {
@@ -3085,6 +3118,9 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 blocking::serve_ready();
             }
             drop(writing);
+            if let Some(forwarding) = client.forwarding.take() {
+                Box::pin(forwarding.run(&mut replies)).await;
+            }
             if mem::take(&mut client.has_paused) {
                 Box::pin(pause::wait_for_writes()).await;
             }
@@ -3605,12 +3641,33 @@ async fn answer(
     let asks_next = name == b"ASKING" && transaction.is_none();
     client.has_asked = mem::replace(&mut client.is_asking, asks_next);
     if !*logged_in {
-        if let Err(error) = check_before_login(name, request) {
+        if let Err(error) = check_before_login(name, request, client) {
             client.is_refused = !matches!(name, b"AUTH" | b"HELLO");
             replies.extend(error);
             return Some(());
         }
         *logged_in = name != b"QUIT";
+    }
+    client.follow_users();
+    let open = transaction.as_ref();
+    let context = open.map_or(refusals::AT_TOP, |_| refusals::IN_MULTI);
+    let is_exec = name == b"EXEC" && open.is_some();
+    let open = open.filter(|_| !is_exec);
+    let database = open.map_or(client.database, |open| open.database);
+    if let Some(error) = rights::refuse(client, name, request, (database, context)) {
+        client.is_refused = true;
+        if is_exec {
+            *transaction = None;
+            watching.end(&mut Locks::default())?;
+            replies.extend(b"-EXECABORT Transaction discarded because of: ");
+            replies.extend(&error[1..]);
+            return Some(());
+        }
+        if let Some(open) = transaction {
+            open.failed = true;
+        }
+        replies.extend(error);
+        return Some(());
     }
     if let Some(redirect) = redirect_request(name, request, client) {
         if let Some(open) = transaction {
@@ -3678,7 +3735,8 @@ async fn answer(
     }
     if name == b"RESET" && request.len() == 1 {
         counts::add(COMMANDS, 1);
-        *logged_in = !has_password();
+        *logged_in = !users::needs_login();
+        client.set_user(users::find_default());
         client.is_monitor = false;
         client.listed.set(MONITOR, false);
         client.listed.note_subscriptions([0; 3]);
@@ -3759,6 +3817,12 @@ async fn answer(
             break (error, held);
         }
     };
+    if transaction.is_none()
+        && let Some(forwarding) = forwarding::prepare(name, request, error.as_deref(), client)
+    {
+        client.forwarding = Some(forwarding);
+        return Some(());
+    }
     let full = is_refused(name, request).then(|| OUT_OF_MEMORY.into());
     if let Some(error) = error.or(full) {
         if let Some(open) = transaction {
@@ -3884,6 +3948,10 @@ fn run_command(
         replies.extend(b"+PONG\r\n");
         return Some(());
     }
+    if let Some(error) = rights::refuse_sort(client, name, request, held.database) {
+        replies.extend(error.as_bytes());
+        return Some(());
+    }
     let found = commands::find(name);
     let is_run = |(_, lengths, _): &commands::Command| lengths.contains(&request.len());
     counts::add(COMMANDS, u64::from(found.as_ref().is_some_and(is_run)));
@@ -3901,6 +3969,9 @@ fn run_command(
         Some(Places) => return geo::run(name, request, *protocol, held, replies),
         Some(Nearby) => return geo_search::run(name, request, *protocol, held, replies),
         Some(Operating) => return operating::run(name, request, client, held, replies),
+        Some(Server) if name == b"ACL" && !commands::is_help(name, request) => {
+            return acl::run(request, client, replies);
+        }
         Some(Server) => {
             if name.starts_with(b"READ") {
                 client.is_reading = name == b"READONLY";
@@ -3951,16 +4022,20 @@ fn run_command(
             return None;
         }
         (b"HELLO", [_]) => replies.extend(describe_server(client)),
-        (b"HELLO", [_, version, options @ ..]) => match read_hello(version, options) {
-            Ok((version, _, name)) => {
-                client.change(version, name);
-                replies.extend(describe_server(client));
+        (b"HELLO", [_, version, options @ ..]) => {
+            match read_hello(version, options, client, find_context(held)) {
+                Ok((version, user, name)) => {
+                    user.into_iter().for_each(|user| client.set_user(user));
+                    client.change(version, name);
+                    replies.extend(describe_server(client));
+                }
+                Err(error) => replies.extend(error),
             }
-            Err(error) => replies.extend(error),
-        },
+        }
         (b"AUTH", [_, login @ ..]) => {
-            let error = check_login(login).err();
-            replies.extend(error.unwrap_or("+OK\r\n").as_bytes());
+            let user = refusals::log_in(client, "AUTH", login, find_context(held));
+            let user = user.map(|user| client.set_user(user));
+            replies.extend(user.err().unwrap_or("+OK\r\n").as_bytes());
         }
         (b"SELECT", [_, number]) => match select(number) {
             Ok(database) => {
@@ -4771,34 +4846,26 @@ fn add_step(
     sum.ok_or("-ERR increment or decrement would overflow\r\n")
 }
 
-fn check_before_login(name: &[u8], request: &[Key]) -> std::result::Result<(), Vec<u8>> {
+fn check_before_login(
+    name: &[u8],
+    request: &[Key],
+    client: &Client,
+) -> std::result::Result<(), Vec<u8>> {
     match (name, request) {
         (b"QUIT", _) | (b"RESET", [_]) => Ok(()),
         (b"RESET", _) => Err("-ERR wrong number of arguments for 'reset' command\r\n".into()),
-        (b"AUTH", [_, login @ ..]) => Ok(check_login(login)?),
+        (b"AUTH", [_, login @ ..]) => {
+            let user = refusals::log_in(client, "AUTH", login, refusals::AT_TOP);
+            Ok(user.map(drop)?)
+        }
         (b"HELLO", [_, version, options @ ..]) => {
-            let (_, has_login, _) = read_hello(version, options)?;
-            has_login.then_some(()).ok_or(HELLO_NO_LOGIN.into())
+            let (_, user, _) = read_hello(version, options, client, refusals::AT_TOP)?;
+            user.is_some().then_some(()).ok_or(HELLO_NO_LOGIN.into())
         }
         (b"HELLO", _) => Err(HELLO_NO_LOGIN.into()),
         (b"EXEC", _) => Err(EXEC_NO_LOGIN.into()),
         _ => Err(NO_LOGIN.into()),
     }
-}
-
-fn check_login(login: &[Key]) -> std::result::Result<(), &'static str> {
-    let password = hold(&PASSWORD).clone();
-    let (user, given) = match login {
-        [] => return Err("-ERR wrong number of arguments for 'auth' command\r\n"),
-        [_] if password.is_empty() => return Err(NO_PASSWORD),
-        [given] => (b"default".as_slice(), given),
-        [user, given] => (&**user, given),
-        _ => return Err(SYNTAX_ERROR),
-    };
-    let is_right = password.is_empty() || is_same(&password, given);
-    (is_right && user == b"default")
-        .then_some(())
-        .ok_or(WRONG_LOGIN)
 }
 
 fn is_same(password: &[u8], given: &[u8]) -> bool {
@@ -4823,10 +4890,18 @@ fn select(number: &[u8]) -> Outcome<usize> {
     }
 }
 
+type Hello<'a> = (i64, Option<Arc<users::User>>, Option<&'a Key>);
+
+fn find_context(held: &Locks) -> &'static str {
+    [refusals::AT_TOP, refusals::IN_MULTI][usize::from(held.in_multi)]
+}
+
 fn read_hello<'a>(
     version: &[u8],
     options: &'a [Key],
-) -> std::result::Result<(i64, bool, Option<&'a Key>), Vec<u8>> {
+    client: &Client,
+    context: &'static str,
+) -> std::result::Result<Hello<'a>, Vec<u8>> {
     let version = parse_number(version, i64::MIN..=i64::MAX)
         .ok_or("-ERR Protocol version is not an integer or out of range\r\n")?;
     if !(2..=3).contains(&version) {
@@ -4853,8 +4928,9 @@ fn read_hello<'a>(
             }
         }
     }
-    login.map_or(Ok(()), check_login)?;
-    Ok((version, login.is_some(), new_name))
+    let user = login.map(|login| refusals::log_in(client, "HELLO", login, context));
+    let user = user.transpose()?;
+    Ok((version, user, new_name))
 }
 
 fn check_client_name(name: &[u8]) -> std::result::Result<(), &'static str> {
