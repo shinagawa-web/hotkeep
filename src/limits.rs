@@ -140,10 +140,8 @@ pub fn most_unread(queued: Option<usize>) -> usize {
     queued.map_or(usize::MAX - 1, |queued| most.saturating_sub(queued))
 }
 
-fn read_output_limit(words: &[&str]) -> Option<[u64; 3]> {
-    let [_, hard, soft, seconds] = words else {
-        return None;
-    };
+fn read_output_limit(words: &[&str; 4]) -> Option<[u64; 3]> {
+    let [_, hard, soft, seconds] = words;
     let seconds = parse_number(seconds.as_bytes(), 0..=i32::MAX.into())?;
     let [hard, soft] = [hard, soft].map(|size| read_memory_limit(size));
     Some([hard? as u64, soft? as u64, seconds as u64])
@@ -156,7 +154,7 @@ pub fn read_output(text: &[u8]) -> Outcome<Output> {
     let is_whole = words.len().is_multiple_of(4);
     is_whole.then_some(()).ok_or(WRONG_COUNT)?;
     let mut read = Output::default();
-    for words in words.chunks(4) {
+    for words in words.as_chunks().0 {
         let name = [words[0], "slave"][usize::from(words[0] == "replica")];
         let class = CLASSES.iter().position(|class| *class == name);
         read[class.ok_or(WRONG_CLASS)?] = Some(read_output_limit(words).ok_or(WRONG_SIZE)?);
