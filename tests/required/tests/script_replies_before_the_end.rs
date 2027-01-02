@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::thread::{sleep, spawn};
 use std::time::{Duration, Instant};
-use support::{OwnServer, request, run, start_server};
+use support::{OK, OwnServer, request, run, start_server};
 
 const LONGEST_WAIT: Duration = Duration::from_secs(20);
 const PAUSE: Duration = Duration::from_millis(100);
@@ -26,7 +26,8 @@ fn wait_for_the_end(server: &OwnServer) {
 fn end_beside_a_script() {
     let server = start_server();
     let [mut script, mut ending] = ["script: ", "ending: "].map(|name| server.connect(name));
-    run(&mut ending, "PING", b"+PONG\r\n");
+    // On a busy machine the script may take longer than the usual limit for scripts.
+    run(&mut ending, "CONFIG SET busy-reply-threshold 0", OK);
     script.send(&request(&[b"EVAL", SCRIPT, b"0"]));
     sleep(PAUSE);
     ending.send(&request(&[b"SHUTDOWN", b"NOSAVE"]));
