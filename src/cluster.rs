@@ -6,7 +6,7 @@ use std::mem;
 use std::net::{IpAddr, Ipv6Addr};
 use std::ops::{Range, RangeInclusive};
 use std::path;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::Duration;
@@ -15,10 +15,12 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::Notify;
-use tokio::task::spawn_blocking;
+use tokio::task::{AbortHandle, spawn_blocking};
 use tokio::time::{sleep, timeout};
 
-use crate::cluster_state::{Cluster, HOLD, Id, Letter, Message, Open, Place};
+use crate::cluster_state::{
+    Cluster, HOLD, Id, Letter, Message, Open, PUBLISHED, PUBLISHED_IN_SHARD, Place, find_type,
+};
 use crate::commands::TAKE_NO_KEYS;
 use crate::measures::{NODE_TIMEOUT, SETTINGS, hold};
 use crate::slots::{SLOTS, find_slot};
@@ -29,6 +31,26 @@ use crate::{
 };
 
 pub const MESSAGE: &[u8] = b"HOTKEEPMESSAGE";
+
+const TYPES: [&str; 11] = [
+    "ping",
+    "pong",
+    "meet",
+    "fail",
+    "publish",
+    "auth-req",
+    "auth-ack",
+    "update",
+    "mfstart",
+    "module",
+    "publishshard",
+];
+const SENT: usize = 0;
+const RECEIVED: usize = 1;
+const DROPS_NOTHING: i64 = -1;
+const DROPS_ALL: i64 = -2;
+const NO_CLUSTER: &str = "-ERR Debug option only available for cluster mode enabled setup!\r\n";
+const LINKS_TO_MYSELF: &str = "-ERR Cannot free cluster link(s) to myself\r\n";
 
 pub const DISABLED: &str = "-ERR This instance has cluster support disabled\r\n";
 const NOT_YET: &str = "-ERR This CLUSTER subcommand is not supported yet\r\n";
@@ -90,6 +112,10 @@ pub static FORWARDS: Switch = Switch {
 static OWNERS: [AtomicU8; SLOTS] = [const { AtomicU8::new(NOBODY) }; SLOTS];
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static WRITING: Mutex<()> = Mutex::new(());
+static COUNTS: [[AtomicU64; TYPES.len()]; 2] =
+    [const { [const { AtomicU64::new(0) }; TYPES.len()] }; 2];
+static DROPPED: AtomicI64 = AtomicI64::new(DROPS_NOTHING);
+static CLOSES_AT_DROPS: AtomicBool = AtomicBool::new(false);
 
 pub const TEXT_SETTINGS: [&str; 2] = [
     "cluster-announce-hostname",
@@ -173,9 +199,11 @@ struct State {
     runtime: Handle,
 }
 
+type Typed = (usize, Arc<Vec<u8>>);
+
 #[derive(Default)]
 struct Queue {
-    letters: VecDeque<Arc<Vec<u8>>>,
+    letters: VecDeque<Typed>,
     bytes: usize,
 }
 
@@ -185,11 +213,13 @@ struct Link {
     news: Notify,
     is_open: AtomicBool,
     created: AtomicU64,
+    task: OnceLock<AbortHandle>,
 }
 
 pub struct Incoming {
     node: Id,
     created: u64,
+    task: Arc<OnceLock<AbortHandle>>,
 }
 
 struct ShownLink {
@@ -294,32 +324,32 @@ pub fn follow_settings(held: &mut Locks) -> Option<()> {
 }
 
 impl Queue {
-    fn push(&mut self, letter: Arc<Vec<u8>>) {
-        self.bytes += letter.len() + LETTER_COST;
+    fn push(&mut self, letter: Typed) {
+        self.bytes += letter.1.len() + LETTER_COST;
         self.letters.push_back(letter);
         while self.bytes > LINK_BYTES && self.letters.len() > 1 {
             self.pop();
         }
     }
 
-    fn pop(&mut self) -> Option<Arc<Vec<u8>>> {
+    fn pop(&mut self) -> Option<Typed> {
         let letter = self.letters.pop_front()?;
-        self.bytes -= letter.len() + LETTER_COST;
+        self.bytes -= letter.1.len() + LETTER_COST;
         Some(letter)
     }
 }
 
 impl Link {
-    fn send(&self, letter: Arc<Vec<u8>>) {
+    fn send(&self, letter: Typed) {
         hold(&self.queue).push(letter);
         self.news.notify_one();
     }
 
-    fn take(&self) -> Option<Arc<Vec<u8>>> {
+    fn take(&self) -> Option<Typed> {
         hold(&self.queue).pop()
     }
 
-    async fn next(&self) -> Arc<Vec<u8>> {
+    async fn next(&self) -> Typed {
         loop {
             if let Some(letter) = self.take() {
                 return letter;
@@ -383,10 +413,20 @@ impl State {
         link.is_some_and(|link| link.is_open.load(Relaxed))
     }
 
-    fn note_incoming(&mut self, node: Id, link: &mut Option<Arc<Incoming>>) {
+    fn note_incoming(
+        &mut self,
+        node: Id,
+        link: &mut Option<Arc<Incoming>>,
+        task: &Arc<OnceLock<AbortHandle>>,
+    ) {
         if link.as_ref().is_none_or(|link| link.node != node) {
             let created = link.as_ref().map_or(now() as u64, |link| link.created);
-            let new = Arc::new(Incoming { node, created });
+            let task = task.clone();
+            let new = Arc::new(Incoming {
+                node,
+                created,
+                task,
+            });
             self.incoming.push(Arc::downgrade(&new));
             *link = Some(new);
             self.incoming.retain(|link| link.strong_count() > 0);
@@ -526,20 +566,35 @@ impl State {
             .waiting
             .pop_front_if(|(version, _)| *version <= applied)
         {
-            self.send(letter.place, Arc::new(build(&[MESSAGE, &letter.bytes])?));
+            let bytes = Arc::new(build(&[MESSAGE, &letter.bytes])?);
+            self.send(letter.place, (letter.find_type(), bytes));
         }
         Some(())
     }
 
-    fn send(&mut self, place: Place, bytes: Arc<Vec<u8>>) {
+    fn end_link(&mut self, place: Place) {
+        let link = self.links.remove(&(place.address, place.port));
+        link.iter()
+            .filter_map(|link| link.task.get())
+            .for_each(AbortHandle::abort);
+    }
+
+    fn end_incoming(&self, node: Id) {
+        let incoming = self.incoming.iter().filter_map(Weak::upgrade);
+        let incoming = incoming.filter(|link| link.node == node);
+        incoming.for_each(|link| link.task.get().into_iter().for_each(AbortHandle::abort));
+    }
+
+    fn send(&mut self, place: Place, letter: Typed) {
         self.links.retain(|_, link| Arc::strong_count(link) > 1);
         let address = (place.address, place.port);
         let link = self.links.entry(address).or_insert_with(|| {
             let link = Arc::new(Link::default());
-            self.runtime.spawn(carry(address, link.clone()));
+            let task = self.runtime.spawn(carry(address, link.clone()));
+            link.task.get_or_init(|| task.abort_handle());
             link
         });
-        link.send(bytes);
+        link.send(letter);
     }
 }
 
@@ -553,9 +608,20 @@ fn find_rest(stream: &Option<TcpStream>) -> Duration {
     [LINK_REST_WHEN_DOWN, LINK_REST][usize::from(stream.is_some())]
 }
 
+fn is_open(stream: &TcpStream) -> bool {
+    let mut rest = [0; 64];
+    let mut read = Ok(1);
+    while matches!(read, Ok(1..)) {
+        read = stream.try_read(&mut rest);
+    }
+    read.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+}
+
 async fn carry(address: (IpAddr, u16), link: Arc<Link>) {
     let mut stream = None;
-    while let Ok(letter) = timeout(find_rest(&stream), link.next()).await {
+    while let Ok((kind, letter)) = timeout(find_rest(&stream), link.next()).await {
+        stream = stream.filter(is_open);
+        link.is_open.store(stream.is_some(), Relaxed);
         if stream.is_none() {
             let opened = timeout(LINK_LIMIT, connect(address)).await;
             stream = opened.ok().and_then(Result::ok);
@@ -568,6 +634,7 @@ async fn carry(address: (IpAddr, u16), link: Arc<Link>) {
         let sent = timeout(LINK_LIMIT, write(open, &letter)).await;
         stream = sent.ok().and_then(Result::ok);
         link.is_open.store(stream.is_some(), Relaxed);
+        COUNTS[SENT][kind].fetch_add(stream.is_some().into(), Relaxed);
     }
 }
 
@@ -878,12 +945,76 @@ fn change_slots(slots: &[usize], held: &mut Locks) -> Option<()> {
     Some(())
 }
 
-pub fn receive(words: &[Key], stream: &TcpStream, link: &mut Option<Arc<Incoming>>) -> Option<()> {
+pub fn reset_counts() {
+    let counts = COUNTS.iter().flatten();
+    counts.for_each(|count| count.store(0, Relaxed));
+}
+
+fn show_counts() -> String {
+    let mut text = String::new();
+    for (counts, direction) in COUNTS.iter().zip(["sent", "received"]) {
+        let counts = counts.each_ref().map(|count| count.load(Relaxed));
+        let shown = TYPES.iter().zip(&counts).filter(|(_, count)| **count > 0);
+        let lines = shown
+            .map(|(name, count)| format!("cluster_stats_messages_{name}_{direction}:{count}\r\n"));
+        text.extend(lines);
+        let sum: u64 = counts.iter().sum();
+        text += &format!("cluster_stats_messages_{direction}:{sum}\r\n");
+    }
+    text
+}
+
+pub fn drop_messages(kind: i64) {
+    DROPPED.store(kind, Relaxed);
+}
+
+pub fn close_at_drops(is_on: bool) {
+    CLOSES_AT_DROPS.store(is_on, Relaxed);
+}
+
+fn is_dropped(kind: usize) -> bool {
+    COUNTS[RECEIVED][kind].fetch_add(1, Relaxed);
+    [kind as i64, DROPS_ALL].contains(&DROPPED.load(Relaxed))
+}
+
+pub fn end_links(direction: &[u8], name: &[u8]) -> Result<(), String> {
+    let mut state = STATE.get().map(hold).ok_or(NO_CLUSTER)?;
+    let node = find_node(&state.cluster, name, "Unknown node")?;
+    (node != state.cluster.me)
+        .then_some(())
+        .ok_or(LINKS_TO_MYSELF)?;
+    let way = direction.to_ascii_lowercase();
+    let is_known = [b"to".as_slice(), b"from", b"all"].contains(&&*way);
+    let shown = String::from_utf8_lossy(direction);
+    let error = format!("-ERR Unknown direction {shown}\r\n");
+    is_known.then_some(()).ok_or(error)?;
+    let place = state.cluster.find_place(node).filter(|_| way != b"from");
+    place.into_iter().for_each(|place| state.end_link(place));
+    let from = (way != b"to").then_some(node);
+    from.into_iter().for_each(|node| state.end_incoming(node));
+    Ok(())
+}
+
+pub fn receive(
+    words: &[Key],
+    stream: &TcpStream,
+    link: &mut Option<Arc<Incoming>>,
+    task: &Arc<OnceLock<AbortHandle>>,
+) -> Option<()> {
+    let after_drop = || (!CLOSES_AT_DROPS.load(Relaxed)).then_some(());
     match words {
         [bytes] => {
             let message = Message::read_letter(bytes)?;
             let (from, is_hold) = (message.from, message.kind == HOLD);
-            hold(STATE.get()?).note_incoming(from, link);
+            let mut state = hold(STATE.get()?);
+            state.note_incoming(from, link, task);
+            if is_dropped(find_type(message.kind)) {
+                let is_kept = after_drop();
+                let place = is_kept.is_none().then_some(message.place);
+                place.into_iter().for_each(|place| state.end_link(place));
+                return is_kept;
+            }
+            drop(state);
             let here = stream.local_addr().ok()?.ip().to_canonical();
             let there = stream.peer_addr().ok()?.ip().to_canonical();
             let offset = replicas::find_offset();
@@ -901,6 +1032,9 @@ pub fn receive(words: &[Key], stream: &TcpStream, link: &mut Option<Arc<Incoming
                 });
             }
         }
+        words if is_dropped([PUBLISHED, PUBLISHED_IN_SHARD][usize::from(words.len() > 2)]) => {
+            return after_drop();
+        }
         [channel, text, _] => channels::publish_sharded(channel, text, &mut Vec::new())?,
         words => {
             let (channel, text) = (words.first()?, words.get(1)?);
@@ -913,14 +1047,14 @@ pub fn receive(words: &[Key], stream: &TcpStream, link: &mut Option<Arc<Incoming
 pub fn publish(name: &[u8], channel: &[u8], text: &[u8]) -> Option<()> {
     let mut state = STATE.get()?.lock().ok()?;
     let words = [MESSAGE, channel, text, name];
-    let (places, count) = if commands::names_channels(name) {
-        (state.cluster.others_of_shard(), 4)
+    let (places, count, kind) = if commands::names_channels(name) {
+        (state.cluster.others_of_shard(), 4, PUBLISHED_IN_SHARD)
     } else {
-        (state.cluster.others(), 3)
+        (state.cluster.others(), 3, PUBLISHED)
     };
     let bytes = Arc::new(build(&words[..count])?);
     for place in places {
-        state.send(place, bytes.clone());
+        state.send(place, (kind, bytes.clone()));
     }
     Some(())
 }
@@ -1501,7 +1635,7 @@ fn show(subcommand: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let cluster = &state.cluster;
     match subcommand {
         b"INFO" => show_text(
-            &cluster.show_information(state.is_serving && !is_late()),
+            &(cluster.show_information(state.is_serving && !is_late()) + &show_counts()),
             protocol,
             replies,
         ),

@@ -1,17 +1,23 @@
 use crate::large_list::ListBuilder;
 use crate::sorted_set::{SortedSet, read_float};
 use crate::valkey_format::{read_array, read_length, read_slice, read_text};
+use crate::valkey_old::{read_ziplist, read_zipmap};
 use crate::{Group, Hash, Key, NEVER, Set};
 
+const ZIPMAP: u8 = 9;
+const OLD_LIST: u8 = 10;
 const WHOLE_SET: u8 = 11;
+const OLD_SORTED_SET: u8 = 12;
+const OLD_HASH: u8 = 13;
+const OLD_LONG_LIST: u8 = 14;
 const HASH: u8 = 16;
 const SORTED_SET: u8 = 17;
 const LIST: u8 = 18;
 const SET: u8 = 20;
 const LONG_VALUE: u64 = 1;
 const LISTPACK: u64 = 2;
-const UNKNOWN_COUNT: u16 = u16::MAX;
-const END: u8 = 0xff;
+pub const UNKNOWN_COUNT: u16 = u16::MAX;
+pub const END: u8 = 0xff;
 const MOST_IN_ONE_BYTE: usize = 127;
 
 pub struct Entries<'a> {
@@ -34,10 +40,6 @@ impl<'a> Entries<'a> {
         let is_counted = count == UNKNOWN_COUNT || usize::from(count) == left;
         (is_counted && total as usize == bytes.len()).then_some(Entries { rest, left })
     }
-
-    pub fn len(&self) -> usize {
-        self.left
-    }
 }
 
 impl Iterator for Entries<'_> {
@@ -51,7 +53,13 @@ impl Iterator for Entries<'_> {
             Entry::Number(number) => write_number(number),
         })
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
 }
+
+impl ExactSizeIterator for Entries<'_> {}
 
 fn count_entries(mut rest: &[u8]) -> Option<usize> {
     let mut count = 0;
@@ -63,11 +71,17 @@ fn count_entries(mut rest: &[u8]) -> Option<usize> {
 }
 
 pub fn read_group(kind: u8, rest: &mut &[u8]) -> Option<Group> {
-    if kind == LIST {
-        return read_list(rest);
+    match kind {
+        LIST => return read_list(rest),
+        OLD_LONG_LIST => return read_old_list(rest),
+        _ => {}
     }
     let bytes = read_text(rest)?;
     let group = match kind {
+        ZIPMAP => read_hash(read_zipmap(&bytes)?.into_iter())?,
+        OLD_LIST => make_list(read_ziplist(&bytes)?),
+        OLD_SORTED_SET => read_sorted_set(read_ziplist(&bytes)?.into_iter())?,
+        OLD_HASH => read_hash(read_ziplist(&bytes)?.into_iter())?,
         WHOLE_SET => Group::Set(read_whole_numbers(&bytes)?),
         SET => read_set(Entries::new(&bytes)?)?,
         HASH => read_hash(Entries::new(&bytes)?)?,
@@ -92,6 +106,22 @@ fn read_list(rest: &mut &[u8]) -> Option<Group> {
     (list.len() > 0).then_some(list)
 }
 
+fn read_old_list(rest: &mut &[u8]) -> Option<Group> {
+    let mut values = ListBuilder::default();
+    for _ in 0..read_length(rest)? {
+        let entries = read_ziplist(&read_text(rest)?)?;
+        entries.into_iter().for_each(|value| values.add(value));
+    }
+    let list = Group::List(values.finish());
+    (list.len() > 0).then_some(list)
+}
+
+fn make_list(entries: Vec<Key>) -> Group {
+    let mut values = ListBuilder::default();
+    entries.into_iter().for_each(|value| values.add(value));
+    Group::List(values.finish())
+}
+
 fn read_set(entries: Entries) -> Option<Group> {
     let mut set = Set::with_room(entries.len());
     for mut name in entries {
@@ -100,7 +130,7 @@ fn read_set(entries: Entries) -> Option<Group> {
     Some(Group::Set(set))
 }
 
-fn read_hash(mut entries: Entries) -> Option<Group> {
+fn read_hash(mut entries: impl ExactSizeIterator<Item = Key>) -> Option<Group> {
     let count = count_pairs(&entries)?;
     let mut hash = Hash::with_room(count);
     while let (Some(name), Some(value)) = (entries.next(), entries.next()) {
@@ -110,7 +140,7 @@ fn read_hash(mut entries: Entries) -> Option<Group> {
     (group.len() == count).then_some(group)
 }
 
-fn read_sorted_set(mut entries: Entries) -> Option<Group> {
+fn read_sorted_set(mut entries: impl ExactSizeIterator<Item = Key>) -> Option<Group> {
     let count = count_pairs(&entries)?;
     let mut set = SortedSet::with_room(count);
     while let (Some(mut name), Some(score)) = (entries.next(), entries.next()) {
@@ -119,7 +149,7 @@ fn read_sorted_set(mut entries: Entries) -> Option<Group> {
     (set.len() == count).then_some(Group::SortedSet(set))
 }
 
-fn count_pairs(entries: &Entries) -> Option<usize> {
+fn count_pairs(entries: &impl ExactSizeIterator) -> Option<usize> {
     entries.len().is_multiple_of(2).then(|| entries.len() / 2)
 }
 
@@ -148,7 +178,7 @@ fn read_numbers<const WIDTH: usize>(bytes: &[u8], read: fn([u8; WIDTH]) -> i64) 
     Some(set)
 }
 
-fn write_number(number: i64) -> Key {
+pub fn write_number(number: i64) -> Key {
     number.to_string().into_bytes().into()
 }
 

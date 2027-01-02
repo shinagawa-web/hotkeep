@@ -650,6 +650,11 @@ fn debug(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) 
             replies.extend(b"+OK\r\n");
             return Ok(());
         }
+        (b"CLUSTERLINK", [kill, direction, node]) if kill.eq_ignore_ascii_case(b"KILL") => {
+            let ended = cluster::end_links(direction, node);
+            replies.extend(ended.err().unwrap_or("+OK\r\n".into()).into_bytes());
+            return Ok(());
+        }
         (b"DIGEST-VALUE", keys) => return digests::show(keys, held, replies),
         (b"REPLICATE", request @ [_, ..]) => {
             replicate(request, held)?;
@@ -673,6 +678,11 @@ fn debug(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) 
             let time = Duration::try_from_secs_f64(seconds.unwrap_or_default());
             measures::sleep_for_all(time.unwrap_or_default());
         }
+        b"DROP-CLUSTER-PACKET-FILTER" => {
+            let kind = parse_number(word, i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER)?;
+            cluster::drop_messages(kind);
+        }
+        b"CLOSE-CLUSTER-LINK-ON-PACKET-DROP" => cluster::close_at_drops(**word != *b"0"),
         b"PAUSE-CRON" => IS_PAUSED.store(**word != *b"0", Relaxed),
         b"SET-DISABLE-DENY-SCRIPTS" => IN_SCRIPTS.store(**word != *b"0", Relaxed),
         b"SET-SKIP-CHECKSUM-VALIDATION" => SKIPS_SUMS.store(**word != *b"0", Relaxed),

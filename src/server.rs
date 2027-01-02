@@ -443,6 +443,7 @@ pub fn run(
         }
         (b"CONFIG", b"RESETSTAT", _) => {
             counts::reset();
+            cluster::reset_counts();
             replies.extend(b"+OK\r\n");
         }
         (b"CONFIG", b"REWRITE", _) => {

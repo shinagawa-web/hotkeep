@@ -161,6 +161,7 @@ mod valkey_feed;
 mod valkey_file;
 mod valkey_format;
 mod valkey_link;
+mod valkey_old;
 mod valkey_small;
 mod valkey_streams;
 mod valkey_texts;
@@ -3080,7 +3081,8 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                     && cluster::is_on()
                     && *request[0] == *cluster::MESSAGE =>
             {
-                cluster::receive(&request[1..], input.socket().as_ref(), &mut link)
+                let stream = input.socket().as_ref();
+                cluster::receive(&request[1..], stream, &mut link, &client.task)
             }
             Ok(()) => {
                 let is_usual =
