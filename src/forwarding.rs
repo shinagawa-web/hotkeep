@@ -8,7 +8,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use crate::clients::Client;
-use crate::{Key, Outcome, cluster, commands, parse_number, replicas};
+use crate::{Key, Outcome, cluster, commands, parse_number, replicas, source};
 
 /// How many servers are asked one after another for the same request.
 const MOST_SERVERS: usize = 5;
@@ -139,7 +139,7 @@ fn kind_of(first: u8) -> Part {
 
 async fn open(target: &Target) -> io::Result<Link> {
     let (host, port, protocol) = target;
-    let stream = TcpStream::connect((host.as_str(), *port)).await?;
+    let stream = source::connect((host.as_str(), *port)).await?;
     stream.set_nodelay(true)?;
     let mut link = BufReader::new(stream);
     let login = replicas::list_login();

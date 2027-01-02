@@ -148,6 +148,7 @@ mod slots;
 mod sort;
 mod sorted_set;
 mod sorted_set_algebra;
+mod source;
 mod stream;
 mod stream_groups;
 mod streams;
