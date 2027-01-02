@@ -236,6 +236,14 @@ RESET [<event> ...]
     (
         "MEMORY",
         "\
+DOCTOR
+    Look for problems with the memory and tell what to do.
+MALLOC-STATS
+    Show the figures of the allocator.
+PURGE
+    Give unused memory back to the system.
+STATS
+    Show where the memory goes.
 USAGE <key> [SAMPLES <count>]
     Show the bytes that a key and its value take.",
     ),

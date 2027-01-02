@@ -47,45 +47,18 @@ cluster/cluster-multiple-meets: Multiple MEETs from Node 1 to Node 0 should work
 cluster/slot-ownership: Primary lost a slot during the manual failover pausing
 
 # Reads what is sent to a replica, with the command SYNC and settings that hotkeep does not have
-type/zset: ZMPOP propagate as pop with count command to replica
-type/zset: BZMPOP propagate as pop with count command to replica
-type/list: SWAPDB wants to wake blocked client, but the key already expired
-type/list: MULTI + LPUSH + EXPIRE + DEBUG SLEEP on blocked client, key already expired
-type/list: BLMPOP propagate as pop with count command to replica
-type/list: LMPOP propagate as pop with count command to replica
 type/list: Command being unblocked cause another command to get unblocked execution order test
-type/string: GETDEL propagate as DEL command to replica
-type/string: GETEX without argument does not propagate to replica
 type/string: MSETEX with past EXAT/PXAT - key stored but logically expired
-type/string: MSETEX lazy expire with all expiration options
 type/string: MSETEX propagate as MSETEX with PXAT to replica
-type/string: SET IFEQ/IFNE with GET propagates a comparison value spelled GET
-type/string: SET EXAT / PXAT Expiration time is expired
-type/string: DELIFEQ propagate as DEL command to replica
 type/set: SPOP new implementation: code path #1 propagate as DEL or UNLINK
 dump: RESTORE should not store key that are already expired, with REPLACE will propagate it as DEL or UNLINK
 expire: All TTL in commands are propagated as absolute timestamp in replication stream
-expire: GETEX propagate as to replica as PERSIST, UNLINK, or nothing
-expire: Server should not propagate the read command on lazy expire
-expire: SCAN: Lazy-expire should not be wrapped in MULTI/EXEC
 expire: RANDOMKEY: Lazy-expire should not be wrapped in MULTI/EXEC
-hashexpire: HSETEX is not replicating validation arguments
-multi: MULTI / EXEC is not propagated (single write command)
 multi: MULTI / EXEC is propagated correctly (multiple commands)
 multi: MULTI / EXEC is propagated correctly (multiple commands with SELECT)
-multi: MULTI / EXEC is propagated correctly (empty transaction)
-multi: MULTI / EXEC is propagated correctly (read-only commands)
-multi: MULTI / EXEC is propagated correctly (write command, no effect)
-multi: MULTI / EXEC with REPLICAOF
 multi: MULTI propagation of PUBLISH
-multi: MULTI propagation of SCRIPT LOAD
-multi: MULTI propagation of EVAL
-multi: MULTI propagation of SCRIPT FLUSH
 multi: MULTI propagation of XREADGROUP
 scripting: SPOP: We can call scripts rewriting client->argv from Lua
-scripting: MGET: mget shouldn't be propagated in Lua
-scripting: EXPIRE: We can call scripts rewriting client->argv from Lua
-type/string: MSETEX active expire with all expiration options
 
 # Needs a field of INFO that hotkeep does not have
 info-command: info command includes used_active_time_main_thread field

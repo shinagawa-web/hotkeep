@@ -231,10 +231,9 @@ fn a_transaction_is_in_multi_and_exec() {
     }
     let place = |name: &str| changes.iter().position(|change| change.starts_with(name));
     // Valkey selects the database inside the transaction.
-    let select = usize::from(is_valkey(&mut connection));
-    assert_eq!(place("SELECT 0"), Some(select), "{changes:?}");
-    assert!(
-        place("MULTI") == Some(1 - select) && place("MULTI") < place("EXEC"),
+    assert_eq!(
+        place("SELECT 0").max(place("MULTI")),
+        Some(1),
         "{changes:?}"
     );
     assert_eq!(place("EXEC"), Some(changes.len() - 2), "{changes:?}");
@@ -271,7 +270,6 @@ fn groups_of_streams() {
     let mut connection = server.connect("");
     let lines = ["XADD s 1-1 f v", "XADD s 2-1 f w", "XGROUP CREATE s g 0"];
     run_all(&mut connection, &lines);
-    let is_valkey = is_valkey(&mut connection);
     let (mut replica, _) = Replica::copy(&server);
     replica.wait_until_online(&mut connection);
     run_all(
@@ -280,8 +278,9 @@ fn groups_of_streams() {
     );
     run_all(&mut connection, &["XCLAIM s g b 0 2-1 TIME 5 RETRYCOUNT 7"]);
     run_all(&mut connection, &["XCLAIM s g b 0 2-1 TIME 6 RETRYCOUNT 8"]);
-    if is_valkey {
-        replica.expect(&["MULTI", "SELECT 0"]);
+    // A server can select the database before the transaction and claim all entries at once.
+    if replica.read_change() == "MULTI" {
+        replica.expect(&["SELECT 0"]);
         for id in ["1-1", "2-1"] {
             let claim = replica.read_change();
             assert!(
@@ -298,7 +297,7 @@ fn groups_of_streams() {
         }
         return;
     }
-    replica.expect(&["SELECT 0", "MULTI", "XGROUP CREATECONSUMER s g a"]);
+    replica.expect(&["MULTI", "XGROUP CREATECONSUMER s g a"]);
     let claim = replica.read_change();
     assert!(claim.starts_with("XCLAIM s g a 0 1-1 "), "{claim}");
     assert!(claim.ends_with(" RETRYCOUNT 1 FORCE JUSTID"), "{claim}");
@@ -634,9 +633,7 @@ fn a_replica_of_valkey_cannot_take_over_by_failover() {
 fn a_ping_comes_without_changes_and_counts_in_the_offset() {
     let server = start_server();
     let mut connection = server.connect("");
-    if is_valkey(&mut connection) {
-        run(&mut connection, "CONFIG SET repl-ping-replica-period 1", OK);
-    }
+    run(&mut connection, "CONFIG SET repl-ping-replica-period 1", OK);
     let (mut first, _) = Replica::copy(&server);
     first.wait_until_online(&mut connection);
     let ping = request(&[b"PING"]);

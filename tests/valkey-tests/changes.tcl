@@ -10,6 +10,7 @@ set ::ignored_settings {
     list-max-listpack-size list-max-ziplist-size list-compress-depth
     set-max-intset-entries set-max-listpack-entries
     stream-node-max-entries stream-node-max-bytes hll-sparse-max-bytes
+    repl-ping-replica-period
 }
 
 # A CONFIG SET or DEBUG outside of a test that the server refuses would stop the rest of the file.

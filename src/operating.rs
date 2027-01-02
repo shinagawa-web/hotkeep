@@ -22,6 +22,7 @@ use crate::{
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
 static REMOVES_EXPIRED: AtomicBool = AtomicBool::new(true);
 static IN_SCRIPTS: AtomicBool = AtomicBool::new(false);
+pub static IS_PAUSED: AtomicBool = AtomicBool::new(false);
 pub static FREES_LATER: AtomicBool = AtomicBool::new(true);
 
 const MANY: usize = usize::MAX;
@@ -590,6 +591,11 @@ fn debug(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) 
     let subcommand = words[0].to_ascii_uppercase();
     match (&*subcommand, &words[1..]) {
         (b"DIGEST", []) => return digests::show_all(held, replies),
+        (b"SWEEP-TRACKING-TABLE", []) => {
+            tracking::sweep_all();
+            replies.extend(b"+OK\r\n");
+            return Ok(());
+        }
         (b"DIGEST-VALUE", keys) => return digests::show(keys, held, replies),
         (b"REPLICATE", request @ [_, ..]) => {
             replicate(request, held)?;
@@ -612,6 +618,7 @@ fn debug(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) 
             let time = Duration::try_from_secs_f64(seconds.unwrap_or_default());
             measures::sleep_for_all(time.unwrap_or_default());
         }
+        b"PAUSE-CRON" => IS_PAUSED.store(**word != *b"0", Relaxed),
         b"SET-DISABLE-DENY-SCRIPTS" => IN_SCRIPTS.store(**word != *b"0", Relaxed),
         b"SET-SKIP-CHECKSUM-VALIDATION" => SKIPS_SUMS.store(**word != *b"0", Relaxed),
         b"POPULATE" => populate(word, &words[2..], held)?,
