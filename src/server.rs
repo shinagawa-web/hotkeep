@@ -59,10 +59,14 @@ const OTHER_SETTINGS: &[&str] = &[
     "protected-mode",
     valkey_format::SETTING,
     "repl-ping-slave-period",
+    "replica-announce-ip",
+    "replica-announced",
     "replica-serve-stale-data",
     "replicaof",
     "save",
     "slave-priority",
+    "slave-announce-ip",
+    "slave-announce-port",
     "slave-serve-stale-data",
     "slaveof",
     "slowlog-log-slower-than",
@@ -307,6 +311,10 @@ pub fn read_setting(name: &str) -> String {
         "priority-subnets" => limits::show_preferred(),
         limits::OUTPUT => limits::show_output(),
         "protected-mode" => cluster::PROTECTS.show(),
+        "replica-announce-ip" | "slave-announce-ip" => {
+            String::from_utf8_lossy(&replicas::announced_host()).into()
+        }
+        "replica-announced" => cluster::IS_ANNOUNCED.show(),
         "replica-serve-stale-data" | "slave-serve-stale-data" => cluster::SERVES_STALE.show(),
         "save" => saving::show_points(),
         "stop-writes-on-bgsave-error" => cluster::STOPS_WRITES.show(),

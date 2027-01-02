@@ -204,6 +204,9 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--replica-serve-stale-data yes|no] [--replica-priority <number>] \
     [--lfu-decay-time <minutes>] [--lfu-log-factor <number>] \
     [--latency-tracking yes|no] [--latency-tracking-info-percentiles <number> ...] \
+    [--replica-announce-ip <host>] \
+    [--replica-announce-port <number>] \
+    [--replica-announced yes|no] \
     [--shutdown-timeout <seconds>] [--stop-writes-on-bgsave-error yes|no] \
     [--client-query-buffer-limit <bytes>] \
     [--maxmemory-clients <bytes>|<percent>%] \
@@ -3249,9 +3252,9 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 replies.truncate(end);
                 answered = None;
             }
-            if let Some(port) = client.follower.take() {
+            if let Some(place) = client.follower.take() {
                 send(&mut output, &mut replies).await?;
-                return Box::pin(replicas::feed(&port, client, &mut input, &mut output)).await;
+                return Box::pin(replicas::feed(&place, client, &mut input, &mut output)).await;
             }
             if let Some(asked) = client.asked.take() {
                 send(&mut output, &mut replies).await?;
@@ -3884,9 +3887,10 @@ async fn answer(
         return Some(());
     }
     if name == b"HOTKEEP.FOLLOW"
-        && let [_, port] = &**request
+        && let [_, place @ ..] = &**request
+        && (1..=2).contains(&place.len())
     {
-        return replicas::accept(port, client, replies);
+        return replicas::accept(place, client, replies);
     }
     if name == b"REPLCONF" && transaction.is_none() {
         valkey_feed::announce(request, client, replies);

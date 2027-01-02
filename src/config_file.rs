@@ -30,6 +30,7 @@ const PLAIN: &[&str] = &[
     "lazyfree-lazy-expire",
     "lazyfree-lazy-server-del",
     "protected-mode",
+    "replica-announced",
     "replica-serve-stale-data",
     "stop-writes-on-bgsave-error",
     valkey_format::SETTING,
@@ -41,6 +42,7 @@ const QUOTED: &[&str] = &[
     "cluster-announce-ip",
     "notify-keyspace-events",
     "priority-subnets",
+    "replica-announce-ip",
 ];
 const OWNER_ONLY: u32 = 0o600;
 const SECRETS: [&str; 3] = ["requirepass", "primaryuser", "primaryauth"];
