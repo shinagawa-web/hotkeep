@@ -17,7 +17,6 @@ const LEAST_SIZE: usize = 16 * 1024;
 const FIRST_ROOM: usize = 10 * 1024 * 1024;
 const LIMIT: usize = 256 * 1024 * 1024;
 const SECOND: Duration = Duration::from_secs(1);
-const SECOND: Duration = Duration::from_secs(1);
 const MULTI: &[u8] = b"*1\r\n$5\r\nMULTI\r\n";
 
 static IS_ON: AtomicBool = AtomicBool::new(false);
