@@ -7,12 +7,13 @@ use tokio::io::AsyncWrite;
 use tokio::net::tcp::WriteHalf;
 
 use crate::clients::{Listed, SENT, UNSENT};
-use crate::counts::{self, WRITES};
+use crate::counts::{self, TO_REPLICAS, WRITES};
 
 pub struct Writer<'a> {
     output: WriteHalf<'a>,
     listed: Arc<Listed>,
     sent: usize,
+    pub is_to_replica: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -21,6 +22,7 @@ impl<'a> Writer<'a> {
             output,
             listed,
             sent: 0,
+            is_to_replica: false,
         }
     }
 }
@@ -36,6 +38,9 @@ impl AsyncWrite for Writer<'_> {
         if let Poll::Ready(Ok(length)) = written {
             self.sent += length;
             counts::add(WRITES, 1);
+            if self.is_to_replica {
+                counts::add(TO_REPLICAS, length as u64);
+            }
             self.listed.note(SENT, self.sent);
         }
         let unsent = bytes.len() * usize::from(written.is_pending());

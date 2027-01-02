@@ -209,11 +209,14 @@ fn describe_stats() -> Option<String> {
         short_syncs,
         refused_syncs,
         too_slow,
+        from_primary,
+        to_replicas,
     ] = counts::totals().map(|total| total.to_string());
     let [channels, patterns, sharded] = channels::count().map(|count| count.to_string());
     let [_, read_keys, read_pairs, prefixes] = tracking::count().map(|count| count.to_string());
-    let [rate, input, output] = counts::rates();
-    let [input, output] = [input, output].map(|rate| format!("{:.2}", rate as f64 / 1024.0));
+    let [rate, rates @ ..] = counts::rates();
+    let rates = rates.map(|rate| format!("{:.2}", rate as f64 / 1024.0));
+    let [input, output, primary_input, replica_output] = rates;
     let fields = [
         ("total_connections_received", connections),
         ("total_commands_processed", commands),
@@ -222,6 +225,10 @@ fn describe_stats() -> Option<String> {
         ("instantaneous_output_kbps", output),
         ("total_net_input_bytes", received),
         ("total_net_output_bytes", sent),
+        ("total_net_repl_input_bytes", from_primary),
+        ("total_net_repl_output_bytes", to_replicas),
+        ("instantaneous_input_repl_kbps", primary_input),
+        ("instantaneous_output_repl_kbps", replica_output),
         ("total_reads_processed", reads),
         ("total_writes_processed", writes),
         ("io_threads_active", "0".into()),
