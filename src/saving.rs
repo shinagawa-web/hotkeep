@@ -12,10 +12,11 @@ use std::time::Instant;
 
 use tokio::task::spawn_blocking;
 
+use crate::cluster::STOPS_WRITES;
 use crate::{
     CHANGES, Key, LOCK_PAUSE, Locks, Outcome, Result, SHARDS, SYNTAX_ERROR, TURN, Table, create,
     database_count, find_shard, find_table, functions, hash_key, hold, keys, lock_table, now, open,
-    scripts, shard_count, values, wait_for,
+    replicas, scripts, shard_count, values, wait_for,
 };
 
 const FILE: &str = "hotkeep.data";
@@ -35,6 +36,12 @@ const NOT_LOADED: &str = "-ERR Error trying to load the RDB dump, check server l
 const BAD_RELOAD: &str =
     "-ERR DEBUG RELOAD only supports the MERGE, NOFLUSH and NOSAVE options.\r\n";
 
+pub const NOT_KEPT: &str = "-MISCONF Valkey is configured to save RDB snapshots, but it's \
+    currently unable to persist to disk. Commands that may modify the data set are disabled, \
+    because this instance is configured to report errors during writes if RDB snapshotting fails \
+    (stop-writes-on-bgsave-error option). Please check the Valkey logs for details about the RDB \
+    error.\r\n";
+
 const FUNCTIONS: u8 = 255;
 const RETRY_SECONDS: i64 = 5;
 
@@ -48,6 +55,7 @@ static STARTED_AT: AtomicI64 = AtomicI64::new(0);
 static SAVED_AT: AtomicI64 = AtomicI64::new(0);
 static SECONDS: AtomicI64 = AtomicI64::new(-1);
 static IS_SAVED: AtomicBool = AtomicBool::new(true);
+static WAS_EMPTIED: AtomicBool = AtomicBool::new(false);
 static SAVED_CHANGES: AtomicU64 = AtomicU64::new(0);
 static HELD_FOR: AtomicU64 = AtomicU64::new(0);
 static COPIED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
@@ -145,6 +153,7 @@ impl Saving {
     }
 
     fn save_held(mut self, held: &Locks) -> Option<()> {
+        self.changes = count_changes();
         self.pieces.push(copy_functions()?);
         held.tables.values().for_each(copy_table);
         self.pieces.append(&mut hold(&COPIED));
@@ -154,7 +163,10 @@ impl Saving {
     fn finish(mut self) -> bool {
         let is_saved = self.write().is_ok();
         let is_stopped = PHASE.load(Relaxed) == STOPPED;
-        IS_SAVED.store(is_saved || is_stopped, Relaxed);
+        let stays = self.after == After::Reply || is_stopped;
+        let is_kept = is_saved || stays && IS_SAVED.load(Relaxed);
+        IS_SAVED.store(is_kept, Relaxed);
+        replicas::note_save(is_kept);
         SECONDS.store((now() - STARTED_AT.load(Relaxed)) / 1000, Relaxed);
         is_saved
     }
@@ -302,17 +314,33 @@ fn is_due() -> bool {
     let is_reached =
         |[seconds, count]: &[i64; 2]| passed > *seconds && unsaved_changes() >= *count as u64;
     let rested = second - STARTED_AT.load(Relaxed) / 1000 > RETRY_SECONDS;
-    hold(&POINTS).iter().any(is_reached)
-        && (rested || IS_SAVED.load(Relaxed))
-        && !scripts::is_busy()
+    let is_reached = hold(&POINTS).iter().any(is_reached);
+    let is_wanted = is_reached && (rested || IS_SAVED.load(Relaxed));
+    (is_wanted || WAS_EMPTIED.load(Relaxed)) && !scripts::is_busy()
 }
 
 pub fn save_when_due() {
     if is_due()
         && let Ok(saving) = Saving::start(After::GoOn)
     {
+        WAS_EMPTIED.store(false, Relaxed);
         let _ = Builder::new().spawn(|| saving.save());
     }
+}
+
+pub fn save_emptied(held: &mut Locks) {
+    if has_points() {
+        change_phase(WRITING, STOPPED);
+        let locked = keys::lock_everything(database_count(), held);
+        let started = locked.and_then(|_| Saving::start(After::Reply).ok());
+        WAS_EMPTIED.store(started.is_none(), Relaxed);
+        started.and_then(|saving| saving.save_held(held));
+    }
+}
+
+pub fn find_refusal() -> Option<&'static str> {
+    let is_refused = !IS_SAVED.load(Relaxed) && STOPS_WRITES.is_on() && has_points();
+    is_refused.then_some(NOT_KEPT)
 }
 
 pub fn last_time() -> i64 {
