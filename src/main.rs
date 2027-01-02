@@ -3642,9 +3642,12 @@ fn is_usual() -> bool {
         && !events::is_on()
 }
 
-fn pass_on(name: &[u8], channel: &[u8], text: &[u8]) {
+fn pass_on(name: &[u8], channel: &[u8], text: &[u8], held: &mut Locks) {
     if cluster::is_on() {
         cluster::publish(name, channel, text);
+    } else if replicas::are_all_of_valkey() {
+        held.note(&[name, channel, text]);
+        held.let_go();
     } else {
         replicas::publish(name, channel, text);
     }
@@ -4039,11 +4042,11 @@ fn run_command(
             channels::change(name, names, client, replies)?
         }
         (b"PUBLISH", [_, channel, text]) => {
-            pass_on(name, channel, text);
+            pass_on(name, channel, text, held);
             channels::publish(channel, text, replies)?
         }
         (b"SPUBLISH", [_, channel, text]) => {
-            pass_on(name, channel, text);
+            pass_on(name, channel, text, held);
             channels::publish_sharded(channel, text, replies)?
         }
         (b"PING" | b"ECHO", [_, message]) => bulk(message, replies)?,
