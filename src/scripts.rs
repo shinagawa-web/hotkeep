@@ -168,7 +168,6 @@ const MISSING_SUBCOMMANDS: [(&[u8], &[&[u8]]); 6] = [
             b"GETREDIR",
             b"IMPORT-SOURCE",
             b"TRACKINGINFO",
-            b"UNBLOCK",
         ],
     ),
     (b"CONFIG", &[b"REWRITE"]),

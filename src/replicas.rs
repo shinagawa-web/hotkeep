@@ -15,9 +15,11 @@ use tokio::net::tcp::WriteHalf;
 use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot::{self, Receiver};
 use tokio::task::{AbortHandle, yield_now};
 use tokio::time::{sleep, timeout};
 
+use crate::blocking::Caller;
 use crate::clients::{Client, PRIMARY as FROM_PRIMARY, REPLICA};
 use crate::copies::Copy;
 use crate::counts::Input;
@@ -128,6 +130,8 @@ pub struct Wait {
     limit: Duration,
     position: u64,
     changed: Pin<Box<Notified<'static>>>,
+    caller: Arc<Caller>,
+    receiver: Receiver<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -639,16 +643,19 @@ impl Wait {
         let count = operating::read_wait_count(count)?;
         let time = operating::read_wait_time(time)?;
         let limit = Some(time as u64).filter(|time| *time > 0);
+        let (sender, receiver) = oneshot::channel();
         Ok(Wait {
             count,
             limit: limit.map_or(Duration::MAX, Duration::from_millis),
             position,
             changed,
+            caller: Arc::new(Mutex::new(Some(sender))),
+            receiver,
         })
     }
 
     pub async fn run(
-        self,
+        mut self,
         input: &mut Reader<'_>,
         output: &mut WriteHalf<'_>,
         replies: &mut Vec<u8>,
@@ -658,7 +665,7 @@ impl Wait {
             loop {
                 let confirmed = CONFIRMED.notified();
                 if count_confirmed(self.position) >= Some(self.count) {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 confirmed.await;
             }
@@ -666,11 +673,14 @@ impl Wait {
         let closing = async { Err(blocking::notice_close(input.socket()).await) };
         let changing = async {
             self.changed.await;
-            Ok(true)
+            Ok(Some(blocking::ROLE_CHANGED.into()))
         };
-        let ends = first_of(first_of(waiting, closing), changing);
-        if timeout(self.limit, ends).await.unwrap_or(Ok(false))? {
-            return replies.write_all(blocking::ROLE_CHANGED.as_bytes());
+        let released = async { Ok((&mut self.receiver).await.ok()) };
+        let ends = first_of(first_of(waiting, closing), first_of(changing, released));
+        let told = timeout(self.limit, ends).await.unwrap_or(Ok(None))?;
+        hold(&self.caller).take();
+        if let Some(reply) = told.or_else(|| self.receiver.try_recv().ok()) {
+            return replies.write_all(&reply);
         }
         let count = count_confirmed(self.position).unwrap_or_default();
         write!(replies, ":{count}\r\n")
@@ -690,6 +700,7 @@ pub fn wait(
             if held.in_multi || count >= wait.count {
                 write!(replies, ":{count}\r\n").ok()?;
             } else {
+                client.listed.note_caller(&wait.caller);
                 client.wait = Some(wait);
             }
         }

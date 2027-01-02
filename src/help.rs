@@ -40,6 +40,8 @@ PAUSE <timeout> [WRITE|ALL]
     Hold the commands of all clients, or only writes, for these milliseconds.
 TRACKING OFF
     Accept that keys are not tracked, which is always so.
+UNBLOCK <clientid> [TIMEOUT|ERROR]
+    End the waiting command of this client, as if its time was over or with an error.
 UNPAUSE
     Let the clients go on that PAUSE holds.",
     ),
