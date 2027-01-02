@@ -180,7 +180,11 @@ fn answer(
 pub fn run(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
     let checked = commands::find_mistake(b"ACL", request).map_or(Ok(()), Err);
     match checked.and_then(|()| answer(request, client, replies)) {
-        Ok(done) => done,
+        Ok(done) => {
+            let end = client.listed.is_killed().then_some(replies.len());
+            client.last_reply = client.last_reply.or(end);
+            done
+        }
         Err(error) => {
             replies.extend(error);
             Some(())
