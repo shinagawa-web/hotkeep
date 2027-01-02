@@ -1111,6 +1111,11 @@ pub fn find_redirect() -> Option<String> {
     Some(format!("-REDIRECT {host}:{port}\r\n"))
 }
 
+pub fn find_silence() -> Option<Duration> {
+    let changed = hold(&PRIMARY).as_ref()?.changed;
+    changed.map(|changed| changed.elapsed())
+}
+
 pub fn find_offset() -> u64 {
     let primary = PRIMARY.lock();
     let offset = primary.map_or(None, |primary| {

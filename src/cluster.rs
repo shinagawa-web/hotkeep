@@ -23,7 +23,8 @@ use crate::cluster_state::{
 };
 use crate::commands::TAKE_NO_KEYS;
 use crate::measures::{
-    ANNOUNCED_BUS_PORT, ANNOUNCED_PORT, BY_HAND_TIME, NODE_TIMEOUT, SETTINGS, hold,
+    ANNOUNCED_BUS_PORT, ANNOUNCED_PORT, BY_HAND_TIME, NODE_TIMEOUT, PING_PERIOD, SETTINGS,
+    VALIDITY, hold,
 };
 use crate::slots::{SLOTS, find_slot};
 use crate::{
@@ -876,10 +877,19 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
     Ok(runtime)
 }
 
+fn has_old_data() -> bool {
+    let [factor, pause] = [VALIDITY, PING_PERIOD].map(|at| SETTINGS[at].get() as u64);
+    let longest = find_timeout() * (factor + 1) + pause * 1000;
+    let silence = replicas::find_silence().filter(|_| factor > 0);
+    silence.is_some_and(|silence| silence > Duration::from_millis(longest))
+}
+
 async fn beat() {
     loop {
         let offset = replicas::find_offset();
+        let is_old = has_old_data();
         step(|cluster| {
+            cluster.is_old = is_old;
             cluster.offset = offset;
             Some(cluster.tick(now() as u64))
         });

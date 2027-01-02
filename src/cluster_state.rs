@@ -174,6 +174,7 @@ pub struct Cluster {
     epoch: u64,
     pub timeout: u64,
     pub by_hand_time: u64,
+    pub is_old: bool,
     pub needs_all_slots: bool,
     pub joins_takers: bool,
     taker: Option<Id>,
@@ -416,6 +417,7 @@ impl Cluster {
             last_vote: own.last_vote,
             election: Election::default(),
             by_hand_time: 0,
+            is_old: false,
             by_hand_from: 0,
             by_hand_until: 0,
             goal: 0,
@@ -1244,7 +1246,7 @@ impl Cluster {
             return Some(vec![(place, HOLD)]);
         }
         let is_ready = is_by_hand & (self.offset >= self.goal);
-        let is_due = is_ready | (failed & !self.stays_replica());
+        let is_due = is_ready | (failed & !self.is_old & !self.stays_replica());
         let is_wanted = is_due & (self.offset > 0) & self.has_slots(id);
         let mut epochs = self.nodes.values().map(|node| node.epoch);
         let is_lost = is_ready & epochs.any(|epoch| epoch >= self.election.epoch);

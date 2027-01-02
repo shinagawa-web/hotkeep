@@ -38,6 +38,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "cluster-replica-no-failover",
     "cluster-require-full-coverage",
     "cluster-slave-no-failover",
+    "cluster-slave-validity-factor",
     "cluster-slot-stats-enabled",
     "daemonize",
     "databases",

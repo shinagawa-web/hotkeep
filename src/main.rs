@@ -195,6 +195,7 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--cluster-allow-pubsubshard-when-down yes|no] \
     [--cluster-allow-reads-when-down yes|no] \
     [--cluster-manual-failover-timeout <milliseconds>] \
+    [--cluster-replica-validity-factor <number>] \
     [--cluster-allow-replica-migration yes|no] [--cluster-slot-stats-enabled yes|no] \
     [--enable-debug-command yes|no] \
     [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \
