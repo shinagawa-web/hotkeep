@@ -2,10 +2,12 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use crate::commands::{self, NAMES};
+use crate::summaries::SUMMARIES;
 use crate::{Key, bulk, descriptions, set_kind, write_integer};
 
 type Texts = HashMap<&'static str, &'static str>;
 
+static KNOWN_SUMMARIES: LazyLock<HashMap<&str, [&str; 2]>> = LazyLock::new(read_summaries);
 static KNOWN_ARGUMENTS: LazyLock<Texts> = LazyLock::new(|| read_names(ARGUMENTS, " = "));
 static KNOWN_GROUPS: LazyLock<Texts> = LazyLock::new(|| read_names(GROUPS, ": "));
 
@@ -348,6 +350,14 @@ fn read_names(text: &'static str, separator: &str) -> Texts {
     named.collect()
 }
 
+fn read_summaries() -> HashMap<&'static str, [&'static str; 2]> {
+    let lines = SUMMARIES.lines().filter_map(|line| {
+        let (name, rest) = line.split_once(' ')?;
+        Some((name, rest.split_once(' ')?.into()))
+    });
+    lines.collect()
+}
+
 fn split(text: &str, separator: char) -> Vec<&str> {
     let mut depth = 0;
     let parts = text.split(|letter| {
@@ -472,6 +482,9 @@ fn write_subcommands(name: &str, protocol: i64, entry: &mut Entry) -> Option<()>
 
 fn write_entry(name: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let mut entry = Entry::new();
+    let [since, summary] = KNOWN_SUMMARIES.get(name)?;
+    entry.add("summary", summary)?;
+    entry.add("since", since)?;
     entry.add("group", find_group(name))?;
     if let Some(arguments) = KNOWN_ARGUMENTS.get(name) {
         let shared = SHARED.iter();
