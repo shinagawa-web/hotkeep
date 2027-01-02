@@ -178,3 +178,41 @@ fn a_hyperloglog_has_the_bytes_of_valkey() {
             .any(|part| own.iter().any(|name| part == *name))
     );
 }
+
+fn has(file: &[u8], part: &[u8]) -> bool {
+    file.windows(part.len()).any(|found| found == part)
+}
+
+#[test]
+fn a_text_that_only_looks_like_a_hyperloglog_stays_as_it_is() {
+    let (server, mut connection, mut replica) = start();
+    let texts = ["HLL:abc", "HLL=abc", "HLL#abc", "HLL#0123456789abcdef"];
+    for (number, text) in texts.iter().enumerate() {
+        run_all(&mut connection, &[&format!("SET t{number} {text}")]);
+        if number == 0 {
+            assert_eq!(replica.read_change(), "SELECT 0");
+        }
+        assert_eq!(replica.read_change(), format!("SET t{number} {text}"));
+    }
+    let (_, file) = Replica::copy(&server);
+    for text in texts {
+        assert!(has(&file, text.as_bytes()), "{text}");
+    }
+}
+
+#[test]
+fn each_change_comes_once_and_in_the_form_of_valkey() {
+    let (_server, mut connection, mut replica) = start();
+    run_all(
+        &mut connection,
+        &["PFADD a x y", "PFADD a z", "PFMERGE b a"],
+    );
+    run_all(&mut connection, &["SET end 1"]);
+    assert_eq!(replica.read_change(), "SELECT 0");
+    let mut change = replica.read_change();
+    while change != "SET end 1" {
+        let is_known = change.starts_with("PF") || change.contains(" HYLL");
+        assert!(is_known, "{change}");
+        change = replica.read_change();
+    }
+}

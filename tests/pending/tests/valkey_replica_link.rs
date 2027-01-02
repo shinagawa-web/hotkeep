@@ -306,6 +306,55 @@ fn hyperloglogs() {
     pair.expect_same(&["PFCOUNT a", "PFCOUNT b", "PFCOUNT c"]);
 }
 
+fn add_many(connection: &mut Connection, key: &str, count: usize) {
+    let names: Vec<_> = (0..count).map(|number| format!("e{number}")).collect();
+    run_all(connection, &[&format!("PFADD {key} {}", names.join(" "))]);
+}
+
+#[test]
+fn hyperloglogs_of_each_size() {
+    let pair = Pair::start(&["SET mark 0"]);
+    let [mut primary, _] = pair.connect();
+    let sizes = [1, 900, 1_100, 20_000];
+    for size in sizes {
+        add_many(&mut primary, &format!("k{size}"), size);
+    }
+    let counts = sizes.map(|size| format!("PFCOUNT k{size}"));
+    let counts = counts.each_ref().map(|line| &**line);
+    pair.catch_up("1");
+    pair.expect_same(&counts);
+    add_many(&mut primary, "k900", 30_000);
+    run_all(
+        &mut primary,
+        &["PFMERGE k1 k1100", "PEXPIREAT k1 99999999999999"],
+    );
+    run_all(&mut primary, &["PFADD k1 x y z", "PFADD empty"]);
+    pair.catch_up("2");
+    pair.expect_same(&counts);
+    pair.expect_same(&["PFCOUNT empty", "PEXPIRETIME k1"]);
+    let again = Pair {
+        follower: start_server(),
+        seen: pair.seen.clone(),
+        primary: pair.primary,
+    };
+    let port = again.primary.port();
+    let mut follower = again.follower.connect("follower: ");
+    run(&mut follower, &format!("REPLICAOF 127.0.0.1 {port}"), OK);
+    again.catch_up("3");
+    again.expect_same(&counts);
+    again.expect_same(&["PFCOUNT empty", "PEXPIRETIME k1"]);
+}
+
+#[test]
+fn a_hyperloglog_that_is_changed_as_a_text() {
+    let pair = Pair::start(&["PFADD a 1 2 3", "PFADD b 1 2 3"]);
+    pair.catch_up("1");
+    let lines = ["APPEND a x", "EXPIREAT b 99999999999"];
+    run_all(&mut pair.connect()[0], &lines);
+    pair.catch_up("2");
+    pair.expect_same(&["PFCOUNT b", "EXPIRETIME b"]);
+}
+
 #[test]
 fn a_cut_link_goes_on_without_a_copy() {
     let pair = Pair::start(&["SET a 1"]);
