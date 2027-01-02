@@ -21,15 +21,21 @@ const LIBRARY: u8 = 0xf5;
 const LIBRARY_BEFORE_RELEASE: u8 = 0xf6;
 const POLYNOMIAL: u64 = 0xad93d23594c935a9_u64.reverse_bits();
 
-static SUMS: [u64; 256] = {
-    let mut sums = [0; 256];
+static SUMS: [[u64; 256]; 16] = {
+    let mut sums = [[0; 256]; 16];
     let mut place = 0;
-    while place < 256 * 8 {
-        let byte = place / 8;
-        if place % 8 == 0 {
-            sums[byte] = byte as u64;
+    while place < 16 * 256 {
+        let (zeros, byte) = (place / 256, place % 256);
+        let mut sum = match zeros {
+            0 => byte as u64,
+            _ => sums[zeros - 1][byte],
+        };
+        let mut bit = 0;
+        while bit < 8 {
+            sum = (sum >> 1) ^ ((sum & 1) * POLYNOMIAL);
+            bit += 1;
         }
-        sums[byte] = (sums[byte] >> 1) ^ ((sums[byte] & 1) * POLYNOMIAL);
+        sums[zeros][byte] = sum;
         place += 1;
     }
     sums
@@ -44,7 +50,7 @@ fn find_content(bytes: &[u8]) -> Option<&[u8]> {
     let (summed, sum) = bytes.split_last_chunk()?;
     let (content, version) = summed.split_last_chunk()?;
     let is_known = matches!(u16::from_le_bytes(*version), 1..=11 | 80 | 81);
-    let is_whole = is_known && add_up(summed) == u64::from_le_bytes(*sum);
+    let is_whole = is_known && add_up(0, summed) == u64::from_le_bytes(*sum);
     is_whole.then_some(content)
 }
 
@@ -62,14 +68,19 @@ pub fn next_library(rest: &mut &[u8]) -> Option<Result<Key, &'static str>> {
     })
 }
 
-fn add_up(bytes: &[u8]) -> u64 {
-    add_up_after(0, bytes)
+pub fn add_up(sum: u64, bytes: &[u8]) -> u64 {
+    let (blocks, rest) = bytes.as_chunks();
+    let sum = blocks.iter().fold(sum, add_block);
+    rest.iter().fold(sum, |sum, byte| {
+        (sum >> 8) ^ SUMS[0][usize::from(sum as u8 ^ byte)]
+    })
 }
 
-pub fn add_up_after(sum: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(sum, |sum, byte| {
-        (sum >> 8) ^ SUMS[usize::from(sum as u8 ^ byte)]
-    })
+fn add_block(sum: u64, block: &[u8; 16]) -> u64 {
+    let mixed = u128::from_le_bytes(*block) ^ u128::from(sum);
+    let places = mixed.to_be_bytes().map(usize::from);
+    let sums = SUMS.iter().zip(places).map(|(sums, place)| sums[place]);
+    sums.fold(0, |all, sum| all ^ sum)
 }
 
 fn read_value(rest: &mut &[u8]) -> Option<Value> {
