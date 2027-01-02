@@ -827,6 +827,18 @@ pub fn find(id: u64) -> Option<Arc<Listed>> {
     hold(&CLIENTS).get(&id).cloned()
 }
 
+pub fn count_waiting() -> [usize; 2] {
+    let clients = hold(&CLIENTS);
+    let count = |is_counted: fn(&Listed) -> bool| {
+        let counted = clients.values().filter(|client| is_counted(client));
+        counted.count()
+    };
+    [
+        count(|client| client.has(SUBSCRIBED)),
+        count(|client| client.watched.load(Relaxed) > 0),
+    ]
+}
+
 /// The memory of the clients and that of the replicas.
 pub fn memory() -> [usize; 2] {
     let mut total = [0; 2];

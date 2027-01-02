@@ -15,7 +15,8 @@ use tokio::net::tcp::ReadHalf;
 use crate::measures::{self, hold};
 use crate::slots::SLOTS;
 use crate::{
-    DATABASES, Key, Locks, NEVER, calls, commands, hash_key, lock_shard, now, room, slot_stats,
+    DATABASES, Key, Locks, NEVER, calls, commands, hash_key, lock_shard, now, room, saving,
+    slot_stats,
 };
 
 pub const HITS: usize = 0;
@@ -33,7 +34,12 @@ pub const FREED_LARGE: usize = 11;
 pub const REJECTED_PREFERRED: usize = 12;
 pub const TOO_LONG: usize = 13;
 pub const EVICTED_CLIENTS: usize = 14;
-const TOTALS: usize = 15;
+pub const READS: usize = 15;
+pub const WRITES: usize = 16;
+pub const WHOLE_SYNCS: usize = 17;
+pub const SHORT_SYNCS: usize = 18;
+pub const REFUSED_SYNCS: usize = 19;
+const TOTALS: usize = 20;
 
 pub const KEYS: usize = 0;
 const ENDING: usize = 1;
@@ -48,6 +54,7 @@ const COMMANDS_START: usize = TOTALS + DATABASES * OF_DATABASE;
 const IN_HAND: usize = COMMANDS_START + COMMAND_NAMES * OF_COMMAND;
 const PLACES: usize = IN_HAND + 1;
 const MOVING: [usize; 4] = [CONNECTIONS, RECEIVED, SENT, IN_HAND];
+const RATED: [usize; 3] = [COMMANDS, RECEIVED, SENT];
 const RATE_SAMPLES: usize = 16;
 const ENDS_START: i64 = 1_767_225_600_000;
 const FARTHEST: i64 = 1 << 40;
@@ -60,8 +67,8 @@ struct Counts([AtomicU64; PLACES]);
 
 struct Rate {
     time: Option<Instant>,
-    count: u64,
-    samples: [u64; RATE_SAMPLES],
+    counts: [u64; RATED.len()],
+    samples: [[u64; RATED.len()]; RATE_SAMPLES],
     next: usize,
 }
 
@@ -80,8 +87,8 @@ static ALL: Mutex<Vec<&'static Counts>> = Mutex::new(Vec::new());
 static BEFORE: Mutex<[u64; PLACES]> = Mutex::new([0; PLACES]);
 static RATE: Mutex<Rate> = Mutex::new(Rate {
     time: None,
-    count: 0,
-    samples: [0; RATE_SAMPLES],
+    counts: [0; RATED.len()],
+    samples: [[0; RATED.len()]; RATE_SAMPLES],
     next: 0,
 });
 static PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -127,6 +134,7 @@ impl AsyncRead for Input<'_> {
         let read = Pin::new(&mut self.half).poll_read(context, buffer);
         let received = buffer.filled().len() - before;
         add(RECEIVED, received as u64);
+        add(READS, u64::from(received > 0));
         self.note_in_hand(u64::from(received > 0));
         read
     }
@@ -274,22 +282,28 @@ pub fn reset() {
     measures::forget_times();
     slot_stats::forget(0..SLOTS);
     *hold(&BEFORE) = sums(0);
-    hold(&RATE).samples = [0; RATE_SAMPLES];
+    saving::forget_count();
+    hold(&RATE).samples = [[0; RATED.len()]; RATE_SAMPLES];
 }
 
 pub fn sample_rate() {
-    let count = sum(COMMANDS);
+    let counts = RATED.map(sum);
     let mut rate = hold(&RATE);
     let now = Instant::now();
     let passed = now - rate.time.replace(now).unwrap_or(now);
     let place = rate.next % RATE_SAMPLES;
-    rate.samples[place] = (count - rate.count) * 1000 / (passed.as_millis() as u64).max(1);
+    let passed = (passed.as_millis() as u64).max(1);
+    rate.samples[place] = array::from_fn(|kind| (counts[kind] - rate.counts[kind]) * 1000 / passed);
     rate.next += 1;
-    rate.count = count;
+    rate.counts = counts;
 }
 
-pub fn rate() -> u64 {
-    hold(&RATE).samples.iter().sum::<u64>() / RATE_SAMPLES as u64
+pub fn rates() -> [u64; RATED.len()] {
+    let samples = hold(&RATE).samples;
+    array::from_fn(|kind| {
+        let sum: u64 = samples.iter().map(|sample| sample[kind]).sum();
+        sum / RATE_SAMPLES as u64
+    })
 }
 
 pub fn note_peak(seen: &mut Option<[u64; MOVING.len()]>) {

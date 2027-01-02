@@ -277,6 +277,7 @@ pub struct State {
     compiled: BTreeMap<String, Function>,
     protocol: Arc<AtomicU8>,
     memory: Arc<AtomicUsize>,
+    collected: usize,
 }
 
 struct Answer<'a> {
@@ -657,6 +658,7 @@ impl State {
             compiled: BTreeMap::new(),
             protocol,
             memory: share_memory(),
+            collected: 0,
         })
     }
 
@@ -792,8 +794,11 @@ fn forget_removed(always_collects: bool) {
         if let Some(state) = state {
             let before = state.compiled.len();
             state.compiled.retain(|hash, _| is_stored(hash));
-            if always_collects || state.compiled.len() < before {
+            let most = state.collected.saturating_add(SMALL_GAIN);
+            let has_grown = state.lua.used_memory() > most;
+            if (always_collects && has_grown) || state.compiled.len() < before {
                 collect(&state.lua);
+                state.collected = state.lua.used_memory();
                 state.note_memory();
             }
         }

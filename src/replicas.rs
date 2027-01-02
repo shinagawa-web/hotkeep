@@ -25,7 +25,7 @@ use tokio::time::{sleep, timeout};
 use crate::blocking::Caller;
 use crate::clients::{Client, PRIMARY as FROM_PRIMARY, REPLICA};
 use crate::copies::Copy;
-use crate::counts::Input;
+use crate::counts::{self, Input, WHOLE_SYNCS};
 use crate::measures::{FEWEST_REPLICAS, MOST_LAG, SETTINGS};
 use crate::parts::PART_OF_GROUP;
 use crate::reader::Reader;
@@ -801,6 +801,7 @@ pub async fn feed(
     let host = input.socket().peer_addr()?.ip().to_string();
     client.listed.set(REPLICA, true);
     let feed = Feed::new(client.id, host, port, client.task.clone());
+    counts::add(WHOLE_SYNCS, 1);
     let (confirmed, heard) = (feed.confirmed.clone(), feed.heard.clone());
     let reading = async {
         loop {
@@ -1411,7 +1412,10 @@ pub fn describe() -> Option<String> {
         number += 1;
     });
     lines.push(format!("master_replid:{name}"));
+    lines.push(format!("master_replid2:{}", "0".repeat(name.len())));
     lines.push(format!("master_repl_offset:{offset}"));
+    lines.push("second_repl_offset:-1".into());
+    lines.extend(backlog::describe());
     lines.push(format!("master_failover_state:{}", failover::state()));
     lines.push(format!("hotkeep_failed_commands:{}", FAILED.load(Relaxed)));
     Some(lines.join("\r\n") + "\r\n")
