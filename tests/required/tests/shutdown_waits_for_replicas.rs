@@ -104,12 +104,14 @@ fn abort_ends_the_wait_and_now_does_not_wait() {
 }
 
 #[test]
-fn the_wait_ends_after_ten_seconds() {
+fn the_wait_ends_after_the_time_of_the_setting() {
     let ([primary, replica], [mut writer, _reader]) = start();
+    run(&mut writer, "CONFIG SET shutdown-timeout 2", OK);
     write_behind(&replica, &mut writer);
     let start = Instant::now();
     writer.send(&request(&[b"SHUTDOWN", b"FORCE"]));
     wait_until(|| primary.ended().is_some());
-    assert!(start.elapsed() > Duration::from_secs(9));
+    assert!(start.elapsed() > Duration::from_millis(1500));
+    assert!(start.elapsed() < Duration::from_secs(8));
     replica.go_on();
 }
