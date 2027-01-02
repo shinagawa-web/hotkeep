@@ -7,7 +7,7 @@ With any address that is not loopback it starts only if the environment variable
 If that password is taken away while hotkeep runs, clients that connect from other machines are refused, unless `protected-mode` is `no`.
 
 hotkeep also starts with an existing `valkey.conf` or `redis.conf`, as in `hotkeep valkey.conf --port 6379`, where an argument counts more than the file.
-For each setting that does no harm when left out, such as `tcp-backlog` or `hash-max-listpack-entries`, it writes one line to stderr and starts.
+For each setting that does no harm when left out, such as `hz` or `hash-max-listpack-entries`, it writes one line to stderr and starts.
 With settings that it cannot follow and that clients may rely on, such as `appendonly yes`, `daemonize yes` or a `tls-port`, and with unknown names, it does not start and says why.
 
 `SAVE`, `BGSAVE` and `SHUTDOWN SAVE` write the data to the file `hotkeep.data` in the directory where hotkeep was started, and it is loaded at the next start; without one of these commands nothing is saved, unless the setting `save` has save points.

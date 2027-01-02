@@ -9,12 +9,12 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use std::{fs, io, mem};
 
-use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
+use socket2::{Domain, SockAddr, SockRef, Socket, TcpKeepalive, Type};
 use tokio::net::TcpStream as TokioStream;
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 
-use crate::measures::{self, ALIVE_TIME, hold};
+use crate::measures::{self, ALIVE_TIME, QUEUE, hold};
 use crate::replicas::PORT;
 use crate::scripts::WORKERS;
 use crate::{accept, cluster, parse_number, users};
@@ -133,7 +133,7 @@ impl Listener {
         let _ = own.set_only_v6(place.is_ipv6());
         own.set_reuse_address(true)?;
         own.bind(&place.into())?;
-        own.listen(i32::MAX)?;
+        own.listen(measures::SETTINGS[QUEUE].get() as i32)?;
         own.set_nonblocking(true)?;
         let own = TcpListener::from(own);
         let mut waiting = Vec::new();
@@ -177,7 +177,10 @@ impl Door {
 impl UnixSocket {
     fn open(&self) -> crate::Result<()> {
         let _ = fs::remove_file(&self.path);
-        let own = UnixListener::bind(&self.path)?;
+        let own = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        own.bind(&SockAddr::unix(&self.path)?)?;
+        own.listen(measures::SETTINGS[QUEUE].get() as i32)?;
+        let own = UnixListener::from(own);
         own.set_nonblocking(true)?;
         if self.rights > 0 {
             fs::set_permissions(&self.path, fs::Permissions::from_mode(self.rights))?;

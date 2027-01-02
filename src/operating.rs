@@ -119,6 +119,7 @@ const REFUSED_SETTINGS: &[(&str, &str)] = &[
     (pid_file::SETTING, IMMUTABLE),
     ("replicaof", IMMUTABLE),
     ("slaveof", IMMUTABLE),
+    ("tcp-backlog", IMMUTABLE),
     ("unixsocket", IMMUTABLE),
     ("unixsocketgroup", IMMUTABLE),
     ("unixsocketperm", IMMUTABLE),
