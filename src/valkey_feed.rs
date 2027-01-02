@@ -63,7 +63,7 @@ pub struct Follower {
     pub host: String,
     pub port: String,
     pub offset: u64,
-    heard: i64,
+    pub heard: i64,
     pub is_copied: bool,
 }
 

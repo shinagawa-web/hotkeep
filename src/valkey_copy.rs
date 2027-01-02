@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::io::{self, ErrorKind};
+use std::mem;
 use std::pin::pin;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -14,7 +15,7 @@ use crate::copies::Copy;
 use crate::counts::Input;
 use crate::replicas::{
     Arrived, Link, NOT_APPLIED, POSITION_PAUSE, ask_line, first_of, is_current, link_limit,
-    note_start, note_whole, show_failed, show_once, tell_when_empty,
+    note_copied, note_start, note_whole, show_failed, show_once, tell_when_empty,
 };
 use crate::valkey_file::{FileReader, Found};
 use crate::valkey_link::{
@@ -48,6 +49,7 @@ struct Loading {
     libraries: Vec<Key>,
     database: usize,
     is_whole: bool,
+    taken: u64,
 }
 
 struct Following<'a> {
@@ -109,6 +111,7 @@ async fn take_copy(link: &mut Link<'_>, id: Id, offset: u64) -> Result<Kept> {
         libraries: Vec::new(),
         database: 0,
         is_whole: false,
+        taken: 0,
     };
     loading.read(&mut link.input, link.round).await?;
     let database = loading.finish(link.round, &mut link.client)?;
@@ -178,6 +181,7 @@ impl Loading {
             let has_ended = self.take(&mut file, &mut reader, &mut rest)?;
             let used = length - rest.len();
             input.consume(used);
+            note_copied(round, mem::take(&mut self.taken), file.total);
             self.copy.wait(used, round).await;
             if has_ended {
                 return Ok(());
@@ -190,7 +194,10 @@ impl Loading {
         loop {
             match file.next(rest).map_err(give_up)? {
                 Part::Missing => return Ok(false),
-                Part::Bytes(bytes) => to.add(bytes),
+                Part::Bytes(bytes) => {
+                    self.taken += bytes.len() as u64;
+                    to.add(bytes);
+                }
                 Part::End if self.is_whole => return Ok(true),
                 Part::End => return Err(give_up(CUT).into()),
             }

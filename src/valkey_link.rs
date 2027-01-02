@@ -43,6 +43,7 @@ enum Form {
 pub struct File {
     line: Line,
     form: Option<Form>,
+    pub total: u64,
 }
 
 pub struct Place {
@@ -146,7 +147,11 @@ impl File {
         if self.form.is_none()
             && let Some(line) = self.line.take(rest)?
         {
-            self.form = Some(read_head(&line)?);
+            let form = read_head(&line)?;
+            if let Form::Counted(total) = form {
+                self.total = total;
+            }
+            self.form = Some(form);
         }
         Ok(match &mut self.form {
             None => Part::Missing,
@@ -247,7 +252,7 @@ impl Place {
     }
 }
 
-fn measure(request: &[Key]) -> u64 {
+pub fn measure(request: &[Key]) -> u64 {
     let head = |count: usize| count.checked_ilog10().unwrap_or(0) as usize + b"*0\r\n".len();
     let parts = request.iter().map(|part| head(part.len()) + part.len() + 2);
     (head(request.len()) + parts.sum::<usize>()) as u64
