@@ -150,7 +150,10 @@ fn ended_keys_stay_for_the_source() {
         ("STRLEN key", ONE),
         ("MGET key none", b"*2\r\n$1\r\n1\r\n$-1\r\n"),
         ("KEYS *", b"*1\r\n$3\r\nkey\r\n"),
-        ("SCAN 0 COUNT 10000", b"*2\r\n$1\r\n0\r\n*1\r\n$3\r\nkey\r\n"),
+        (
+            "SCAN 0 COUNT 10000",
+            b"*2\r\n$1\r\n0\r\n*1\r\n$3\r\nkey\r\n",
+        ),
         ("RANDOMKEY", b"$3\r\nkey\r\n"),
         ("TYPE key", b"+string\r\n"),
         ("INCR key", b":2\r\n"),
