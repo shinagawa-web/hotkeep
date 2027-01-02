@@ -126,6 +126,16 @@ pub fn state() -> Option<State> {
     })
 }
 
+pub fn last() -> Option<u64> {
+    hold(&BACKLOG).as_ref().map(|backlog| backlog.next - 1)
+}
+
+pub fn ask_for_offsets() {
+    let mut bytes = Vec::new();
+    write_request(&[b"REPLCONF", b"GETACK", b"*"], &mut bytes);
+    add(None, &bytes);
+}
+
 pub fn read(id: &str, from: u64, bytes: &mut Vec<u8>) -> Option<()> {
     let backlog = hold(&BACKLOG);
     let same = backlog.as_ref().filter(|backlog| backlog.id == id);
