@@ -42,6 +42,15 @@ def read_results(directory, file):
     return results, f"done]: unit/{file} " in output
 
 
+# The lines after the name of a failed test say what was wrong.
+def read_reasons(directory, file):
+    path = Path(directory) / file
+    output = path.read_text(errors="replace") if path.exists() else ""
+    output = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    found = re.findall(r"^\.*\[err\]: (.*(?:\n(?!\.*\[).+){0,6})", output, re.M)
+    return [text.replace("\n", "\n    ") for text in found]
+
+
 def report(directory):
     left_out, counts, results, problems = read_left_out(), read_counts(), {}, []
     for file, count in counts.items():
@@ -65,6 +74,10 @@ def report(directory):
     if problems:
         print(f"\n{len(problems)} problems:\n")
         print("\n".join(f"- {problem}" for problem in problems))
+        failed = {test.split(": ")[0] for test, status in results.items() if status == "err" and test not in left_out}
+        for file in sorted(failed):
+            print(f"\n{file}:\n")
+            print("\n".join(f"- {reason}" for reason in read_reasons(directory, file)))
     sys.exit(bool(problems))
 
 

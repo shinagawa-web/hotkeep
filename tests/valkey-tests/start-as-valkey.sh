@@ -8,10 +8,21 @@ if [ "$1" = --version ]; then
   exit
 fi
 
+# A start that has to fail, with its settings in the command line.
+if [[ $1 == --* ]]; then
+  exec "$server" --port 6379 "$@"
+fi
+
 arguments=()
 while read -r name value; do
   case $name in
     dir) dir=$value ;;
+    requirepass) export PASSWORD=$value ;;
+    aclfile | acl-pubsub-default) arguments+=("--$name" "$value") ;;
+    user | rename-command)
+      read -ra words <<<"$value"
+      arguments+=("--$name" "${words[@]}")
+      ;;
     port) port=$value ;;&
     port | enable-debug-command | cluster-enabled | cluster-node-timeout | cluster-config-file | \
       cluster-require-full-coverage | cluster-allow-replica-migration)
