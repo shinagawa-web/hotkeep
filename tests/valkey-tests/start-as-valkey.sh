@@ -12,6 +12,8 @@ arguments=()
 while read -r name value; do
   case $name in
     dir) dir=$value ;;
+    requirepass) export PASSWORD=$value ;;
+    aclfile) arguments+=("--$name" "$value") ;;
     port) port=$value ;;&
     port | enable-debug-command | cluster-enabled | cluster-node-timeout | cluster-config-file | \
       cluster-require-full-coverage | cluster-allow-replica-migration)

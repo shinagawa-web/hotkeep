@@ -65,4 +65,5 @@ bitfield 18
 latency-monitor 15
 info-command 5
 acl 1
+acl-v2 1
 fuzzer 1
