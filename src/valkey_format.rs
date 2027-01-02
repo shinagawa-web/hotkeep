@@ -3,7 +3,7 @@ use crate::valkey_small::read_group;
 use crate::valkey_streams::read_stream;
 use crate::{Group, Hash, Key, LENGTH_LIMIT, List, NEVER, Outcome, Set, Value};
 
-const DAMAGED: &str = "-ERR DUMP payload version or checksum are wrong\r\n";
+pub const DAMAGED: &str = "-ERR DUMP payload version or checksum are wrong\r\n";
 const BAD_DATA: &str = "-ERR Bad data format\r\n";
 const CUT_LIBRARY: &str = "Failed loading library payload";
 const NO_LIBRARY: &str = "given type is not a function";
