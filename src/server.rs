@@ -11,8 +11,8 @@ use crate::{
     CLOCK, ERROR_LIMIT, Item, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome, POLICY,
     POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, channels, cluster, counts,
     database_count, descriptions, documents, events, functions, hash_key, help, limits, lock_shard,
-    measures, missing, operating, parse_number, replicas, saving, scan, scripts, shorten, uses,
-    wrong_number,
+    measures, missing, operating, parse_number, replicas, saving, scan, scripts, shorten,
+    slot_commands, uses, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
@@ -383,6 +383,9 @@ pub fn run(
         (b"CLUSTER", b"KEYSLOT", [_, _, key]) => write!(replies, ":{}\r\n", find_slot(key)).ok()?,
         (b"ASKING", _, [_]) if cluster::is_on() => replies.extend(b"+OK\r\n"),
         (b"ASKING", _, [_]) => replies.extend(cluster::DISABLED.as_bytes()),
+        (b"CLUSTER", b"FLUSHSLOT", [_, word, words @ ..]) if cluster::is_on() => {
+            slot_commands::flush(word, words, held, replies)?
+        }
         (b"CLUSTER", subcommand, [_, _, words @ ..]) => {
             cluster::run(subcommand, words, protocol, held, replies)?
         }

@@ -176,6 +176,7 @@ const SHRINKING_COMMANDS: &[&[u8]] = &[
     b"BRPOP",
     b"BZPOPMAX",
     b"BZPOPMIN",
+    b"CLUSTER",
     b"DEL",
     b"DELEX",
     b"DELIFEQ",
@@ -1464,10 +1465,11 @@ impl Run<'_> {
         if self.reads_only && SPREADING_COMMANDS.contains(&name) {
             return Err(ONLY_READS.into());
         }
-        if named.is_write || SPREADING_COMMANDS.contains(&name) {
+        let is_write = named.is_write || commands::changes_keys(name, request);
+        if is_write || SPREADING_COMMANDS.contains(&name) {
             self.take_turn(self.may_stray).ok_or(LOCK_MISSED)?;
         }
-        if named.is_write && !commands::is_help(name, request) {
+        if is_write && !commands::is_help(name, request) {
             self.check_write(name, request)?;
         }
         if self.held.turn.is_some() && OPENING_COMMANDS.contains(&name) {

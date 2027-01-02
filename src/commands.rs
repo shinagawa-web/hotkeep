@@ -663,8 +663,18 @@ pub fn is_script(name: &[u8]) -> bool {
     name.starts_with(b"EVAL") || name.starts_with(b"FCALL")
 }
 
+fn flushes_slot(name: &[u8], request: &[Key]) -> bool {
+    let is_flush = |word: &Key| word.eq_ignore_ascii_case(b"FLUSHSLOT");
+    (name == b"CLUSTER") && request.get(1).is_some_and(is_flush)
+}
+
+pub fn changes_keys(name: &[u8], request: &[Key]) -> bool {
+    is_write(name) || flushes_slot(name, request)
+}
+
 pub fn is_valid_write(name: &[u8], request: &[Key]) -> bool {
-    (is_write(name) || functions::is_change(name, request)) && find_valid(name, request).is_some()
+    let is_change = changes_keys(name, request) || functions::is_change(name, request);
+    is_change && find_valid(name, request).is_some()
 }
 
 pub fn is_refused_to_listeners(name: &[u8], request: &[Key]) -> bool {

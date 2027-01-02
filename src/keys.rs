@@ -126,6 +126,15 @@ impl Table {
         removed.collect()
     }
 
+    fn remove_each(&mut self) -> Vec<Item> {
+        let awaited: Vec<_> = self.waiting.keys().cloned().collect();
+        for key in awaited {
+            let position = self.find(hash_key(&key), &key).into_iter();
+            position.for_each(|position| self.note_removed_stream(position, &key));
+        }
+        self.remove_last(usize::MAX)
+    }
+
     fn mark_all_changed(&mut self) {
         if self.watched.is_empty() && self.waiting.is_empty() {
             return;
@@ -873,15 +882,19 @@ pub fn remove_from(slot: usize, count: usize, held: &mut Locks) -> Option<Vec<It
     Some(table.remove_last(count))
 }
 
+pub fn remove_slot(slot: usize, held: &mut Locks) -> Option<()> {
+    let removed = lock_shard((slot as u64) << 32, held)?.remove_each();
+    held.let_go();
+    let_others_run(|| drop(removed));
+    Some(())
+}
+
 pub fn remove_all(
     name: &[u8],
     options: &[Key],
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
-    let is_mode = |option: &Key| {
-        option.eq_ignore_ascii_case(b"ASYNC") || option.eq_ignore_ascii_case(b"SYNC")
-    };
     if options.len() > 1 || !options.iter().all(is_mode) {
         replies.extend(SYNTAX_ERROR.as_bytes());
         return Some(());
@@ -907,6 +920,10 @@ pub fn remove_all(
     let_others_run(|| drop(removed));
     replies.extend(b"+OK\r\n");
     Some(())
+}
+
+pub fn is_mode(option: &Key) -> bool {
+    option.eq_ignore_ascii_case(b"ASYNC") || option.eq_ignore_ascii_case(b"SYNC")
 }
 
 pub fn empty_all(held: &mut Locks) {
