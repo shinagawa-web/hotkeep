@@ -61,7 +61,10 @@ pub fn list_steps(port: &str) -> [Vec<&[u8]>; 4] {
 }
 
 pub fn is_accepted(step: &[&[u8]], line: &[u8]) -> bool {
-    line.starts_with(b"+") || (step == [b"PING"] && line.starts_with(b"-NOAUTH"))
+    let may_be_refused = matches!(step, [_, b"version", _]);
+    line.starts_with(b"+")
+        || (step == [b"PING"] && line.starts_with(b"-NOAUTH"))
+        || (may_be_refused && line.starts_with(b"-ERR"))
 }
 
 pub fn write_psync(known: Option<(&Id, u64)>, bytes: &mut Vec<u8>) {
