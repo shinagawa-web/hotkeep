@@ -3,7 +3,7 @@ use std::ops::RangeInclusive;
 use crate::{
     COUNT_LIMIT, Key, Outcome, SYNTAX_ERROR, clients, conditions, descriptions, find_shard,
     functions, hash_key, migrate, operating, parse_number, scripts, server, shard_count, sort,
-    streams,
+    streams, wrong_number,
 };
 use KeyPlaces::{
     AfterStreams, All, AllAfterFirst, AllButLast, AllNotInMulti, AllShards, Counted, CountedPairs,
@@ -451,6 +451,17 @@ fn check_subcommand(kind: &Kind, name: &[u8], request: &[Key]) -> Result<(), Vec
         }
         _ => Ok(()),
     }
+}
+
+/// The error that the command gives for its number of words or its subcommand.
+pub fn find_mistake(name: &[u8], request: &[Key]) -> Option<Vec<u8>> {
+    let (kind, lengths, _) = find(name)?;
+    if lengths.contains(&request.len()) {
+        return check_subcommand(&kind, name, request).err();
+    }
+    let mut error = Vec::new();
+    wrong_number(name, &mut error);
+    Some(error)
 }
 
 fn find_valid(name: &[u8], request: &[Key]) -> Option<KeyPlaces> {
