@@ -1,7 +1,16 @@
 # Loaded by the test suite of Valkey. Changes only what the suite needs to run on hotkeep.
 
-# How Valkey copies replies means nothing to hotkeep, the tests that set it also check other things.
-set ::ignored_settings {min-string-size-avoid-copy-reply}
+# How Valkey encodes values and copies replies means nothing to hotkeep, the tests that set it also
+# check other things.
+set ::ignored_settings {
+    min-string-size-avoid-copy-reply min-string-size-avoid-copy-reply-threaded
+    min-io-threads-avoid-copy-reply
+    hash-max-listpack-entries hash-max-listpack-value hash-max-ziplist-entries hash-max-ziplist-value
+    zset-max-listpack-entries zset-max-ziplist-entries zset-max-ziplist-value
+    list-max-listpack-size list-max-ziplist-size list-compress-depth
+    set-max-intset-entries set-max-listpack-entries
+    stream-node-max-entries stream-node-max-bytes hll-sparse-max-bytes
+}
 
 # hotkeep knows these two settings only by the older names, which Valkey takes too.
 set ::older_names {
@@ -22,6 +31,8 @@ proc r {args} {
         # A test before leaves 10 ms, after which Valkey lets the time in a script go on.
         set args {config set lua-time-limit 5000}
     }
+    # Above this size Valkey keeps an element of a list on its own.
+    if {[string match -nocase "debug quicklist-packed-threshold *" $args]} {return OK}
     if {[llength $args] == 4 && [regexp -nocase {^config set } $args]} {
         if {[lindex $args 2] in $::ignored_settings} {return OK}
         lset args 2 [string map $::older_names [lindex $args 2]]
