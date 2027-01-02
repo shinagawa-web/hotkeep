@@ -110,6 +110,7 @@ mod left_out;
 mod limits;
 mod listening;
 mod lists;
+mod log_file;
 mod long_float;
 mod lua_patterns;
 mod measures;
@@ -183,6 +184,7 @@ type Key = Box<[u8]>;
 type Filled = [AtomicU64; SHARDS / 64];
 type Outcome<T> = std::result::Result<T, &'static str>;
 
+const EARLY: &[&str] = &["dir", log_file::SETTING];
 const ARGUMENTS: &str = "the arguments";
 const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <address> ...] \
     [--protected-mode yes|no] \
@@ -2497,11 +2499,18 @@ impl Table {
 fn main() -> Result<()> {
     let words = env::args_os().skip(1).map(OsString::into_encoded_bytes);
     let arguments = read_arguments(&words.collect::<Vec<_>>())?;
-    let port = arguments.port.ok_or(USAGE)?;
-    let (addresses, primary) = (arguments.addresses, arguments.primary);
     LazyLock::force(&counts::STARTED);
     limits::fit_to_open_files();
     apply(&arguments.changes)?;
+    begin(arguments).or_else(|error| {
+        log_file::write(&format!("Error: {error:?}"));
+        std::process::exit(1)
+    })
+}
+
+fn begin(arguments: Arguments) -> Result<()> {
+    let port = arguments.port.ok_or(USAGE)?;
+    let (addresses, primary) = (arguments.addresses, arguments.primary);
     if arguments.allows_debug {
         operating::DEBUG_ALLOWED.get_or_init(|| ());
     }
@@ -2654,6 +2663,7 @@ impl Arguments {
             "dir" => env::set_current_dir(value?).ok()?,
             "dbfilename" => saving::name_file(value?)?,
             "aclfile" => user_file::PATH.set(value?.clone()).ok()?,
+            log_file::SETTING => log_file::start(value?)?,
             pid_file::SETTING => pid_file::PATH.set(value?.clone()).ok()?,
             "cluster-port" => settings.bus_port = Some(value?.parse().ok()?),
             "cluster-config-file" => settings.file = value?.clone(),
@@ -2690,7 +2700,12 @@ fn read_arguments(words: &[Vec<u8>]) -> Result<Arguments> {
         let place = ARGUMENTS.into();
         config_file::add_argument(Line { words, place }, &mut lines)?;
     }
-    for line in config_file::keep_last(lines) {
+    let mut lines = config_file::keep_last(lines);
+    lines.sort_by_key(|line| {
+        let is_it = |name: &&str| line.words[0].eq_ignore_ascii_case(name.as_bytes());
+        EARLY.iter().position(is_it).unwrap_or(EARLY.len())
+    });
+    for line in lines {
         let usage = [String::new(), format!("; {USAGE}")];
         let usage = &usage[usize::from(line.place == ARGUMENTS)];
         let read = arguments.read_line(&line);

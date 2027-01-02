@@ -1,4 +1,4 @@
-use crate::{operating, server};
+use crate::{log_file, operating, server};
 
 const UNUSED: &[&str] = &[
     "active-defrag-cycle-max",
@@ -64,7 +64,6 @@ const UNUSED: &[&str] = &[
     "list-max-ziplist-value",
     "log-format",
     "log-timestamp-format",
-    "logfile",
     "loglevel",
     "lua-replicate-commands",
     "max-new-connections-per-cycle",
@@ -157,7 +156,9 @@ pub fn read(name: &str, values: &[Vec<u8>], place: &str) -> Result<bool, String>
     if UNUSED.contains(&name) {
         let error = || format!("{name} needs a value");
         (!values.is_empty()).then_some(()).ok_or_else(error)?;
-        eprintln!("hotkeep does not use the setting {name} in {place}");
+        log_file::write(&format!(
+            "hotkeep does not use the setting {name} in {place}"
+        ));
         return Ok(true);
     }
     let fixed = operating::FIXED_SETTINGS.contains(&name);

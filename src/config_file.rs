@@ -10,8 +10,8 @@ use std::{fs, process};
 
 use crate::measures::{SETTINGS, hold};
 use crate::{
-    MEMORY_LIMIT, PASSWORD, calls, ending, limits, operating, pid_file, random, replicas, saving,
-    scan, server, settings, slot_stats, source, valkey_format, zone,
+    MEMORY_LIMIT, PASSWORD, calls, ending, limits, log_file, operating, pid_file, random, replicas,
+    saving, scan, server, settings, slot_stats, source, valkey_format, zone,
 };
 
 const LONGEST: &str = "proto-max-bulk-len";
@@ -49,6 +49,7 @@ const QUOTED: &[&str] = &[
     "cluster-announce-human-nodename",
     "cluster-announce-ip",
     "notify-keyspace-events",
+    log_file::SETTING,
     pid_file::SETTING,
     "priority-subnets",
     "replica-announce-ip",
