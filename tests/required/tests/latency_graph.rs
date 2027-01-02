@@ -107,6 +107,6 @@ fn other_events_and_wrong_numbers_of_words() {
     let error = b"-ERR wrong number of arguments for 'latency|graph' command\r\n";
     run(connection, "LATENCY GRAPH", error);
     run(connection, "LATENCY GRAPH command other", error);
-    run(connection, "LATENCY RESET", b":1\r\n");
+    run(connection, "LATENCY RESET command", b":1\r\n");
     run(connection, "LATENCY GRAPH command", NOTHING);
 }
