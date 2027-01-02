@@ -25,6 +25,7 @@ use crate::migrate::Migration;
 use crate::replicas::Wait;
 use crate::saving::Saving;
 use crate::tracking::{self, Tracker};
+use crate::users::{self, User};
 use crate::valkey_feed::{Announced, Asked};
 use crate::{
     CLOSE_LIMIT, ERROR_LIMIT, Key, SYNTAX_ERROR, Transaction, bulk, check_client_name,
@@ -116,6 +117,7 @@ pub struct Listed {
     pub inbox: Mutex<Inbox>,
     is_offered: AtomicBool,
     waker: OnceLock<Waker>,
+    user: Mutex<Key>,
 }
 
 enum Wanted {
@@ -151,6 +153,10 @@ pub struct Client {
     pub forwarding: Option<Box<Forwarding>>,
     pub stopped: Option<Box<Transaction>>,
     pub follower: Option<Key>,
+    pub user: Arc<User>,
+    pub is_unlimited: bool,
+    is_link: bool,
+    version: u64,
     pub announced: Announced,
     pub asked: Option<Asked>,
     pub wait: Option<Wait>,
@@ -187,6 +193,8 @@ impl Client {
         is_let_in.then(|| clients.insert(id, listed.clone()))?;
         PREFERRED.fetch_add(is_preferred.into(), Relaxed);
         drop(clients);
+        let version = users::version();
+        let user = users::find_default();
         Some(Client {
             id,
             protocol: 2,
@@ -200,6 +208,10 @@ impl Client {
             forwarding: None,
             stopped: None,
             follower: None,
+            is_unlimited: user.is_unlimited(),
+            user,
+            is_link: false,
+            version,
             announced: Announced::default(),
             asked: None,
             wait: None,
@@ -243,8 +255,32 @@ impl Client {
         self.listed.database.store(database as u8, Relaxed);
     }
 
+    pub fn set_user(&mut self, user: Arc<User>) {
+        self.is_unlimited = user.is_unlimited();
+        hold(&self.listed.user).clone_from(&user.name);
+        self.user = user;
+    }
+
+    /// Lets the commands of the primary run, whatever the users here may do.
+    pub fn trust(&mut self) {
+        self.is_link = true;
+        self.is_unlimited = true;
+    }
+
+    /// Takes the rights that the user has now.
+    pub fn follow_users(&mut self) {
+        let version = users::version();
+        if version != self.version && !self.is_link {
+            self.version = version;
+            if let Some(user) = users::find(&self.user.name) {
+                self.set_user(user);
+            }
+        }
+    }
+
     pub fn is_usual(&self) -> bool {
         self.subscriptions.is_none()
+            && self.is_unlimited
             && !self.is_asking
             && !self.has_asked
             && !self.leaves_idle_time
@@ -341,6 +377,7 @@ impl Listed {
             inbox: Mutex::default(),
             is_offered: AtomicBool::new(false),
             waker: OnceLock::new(),
+            user: Mutex::new(Key::from(*b"default")),
         }
     }
 
@@ -519,7 +556,7 @@ impl Listed {
         )
     }
 
-    fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         let names = hold(&self.names).clone();
         let [name, library, version] = names.each_ref().map(|name| String::from_utf8_lossy(name));
         let [sub, psub, ssub] = self
@@ -528,7 +565,7 @@ impl Listed {
             .map(|count| count.load(Relaxed));
         format!(
             "id={} addr={} laddr={} fd={} name={name} age={} idle={} flags={} capa={} db={} \
-             sub={sub} psub={psub} ssub={ssub} multi={} watch={} {} cmd={} user=default \
+             sub={sub} psub={psub} ssub={ssub} multi={} watch={} {} cmd={} user={} \
              redir={} resp={} lib-name={library} lib-ver={version} tot-net-in={} \
              tot-net-out={} tot-cmds={}",
             self.id,
@@ -544,6 +581,7 @@ impl Listed {
             self.watched.load(Relaxed),
             self.describe_sizes(),
             self.command(),
+            String::from_utf8_lossy(&hold(&self.user)),
             self.redirection(),
             self.protocol.load(Relaxed),
             self.size(RECEIVED),
@@ -562,7 +600,7 @@ impl Listed {
             b"NAME" => hold(&self.names)[0].to_vec(),
             b"LIB-NAME" => hold(&self.names)[1].to_vec(),
             b"LIB-VER" => hold(&self.names)[2].to_vec(),
-            _ => b"default".to_vec(),
+            _ => hold(&self.user).to_vec(),
         }
     }
 
@@ -671,7 +709,9 @@ fn read_wanted(option: &[u8], value: &[u8]) -> Result<Wanted, Vec<u8>> {
         b"TYPE" => read_kind(value)
             .map(|kind| Wanted::Text(kind.into()))
             .ok_or([b"-ERR Unknown client type '", &*shown, b"'\r\n"].concat()),
-        b"USER" if value != b"default" => Err([b"-ERR No such user '", &*shown, b"'\r\n"].concat()),
+        b"USER" if users::find(value).is_none() => {
+            Err([b"-ERR No such user '", &*shown, b"'\r\n"].concat())
+        }
         b"FLAGS" if !value.iter().all(|flag| KNOWN_FLAGS.contains(flag)) => {
             let place = ["NOT-FLAGS", "provided"][usize::from(stem == option)];
             let start = format!("-ERR Unknown flags found in the {place} filter: ");
@@ -863,7 +903,22 @@ fn kill(words: &[Key], client: &mut Client) -> Result<Vec<u8>, Vec<u8>> {
     let filters = Filters::read(words, client.id, !is_old)?;
     let mut found = filters.find();
     found.retain(|one| one.task.get().is_some());
-    for one in &found {
+    end(&found, client);
+    if is_old {
+        let reply = [NO_CLIENT, "+OK\r\n"][usize::from(!found.is_empty())];
+        return Ok(reply.into());
+    }
+    Ok(format!(":{}\r\n", found.len()).into())
+}
+
+pub fn end_of_user(name: &[u8], is_ended: impl Fn(u64) -> bool, client: &mut Client) {
+    let mut found: Vec<_> = hold(&CLIENTS).values().cloned().collect();
+    found.retain(|one| **hold(&one.user) == *name && one.task.get().is_some() && is_ended(one.id));
+    end(&found, client);
+}
+
+fn end(found: &[Arc<Listed>], client: &mut Client) {
+    for one in found {
         hold(&CLIENTS).remove(&one.id);
     }
     let (own, others): (Vec<_>, Vec<_>) = found.iter().partition(|one| one.id == client.id);
@@ -871,11 +926,6 @@ fn kill(words: &[Key], client: &mut Client) -> Result<Vec<u8>, Vec<u8>> {
         .for_each(|own| own.is_killed.store(true, Relaxed));
     let tasks = others.iter().filter_map(|other| other.kill());
     client.killed.get_or_insert_default().extend(tasks);
-    if is_old {
-        let reply = [NO_CLIENT, "+OK\r\n"][usize::from(!found.is_empty())];
-        return Ok(reply.into());
-    }
-    Ok(format!(":{}\r\n", found.len()).into())
 }
 
 fn show_with_own(clients: &[Arc<Listed>], client: &Client, replies: &mut Vec<u8>) -> Option<()> {

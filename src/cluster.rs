@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::iter;
 use std::mem;
 use std::net::{IpAddr, Ipv6Addr};
 use std::ops::{Range, RangeInclusive};
@@ -22,9 +23,9 @@ use crate::commands::TAKE_NO_KEYS;
 use crate::measures::{NODE_TIMEOUT, SETTINGS, hold};
 use crate::slots::{SLOTS, find_slot};
 use crate::{
-    Key, Locks, NOT_A_NUMBER, Outcome, PASSWORD, SHARDS, SYNTAX_ERROR, blocking, bulk, bulks,
+    Key, Locks, NOT_A_NUMBER, Outcome, SHARDS, SYNTAX_ERROR, blocking, bulk, bulks,
     channels, commands, hash_key, keys, lock_shard, migrate, now, parse_number, random, replicas,
-    scripts, show_text, slot_moves, write_integer,
+    scripts, show_text, slot_moves, slot_stats, write_integer,
 };
 
 pub const MESSAGE: &[u8] = b"HOTKEEPMESSAGE";
@@ -486,13 +487,20 @@ async fn carry(address: (IpAddr, u16), link: Arc<Link>) {
     }
 }
 
+/// The command that logs in to another server of the cluster. Empty without a password.
+pub fn build_login() -> Vec<u8> {
+    let login = replicas::list_login();
+    let words: Vec<_> = iter::once(&b"AUTH"[..])
+        .chain(login.iter().map(Vec::as_slice))
+        .collect();
+    let request = build(&words).filter(|_| !login.is_empty());
+    request.unwrap_or_default()
+}
+
 async fn connect(address: (IpAddr, u16)) -> io::Result<TcpStream> {
     let mut stream = TcpStream::connect(address).await?;
     stream.set_nodelay(true)?;
-    let password = hold(&PASSWORD).clone();
-    let login = build(&[b"AUTH", &password]);
-    let login = login.filter(|_| !password.is_empty());
-    stream.write_all(&login.unwrap_or_default()).await?;
+    stream.write_all(&build_login()).await?;
     Ok(stream)
 }
 
@@ -769,6 +777,7 @@ fn change_slots(slots: &[usize], held: &mut Locks) -> Option<()> {
     let ended = ended.filter(|slot| state.ends_channels(*slot)).collect();
     drop(state);
     channels::end_sharded(&ended)?;
+    slot_stats::forget(ended.into_iter());
     for (slot, count) in slots.iter().zip(counts) {
         keys::remove_from(*slot, count, held)?;
     }

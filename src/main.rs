@@ -44,21 +44,25 @@ use ends::{Due, End, change_due, move_due};
 use field_expiry::ExpiringHash;
 use item::{Item, View};
 use large_list::LargeList;
-use measures::{Meter, has_password, hold};
+use measures::{Meter, hold};
 use numbers::{Entry, MOST, Numbers};
 use packed::{Packed, Spot};
 use path_hashes::PathHash;
 use reader::Reader;
 use repeated::Repeated;
 use replicas::Changes;
+use slot_stats::Counted;
 use slots::{SLOTS, find_slot};
 use sorted_set::SortedSet;
 use stream::Stream;
 use unused::{Candidate, SAMPLES};
+use valkey_texts::Texts;
+use valkey_words::Deleted;
 use watch::{Mark, Watching};
 use whole::{Whole, read_whole};
 use writer::Writer;
 
+mod acl;
 mod backlog;
 mod bit_fields;
 mod bit_operations;
@@ -114,8 +118,10 @@ mod path_hashes;
 mod pause;
 mod places;
 mod reader;
+mod refusals;
 mod repeated;
 mod replicas;
+mod rights;
 mod room;
 mod run;
 mod saving;
@@ -127,9 +133,11 @@ mod scripts;
 mod server;
 mod sets;
 mod settings;
+mod sha256;
 mod shared_hyperloglog;
 mod slot_commands;
 mod slot_moves;
+mod slot_stats;
 mod slots;
 mod sort;
 mod sorted_set;
@@ -141,6 +149,8 @@ mod strings;
 mod strings_with_options;
 mod tracking;
 mod unused;
+mod user_file;
+mod users;
 mod uses;
 mod valkey_copy;
 mod valkey_feed;
@@ -149,6 +159,7 @@ mod valkey_format;
 mod valkey_link;
 mod valkey_small;
 mod valkey_streams;
+mod valkey_texts;
 mod valkey_words;
 mod valkey_writer;
 mod values;
@@ -165,8 +176,12 @@ const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--cluster-enabled yes|no] [--cluster-port <port>] [--cluster-config-file <name>] \
     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
     [--cluster-forward-requests yes|no] \
-    [--cluster-allow-replica-migration yes|no] [--enable-debug-command yes|no] \
+    [--cluster-allow-replica-migration yes|no] [--cluster-slot-stats-enabled yes|no] \
+    [--enable-debug-command yes|no] \
     [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \
+    [--aclfile <name>] \
+    [--repl-ping-replica-period <seconds>] [--repl-backlog-ttl <seconds>] \
+    [--repl-backlog-size <bytes>] \
     [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
     volatile-random|volatile-ttl|noeviction]";
 const REDIS_VERSION: &str = "7.2.4";
@@ -324,6 +339,7 @@ struct Table {
     is_uncopied: bool,
     past: RefCell<BTreeSet<u32>>,
     dirty: BTreeSet<Key>,
+    deleted: BTreeSet<Key>,
     ended: Vec<(Key, Vec<Key>)>,
     expiries: DueBlocks,
     field_expiries: BTreeSet<Due>,
@@ -947,6 +963,8 @@ impl Transaction {
         let line = mem::take(&mut client.line);
         let mut started = Instant::now();
         let mut called = Vec::with_capacity(self.requests.len());
+        let mut counted = Counted::read(&self.requests);
+        let begin = replies.len();
         while let Some((name, mut request)) = self.requests.pop_front() {
             if measures::uses_times(&name) {
                 measures::share_time(started, &mem::take(&mut called));
@@ -956,7 +974,10 @@ impl Transaction {
             let inner = measures::watch_inner(&name, &request, size, client);
             let before = replies.len();
             let command = calls::find_place(&name, &request);
-            run(&name, &mut request, client, &mut held, replies)?;
+            match rights::refuse_queued(client, &request, held.database) {
+                Some(error) => replies.extend(error.as_bytes()),
+                None => run(&name, &mut request, client, &mut held, replies)?,
+            }
             calls::note(command, &request, &replies[before..], client);
             if replicas::is_applying() {
                 replicas::note_reply(&name, &replies[before..])?;
@@ -966,6 +987,7 @@ impl Transaction {
             if let Some(inner) = inner {
                 measures::show_line(client, client.database, client.address);
                 inner.note(&name, &request, client, replies.len() - before);
+                counted.note(replies.len() - begin);
             }
             if client.migration.is_some() {
                 self.shards = held.tables.numbers().collect();
@@ -975,6 +997,7 @@ impl Transaction {
         }
         client.line = line;
         measures::share_time(started, &called);
+        counted.end();
         Some(())
     }
 }
@@ -2413,13 +2436,19 @@ fn main() -> Result<()> {
         MEMORY_LIMIT.store(limit, Relaxed);
     }
     if let Some(password) = env::var_os("PASSWORD").filter(|password| !password.is_empty()) {
-        *hold(&PASSWORD) = password.into_encoded_bytes();
+        let password = password.into_encoded_bytes();
+        users::set_password(&password);
+        *hold(&PASSWORD) = password;
     }
-    let is_safe = has_password() || addresses.iter().all(IpAddr::is_loopback);
+    if let Some(path) = user_file::PATH.get() {
+        user_file::load(path)?;
+    }
+    let is_safe = users::needs_login() || addresses.iter().all(IpAddr::is_loopback);
     is_safe.then_some(()).ok_or(PASSWORD_NEEDED)?;
     replicas::PORT.store(port.get(), Relaxed);
     let links = settings.map(|settings| cluster::start(port.get(), settings));
     let links = links.transpose()?;
+    slot_stats::switch(slot_stats::is_on());
     open(0);
     saving::load()?;
     cluster::remove_unowned();
@@ -2504,7 +2533,16 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
             "--maxmemory-policy" => {
                 POLICY.store(read_memory_policy(value.as_bytes()).ok()?, Relaxed);
             }
+            "--aclfile" if value.is_empty() => {}
+            "--aclfile" => user_file::PATH.set(value.clone()).ok()?,
             "--cluster-config-file" => settings.file = value.clone(),
+            "--repl-ping-replica-period"
+            | "--repl-ping-slave-period"
+            | "--repl-backlog-ttl"
+            | "--repl-backlog-size" => {
+                let setting = measures::find_setting(&name[2..])?;
+                setting.set(setting.read(value.as_bytes()).ok()?);
+            }
             "--masteruser" | "--primaryuser" | "--masterauth" | "--primaryauth" => {
                 replicas::set_login(&name[2..], value.as_bytes());
             }
@@ -2514,6 +2552,7 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
                     "--cluster-forward-requests",
                     "--cluster-require-full-coverage",
                     "--cluster-allow-replica-migration",
+                    "--cluster-slot-stats-enabled",
                     "--enable-debug-command",
                 ];
                 let is_known = switches.contains(&name) && ["yes", "no"].contains(&value.as_str());
@@ -2521,6 +2560,9 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
                 let words = [name, value.as_str()];
                 if words == ["--enable-debug-command", "yes"] {
                     operating::DEBUG_ALLOWED.get_or_init(|| ());
+                }
+                if name == "--cluster-slot-stats-enabled" {
+                    slot_stats::switch(value == "yes");
                 }
                 is_cluster |= words == ["--cluster-enabled", "yes"];
                 if let Some(switch) = cluster::find_switch(&name[2..]) {
@@ -2879,7 +2921,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
     let (input, output) = stream.split();
     let mut input = Reader::new(input, client.listed.clone());
     let mut output = Writer::new(output, client.listed.clone());
-    let mut logged_in = !has_password();
+    let mut logged_in = !users::needs_login();
     let mut transaction = None::<Transaction>;
     let mut watching = Watching::default();
     let mut replies = Vec::new();
@@ -2914,7 +2956,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             let limit = transaction
                 .as_ref()
                 .map_or(REQUEST_LIMIT, |open| open.memory_left);
-            let mut next = Box::pin(read_request((&mut input).take(limit), logged_in));
+            let mut next = Box::pin(read_measured((&mut input).take(limit), logged_in));
             let read = match poll_fn(|context| Poll::Ready(next.as_mut().poll(context))).await {
                 Poll::Ready(read) => read,
                 Poll::Pending => loop {
@@ -2930,8 +2972,9 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                     client.listed.note_use(Instant::now());
                 },
             };
-            read.map(|read| request = read)
+            read.map(|read| request = meter.expect_length(read))
         };
+        client.follow_users();
         let mut writing = None;
         let mut is_plain = false;
         let mut answered = match read {
@@ -2939,7 +2982,12 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 client.end_skip();
                 continue;
             }
-            Ok(()) if logged_in && cluster::is_on() && *request[0] == *cluster::MESSAGE => {
+            Ok(())
+                if logged_in
+                    && client.is_unlimited
+                    && cluster::is_on()
+                    && *request[0] == *cluster::MESSAGE =>
+            {
                 cluster::receive(&request[1..], input.socket().as_ref(), &mut link)
             }
             Ok(()) => {
@@ -3288,15 +3336,25 @@ fn buffered_long_number<'a>(
 }
 
 async fn read_request(
-    mut input: Take<impl AsyncBufRead + Unpin>,
+    input: Take<impl AsyncBufRead + Unpin>,
     logged_in: bool,
 ) -> io::Result<Vec<Key>> {
+    let (request, _) = read_measured(input, logged_in).await?;
+    Ok(request)
+}
+
+async fn read_measured(
+    mut input: Take<impl AsyncBufRead + Unpin>,
+    logged_in: bool,
+) -> io::Result<(Vec<Key>, Option<usize>)> {
     if input.fill_buf().await?.first() != Some(&b'*') {
         let line = read_until(&mut input, b'\n', "too big inline request").await?;
         if line.contains(&0) {
             return Err(protocol_error("embedded NUL byte in inline request"));
         }
-        return split_words(&line).ok_or_else(|| protocol_error("unbalanced quotes in request"));
+        let words = split_words(&line);
+        let words = words.ok_or_else(|| protocol_error("unbalanced quotes in request"))?;
+        return Ok((words, Some(line.len() + 1)));
     }
     let line = read_line(&mut input, "too big mbulk count string").await?;
     let count = parse_number(&line[1..], i64::MIN..=COUNT_LIMIT)
@@ -3314,14 +3372,14 @@ async fn read_request(
         last.push(part);
     }
     if full.is_empty() {
-        return Ok(last);
+        return Ok((last, None));
     }
     let mut request = Vec::with_capacity(full.len() * LIST_PIECE + last.len());
     for piece in full {
         request.extend(piece);
     }
     request.extend(last);
-    Ok(request)
+    Ok((request, None))
 }
 
 async fn read_part(
@@ -3576,12 +3634,33 @@ async fn answer(
     let asks_next = name == b"ASKING" && transaction.is_none();
     client.has_asked = mem::replace(&mut client.is_asking, asks_next);
     if !*logged_in {
-        if let Err(error) = check_before_login(name, request) {
+        if let Err(error) = check_before_login(name, request, client) {
             client.is_refused = !matches!(name, b"AUTH" | b"HELLO");
             replies.extend(error);
             return Some(());
         }
         *logged_in = name != b"QUIT";
+    }
+    client.follow_users();
+    let open = transaction.as_ref();
+    let context = open.map_or(refusals::AT_TOP, |_| refusals::IN_MULTI);
+    let is_exec = name == b"EXEC" && open.is_some();
+    let open = open.filter(|_| !is_exec);
+    let database = open.map_or(client.database, |open| open.database);
+    if let Some(error) = rights::refuse(client, name, request, (database, context)) {
+        client.is_refused = true;
+        if is_exec {
+            *transaction = None;
+            watching.end(&mut Locks::default())?;
+            replies.extend(b"-EXECABORT Transaction discarded because of: ");
+            replies.extend(&error[1..]);
+            return Some(());
+        }
+        if let Some(open) = transaction {
+            open.failed = true;
+        }
+        replies.extend(error);
+        return Some(());
     }
     if let Some(redirect) = redirect_request(name, request, client) {
         if let Some(open) = transaction {
@@ -3649,7 +3728,8 @@ async fn answer(
     }
     if name == b"RESET" && request.len() == 1 {
         counts::add(COMMANDS, 1);
-        *logged_in = !has_password();
+        *logged_in = !users::needs_login();
+        client.set_user(users::find_default());
         client.is_monitor = false;
         client.listed.set(MONITOR, false);
         client.listed.note_subscriptions([0; 3]);
@@ -3830,11 +3910,15 @@ fn run_noted(
     let start = replies.len();
     let command = parts::Command::read(name, request, held);
     let repeated = Repeated::read(name, request, held);
+    let deleted = Deleted::read(name, request, held);
+    let texts = Texts::read(name, request, held);
     let watch = events::Watch::start(name, request, held);
     let done = run_command(name, request, client, held, replies);
     watch.into_iter().for_each(events::Watch::end);
     command.and_then(|command| command.note(name, held, &replies[start..]));
     repeated.and_then(|repeated| repeated.note(held));
+    deleted.and_then(|deleted| deleted.note(held));
+    texts.and_then(|texts| texts.note(held));
     done
 }
 
@@ -3857,6 +3941,10 @@ fn run_command(
         replies.extend(b"+PONG\r\n");
         return Some(());
     }
+    if let Some(error) = rights::refuse_sort(client, name, request, held.database) {
+        replies.extend(error.as_bytes());
+        return Some(());
+    }
     let found = commands::find(name);
     let is_run = |(_, lengths, _): &commands::Command| lengths.contains(&request.len());
     counts::add(COMMANDS, u64::from(found.as_ref().is_some_and(is_run)));
@@ -3874,6 +3962,9 @@ fn run_command(
         Some(Places) => return geo::run(name, request, *protocol, held, replies),
         Some(Nearby) => return geo_search::run(name, request, *protocol, held, replies),
         Some(Operating) => return operating::run(name, request, client, held, replies),
+        Some(Server) if name == b"ACL" && !commands::is_help(name, request) => {
+            return acl::run(request, client, replies);
+        }
         Some(Server) => {
             if name.starts_with(b"READ") {
                 client.is_reading = name == b"READONLY";
@@ -3924,16 +4015,20 @@ fn run_command(
             return None;
         }
         (b"HELLO", [_]) => replies.extend(describe_server(client)),
-        (b"HELLO", [_, version, options @ ..]) => match read_hello(version, options) {
-            Ok((version, _, name)) => {
-                client.change(version, name);
-                replies.extend(describe_server(client));
+        (b"HELLO", [_, version, options @ ..]) => {
+            match read_hello(version, options, client, find_context(held)) {
+                Ok((version, user, name)) => {
+                    user.into_iter().for_each(|user| client.set_user(user));
+                    client.change(version, name);
+                    replies.extend(describe_server(client));
+                }
+                Err(error) => replies.extend(error),
             }
-            Err(error) => replies.extend(error),
-        },
+        }
         (b"AUTH", [_, login @ ..]) => {
-            let error = check_login(login).err();
-            replies.extend(error.unwrap_or("+OK\r\n").as_bytes());
+            let user = refusals::log_in(client, "AUTH", login, find_context(held));
+            let user = user.map(|user| client.set_user(user));
+            replies.extend(user.err().unwrap_or("+OK\r\n").as_bytes());
         }
         (b"SELECT", [_, number]) => match select(number) {
             Ok(database) => {
@@ -4744,34 +4839,26 @@ fn add_step(
     sum.ok_or("-ERR increment or decrement would overflow\r\n")
 }
 
-fn check_before_login(name: &[u8], request: &[Key]) -> std::result::Result<(), Vec<u8>> {
+fn check_before_login(
+    name: &[u8],
+    request: &[Key],
+    client: &Client,
+) -> std::result::Result<(), Vec<u8>> {
     match (name, request) {
         (b"QUIT", _) | (b"RESET", [_]) => Ok(()),
         (b"RESET", _) => Err("-ERR wrong number of arguments for 'reset' command\r\n".into()),
-        (b"AUTH", [_, login @ ..]) => Ok(check_login(login)?),
+        (b"AUTH", [_, login @ ..]) => {
+            let user = refusals::log_in(client, "AUTH", login, refusals::AT_TOP);
+            Ok(user.map(drop)?)
+        }
         (b"HELLO", [_, version, options @ ..]) => {
-            let (_, has_login, _) = read_hello(version, options)?;
-            has_login.then_some(()).ok_or(HELLO_NO_LOGIN.into())
+            let (_, user, _) = read_hello(version, options, client, refusals::AT_TOP)?;
+            user.is_some().then_some(()).ok_or(HELLO_NO_LOGIN.into())
         }
         (b"HELLO", _) => Err(HELLO_NO_LOGIN.into()),
         (b"EXEC", _) => Err(EXEC_NO_LOGIN.into()),
         _ => Err(NO_LOGIN.into()),
     }
-}
-
-fn check_login(login: &[Key]) -> std::result::Result<(), &'static str> {
-    let password = hold(&PASSWORD).clone();
-    let (user, given) = match login {
-        [] => return Err("-ERR wrong number of arguments for 'auth' command\r\n"),
-        [_] if password.is_empty() => return Err(NO_PASSWORD),
-        [given] => (b"default".as_slice(), given),
-        [user, given] => (&**user, given),
-        _ => return Err(SYNTAX_ERROR),
-    };
-    let is_right = password.is_empty() || is_same(&password, given);
-    (is_right && user == b"default")
-        .then_some(())
-        .ok_or(WRONG_LOGIN)
 }
 
 fn is_same(password: &[u8], given: &[u8]) -> bool {
@@ -4796,10 +4883,18 @@ fn select(number: &[u8]) -> Outcome<usize> {
     }
 }
 
+type Hello<'a> = (i64, Option<Arc<users::User>>, Option<&'a Key>);
+
+fn find_context(held: &Locks) -> &'static str {
+    [refusals::AT_TOP, refusals::IN_MULTI][usize::from(held.in_multi)]
+}
+
 fn read_hello<'a>(
     version: &[u8],
     options: &'a [Key],
-) -> std::result::Result<(i64, bool, Option<&'a Key>), Vec<u8>> {
+    client: &Client,
+    context: &'static str,
+) -> std::result::Result<Hello<'a>, Vec<u8>> {
     let version = parse_number(version, i64::MIN..=i64::MAX)
         .ok_or("-ERR Protocol version is not an integer or out of range\r\n")?;
     if !(2..=3).contains(&version) {
@@ -4826,8 +4921,9 @@ fn read_hello<'a>(
             }
         }
     }
-    login.map_or(Ok(()), check_login)?;
-    Ok((version, login.is_some(), new_name))
+    let user = login.map(|login| refusals::log_in(client, "HELLO", login, context));
+    let user = user.transpose()?;
+    Ok((version, user, new_name))
 }
 
 fn check_client_name(name: &[u8]) -> std::result::Result<(), &'static str> {

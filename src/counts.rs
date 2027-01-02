@@ -13,7 +13,10 @@ use tokio::io::{AsyncRead, ReadBuf};
 use tokio::net::tcp::ReadHalf;
 
 use crate::measures::{self, hold};
-use crate::{DATABASES, Key, Locks, NEVER, calls, commands, hash_key, lock_shard, now, room};
+use crate::slots::SLOTS;
+use crate::{
+    DATABASES, Key, Locks, NEVER, calls, commands, hash_key, lock_shard, now, room, slot_stats,
+};
 
 pub const HITS: usize = 0;
 pub const MISSES: usize = 1;
@@ -261,6 +264,7 @@ pub fn of_command(command: usize) -> [u64; OF_COMMAND] {
 pub fn reset() {
     calls::forget_errors();
     measures::forget_times();
+    slot_stats::forget(0..SLOTS);
     *hold(&BEFORE) = sums(0);
     hold(&RATE).samples = [0; RATE_SAMPLES];
 }

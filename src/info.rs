@@ -8,8 +8,8 @@ use libc::{RUSAGE_SELF, getrusage, timeval, uname};
 use crate::counts::{self, shorten_size};
 use crate::{
     DATA, Key, MEMORY_LIMIT, POLICY, POLICY_NAMES, REDIS_VERSION, VALKEY_VERSION, blocking, calls,
-    channels, clients, cluster, database_count, functions, limits, mode, pause, replicas, saving,
-    scripts, show_text, tracking,
+    channels, clients, cluster, database_count, functions, limits, mode, pause, refusals, replicas,
+    saving, scripts, show_text, tracking,
 };
 
 const DAY: u64 = 24 * 60 * 60;
@@ -144,6 +144,7 @@ fn describe_scripts() -> Option<[(&'static str, String); 13]> {
     let [libraries, functions, for_functions] = functions::count_known()?;
     let both = for_scripts + for_functions;
     Some([
+        ("mem_not_counted_for_evict", "0".into()),
         ("used_memory_lua", lua.to_string()),
         ("used_memory_vm_eval", lua.to_string()),
         ("used_memory_lua_human", shorten_size(lua)),
@@ -200,6 +201,10 @@ fn describe_stats() -> Option<String> {
         ("migrate_cached_sockets", "0".into()),
         ("total_error_replies", errors),
     ];
+    let refused = refusals::describe();
+    let refused = refused.iter();
+    let refused = refused.map(|(name, count)| (name.as_str(), count.clone()));
+    let fields: Vec<_> = fields.into_iter().chain(refused).collect();
     write_section("Stats", &fields)
 }
 

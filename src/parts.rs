@@ -75,6 +75,23 @@ const REWRITTEN: [&[u8]; 28] = [
     b"ZMPOP",
     b"XTRIM",
 ];
+const EMPTYING: [&[u8]; 15] = [
+    b"BLMPOP",
+    b"BZMPOP",
+    b"LMPOP",
+    b"LPOP",
+    b"LREM",
+    b"LTRIM",
+    b"RPOP",
+    b"SREM",
+    b"ZMPOP",
+    b"ZPOPMAX",
+    b"ZPOPMIN",
+    b"ZREM",
+    b"ZREMRANGEBYLEX",
+    b"ZREMRANGEBYRANK",
+    b"ZREMRANGEBYSCORE",
+];
 const FIELD_EXPIRING: [&[u8]; 4] = [b"HEXPIRE", b"HEXPIREAT", b"HPEXPIRE", b"HPEXPIREAT"];
 const EXPIRING: [&[u8]; 6] = [
     b"EXPIRE",
@@ -93,6 +110,7 @@ pub struct Command {
 
 struct Before {
     key: Key,
+    is_new: bool,
     expiry: i64,
     length: usize,
     first_end: i64,
@@ -179,16 +197,37 @@ fn read_claimed(mut reply: &[u8]) -> Option<Vec<Id>> {
 
 impl Before {
     fn read(table: &Table, key: &Key, name: &[u8], request: &[Key]) -> Option<Before> {
-        let item = &table.rows.items[table.find(hash_key(key), key)?];
+        let Some(position) = table.find(hash_key(key), key) else {
+            return Before::read_missing(table, key);
+        };
+        let item = &table.rows.items[position];
         let is_short = can_be_short(item, name) && !table.dirty.contains(key);
         let last = (name == b"XREADGROUP").then(|| last_read(item.value(), request));
         is_short.then(|| Before {
             key: key.clone(),
+            is_new: false,
             expiry: item.expiry(),
             length: length(item.value()),
             first_end: item.value().first_expiry(),
             last: last.flatten().unwrap_or_default(),
         })
+    }
+
+    fn read_missing(table: &Table, key: &Key) -> Option<Before> {
+        (!table.dirty.contains(key) && replicas::are_all_of_valkey()).then(|| Before {
+            key: key.clone(),
+            is_new: true,
+            expiry: NEVER,
+            length: 0,
+            first_end: NEVER,
+            last: Id::default(),
+        })
+    }
+
+    fn was_emptied(&self, name: &[u8]) -> bool {
+        let is_known = !self.is_new && EMPTYING.contains(&name);
+        let is_kept = self.expiry == NEVER || now() < self.expiry;
+        is_known && is_kept && replicas::are_all_of_valkey()
     }
 }
 
@@ -277,16 +316,29 @@ impl Command {
             let number = held.database * SHARDS + find_shard(hash);
             let place = held.tables.find(number).ok()?;
             let table = held.tables.at(place);
-            if table.dirty.contains(&before.key)
-                && let Some(position) = table.find(hash, &before.key)
-                && let Some(request) =
-                    self.shorten(before, &table.rows.items[position], reply, &mut written)
+            if !table.dirty.contains(&before.key) {
+                continue;
+            }
+            let Some(position) = table.find(hash, &before.key) else {
+                if before.was_emptied(name)
+                    && let Some(request) = self.empty(before, &mut written)
+                {
+                    table.dirty.remove(&before.key);
+                    held.changes.select(held.database);
+                    valkey_words::add_emptying(&mut held.changes, &before.key, request);
+                }
+                continue;
+            };
+            if let Some(request) =
+                self.shorten(before, &table.rows.items[position], reply, &mut written)
             {
                 held.changes.collect_ended(table);
                 table.dirty.remove(&before.key);
                 held.changes.select(held.database);
                 let item = &table.rows.items[position];
-                if backlog::is_on() {
+                if before.is_new {
+                    valkey_words::add_new(&mut held.changes, name, item, request);
+                } else if backlog::is_on() {
                     valkey_words::add_written(&mut held.changes, name, item, request);
                 } else {
                     held.changes.add_written(request);
@@ -294,6 +346,14 @@ impl Command {
             }
         }
         Some(())
+    }
+
+    fn empty(&self, before: &Before, written: &mut Option<Vec<u8>>) -> Option<Vec<u8>> {
+        let pop = || {
+            let count = before.length.to_string();
+            join(find_pop(&self.words)?, &[&before.key, count.as_bytes()])
+        };
+        written.take().or_else(pop)
     }
 
     fn shorten(

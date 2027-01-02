@@ -34,7 +34,7 @@ use crate::{
     ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, NOT_AWAITED, OUT_OF_MEMORY, Outcome,
     POLICY, REDIS_VERSION, SHARDS, SPINS, TURN, bulk, change_texts, cluster, counted,
     database_count, find_shard, functions, hash_key, is_full, keys, migrate, missing, operating,
-    parse_number, read_buffered, replicas, script_keys, script_libraries, select, shorten,
+    parse_number, read_buffered, replicas, rights, script_keys, script_libraries, select, shorten,
     split_words, takes_all, wait_for,
 };
 
@@ -153,14 +153,7 @@ const REFUSED_COMMANDS: &[&[u8]] = &[
     b"UNWATCH",
     b"WATCH",
 ];
-const MISSING_SUBCOMMANDS: [(&[u8], &[&[u8]]); 5] = [
-    (
-        b"ACL",
-        &[
-            b"CAT", b"DELUSER", b"DRYRUN", b"GENPASS", b"GETUSER", b"LIST", b"LOAD", b"LOG",
-            b"SAVE", b"SETUSER", b"USERS",
-        ],
-    ),
+const MISSING_SUBCOMMANDS: [(&[u8], &[&[u8]]); 4] = [
     (b"CONFIG", &[b"REWRITE"]),
     (b"LATENCY", &[b"GRAPH"]),
     (b"MODULE", &[b"LOAD", b"LOADEX", b"UNLOAD"]),
@@ -616,6 +609,12 @@ impl State {
             Ok(commands::is_known(&words))
         })?;
         lua.globals().set("isknown", is_known)?;
+        let is_allowed = lua.create_function(|_, words: Vec<mlua::LuaString>| {
+            let words: Vec<_> = words.iter().map(|word| (*word.as_bytes()).into()).collect();
+            let run = unsafe { RUN.get().cast::<Run>().as_ref() };
+            Ok(run.is_none_or(|run| rights::may_run(run.client, &words, run.held.database)))
+        })?;
+        lua.globals().set("isallowed", is_allowed)?;
         let native = unsafe { lua.create_c_function(make_native) }?;
         lua.globals().set("native", native)?;
         let place = lua.create_function(|lua, ()| Ok(find_place(lua)))?;
@@ -1451,6 +1450,9 @@ impl Run<'_> {
         if is_cluster_change {
             return Err(NOT_ALLOWED.into());
         }
+        if let Some(error) = rights::refuse_in_script(self.client, request, self.held.database) {
+            return Err(error);
+        }
         self.check_room(name, request)?;
         if cluster::is_on()
             && let Some(keys) = commands::find_valid_keys(name, request)
@@ -1514,6 +1516,7 @@ impl Run<'_> {
         };
         if let Some(inner) = inner.filter(|_| answered.is_some()) {
             measures::show_line(self.client, self.held.database, "lua");
+            inner.note_slot(reply.len(), self.in_one_slot);
             inner.note(name, request, self.client, reply.len());
         }
         if named.place.is_none() && reply.starts_with(WRONG_NUMBER_START) {
