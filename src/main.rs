@@ -153,7 +153,8 @@ const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
     [--cluster-allow-replica-migration yes|no] [--enable-debug-command yes|no] \
     [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \
-    [--maxmemory-policy allkeys-lru|noeviction|volatile-lru|volatile-ttl|allkeys-lfu]";
+    [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
+    volatile-random|volatile-ttl|noeviction]";
 const REDIS_VERSION: &str = "7.2.4";
 const VALKEY_VERSION: &str = "9.2.2";
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
@@ -227,23 +228,26 @@ const EXEC_READ_ONLY: &str = "-EXECABORT Transaction discarded because of: \
     READONLY You can't write against a read only replica.\r\n";
 const EXEC_OUT_OF_MEMORY: &str = "-EXECABORT Transaction discarded because of: \
     OOM command not allowed when used memory > 'maxmemory'.\r\n";
-const POLICIES: [&str; 3] = ["volatile-lfu", "volatile-random", "allkeys-random"];
-const POLICY_NAMES: [&str; 5] = [
+const POLICY_NAMES: [&str; 8] = [
     "allkeys-lru",
     "noeviction",
     "volatile-lru",
     "volatile-ttl",
     "allkeys-lfu",
+    "allkeys-random",
+    "volatile-lfu",
+    "volatile-random",
 ];
 const ALL_KEYS: u8 = 0;
 const KEEPS_DATA: u8 = 1;
 const SOONEST: u8 = 3;
 const LEAST_USED: u8 = 4;
+const ANY: u8 = 5;
+const LEAST_USED_ENDING: u8 = 6;
+const ANY_ENDING: u8 = 7;
 const UNKNOWN_POLICY: &str = "argument(s) must be one of the following: volatile-lru, \
     volatile-lfu, volatile-random, volatile-ttl, allkeys-lru, allkeys-lfu, allkeys-random, \
     noeviction";
-const MISSING_POLICY: &str = "hotkeep does not have this rule yet, only allkeys-lru, \
-    noeviction, volatile-lru, volatile-ttl and allkeys-lfu";
 
 const SHARDS: usize = SLOTS;
 const GROUP: usize = 64;
@@ -2204,7 +2208,8 @@ impl Table {
         let end = item.end.time();
         let rank = match policy {
             SOONEST => end,
-            LEAST_USED => uses::rank(item.used.load(Relaxed)),
+            LEAST_USED | LEAST_USED_ENDING => uses::rank(item.used.load(Relaxed)),
+            ANY | ANY_ENDING => 0,
             _ => item.used.load(Relaxed).into(),
         };
         (takes_all(policy) || end != NEVER).then_some(rank)
@@ -2490,10 +2495,8 @@ fn read_memory_limit(text: &str) -> Option<usize> {
 
 fn read_memory_policy(text: &[u8]) -> Outcome<u8> {
     let is_one = |policy: &str| text.eq_ignore_ascii_case(policy.as_bytes());
-    let is_known = POLICIES.into_iter().any(is_one);
-    let error = [UNKNOWN_POLICY, MISSING_POLICY][usize::from(is_known)];
     let ours = POLICY_NAMES.into_iter().position(is_one);
-    ours.map(|policy| policy as u8).ok_or(error)
+    ours.map(|policy| policy as u8).ok_or(UNKNOWN_POLICY)
 }
 
 fn is_full(request: &[Key]) -> bool {
@@ -2524,13 +2527,13 @@ fn change_texts(before: usize, after: usize, is_limited: bool) -> Outcome<()> {
 }
 
 fn takes_all(policy: u8) -> bool {
-    matches!(policy, ALL_KEYS | LEAST_USED)
+    matches!(policy, ALL_KEYS | LEAST_USED | ANY)
 }
 
 fn can_remove(policy: u8) -> bool {
     match policy {
         _ if TEXTS.load(Relaxed) >= MEMORY_LIMIT.load(Relaxed) => false,
-        ALL_KEYS | LEAST_USED => true,
+        ALL_KEYS | LEAST_USED | ANY => true,
         KEEPS_DATA => false,
         _ => ENDING_SHARDS.0.load(Relaxed) > 0,
     }

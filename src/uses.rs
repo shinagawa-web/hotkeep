@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use crate::{CLOCK, LEAST_USED, POLICY, random};
+use crate::{ANY, ANY_ENDING, CLOCK, LEAST_USED, LEAST_USED_ENDING, POLICY, random};
 
 pub const IDLE_TIMES: i64 = 1 << 24;
 const FIRST: u32 = 5;
@@ -16,12 +16,20 @@ thread_local! {
     static CHANCE: Cell<u64> = Cell::new(random() as u64 | 1);
 }
 
+fn counts(policy: u8) -> bool {
+    matches!(policy, LEAST_USED | LEAST_USED_ENDING)
+}
+
+fn has_ties(policy: u8) -> bool {
+    counts(policy) || matches!(policy, ANY | ANY_ENDING)
+}
+
 pub fn are_counted() -> bool {
-    POLICY.load(Relaxed) == LEAST_USED
+    counts(POLICY.load(Relaxed))
 }
 
 pub fn follow(policy: u8) {
-    if policy == LEAST_USED && !are_counted() {
+    if counts(policy) && !are_counted() {
         COUNTED_SINCE.store((CLOCK.load(Relaxed) | MOST) + 1, Relaxed);
     }
     POLICY.store(policy, Relaxed);
@@ -67,7 +75,7 @@ pub fn rank(used: u32) -> i64 {
 }
 
 pub fn break_tie(rank: i64, policy: u8) -> i64 {
-    if policy == LEAST_USED {
+    if has_ties(policy) {
         rank | (chance() as i64 & TIES)
     } else {
         rank
@@ -75,7 +83,7 @@ pub fn break_tie(rank: i64, policy: u8) -> i64 {
 }
 
 pub fn without_tie(rank: i64, policy: u8) -> i64 {
-    if policy == LEAST_USED {
+    if has_ties(policy) {
         rank & !TIES
     } else {
         rank
