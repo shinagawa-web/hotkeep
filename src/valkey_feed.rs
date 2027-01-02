@@ -16,7 +16,7 @@ use crate::clients::{Client, REPLICA};
 use crate::commands::{self, Shards};
 use crate::parts::PART_OF_GROUP;
 use crate::reader::Reader;
-use crate::replicas::{first_of, new_name, show_once, write_request};
+use crate::replicas::{CONFIRMED, first_of, new_name, show_once, write_request};
 use crate::valkey_format::add_up_after;
 use crate::valkey_writer::{find_kind, write_content, write_length, write_text};
 use crate::{
@@ -32,6 +32,7 @@ const END_IN_MILLISECONDS: u8 = 0xfc;
 const DATABASE: u8 = 0xfe;
 const LAST: u8 = 0xff;
 const WAITING_LIMIT: usize = 256 * 1024 * 1024;
+const READ_TOGETHER: usize = 4 * 1024 * 1024;
 const LEAST_FILLER: usize = 20;
 const FILLERS: [&[u8]; 2] = [b"PING", b"TOUCH"];
 const WRONG_COUNT: &str = "-ERR syntax error\r\n";
@@ -141,6 +142,12 @@ pub fn count_followers() -> usize {
     hold(&FOLLOWERS).len()
 }
 
+pub fn count_confirmed(offset: u64) -> usize {
+    let followers = hold(&FOLLOWERS);
+    let has_all = |follower: &&Follower| follower.is_copied && follower.offset >= offset;
+    followers.values().filter(has_all).count()
+}
+
 impl Announced {
     fn note(&mut self, name: &[u8], value: &[u8]) -> Option<()> {
         let text = || String::from_utf8_lossy(value).into_owned();
@@ -220,6 +227,7 @@ pub async fn feed(
     let _listed = Listed(client.id);
     let copying = Copying::start();
     backlog::turn_on();
+    wait_for_earlier().ok_or("a lock is lost")?;
     let state = backlog::state().ok_or("no list of changes")?;
     let next = asked.find_next(&state);
     let feed = Feed::new(client.id, &state);
@@ -258,6 +266,7 @@ impl Feed {
                 let offset = parse_number(offset, 0..=i64::MAX).ok_or(ErrorKind::InvalidData)?;
                 self.update(|follower| follower.offset = offset as u64);
                 self.confirmed.notify_one();
+                CONFIRMED.notify_waiters();
             }
         }
     }
@@ -294,6 +303,7 @@ impl Feed {
             let (id, next) = hold(&self.merge).find_place();
             let mut bytes = Vec::new();
             let read = backlog::wait_and_read(&id, next, &mut bytes).await;
+            let read = read.and_then(|()| read_more(&id, next, &mut bytes));
             read.ok_or_else(|| io::Error::other(TOO_SLOW))?;
             let taken = hold(&self.merge).take(&bytes);
             if let Err(error) = taken {
@@ -372,6 +382,20 @@ impl Feed {
             yield_now().await;
         }
     }
+}
+
+fn wait_for_earlier() -> Option<()> {
+    functions::texts()?;
+    (0..shard_count()).try_for_each(|shard| lock_all(shard).map(drop))
+}
+
+fn read_more(id: &str, from: u64, bytes: &mut Vec<u8>) -> Option<()> {
+    let mut before = 0;
+    while (before + 1..READ_TOGETHER).contains(&bytes.len()) {
+        before = bytes.len();
+        backlog::read(id, from + before as u64, bytes)?;
+    }
+    Some(())
 }
 
 fn lock_all(shard: usize) -> Option<Locks> {
@@ -463,7 +487,8 @@ impl Merge {
                 self.debt += bytes.len();
                 return Ok(());
             }
-            b"PING" | b"MULTI" | b"EXEC" | b"SELECT" | b"FUNCTION" | b"PUBLISH" => Vec::new(),
+            b"PING" | b"MULTI" | b"EXEC" | b"SELECT" | b"FUNCTION" | b"PUBLISH" | b"SPUBLISH"
+            | b"REPLCONF" => Vec::new(),
             b"MSET" => {
                 self.pass_texts(bytes, &request[1..]);
                 return Ok(());
