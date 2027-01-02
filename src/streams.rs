@@ -2,6 +2,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use crate::blocking::{is_stream_awaited, nothing, read_milliseconds};
+use crate::measures::{SETTINGS, STREAM_ENTRIES};
 use crate::stream::{Entry, Id, NewId, Rule, Stream, Trim};
 use crate::{
     Group, Key, Locks, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Table, WRONG_TYPE, bulk, change_group,
@@ -41,7 +42,9 @@ const DELETED_TOO_LARGE: &str = "-ERR The ID specified in XSETID is smaller than
     max_deleted_entry_id\r\n";
 const BELOW_DELETED: &str = "-ERR The ID specified in XSETID is smaller than current \
     max_deleted_entry_id\r\n";
-const ABOUT_LIMIT: usize = 10000;
+const PARTS_IN_A_TRIM: i64 = 100;
+const ABOUT_LIMIT: i64 = 10000;
+const MOST_IN_A_TRIM: i64 = 1_000_000;
 const FULL_COUNT: usize = 10;
 
 pub struct Read<'a> {
@@ -120,6 +123,14 @@ fn check_next(rest: &[Key], adds: bool) -> Outcome<()> {
     }
 }
 
+fn usual_limit() -> usize {
+    let limit = match SETTINGS[STREAM_ENTRIES].get() {
+        0 => ABOUT_LIMIT,
+        entries => entries.saturating_mul(PARTS_IN_A_TRIM),
+    };
+    limit.min(MOST_IN_A_TRIM) as usize
+}
+
 fn read_trim<'a>(words: &'a [Key], creates: &mut bool) -> Outcome<(Trim, &'a [Key])> {
     let mut trim = Trim::default();
     let mut limit = None;
@@ -164,7 +175,7 @@ fn read_trim<'a>(words: &'a [Key], creates: &mut bool) -> Outcome<(Trim, &'a [Ke
             _ => LIMIT_WITHOUT_ABOUT,
         });
     }
-    trim.limit = Some(limit.unwrap_or(ABOUT_LIMIT)).filter(|limit| *limit > 0);
+    trim.limit = Some(limit.unwrap_or_else(usual_limit)).filter(|limit| *limit > 0);
     Ok((trim, rest))
 }
 

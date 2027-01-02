@@ -91,6 +91,7 @@ settings! {
     "min-replicas-to-write" => 0, 0..=0x7fff_ffff;
     "min-replicas-max-lag" => 10, 0..=0x7fff_ffff;
     "cluster-slot-migration-log-max-len" => 1000, 0..=i64::MAX;
+    "stream-node-max-entries" => 100, 0..=i64::MAX;
 }
 const LATENCY: usize = 6;
 const TOP: usize = 7;
@@ -107,6 +108,7 @@ pub const BACKLOG_SIZE: usize = 17;
 pub const FEWEST_REPLICAS: usize = 18;
 pub const MOST_LAG: usize = 19;
 pub const MOVES_KEPT: usize = 20;
+pub const STREAM_ENTRIES: usize = 21;
 
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];

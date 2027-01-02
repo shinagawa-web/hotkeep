@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::NumBuffer;
 use std::ops::Range;
 
+use crate::measures::{SETTINGS, STREAM_ENTRIES};
 use crate::stream_groups::Readers;
 use crate::{BULK_EXTRA, Key, Outcome, allocated, bulk, write_integer};
 
-const ENTRY_LIMIT: usize = 100;
 const ID_LENGTH: usize = 41;
 const SIZE_LIMIT: usize = 4096;
 const TOO_SMALL: &str =
@@ -167,7 +167,9 @@ impl Block {
     }
 
     fn has_room(&self, size: usize) -> bool {
-        self.starts.len() < ENTRY_LIMIT && self.bytes.len() + size <= SIZE_LIMIT
+        let limit = SETTINGS[STREAM_ENTRIES].get() as usize;
+        let is_short = limit == 0 || self.starts.len() < limit;
+        is_short && self.bytes.len() + size <= SIZE_LIMIT
     }
 
     fn close(&mut self) {
