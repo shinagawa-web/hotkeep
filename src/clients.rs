@@ -23,7 +23,7 @@ use crate::{
     database_count, help, missing, parse_number, pause, shorten, show_text,
 };
 
-const SUBCOMMANDS: [(&str, usize); 13] = [
+const SUBCOMMANDS: [(&str, usize); 14] = [
     ("getname", 2),
     ("help", 2),
     ("id", 2),
@@ -33,6 +33,7 @@ const SUBCOMMANDS: [(&str, usize); 13] = [
     ("no-evict", 3),
     ("no-touch", 3),
     ("pause", 3),
+    ("reply", 3),
     ("setinfo", 4),
     ("setname", 3),
     ("tracking", 3),
@@ -82,6 +83,14 @@ enum Wanted {
     Least(u64),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Replying {
+    On,
+    Off,
+    SkipNext,
+    Skip,
+}
+
 struct Filters {
     wanted: BTreeMap<Vec<u8>, Wanted>,
     skipped: Option<u64>,
@@ -115,6 +124,8 @@ pub struct Client {
     pub is_sent: bool,
     pub has_paused: bool,
     pub script_error: Vec<u8>,
+    replying: Replying,
+    pushed: Vec<u8>,
 }
 
 impl Client {
@@ -152,6 +163,8 @@ impl Client {
             is_sent: false,
             has_paused: false,
             script_error: Vec::new(),
+            replying: Replying::On,
+            pushed: Vec::new(),
         })
     }
 
@@ -173,7 +186,57 @@ impl Client {
     }
 
     pub fn is_usual(&self) -> bool {
-        self.subscriptions.is_none() && !self.is_asking && !self.has_asked && !self.leaves_idle_time
+        self.subscriptions.is_none()
+            && !self.is_asking
+            && !self.has_asked
+            && !self.leaves_idle_time
+            && self.replying == Replying::On
+    }
+
+    pub fn is_silent(&self) -> bool {
+        self.replying != Replying::On
+    }
+
+    pub fn misses_lines(&self) -> bool {
+        matches!(self.replying, Replying::Off | Replying::Skip)
+    }
+
+    pub fn keep_pushed(&mut self, pushed: &[u8]) {
+        if self.is_silent() {
+            self.pushed.extend(pushed);
+        }
+    }
+
+    pub fn drop_replies(&mut self, start: usize, replies: &mut Vec<u8>) {
+        if self.is_silent() {
+            replies.truncate(start);
+            replies.append(&mut self.pushed);
+        }
+    }
+
+    pub fn end_skip(&mut self) {
+        self.replying = match self.replying {
+            Replying::SkipNext => Replying::Skip,
+            Replying::Skip => Replying::On,
+            other => other,
+        };
+    }
+
+    pub fn reset_replying(&mut self) {
+        if self.replying == Replying::Off {
+            self.replying = Replying::On;
+        }
+    }
+
+    fn change_replying(&mut self, value: &[u8]) -> Result<(), Vec<u8>> {
+        self.replying = match &*value.to_ascii_uppercase() {
+            b"ON" => Replying::On,
+            b"OFF" => Replying::Off,
+            b"SKIP" if self.replying == Replying::Off => Replying::Off,
+            b"SKIP" => Replying::SkipNext,
+            _ => return Err(SYNTAX_ERROR.into()),
+        };
+        Ok(())
     }
 
     pub fn leave(&self) {
@@ -507,6 +570,11 @@ pub fn check(subcommand: &[u8], count: usize) -> Result<&'static str, Vec<u8>> {
     }
 }
 
+pub fn is_reply(name: &[u8], request: &[Key]) -> bool {
+    let subcommand = request.get(1).filter(|_| name == b"CLIENT");
+    subcommand.is_some_and(|subcommand| check(subcommand, request.len()) == Ok("reply"))
+}
+
 pub fn run(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
     let changed = match check(&request[1], request.len()) {
         Ok("getname") => {
@@ -548,6 +616,7 @@ pub fn run(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Optio
             [option] if option.eq_ignore_ascii_case(b"OFF") => Ok(()),
             _ => Err(SYNTAX_ERROR.into()),
         },
+        Ok("reply") => client.change_replying(&request[2]),
         Ok("pause") => {
             client.has_paused = true;
             pause::start(&request[2..]).map_err(Into::into)

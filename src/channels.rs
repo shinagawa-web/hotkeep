@@ -107,16 +107,24 @@ impl Subscriptions {
         confirm(b"sunsubscribe", Some(&name), count, protocol, replies)
     }
 
-    fn write(&mut self, message: &Message, protocol: i64, replies: &mut Vec<u8>) {
+    fn write(
+        &mut self,
+        message: &Message,
+        protocol: i64,
+        misses_lines: bool,
+        replies: &mut Vec<u8>,
+    ) {
         let length = message.len() + MESSAGE_MEMORY;
         self.subscriber.waiting.fetch_sub(length, Relaxed);
         if let [ENDED, name @ ..] = &message[..] {
             self.end(name, protocol, replies);
             return;
         }
-        if message.first() != Some(&b'+') {
-            replies.push(start(protocol));
+        if message.first() == Some(&b'+') {
+            replies.extend(&message[..message.len() * usize::from(!misses_lines)]);
+            return;
         }
+        replies.push(start(protocol));
         replies.extend(&**message);
     }
 }
@@ -143,11 +151,12 @@ impl Client {
     }
 
     pub fn take_messages(&mut self, limit: usize, replies: &mut Vec<u8>) {
+        let misses_lines = self.misses_lines();
         if let Some(subscriptions) = &mut self.subscriptions {
             while replies.len() < limit
                 && let Ok(message) = subscriptions.queue.try_recv()
             {
-                subscriptions.write(&message, self.protocol, replies);
+                subscriptions.write(&message, self.protocol, misses_lines, replies);
             }
             let counts = subscriptions.names.each_ref().map(BTreeSet::len);
             self.listed.note_subscriptions(counts);
@@ -162,11 +171,12 @@ impl Client {
         mut work: Pin<&mut impl Future<Output = T>>,
         replies: &mut Vec<u8>,
     ) -> Option<T> {
+        let misses_lines = self.misses_lines();
         poll_fn(|context| {
             if let Some(subscriptions) = &mut self.subscriptions
                 && let Poll::Ready(Some(message)) = subscriptions.queue.poll_recv(context)
             {
-                subscriptions.write(&message, self.protocol, replies);
+                subscriptions.write(&message, self.protocol, misses_lines, replies);
                 self.take_messages(REPLIES_LIMIT, replies);
                 return Poll::Ready(None);
             }
@@ -222,6 +232,7 @@ pub fn change(
         names.push(None);
     }
     let kind = name.to_ascii_lowercase();
+    let start = replies.len();
     for name in names {
         match name {
             Some(name) if joins => all.join(group, name)?,
@@ -234,6 +245,7 @@ pub fn change(
         .listed
         .note_subscriptions(all.names.each_ref().map(BTreeSet::len));
     client.subscriptions = subscriptions;
+    client.keep_pushed(&replies[start..]);
     Some(())
 }
 
