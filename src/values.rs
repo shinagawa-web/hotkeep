@@ -6,7 +6,7 @@ use crate::{Group, Hash, Key, List, NEVER, Set, Value, View};
 
 type Reader = fn(&mut &[u8]) -> Option<Value>;
 
-const VERSION: u8 = 1;
+pub const VERSION: u8 = 1;
 const TEXT: u8 = 0;
 const LIST: u8 = 1;
 const SET: u8 = 2;
@@ -43,7 +43,14 @@ pub fn to_bytes(value: View) -> Vec<u8> {
 pub fn from_bytes(bytes: &[u8]) -> Option<Value> {
     let (content, sum) = bytes.split_last_chunk()?;
     let is_whole = add_up(content) == u64::from_le_bytes(*sum);
-    let content = is_whole.then_some(content)?;
+    from_content(is_whole.then_some(content)?)
+}
+
+pub fn from_unchecked(bytes: &[u8]) -> Option<Value> {
+    from_content(bytes.split_last_chunk::<8>()?.0)
+}
+
+fn from_content(content: &[u8]) -> Option<Value> {
     let (kind, mut rest) = content.strip_prefix(&[VERSION])?.split_first()?;
     let value = READERS.get(usize::from(*kind))?(&mut rest)?;
     rest.is_empty().then_some(value)

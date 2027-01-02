@@ -9,6 +9,7 @@ use crate::clients::Client;
 use crate::ending::Ending;
 use crate::measures::{self, SETTINGS, SPIKED, Spike, hold};
 use crate::saving::{self, After, Saving};
+use crate::valkey_format::SKIPS_SUMS;
 use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
     bulks, calls, channels, cluster, commands, digests, events, hash_key, help, importing, keys,
@@ -570,6 +571,7 @@ fn debug(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) 
             measures::sleep_for_all(time.unwrap_or_default());
         }
         b"SET-DISABLE-DENY-SCRIPTS" => IN_SCRIPTS.store(**word != *b"0", Relaxed),
+        b"SET-SKIP-CHECKSUM-VALIDATION" => SKIPS_SUMS.store(**word != *b"0", Relaxed),
         b"POPULATE" => populate(word, &words[2..], held)?,
         _ => {
             let is_known = subcommand == b"SET-ACTIVE-EXPIRE";
