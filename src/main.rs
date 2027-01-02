@@ -184,7 +184,7 @@ type Key = Box<[u8]>;
 type Filled = [AtomicU64; SHARDS / 64];
 type Outcome<T> = std::result::Result<T, &'static str>;
 
-const EARLY: &[&str] = &["dir", log_file::SETTING];
+const EARLY: &[&str] = &["dir", log_file::SETTING, log_file::LEVEL];
 const ARGUMENTS: &str = "the arguments";
 const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <address> ...] \
     [--protected-mode yes|no] \
@@ -2511,7 +2511,7 @@ fn main() -> Result<()> {
     limits::fit_to_open_files();
     apply(&arguments.changes)?;
     begin(arguments).or_else(|error| {
-        log_file::write(&format!("Error: {error:?}"));
+        log_file::write(log_file::WARNING, &format!("Error: {error:?}"));
         std::process::exit(1)
     })
 }
@@ -2630,6 +2630,10 @@ impl Arguments {
         if name == measures::SETTINGS[measures::QUEUE].name {
             let setting = &measures::SETTINGS[measures::QUEUE];
             setting.set(setting.read(value?).ok()?);
+            return Some(true);
+        }
+        if name == log_file::LEVEL {
+            log_file::choose(log_file::read_level(value?).ok()?);
             return Some(true);
         }
         if ending::SIGNALS.contains(&name) {

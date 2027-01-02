@@ -107,6 +107,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("unixsocketgroup", "string", &["immutable"]),
     ("unixsocketperm", "numeric", &["immutable"]),
     (pid_file::SETTING, "string", &["immutable"]),
+    (log_file::LEVEL, "enum", &[]),
     (log_file::SETTING, "string", &["immutable"]),
 ];
 
@@ -158,6 +159,7 @@ fn describe(shown: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
         "acl-pubsub-default" => &CHANNELS,
         "cluster-preferred-endpoint-type" => &cluster::ENDPOINTS,
         "cluster-replica-no-failover" => &cluster::FAILOVERS,
+        log_file::LEVEL => log_file::LEVELS,
         valkey_format::SETTING => &valkey_format::CHECKS,
         "shutdown-on-sigint" | "shutdown-on-sigterm" => &ending::CHOICES,
         _ => &POLICIES,

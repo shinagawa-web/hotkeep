@@ -32,9 +32,9 @@ use crate::writer::Writer;
 use crate::{
     BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, View, backlog, blocking, bulk, bulks, cluster, commands, database_count, failover,
-    find_shard, functions, hash_key, hold, importing, keys, limits, make_room, measures, now,
-    operating, parse_number, pause, random, read_buffered, read_line, read_request, room, saving,
-    send, shard_count, slot_stats, source, valkey_copy, valkey_feed, valkey_words, values,
+    find_shard, functions, hash_key, hold, importing, keys, limits, log_file, make_room, measures,
+    now, operating, parse_number, pause, random, read_buffered, read_line, read_request, room,
+    saving, send, shard_count, slot_stats, source, valkey_copy, valkey_feed, valkey_words, values,
     write_integer,
 };
 
@@ -863,7 +863,8 @@ pub fn show_failed(name: &[u8]) {
 
 pub fn show_once(text: &str) {
     let mut shown = hold(&SHOWN);
-    if !shown.iter().any(|other| **other == *text.as_bytes()) {
+    if log_file::takes(log_file::WARNING) && !shown.iter().any(|other| **other == *text.as_bytes())
+    {
         shown.push(text.as_bytes().into());
         let line = format!("hotkeep: {text}\n");
         let _ = io::stderr().write_all(line.as_bytes());

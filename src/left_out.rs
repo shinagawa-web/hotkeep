@@ -58,7 +58,6 @@ const UNUSED: &[&str] = &[
     "list-max-ziplist-value",
     "log-format",
     "log-timestamp-format",
-    "loglevel",
     "lua-replicate-commands",
     "max-new-connections-per-cycle",
     "max-new-tls-connections-per-cycle",
@@ -144,9 +143,8 @@ pub fn read(name: &str, values: &[Vec<u8>], place: &str) -> Result<bool, String>
     if UNUSED.contains(&name) {
         let error = || format!("{name} needs a value");
         (!values.is_empty()).then_some(()).ok_or_else(error)?;
-        log_file::write(&format!(
-            "hotkeep does not use the setting {name} in {place}"
-        ));
+        let line = format!("hotkeep does not use the setting {name} in {place}");
+        log_file::write(log_file::NOTICE, &line);
         return Ok(true);
     }
     let fixed = operating::FIXED_SETTINGS.contains(&name);
