@@ -1,9 +1,10 @@
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use crate::large_list::ListBuilder;
 use crate::sorted_set::SortedSet;
 use crate::valkey_small::read_group;
 use crate::valkey_streams::read_stream;
-use crate::{Group, Hash, Key, LENGTH_LIMIT, List, NEVER, Outcome, Set, Value};
+use crate::{Group, Hash, Key, LENGTH_LIMIT, NEVER, Outcome, Set, Value};
 
 pub const DAMAGED: &str = "-ERR DUMP payload version or checksum are wrong\r\n";
 pub const BAD_DATA: &str = "-ERR Bad data format\r\n";
@@ -11,6 +12,7 @@ const CUT_LIBRARY: &str = "Failed loading library payload";
 const NO_LIBRARY: &str = "given type is not a function";
 const OLD_LIBRARY: &str = "Pre-GA function format not supported";
 const END_LENGTH: usize = 10;
+const MOST_FROM_ONE_BYTE: u64 = 88;
 const TEXT: u8 = 0;
 const LIST: u8 = 1;
 const SET: u8 = 2;
@@ -117,10 +119,11 @@ fn read_plain(kind: u8, rest: &mut &[u8]) -> Option<Group> {
 }
 
 fn read_list(count: u64, rest: &mut &[u8]) -> Option<Group> {
-    let values = (0..count).map(|_| read_text(rest));
-    let values = values.collect::<Option<Vec<_>>>()?;
-    let values: Vec<_> = values.iter().map(|value| &**value).collect();
-    Some(Group::List(List::from_values(&values)))
+    let mut values = ListBuilder::default();
+    for _ in 0..count {
+        values.add(read_text(rest)?);
+    }
+    Some(Group::List(values.finish()))
 }
 
 fn read_set(count: u64, rest: &mut &[u8]) -> Option<Group> {
@@ -211,7 +214,8 @@ fn read_packed(rest: &mut &[u8]) -> Option<Key> {
     let packed_length = read_length(rest)?;
     let length = read_length(rest).filter(|length| *length <= LENGTH_LIMIT as u64)?;
     let mut packed = read_slice(packed_length, rest)?;
-    let mut text = Vec::new();
+    (length <= packed_length * MOST_FROM_ONE_BYTE).then_some(())?;
+    let mut text = Vec::with_capacity(length as usize);
     while !packed.is_empty() && text.len() as u64 <= length {
         unpack_part(&mut packed, &mut text)?;
     }

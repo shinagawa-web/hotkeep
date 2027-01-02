@@ -202,6 +202,7 @@ const KEPT_ARGUMENTS: usize = 16;
 const LEAST_PART: usize = b"$0\r\n\r\n".len();
 const LINE_LIMIT: u64 = 65536;
 const COUNT_LIMIT: i64 = 2147483647;
+const FEWEST_WITH_ROOM: usize = 1024;
 const LENGTH_LIMIT: i64 = 536870912;
 const ERROR_LIMIT: usize = 128;
 const REPLIES_LIMIT: usize = 65536;
@@ -1107,6 +1108,16 @@ impl Hash {
         Some(())
     }
 
+    fn with_room(count: usize) -> Self {
+        if count < FEWEST_WITH_ROOM {
+            return Hash::default();
+        }
+        Hash::Large(Box::new(LargeHash {
+            fields: Rows::with_room(count),
+            ..LargeHash::default()
+        }))
+    }
+
     fn reserve(&mut self, added: &[Key]) {
         if let Hash::Small(packed) = self {
             packed.reserve(added);
@@ -1506,6 +1517,16 @@ impl Set {
         taken
     }
 
+    fn with_room(count: usize) -> Self {
+        if count < FEWEST_WITH_ROOM {
+            return Set::default();
+        }
+        Set::Large(Box::new(LargeSet {
+            members: Rows::with_room(count),
+            ..LargeSet::default()
+        }))
+    }
+
     fn with_texts(whole: &Whole) -> Self {
         if whole.was_large() {
             let mut large = LargeSet::default();
@@ -1773,6 +1794,12 @@ impl<T> Default for Rows<T> {
 }
 
 impl<T: Row> Rows<T> {
+    fn with_room(count: usize) -> Self {
+        let items = Vec::with_capacity(fitting::<T>(count));
+        let index = Vec::new();
+        Rows { items, index }
+    }
+
     fn room(&self) -> usize {
         allocated(self.items.capacity() * size_of::<T>())
             + allocated(self.index.capacity() * size_of::<u32>())

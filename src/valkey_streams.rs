@@ -1,10 +1,9 @@
 use std::collections::BTreeMap;
-use std::vec::IntoIter;
 
 use crate::stream::{Id, NewId, Stream};
 use crate::stream_groups::Readers;
 use crate::valkey_format::{read_array, read_length, read_text};
-use crate::valkey_small::read_listpack;
+use crate::valkey_small::Entries;
 use crate::{Group, Key, parse_number};
 
 const DELETED: i64 = 1;
@@ -37,7 +36,7 @@ pub fn read_stream(rest: &mut &[u8]) -> Option<Group> {
 fn read_node(stream: &mut Stream, rest: &mut &[u8]) -> Option<()> {
     let first = read_node_id(&read_text(rest)?)?;
     let bytes = read_text(rest)?;
-    let mut parts = read_listpack(&bytes)?.into_iter();
+    let mut parts = Entries::new(&bytes)?;
     let live = take_count(&mut parts)?;
     let total = live.checked_add(take_count(&mut parts)?)?;
     let names = (0..take_count(&mut parts)?).map(|_| parts.next());
@@ -60,12 +59,7 @@ fn read_node_id(bytes: &[u8]) -> Option<Id> {
     rest.is_empty().then_some(id)
 }
 
-fn read_entry(
-    stream: &mut Stream,
-    first: Id,
-    names: &[Key],
-    parts: &mut IntoIter<Key>,
-) -> Option<()> {
+fn read_entry(stream: &mut Stream, first: Id, names: &[Key], parts: &mut Entries) -> Option<()> {
     let flags = take_number(parts)?;
     let id = Id {
         time: first.time.wrapping_add(take_number(parts)? as u64),
@@ -92,16 +86,16 @@ fn read_entry(
     Some(())
 }
 
-fn take_pairs(parts: &mut IntoIter<Key>) -> Option<Vec<Key>> {
+fn take_pairs(parts: &mut Entries) -> Option<Vec<Key>> {
     let pairs = (0..take_count(parts)?).flat_map(|_| [parts.next(), parts.next()]);
     pairs.collect()
 }
 
-fn take_number(parts: &mut IntoIter<Key>) -> Option<i64> {
+fn take_number(parts: &mut Entries) -> Option<i64> {
     parse_number(&parts.next()?, i64::MIN..=i64::MAX)
 }
 
-fn take_count(parts: &mut IntoIter<Key>) -> Option<u64> {
+fn take_count(parts: &mut Entries) -> Option<u64> {
     take_number(parts)?.try_into().ok()
 }
 
