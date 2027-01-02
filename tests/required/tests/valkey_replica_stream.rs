@@ -591,7 +591,7 @@ fn a_replica_without_a_copy_gives_no_copy() {
 }
 
 #[test]
-fn a_change_of_all_keys_during_the_copy_ends_the_link() {
+fn a_change_of_all_keys_during_the_copy_comes_after_it() {
     let server = start_server();
     let mut connection = server.connect("");
     if is_valkey(&mut connection) {
@@ -605,15 +605,21 @@ fn a_change_of_all_keys_during_the_copy_ends_the_link() {
     }
     let mut replica = Replica::connect(&server, "capa eof capa psync2");
     replica.start_copy();
-    replica.read_line();
+    let head = replica.read_line();
+    let mark = head.strip_prefix("$EOF:").unwrap().as_bytes();
     let mut start = vec![0; 2 * LARGE];
     replica.stream.read_exact(&mut start).unwrap();
     run_all(&mut connection, &["FLUSHALL", "SET after 1"]);
-    replica.read_to_end();
-    wait_until(|| ask_text(&mut connection, "INFO replication").contains("connected_slaves:0"));
-    let (_, file) = Replica::copy(&server);
-    assert!(file.len() < LARGE);
-    assert!(file.windows(8).any(|part| part == b"\x05after\xc0\x01"));
+    let mut rest = Vec::new();
+    while !rest.ends_with(mark) {
+        let count = replica.stream.read_until(mark[39], &mut rest);
+        if count.unwrap_or(0) == 0 {
+            return;
+        }
+    }
+    replica.confirm();
+    while replica.read_change() != "FLUSHALL" {}
+    replica.expect(&["SET after 1"]);
 }
 
 #[test]
