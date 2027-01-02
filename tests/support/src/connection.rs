@@ -1,5 +1,5 @@
 use crate::server::{PING, PONG, Server, TIMEOUT, shared};
-use std::io::{BufReader, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
 use std::thread::scope;
@@ -226,6 +226,12 @@ impl Connection {
     }
 
     fn receive(&mut self, limit: usize, timeout: Duration) -> (Vec<u8>, End) {
+        // Many tests read a line one byte at a time, so this asks for no time.
+        if let Some(ready) = self.stream.buffer().get(..limit) {
+            let received = ready.to_vec();
+            self.stream.consume(limit);
+            return (received, End::Full);
+        }
         let deadline = Instant::now() + timeout;
         let mut received = vec![0; limit];
         let mut length = 0;
