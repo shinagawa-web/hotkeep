@@ -138,7 +138,7 @@ fn describe_memory() -> Option<String> {
     write_section("Memory", &[&fields[..], &describe_scripts()?].concat())
 }
 
-fn describe_scripts() -> Option<[(&'static str, String); 13]> {
+fn describe_scripts() -> Option<[(&'static str, String); 14]> {
     let lua = scripts::lua_memory();
     let [cached, for_scripts] = scripts::count_known()?;
     let [libraries, functions, for_functions] = functions::count_known()?;
