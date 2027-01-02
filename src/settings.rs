@@ -27,7 +27,7 @@ const ALIASES: [(&str, &str); 8] = [
     ),
     ("slowlog-max-len", "commandlog-slow-execution-max-len"),
 ];
-const CHANNELS: [&str; 2] = ["allchannels", "resetchannels"];
+pub const CHANNELS: [&str; 2] = ["allchannels", "resetchannels"];
 const OTHERS: [(&str, &str, &[&str]); 20] = [
     ("acl-pubsub-default", "enum", &[]),
     ("aclfile", "string", &["immutable"]),
