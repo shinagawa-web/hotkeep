@@ -165,7 +165,6 @@ const MISSING_SUBCOMMANDS: [(&[u8], &[&[u8]]); 6] = [
         b"CLIENT",
         &[
             b"CACHING",
-            b"CAPA",
             b"GETREDIR",
             b"IMPORT-SOURCE",
             b"TRACKINGINFO",
