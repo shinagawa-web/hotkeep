@@ -458,7 +458,7 @@ pub fn expire(
         }
     };
     let conditions = keys::read_conditions(options);
-    let removal_time = removal_time();
+    let removal_time = removal_time(now);
     let results = change(key, fields, field_time(), held, |hash, position| {
         if !keys::allows(conditions, hash.expiry(position), expiry) {
             REFUSED

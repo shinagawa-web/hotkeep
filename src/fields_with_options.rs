@@ -110,7 +110,8 @@ pub fn get(
     };
     let after = new_expiry(&expiry);
     let now = field_time();
-    let removes = after.is_some_and(|after| is_past(after, removal_time()));
+    let removal_time = removal_time(crate::now());
+    let removes = after.is_some_and(|after| is_past(after, removal_time));
     let start = replies.len();
     write_integer(b'*', fields.len() as i64, replies);
     let mut removed = Vec::new();
@@ -156,7 +157,8 @@ pub fn set(key: &[u8], words: &mut [Key], held: &mut Locks, replies: &mut Vec<u8
             return Some(());
         }
     };
-    let removes = new_expiry(&new.expiry).is_some_and(|expiry| is_past(expiry, removal_time()));
+    let removal_time = removal_time(crate::now());
+    let removes = new_expiry(&new.expiry).is_some_and(|expiry| is_past(expiry, removal_time));
     let needs_key = [new.key_exists, new.fields_exist].contains(&Some(true));
     let creates = new.expiry.is_ok() && !removes && !needs_key;
     let create = creates.then_some((|| Group::Hash(Hash::default())) as fn() -> Group);
