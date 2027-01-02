@@ -3,9 +3,11 @@ use std::ops::Range;
 use std::{iter, mem, slice};
 
 use crate::numbers::{Entry, FULL, Numbers};
-use crate::packed::Packed;
+use crate::packed::{COUNT_LIMIT, Packed};
 use crate::run::Run;
-use crate::{Key, LIST_MEMORY, allocated, bulk, write_bulk};
+use crate::{Key, LIST_MEMORY, List, allocated, bulk, write_bulk};
+
+const MOST_WAITING: usize = 8 * COUNT_LIMIT;
 
 #[derive(Clone)]
 enum Values {
@@ -25,6 +27,12 @@ pub struct LargeList {
     blocks: VecDeque<Block>,
     length: usize,
     memory: usize,
+}
+
+#[derive(Default)]
+pub struct ListBuilder {
+    large: LargeList,
+    waiting: Vec<Key>,
 }
 
 impl Default for Values {
@@ -238,23 +246,41 @@ impl From<Numbers> for LargeList {
 impl From<&[&[u8]]> for LargeList {
     fn from(mut rest: &[&[u8]]) -> Self {
         let mut large = LargeList::default();
-        while let [first, after @ ..] = rest {
-            let most = rest.len().min(FULL);
-            let count = Run::count_fitting(rest);
-            if let Some(numbers) = Numbers::read(&rest[..most], FULL) {
-                large.open(Values::Whole(numbers), false);
-                rest = &rest[most..];
-            } else if count == 0 {
-                large.open(Values::Long((*first).into()), false);
-                rest = after;
-            } else {
-                let mut packed = Packed::default();
-                packed.insert(0, &rest[..count]);
-                large.open(Values::Short(packed.into()), false);
-                rest = &rest[count..];
-            }
+        while !rest.is_empty() {
+            rest = &rest[large.add_block(rest)..];
         }
         large
+    }
+}
+
+impl ListBuilder {
+    pub fn add(&mut self, value: Key) {
+        if Run::can_hold(&value) {
+            self.waiting.push(value);
+            if self.waiting.len() == MOST_WAITING {
+                self.add_blocks(COUNT_LIMIT);
+            }
+        } else {
+            self.add_blocks(0);
+            self.large.open(Values::Long(value), false);
+        }
+    }
+
+    pub fn finish(mut self) -> List {
+        if self.large.len() == 0 {
+            let values: Vec<_> = self.waiting.iter().map(|value| &**value).collect();
+            return List::from_values(&values);
+        }
+        self.add_blocks(0);
+        List::Large(Box::new(self.large))
+    }
+
+    fn add_blocks(&mut self, left: usize) {
+        let mut added = 0;
+        while self.waiting.len() - added > left {
+            added += self.large.add_block(&self.waiting[added..]);
+        }
+        self.waiting.drain(..added);
     }
 }
 
@@ -521,6 +547,23 @@ impl LargeList {
         self.memory = self.memory - before + values.memory();
         self.length += usize::from(is_put);
         is_put
+    }
+
+    fn add_block(&mut self, rest: &[impl AsRef<[u8]>]) -> usize {
+        let most = rest.len().min(FULL);
+        if let Some(numbers) = Numbers::read(&rest[..most], FULL) {
+            self.open(Values::Whole(numbers), false);
+            return most;
+        }
+        let count = Run::count_fitting(rest);
+        if count == 0 {
+            self.open(Values::Long(rest[0].as_ref().into()), false);
+            return 1;
+        }
+        let mut packed = Packed::default();
+        packed.insert(0, &rest[..count]);
+        self.open(Values::Short(packed.into()), false);
+        count
     }
 
     fn open_run(&mut self, mut run: Run, value: &[u8], in_front: bool) {

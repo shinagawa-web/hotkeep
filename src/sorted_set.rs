@@ -6,10 +6,10 @@ use std::ops::Range;
 
 use crate::counts;
 use crate::{
-    Group, Key, Locks, NEVER, NOT_A_COUNT, NOT_A_NUMBER, Outcome, Packed, Row, Rows, SYNTAX_ERROR,
-    Spot, Value, WRONG_TYPE, allocated, blocking, bulk, change_group, find_range, hash_key,
-    hash_member, lock_all, lock_shard, missing, parse_number, read_positions, scan,
-    sorted_set_algebra,
+    FEWEST_WITH_ROOM, Group, Key, Locks, NEVER, NOT_A_COUNT, NOT_A_NUMBER, Outcome, Packed, Row,
+    Rows, SYNTAX_ERROR, Spot, Value, WRONG_TYPE, allocated, blocking, bulk, change_group,
+    find_range, hash_key, hash_member, lock_all, lock_shard, missing, parse_number, read_positions,
+    scan, sorted_set_algebra,
 };
 
 const SORTED_SET_MEMORY: usize = 80;
@@ -280,6 +280,16 @@ impl SortedSet {
             Limit::Score(score, is_open) => self.rank_of_score(score, is_open == is_least),
             Limit::Name(name, is_open) => self.rank_of_name(name, is_open == is_least),
         }
+    }
+
+    pub fn with_room(count: usize) -> Self {
+        if count < FEWEST_WITH_ROOM {
+            return SortedSet::default();
+        }
+        SortedSet::Large(Box::new(LargeSortedSet {
+            members: Rows::with_room(count),
+            ..LargeSortedSet::default()
+        }))
     }
 
     fn reserve(&mut self, added: &[Key], scores: &[f64]) {
