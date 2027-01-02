@@ -161,10 +161,7 @@ const MISSING_SUBCOMMANDS: [(&[u8], &[&[u8]]); 6] = [
             b"SAVE", b"SETUSER", b"USERS",
         ],
     ),
-    (
-        b"CLIENT",
-        &[b"CACHING", b"GETREDIR", b"TRACKINGINFO"],
-    ),
+    (b"CLIENT", &[b"CACHING", b"GETREDIR", b"TRACKINGINFO"]),
     (b"CONFIG", &[b"REWRITE"]),
     (b"LATENCY", &[b"GRAPH"]),
     (b"MODULE", &[b"LOAD", b"LOADEX", b"UNLOAD"]),

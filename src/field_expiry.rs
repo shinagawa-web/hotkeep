@@ -505,7 +505,9 @@ pub fn show(
     let start = if name.ends_with(b"TTL") { now } else { 0 };
     let in_milliseconds = name.starts_with(b"HP");
     lists::read_fields(key, held, replies, |hash, replies| {
-        let positions = fields.iter().map(|field| hash.find_unexpired(field, field_time()));
+        let positions = fields
+            .iter()
+            .map(|field| hash.find_unexpired(field, field_time()));
         let times = positions.map(|position| match position.map(|place| hash.expiry(place)) {
             None => MISSING,
             Some(NEVER) => WITHOUT_EXPIRY,
