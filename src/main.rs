@@ -3647,12 +3647,9 @@ async fn answer(
         valkey_feed::announce(request, client, replies);
         return Some(());
     }
-    if name == b"PSYNC"
-        && transaction.is_none()
-        && let [_, id, offset] = &**request
-    {
+    if transaction.is_none() && valkey_feed::is_asking(name) {
         if replicas::has_whole(replies)? {
-            valkey_feed::ask(id, offset, client, replies);
+            valkey_feed::ask(name, request, client, replies);
         }
         return Some(());
     }
@@ -3735,6 +3732,12 @@ async fn answer(
         }
         open.failed = true;
         client.is_refused = true;
+        if valkey_feed::is_asking(name) {
+            replies.extend(b"-ERR Command '");
+            replies.extend(name.to_ascii_lowercase());
+            replies.extend(b"' not allowed inside a transaction\r\n");
+            return Some(());
+        }
         if [&b"SAVE"[..], b"SHUTDOWN"].contains(&name) || clients::is_reply(name, request) {
             replies.extend(b"-ERR Command '");
             replies.extend(commands::show_name(name, request));

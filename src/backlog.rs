@@ -139,6 +139,12 @@ pub fn state() -> Option<State> {
     })
 }
 
+pub fn forget_database() {
+    if let Some(backlog) = &mut *hold(&BACKLOG) {
+        backlog.database = None;
+    }
+}
+
 pub fn last() -> Option<u64> {
     hold(&BACKLOG).as_ref().map(|backlog| backlog.next - 1)
 }
