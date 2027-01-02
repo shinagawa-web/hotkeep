@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use crate::blocking::TOO_LONG;
-use crate::clients::Client;
+use crate::clients::{self, Client};
 use crate::ending::Ending;
 use crate::measures::{self, SETTINGS, SPIKED, Spike, hold};
 use crate::saving::{self, After, Saving};
@@ -16,7 +16,7 @@ use crate::{
     bulks, calls, channels, cluster, commands, digests, events, hash_key, help, importing, keys,
     latency_graph, limits, lock_shard, missing, now, parse_number, read_memory_limit,
     read_memory_policy, replicas, set_kind, shorten, show_text, slot_stats, tracking, users, uses,
-    valkey_format, wrong_number,
+    valkey_format, wrong_number, zone,
 };
 
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
@@ -50,8 +50,9 @@ const WITH_PUSH: &str = "$40\r\nSome real reply following the push reply\r\n\
     >2\r\n$16\r\nserver-cpu-usage\r\n:42\r\n";
 const BIG_NUMBER: &str = "1234567999999999999999999999999999999";
 const WRONG_CHANNELS: &str = "argument(s) must be one of the following: allchannels, resetchannels";
-const OTHER_SETTINGS: [&str; 23] = [
+const OTHER_SETTINGS: [&str; 24] = [
     "acl-pubsub-default",
+    zone::SETTING,
     "cluster-allow-replica-migration",
     "cluster-forward-requests",
     "cluster-require-full-coverage",
@@ -91,9 +92,12 @@ pub fn removal_time() -> i64 {
     [NEVER, now()][usize::from(removes)]
 }
 
+fn loads_again(word: &Key) -> bool {
+    word.eq_ignore_ascii_case(b"RELOAD") || word.eq_ignore_ascii_case(b"LOADAOF")
+}
+
 pub fn is_open_to_scripts(name: &[u8], request: &[Key]) -> bool {
-    let is_reload = |word: &Key| word.eq_ignore_ascii_case(b"RELOAD");
-    name == b"DEBUG" && !request.iter().any(is_reload) && IN_SCRIPTS.load(Relaxed)
+    name == b"DEBUG" && !request.iter().any(loads_again) && IN_SCRIPTS.load(Relaxed)
 }
 
 pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
@@ -221,7 +225,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     let (mut chosen, mut imports, mut preferred, mut logins) = (None, None, None, Vec::new());
     let mut frees_later = None;
     let (mut switches, mut texts) = (Vec::new(), Vec::new());
-    let (mut counts_slots, mut is_relaxed) = (None, None);
+    let (mut counts_slots, mut is_relaxed, mut named) = (None, None, None);
     for pair in pairs.chunks(2) {
         let name = String::from_utf8_lossy(&pair[0]).to_lowercase();
         let value = pair.get(1);
@@ -281,6 +285,10 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
             let is_known = takes_all || value.eq_ignore_ascii_case(b"resetchannels");
             let error = format!("{start}{WRONG_CHANNELS}\r\n");
             starts_with_channels = Some(is_known.then_some(takes_all).ok_or(error)?);
+            continue;
+        }
+        if name == zone::SETTING {
+            named = value;
             continue;
         }
         if name == valkey_format::SETTING
@@ -350,6 +358,9 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     if let Some(is_on) = counts_slots {
         slot_stats::switch(is_on);
     }
+    if let Some(zone) = named {
+        zone::change(zone);
+    }
     if let Some(is_relaxed) = is_relaxed {
         valkey_format::relax(is_relaxed);
     }
@@ -375,7 +386,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
 pub fn takes_all(name: &[u8], request: &[Key]) -> bool {
     let is_limit = |pair: &[Key]| pair[0].eq_ignore_ascii_case(b"maxmemory");
     let is_named = |name: &[u8]| request[1].eq_ignore_ascii_case(name);
-    name == b"DEBUG" && (is_named(b"DIGEST") || is_named(b"RELOAD"))
+    name == b"DEBUG" && (is_named(b"DIGEST") || loads_again(&request[1]))
         || name == b"CONFIG"
             && request[1].eq_ignore_ascii_case(b"SET")
             && request[2..].chunks(2).any(is_limit)
@@ -604,6 +615,13 @@ fn debug(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) 
     let subcommand = words[0].to_ascii_uppercase();
     match (&*subcommand, &words[1..]) {
         (b"DIGEST", []) => return digests::show_all(held, replies),
+        (b"PROTECT-CLIENT", [id]) => {
+            let id = str::from_utf8(id).ok().and_then(|id| id.parse().ok());
+            let client = clients::find(id.ok_or("-ERR Invalid client id\r\n")?);
+            client.ok_or("-ERR No such client\r\n")?.protect();
+            replies.extend(b"+OK\r\n");
+            return Ok(());
+        }
         (b"SWEEP-TRACKING-TABLE", []) => {
             tracking::sweep_all();
             replies.extend(b"+OK\r\n");
@@ -615,8 +633,9 @@ fn debug(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) 
             replies.extend(b"+OK\r\n");
             return Ok(());
         }
-        (b"RELOAD", options) => {
-            saving::reload(options, held)?;
+        (b"RELOAD" | b"LOADAOF", options) => {
+            let count = options.len() * usize::from(subcommand == b"RELOAD");
+            saving::reload(&options[..count], held)?;
             replies.extend(b"+OK\r\n");
             return Ok(());
         }

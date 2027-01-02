@@ -154,6 +154,7 @@ pub struct Changes {
     text_count: usize,
     for_valkey: Vec<Part>,
     slot: usize,
+    pub is_apart: bool,
 }
 
 struct Part {
@@ -332,7 +333,7 @@ impl Changes {
             start = part.place.end;
         }
         changes.bytes.extend(&self.bytes[start..]);
-        if changes.count > 1 {
+        if changes.count > 1 && !self.is_apart {
             changes.join();
         }
         changes.bytes

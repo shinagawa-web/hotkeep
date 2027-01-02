@@ -122,6 +122,7 @@ mod pause;
 mod places;
 mod reader;
 mod refusals;
+mod renamed;
 mod repeated;
 mod replicas;
 mod rights;
@@ -169,6 +170,7 @@ mod values;
 mod watch;
 mod whole;
 mod writer;
+mod zone;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Key = Box<[u8]>;
@@ -186,6 +188,7 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \
     [--aclfile <name>] [--acl-pubsub-default allchannels|resetchannels] \
     [--user <name> <rule> ...] [--role <name> <rule> ...] \
+    [--rename-command <name> <new name>] \
     [--repl-ping-replica-period <seconds>] [--repl-backlog-ttl <seconds>] \
     [--repl-backlog-size <bytes>] \
     [--min-replicas-to-write <number>] [--min-replicas-max-lag <seconds>] \
@@ -546,6 +549,7 @@ impl Drop for Locked {
         room::count_keys(self.number / SHARDS, self.count_new());
         if !self.dirty.is_empty() || !self.ended.is_empty() {
             let mut changes = Changes::default();
+            changes.is_apart = backlog::is_on() && self.has_only_removed();
             changes.collect(self);
             changes.send();
         }
@@ -610,6 +614,9 @@ impl Locks {
     fn finish(&mut self) {
         if self.tables.is_empty() && self.changes.is_empty() {
             return;
+        }
+        if replicas::are_all_of_valkey() {
+            self.tables.values_mut().for_each(Table::remove_past);
         }
         self.collect();
         self.changes.send();
@@ -2457,6 +2464,7 @@ fn main() -> Result<()> {
         *hold(&PASSWORD) = password;
     }
     user_file::load_first()?;
+    renamed::start();
     let is_safe = users::needs_login() || addresses.iter().all(IpAddr::is_loopback);
     is_safe.then_some(()).ok_or(PASSWORD_NEEDED)?;
     replicas::PORT.store(port.get(), Relaxed);
@@ -2578,6 +2586,10 @@ impl Arguments {
             "replicaof" => {
                 self.primary = Some(values.try_into().ok()?);
                 return Some(());
+            }
+            "rename-command" => {
+                let [from, to]: &[String; 2] = values.as_slice().try_into().ok()?;
+                return renamed::rename(from, to);
             }
             _ => {}
         }
@@ -3026,6 +3038,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             };
             read.map(|read| request = meter.expect_length(read))
         };
+        renamed::restore(&mut request);
         client.follow_users();
         let mut writing = None;
         let mut is_plain = false;
@@ -3825,6 +3838,7 @@ async fn answer(
         && !client.is_silent()
         && client.tracker.is_none()
         && !events::is_on()
+        && !replicas::are_all_of_valkey()
     {
         counts::add(COMMANDS, 1);
         let mut is_sent = false;
@@ -3962,6 +3976,7 @@ fn run_noted(
     let repeated = Repeated::read(name, request, held);
     let deleted = Deleted::read(name, request, held);
     let texts = Texts::read(name, request, held);
+    let holds_ended = valkey_words::hold_ended(name, request, held).is_some();
     let watch = events::Watch::start(name, request, held);
     let done = run_command(name, request, client, held, replies);
     watch.into_iter().for_each(events::Watch::end);
@@ -3969,6 +3984,7 @@ fn run_noted(
     repeated.and_then(|repeated| repeated.note(held));
     deleted.and_then(|deleted| deleted.note(held));
     texts.and_then(|texts| texts.note(held));
+    held.is_noted_later &= !holds_ended;
     done
 }
 
@@ -4986,16 +5002,18 @@ fn check_client_name(name: &[u8]) -> std::result::Result<(), &'static str> {
 
 fn describe_server(Client { id, protocol, .. }: &Client) -> Vec<u8> {
     let version = env!("CARGO_PKG_VERSION");
-    let start = if *protocol == 3 { "%6" } else { "*12" };
+    let zone = zone::describe();
+    let count = 6 + usize::from(!zone.is_empty());
+    let (kind, size) = [('*', 2), ('%', 1)][usize::from(*protocol == 3)];
     let fields = [
-        start,
+        &format!("{kind}{}", count * size),
         "$6\r\nserver\r\n$7\r\nhotkeep",
         &format!("$7\r\nversion\r\n${}\r\n{version}", version.len()),
         &format!("$5\r\nproto\r\n:{protocol}\r\n$2\r\nid\r\n:{id}"),
         &format!("$4\r\nmode\r\n${}\r\n{}", mode().len(), mode()),
         "$4\r\nrole\r\n$6\r\nmaster\r\n",
     ];
-    fields.join("\r\n").into_bytes()
+    [fields.join("\r\n").into_bytes(), zone].concat()
 }
 
 fn wrong_number(name: &[u8], replies: &mut Vec<u8>) {

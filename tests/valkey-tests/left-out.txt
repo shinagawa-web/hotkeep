@@ -133,9 +133,6 @@ introspection: CLIENT command unhappy path coverage
 introspection: CLIENT LIST with IPv6 filter
 introspection: CLIENT LIST with IPv6 negative filter
 
-# Needs CONFIG REWRITE
-introspection-2: COMMAND LIST FILTERBY PATTERN - list all commands/subcommands
-
 # Needs the event expire-cycle of LATENCY, with the setting lazyfree-lazy-expire
 latency-monitor: LATENCY of expire events are correctly collected
 
