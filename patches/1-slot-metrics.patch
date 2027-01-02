@@ -1,0 +1,885 @@
+From 89a90078cf5786d1712c048bd4c387cce177c24e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 03:45:25 +0000
+Subject: [PATCH 2/2] Count the time and bytes of slots for CLUSTER SLOT-STATS
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0136vKdPSdKFgFxVbBsq1rkH
+---
+ src/channels.rs                               |   8 +-
+ src/cluster.rs                                |   3 +-
+ src/counts.rs                                 |   6 +-
+ src/main.rs                                   |  36 ++++--
+ src/measures.rs                               |  81 +++++++++++++-
+ src/operating.rs                              |  28 ++++-
+ src/replicas.rs                               |  19 +++-
+ src/scripts.rs                                |   1 +
+ src/server.rs                                 |   6 +-
+ src/settings.rs                               |   3 +-
+ src/slot_commands.rs                          |  63 ++++++-----
+ src/slot_stats.rs                             | 105 ++++++++++++++++++
+ .../tests/cluster_slot_metrics.planned        |   0
+ .../tests/cluster_slot_metrics.rs             |   0
+ 14 files changed, 305 insertions(+), 54 deletions(-)
+ create mode 100644 src/slot_stats.rs
+ rename tests/{pending => required}/tests/cluster_slot_metrics.planned (100%)
+ rename tests/{pending => required}/tests/cluster_slot_metrics.rs (100%)
+
+diff --git a/src/channels.rs b/src/channels.rs
+index 0d61adc..04db6ce 100644
+--- a/src/channels.rs
++++ b/src/channels.rs
+@@ -10,9 +10,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+ use tokio::task::AbortHandle;
+ 
+ use crate::clients::{Client, MONITOR};
+-use crate::measures::{MONITORED, change_flag, hold};
++use crate::measures::{self, MONITORED, change_flag, hold};
+ use crate::slots::find_slot;
+-use crate::{ERROR_LIMIT, Key, REPLIES_LIMIT, bulk, bulks, missing, scan, shorten};
++use crate::{ERROR_LIMIT, Key, REPLIES_LIMIT, bulk, bulks, missing, scan, shorten, slot_stats};
+ 
+ const WAITING_LIMIT: usize = 32 * 1024 * 1024;
+ const MESSAGE_MEMORY: usize = 64;
+@@ -312,6 +312,10 @@ pub fn publish_sharded(channel: &[u8], text: &[u8], replies: &mut Vec<u8>) -> Op
+     if let Some(subscribers) = subscribers {
+         let message = build(&[b"smessage", channel, text])?;
+         subscribers.values().for_each(|one| one.send(&message));
++        if measures::counts_slots() {
++            let length = (message.len() + 1) * subscribers.len();
++            slot_stats::add(slot_stats::SENT, find_slot(channel), length as u64);
++        }
+     }
+     let receivers = subscribers.map_or(0, BTreeMap::len);
+     write!(replies, ":{receivers}\r\n").ok()
+diff --git a/src/cluster.rs b/src/cluster.rs
+index e2793a6..679fc56 100644
+--- a/src/cluster.rs
++++ b/src/cluster.rs
+@@ -24,7 +24,7 @@ use crate::slots::{SLOTS, find_slot};
+ use crate::{
+     Key, Locks, NOT_A_NUMBER, Outcome, PASSWORD, SHARDS, SYNTAX_ERROR, blocking, bulk, bulks,
+     channels, commands, hash_key, keys, lock_shard, migrate, now, parse_number, random, replicas,
+-    scripts, show_text, write_integer,
++    scripts, show_text, slot_stats, write_integer,
+ };
+ 
+ pub const MESSAGE: &[u8] = b"HOTKEEPMESSAGE";
+@@ -619,6 +619,7 @@ fn change_slots(slots: &[usize], held: &mut Locks) -> Option<()> {
+     let ended = ended.filter(|slot| state.ends_channels(*slot)).collect();
+     drop(state);
+     channels::end_sharded(&ended)?;
++    slot_stats::forget(ended.into_iter());
+     for (slot, count) in slots.iter().zip(counts) {
+         keys::remove_from(*slot, count, held)?;
+     }
+diff --git a/src/counts.rs b/src/counts.rs
+index 9c53cf0..27cc524 100644
+--- a/src/counts.rs
++++ b/src/counts.rs
+@@ -13,7 +13,10 @@ use tokio::io::{AsyncRead, ReadBuf};
+ use tokio::net::tcp::ReadHalf;
+ 
+ use crate::measures::{self, hold};
+-use crate::{DATABASES, Key, Locks, NEVER, calls, commands, hash_key, lock_shard, now, room};
++use crate::slots::SLOTS;
++use crate::{
++    DATABASES, Key, Locks, NEVER, calls, commands, hash_key, lock_shard, now, room, slot_stats,
++};
+ 
+ pub const HITS: usize = 0;
+ pub const MISSES: usize = 1;
+@@ -261,6 +264,7 @@ pub fn of_command(command: usize) -> [u64; OF_COMMAND] {
+ pub fn reset() {
+     calls::forget_errors();
+     measures::forget_times();
++    slot_stats::forget(0..SLOTS);
+     *hold(&BEFORE) = sums(0);
+     hold(&RATE).samples = [0; RATE_SAMPLES];
+ }
+diff --git a/src/main.rs b/src/main.rs
+index 355c06a..f139515 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -51,6 +51,7 @@ use path_hashes::PathHash;
+ use reader::Reader;
+ use repeated::Repeated;
+ use replicas::Changes;
++use slot_stats::Counted;
+ use slots::{SLOTS, find_slot};
+ use sorted_set::SortedSet;
+ use stream::Stream;
+@@ -126,6 +127,7 @@ mod sets;
+ mod settings;
+ mod shared_hyperloglog;
+ mod slot_commands;
++mod slot_stats;
+ mod slots;
+ mod sort;
+ mod sorted_set;
+@@ -155,7 +157,8 @@ type Outcome<T> = std::result::Result<T, &'static str>;
+ const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
+     [--cluster-enabled yes|no] [--cluster-port <port>] [--cluster-config-file <name>] \
+     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
+-    [--cluster-allow-replica-migration yes|no] [--enable-debug-command yes|no] \
++    [--cluster-allow-replica-migration yes|no] [--cluster-slot-stats-enabled yes|no] \
++    [--enable-debug-command yes|no] \
+     [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \
+     [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
+     volatile-random|volatile-ttl|noeviction]";
+@@ -921,6 +924,8 @@ impl Transaction {
+         let line = mem::take(&mut client.line);
+         let mut started = Instant::now();
+         let mut called = Vec::with_capacity(self.requests.len());
++        let mut counted = Counted::read(&self.requests);
++        let begin = replies.len();
+         while let Some((name, mut request)) = self.requests.pop_front() {
+             if measures::uses_times(&name) {
+                 measures::share_time(started, &mem::take(&mut called));
+@@ -939,6 +944,7 @@ impl Transaction {
+             if let Some(inner) = inner {
+                 measures::show_line(client, client.database, client.address);
+                 inner.note(&name, &request, client, replies.len() - before);
++                counted.note(replies.len() - begin);
+             }
+             if client.migration.is_some() {
+                 self.shards = held.tables.numbers().collect();
+@@ -948,6 +954,7 @@ impl Transaction {
+         }
+         client.line = line;
+         measures::share_time(started, &called);
++        counted.end();
+         Some(())
+     }
+ }
+@@ -2393,6 +2400,7 @@ fn main() -> Result<()> {
+     replicas::PORT.store(port.get(), Relaxed);
+     let links = settings.map(|settings| cluster::start(port.get(), settings));
+     let links = links.transpose()?;
++    slot_stats::switch(slot_stats::is_on());
+     open(0);
+     saving::load()?;
+     cluster::remove_unowned();
+@@ -2486,6 +2494,7 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
+                     "--cluster-enabled",
+                     "--cluster-require-full-coverage",
+                     "--cluster-allow-replica-migration",
++                    "--cluster-slot-stats-enabled",
+                     "--enable-debug-command",
+                 ];
+                 let is_known = switches.contains(&name) && ["yes", "no"].contains(&value.as_str());
+@@ -2494,6 +2503,9 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
+                 if words == ["--enable-debug-command", "yes"] {
+                     operating::DEBUG_ALLOWED.get_or_init(|| ());
+                 }
++                if name == "--cluster-slot-stats-enabled" {
++                    slot_stats::switch(value == "yes");
++                }
+                 is_cluster |= words == ["--cluster-enabled", "yes"];
+                 settings.needs_all_slots &= words != ["--cluster-require-full-coverage", "no"];
+                 settings.joins_takers &= words != ["--cluster-allow-replica-migration", "no"];
+@@ -2864,7 +2876,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
+             let limit = transaction
+                 .as_ref()
+                 .map_or(REQUEST_LIMIT, |open| open.memory_left);
+-            let mut next = Box::pin(read_request((&mut input).take(limit), logged_in));
++            let mut next = Box::pin(read_measured((&mut input).take(limit), logged_in));
+             let read = match poll_fn(|context| Poll::Ready(next.as_mut().poll(context))).await {
+                 Poll::Ready(read) => read,
+                 Poll::Pending => loop {
+@@ -2880,7 +2892,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
+                     client.listed.note_use(Instant::now());
+                 },
+             };
+-            read.map(|read| request = read)
++            read.map(|read| request = meter.expect_length(read))
+         };
+         let mut writing = None;
+         let mut is_plain = false;
+@@ -3207,15 +3219,25 @@ fn buffered_long_number<'a>(
+ }
+ 
+ async fn read_request(
+-    mut input: Take<impl AsyncBufRead + Unpin>,
++    input: Take<impl AsyncBufRead + Unpin>,
+     logged_in: bool,
+ ) -> io::Result<Vec<Key>> {
++    let (request, _) = read_measured(input, logged_in).await?;
++    Ok(request)
++}
++
++async fn read_measured(
++    mut input: Take<impl AsyncBufRead + Unpin>,
++    logged_in: bool,
++) -> io::Result<(Vec<Key>, Option<usize>)> {
+     if input.fill_buf().await?.first() != Some(&b'*') {
+         let line = read_until(&mut input, b'\n', "too big inline request").await?;
+         if line.contains(&0) {
+             return Err(protocol_error("embedded NUL byte in inline request"));
+         }
+-        return split_words(&line).ok_or_else(|| protocol_error("unbalanced quotes in request"));
++        let words = split_words(&line);
++        let words = words.ok_or_else(|| protocol_error("unbalanced quotes in request"))?;
++        return Ok((words, Some(line.len() + 1)));
+     }
+     let line = read_line(&mut input, "too big mbulk count string").await?;
+     let count = parse_number(&line[1..], i64::MIN..=COUNT_LIMIT)
+@@ -3233,14 +3255,14 @@ async fn read_request(
+         last.push(part);
+     }
+     if full.is_empty() {
+-        return Ok(last);
++        return Ok((last, None));
+     }
+     let mut request = Vec::with_capacity(full.len() * LIST_PIECE + last.len());
+     for piece in full {
+         request.extend(piece);
+     }
+     request.extend(last);
+-    Ok(request)
++    Ok((request, None))
+ }
+ 
+ async fn read_part(
+diff --git a/src/measures.rs b/src/measures.rs
+index 79603ea..9deb8e9 100644
+--- a/src/measures.rs
++++ b/src/measures.rs
+@@ -11,12 +11,15 @@ use crate::calls;
+ use crate::clients::{self, Client};
+ use crate::commands::{self, Shards};
+ use crate::counts::add_to_command;
+-use crate::{Key, NAME_LIMIT, PASSWORD, REPLIES_LIMIT, channels, parse_number, random};
++use crate::{
++    Key, NAME_LIMIT, PASSWORD, QUEUED, REPLIES_LIMIT, channels, parse_number, random, slot_stats,
++};
+ 
+ pub const MONITORED: u8 = 1;
+ pub const ALL_TIMED: u8 = 2;
+ pub const HOT_KEYS: u8 = 4;
+ pub const ASLEEP: u8 = 8;
++pub const SLOTS_COUNTED: u8 = 16;
+ 
+ const SHOWN_ARGUMENTS: usize = 32;
+ const SHOWN_LENGTH: usize = 128;
+@@ -27,6 +30,8 @@ const BUCKETS: usize = 32;
+ const KNOWN_LIMIT: usize = 32;
+ const BUFFER: i64 = 8192;
+ const LENGTH_LINE: usize = 8;
++const MISSING_LENGTH: usize = b"*-1\r\n".len();
++const MULTI: &[u8] = b"*1\r\n$5\r\nMULTI\r\n";
+ const KEYS_REFUSED: &[u8] = b"-ERR Replica can't interact with the keyspace\r\n";
+ 
+ static FLAGS: AtomicU8 = AtomicU8::new(0);
+@@ -130,12 +135,21 @@ struct Watched {
+     is_kept: bool,
+     is_valid: bool,
+     was_open: bool,
++    place: Option<Place>,
++}
++
++#[derive(Clone, Copy)]
++struct Place {
++    slot: Option<usize>,
++    length: usize,
++    is_exec: bool,
+ }
+ 
+ pub struct Inner {
+     started: Instant,
+     size: usize,
+     arguments: Option<Vec<Key>>,
++    slot: Option<Option<usize>>,
+ }
+ 
+ struct Counted {
+@@ -169,6 +183,8 @@ pub struct Meter {
+     known: Vec<Counted>,
+     kept: Kept,
+     watched: Option<Watched>,
++    length: Option<usize>,
++    before_wait: Option<Duration>,
+ }
+ 
+ impl Setting {
+@@ -222,6 +238,10 @@ pub fn is_monitored() -> bool {
+     FLAGS.load(Relaxed) & MONITORED != 0
+ }
+ 
++pub fn counts_slots() -> bool {
++    FLAGS.load(Relaxed) & SLOTS_COUNTED != 0
++}
++
+ pub fn sleep_for_all(time: Duration) {
+     let held = hold(&SLEEP);
+     change_flag(ASLEEP, true);
+@@ -440,7 +460,8 @@ pub fn watch_inner(
+     client: &mut Client,
+ ) -> Option<Inner> {
+     let is_small = LARGE.load(Relaxed) as u64 >= size.max(BUFFER as usize) as u64;
+-    let is_plain = FLAGS.load(Relaxed) == 0 && is_small;
++    let flags = FLAGS.load(Relaxed);
++    let is_plain = flags == 0 && is_small;
+     if is_plain && (is_quick(name) || is_quick_inside(name)) {
+         return None;
+     }
+@@ -450,6 +471,7 @@ pub fn watch_inner(
+     Some(Inner {
+         arguments: (!is_plain || commands::is_write(name)).then(|| trim(name, request)),
+         size,
++        slot: (flags & SLOTS_COUNTED != 0).then(|| slot_stats::find_used(name, request)),
+         started: Instant::now(),
+     })
+ }
+@@ -528,6 +550,14 @@ fn shorten_word(word: &[u8]) -> u64 {
+ }
+ 
+ impl Inner {
++    pub fn note_slot(&self, reply: usize, in_one_slot: bool) {
++        if let Some(Some(slot)) = self.slot {
++            slot_stats::add(slot_stats::SENT, slot, reply as u64);
++        }
++        let used = self.slot.map(|slot| slot.filter(|_| in_one_slot));
++        slot_stats::choose(used);
++    }
++
+     pub fn note(self, name: &[u8], request: &[Key], client: &Client, reply: usize) {
+         let spent = self.started.elapsed().as_micros() as u64;
+         let values = [spent, self.size as u64, reply as u64];
+@@ -570,6 +600,11 @@ impl Meter {
+         self.started = None;
+     }
+ 
++    pub fn expect_length(&mut self, (request, length): (Vec<Key>, Option<usize>)) -> Vec<Key> {
++        self.length = length;
++        request
++    }
++
+     pub fn expect_long(&mut self) {
+         self.is_long = true;
+         self.last = 0;
+@@ -703,6 +738,7 @@ impl Meter {
+                 is_kept: !known.is_unchanged,
+                 is_valid: known.lengths.contains(&request.len()),
+                 was_open,
++                place: None,
+             };
+         }
+         let found = find_name(&request[0]);
+@@ -717,6 +753,7 @@ impl Meter {
+             is_kept: true,
+             is_valid: commands::find(name).is_some_and(|found| found.1.contains(&request.len())),
+             was_open,
++            place: None,
+         }
+     }
+ 
+@@ -728,7 +765,8 @@ impl Meter {
+         client: &mut Client,
+         replies: &mut Vec<u8>,
+     ) -> bool {
+-        let watched = self.recognize(request, was_open, client);
++        let mut watched = self.recognize(request, was_open, client);
++        let length = self.length.take();
+         let name = &watched.name.0[..watched.name.1];
+         if watched.is_kept {
+             self.kept.keep(request);
+@@ -748,6 +786,14 @@ impl Meter {
+                 self.watched = Some(watched);
+                 return true;
+             }
++            if flags & SLOTS_COUNTED != 0 {
++                slot_stats::choose(None);
++                watched.place = Some(Place {
++                    slot: slot_stats::find_used(name, request),
++                    length: length.unwrap_or_else(|| slot_stats::find_length(request)),
++                    is_exec: name == b"EXEC",
++                });
++            }
+             if flags & MONITORED != 0 {
+                 client.line = prepare_line(name, request);
+             }
+@@ -785,6 +831,7 @@ impl Meter {
+         }
+         show_line(client, client.database, client.address);
+         if client.waiting.is_some() {
++            self.before_wait = self.started.map(|started| started.elapsed());
+             self.pause();
+             return;
+         }
+@@ -793,6 +840,16 @@ impl Meter {
+         let now = Instant::now();
+         let spent = now - self.started.unwrap_or(now);
+         self.begin(now, client);
++        let place = watched.as_ref().and_then(|watched| watched.place);
++        if let Some(place) = place {
++            self.note_slot(
++                place,
++                spent,
++                reply * usize::from(!client.is_silent()),
++                is_queued,
++            );
++        }
++        self.before_wait = None;
+         self.note_times(watched.as_ref(), spent);
+         note_spike(spent);
+         let size = watched.as_ref().map_or(0, |watched| watched.size);
+@@ -808,6 +865,24 @@ impl Meter {
+         }
+     }
+ 
++    fn note_slot(&self, place: Place, spent: Duration, reply: usize, is_queued: bool) {
++        let slot = slot_stats::take_chosen().unwrap_or(place.slot);
++        let Some(slot) = slot else {
++            return;
++        };
++        if is_queued {
++            let received = place.length * usize::from(reply == QUEUED.len());
++            slot_stats::add_request(slot, Duration::ZERO, received, 0);
++        } else if let Some(before) = self.before_wait {
++            let is_served = usize::from(reply > MISSING_LENGTH);
++            let (received, sent) = (place.length * is_served, reply * is_served);
++            slot_stats::add_request(slot, before + spent, received, sent);
++        } else if !self.is_left_out {
++            let received = place.length + MULTI.len() * usize::from(place.is_exec);
++            slot_stats::add_request(slot, spent, received, reply);
++        }
++    }
++
+     fn note_counted(&mut self) {
+         let now = Instant::now();
+         let spent = now - self.started.replace(now).unwrap_or(now);
+diff --git a/src/operating.rs b/src/operating.rs
+index c161a65..d832589 100644
+--- a/src/operating.rs
++++ b/src/operating.rs
+@@ -12,7 +12,8 @@ use crate::{
+     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
+     bulks, calls, channels, commands, digests, events, hash_key, help, importing, keys,
+     latency_graph, limits, lock_shard, missing, now, parse_number, read_memory_limit,
+-    read_memory_policy, replicas, set_kind, settings, shorten, show_text, uses, wrong_number,
++    read_memory_policy, replicas, set_kind, settings, shorten, show_text, slot_stats, uses,
++    wrong_number,
+ };
+ 
+ pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
+@@ -42,7 +43,8 @@ const AFTER_ATTRIBUTE: &str = "$39\r\nSome real reply following the attribute\r\
+ const WITH_PUSH: &str = "$40\r\nSome real reply following the push reply\r\n\
+     >2\r\n$16\r\nserver-cpu-usage\r\n:42\r\n";
+ const BIG_NUMBER: &str = "1234567999999999999999999999999999999";
+-const OTHER_SETTINGS: [&str; 13] = [
++const OTHER_SETTINGS: [&str; 14] = [
++    "cluster-slot-stats-enabled",
+     "import-mode",
+     "lua-time-limit",
+     "masterauth",
+@@ -168,11 +170,19 @@ fn refuse_repeats(pairs: &[Key]) -> Result<(), String> {
+     Ok(())
+ }
+ 
++fn read_switch(value: &[u8], start: &str) -> Result<bool, String> {
++    let is_on = value.eq_ignore_ascii_case(b"yes");
++    let is_known = is_on || value.eq_ignore_ascii_case(b"no");
++    let error = format!("{start}argument must be 'yes' or 'no'\r\n");
++    is_known.then_some(is_on).ok_or(error)
++}
++
+ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
+     refuse_repeats(pairs)?;
+     let mut changes = Vec::new();
+     let (mut password, mut memory_limit, mut memory_policy) = (None, None, None);
+     let (mut chosen, mut imports, mut preferred, mut logins) = (None, None, None, Vec::new());
++    let mut counts_slots = None;
+     for pair in pairs.chunks(2) {
+         let name = String::from_utf8_lossy(&pair[0]).to_lowercase();
+         let value = pair.get(1);
+@@ -207,10 +217,13 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
+         if name == "import-mode"
+             && let Some(value) = value
+         {
+-            let is_on = value.eq_ignore_ascii_case(b"yes");
+-            let is_known = is_on || value.eq_ignore_ascii_case(b"no");
+-            let error = format!("{start}argument must be 'yes' or 'no'\r\n");
+-            imports = Some(is_known.then_some(is_on).ok_or(error)?);
++            imports = Some(read_switch(value, &start)?);
++            continue;
++        }
++        if name == slot_stats::SETTING
++            && let Some(value) = value
++        {
++            counts_slots = Some(read_switch(value, &start)?);
+             continue;
+         }
+         if name == "requirepass" {
+@@ -251,6 +264,9 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
+     if let Some(imports) = imports {
+         importing::switch(imports);
+     }
++    if let Some(is_on) = counts_slots {
++        slot_stats::switch(is_on);
++    }
+     if let Some(password) = password {
+         *hold(&PASSWORD) = password.to_vec();
+     }
+diff --git a/src/replicas.rs b/src/replicas.rs
+index bdcb799..ac78d0b 100644
+--- a/src/replicas.rs
++++ b/src/replicas.rs
+@@ -28,9 +28,9 @@ use crate::reader::Reader;
+ use crate::{
+     BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
+     Transaction, View, blocking, bulk, bulks, cluster, commands, database_count, failover,
+-    find_shard, functions, hash_key, hold, importing, keys, now, operating, parse_number, pause,
+-    random, read_buffered, read_line, read_request, send, shard_count, valkey_copy, values,
+-    write_integer,
++    find_shard, functions, hash_key, hold, importing, keys, measures, now, operating, parse_number,
++    pause, random, read_buffered, read_line, read_request, send, shard_count, slot_stats,
++    valkey_copy, values, write_integer,
+ };
+ 
+ pub const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
+@@ -142,6 +142,7 @@ pub struct Changes {
+     databases: Option<[usize; 2]>,
+     texts: Vec<u8>,
+     text_count: usize,
++    slot: usize,
+ }
+ 
+ pub struct Link<'a> {
+@@ -241,6 +242,7 @@ impl Changes {
+     }
+ 
+     pub fn collect(&mut self, table: &mut Table) {
++        self.slot = table.number % SHARDS;
+         self.collect_ended(table);
+         if table.dirty.is_empty() {
+             return;
+@@ -265,7 +267,11 @@ impl Changes {
+             self.bytes = bytes;
+         }
+         if self.count > 0 {
+-            send_to_all(self.bytes, self.databases);
++            let length = self.bytes.len();
++            let count = send_to_all(self.bytes, self.databases).unwrap_or_default();
++            if measures::counts_slots() {
++                slot_stats::add(slot_stats::SENT, self.slot, (length * count) as u64);
++            }
+         }
+     }
+ }
+@@ -470,7 +476,7 @@ fn change_replicas<T>(change: impl FnOnce(&mut BTreeMap<u64, Replica>) -> T) ->
+     Some(result)
+ }
+ 
+-fn send_to_all(bytes: Vec<u8>, databases: Option<[usize; 2]>) {
++fn send_to_all(bytes: Vec<u8>, databases: Option<[usize; 2]>) -> Option<usize> {
+     let length = bytes.len();
+     change_replicas(|replicas| {
+         let position = POSITION.fetch_add(length as u64, Relaxed) + length as u64;
+@@ -484,7 +490,8 @@ fn send_to_all(bytes: Vec<u8>, databases: Option<[usize; 2]>) {
+             let _ = replica.queue.send(message.clone());
+             waiting <= QUEUE_LIMIT
+         });
+-    });
++        replicas.len()
++    })
+ }
+ 
+ pub fn are_there() -> bool {
+diff --git a/src/scripts.rs b/src/scripts.rs
+index 7f5a1cd..79bc8d2 100644
+--- a/src/scripts.rs
++++ b/src/scripts.rs
+@@ -1515,6 +1515,7 @@ impl Run<'_> {
+         };
+         if let Some(inner) = inner.filter(|_| answered.is_some()) {
+             measures::show_line(self.client, self.held.database, "lua");
++            inner.note_slot(reply.len(), self.in_one_slot);
+             inner.note(name, request, self.client, reply.len());
+         }
+         if named.place.is_none() && reply.starts_with(WRONG_NUMBER_START) {
+diff --git a/src/server.rs b/src/server.rs
+index 61db4c8..e6d4777 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -12,14 +12,15 @@ use crate::{
+     POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, channels, cluster, counts,
+     database_count, descriptions, documents, events, functions, hash_key, help, importing, limits,
+     lock_shard, measures, missing, operating, parse_number, replicas, saving, scan, scripts,
+-    settings, shorten, slot_commands, uses, wrong_number,
++    settings, shorten, slot_commands, slot_stats, uses, wrong_number,
+ };
+ 
+ const MANY: usize = usize::MAX;
+ const PATTERN_BYTES: &[u8] = b"*?[";
+-const OTHER_SETTINGS: [&str; 15] = [
++const OTHER_SETTINGS: [&str; 16] = [
+     "appendonly",
+     "cluster-databases",
++    "cluster-slot-stats-enabled",
+     "databases",
+     "dir",
+     "import-mode",
+@@ -232,6 +233,7 @@ fn read_setting(name: &str) -> String {
+         "masteruser" | "primaryuser" => replicas::show_user(),
+         "maxmemory" => MEMORY_LIMIT.load(Relaxed).to_string(),
+         "maxmemory-policy" => POLICY_NAMES[usize::from(POLICY.load(Relaxed))].into(),
++        slot_stats::SETTING => ["no", "yes"][usize::from(slot_stats::is_on())].into(),
+         "import-mode" => ["no", "yes"][usize::from(importing::is_on())].into(),
+         "notify-keyspace-events" => events::show(),
+         "priority-subnets" => limits::show_preferred(),
+diff --git a/src/settings.rs b/src/settings.rs
+index 3be5b2a..714dd0d 100644
+--- a/src/settings.rs
++++ b/src/settings.rs
+@@ -24,9 +24,10 @@ const ALIASES: [(&str, &str); 5] = [
+     ),
+     ("slowlog-max-len", "commandlog-slow-execution-max-len"),
+ ];
+-const OTHERS: [(&str, &str, &[&str]); 13] = [
++const OTHERS: [(&str, &str, &[&str]); 14] = [
+     ("appendonly", "bool", &["deny-loading"]),
+     ("cluster-databases", "numeric", &["immutable"]),
++    ("cluster-slot-stats-enabled", "bool", &[]),
+     ("databases", "numeric", &["immutable"]),
+     ("dir", "special", &["protected", "deny-loading"]),
+     ("import-mode", "bool", &["debug"]),
+diff --git a/src/slot_commands.rs b/src/slot_commands.rs
+index 64d8e55..8fadce3 100644
+--- a/src/slot_commands.rs
++++ b/src/slot_commands.rs
+@@ -4,14 +4,23 @@ use std::ops::RangeInclusive;
+ 
+ use crate::cluster::{NOT_A_SLOT, list_served, map, read_slot};
+ use crate::slots::SLOTS;
+-use crate::{Key, Locks, Outcome, SYNTAX_ERROR, keys, parse_number};
++use crate::{Key, Locks, Outcome, SYNTAX_ERROR, keys, parse_number, slot_stats};
+ 
++const METRICS: [&str; 4] = [
++    "key-count",
++    "cpu-usec",
++    "network-bytes-in",
++    "network-bytes-out",
++];
+ const BAD_METRIC: &str = "-ERR Unrecognized sort metric for ORDERBY.\r\n";
+ const BAD_LIMIT: &str =
+     "-ERR Limit has to lie in between 1 and 16384 (maximum number of slots).\r\n";
+ const TWICE: &str = "-ERR Multiple filters of the same type are disallowed.\r\n";
+ 
++type Row = (usize, [u64; 4]);
++
+ struct Order {
++    metric: usize,
+     limit: usize,
+     is_rising: bool,
+ }
+@@ -56,9 +65,14 @@ fn read_range(first: &[u8], last: &[u8]) -> Result<RangeInclusive<usize>, String
+     (first <= last).then_some(first..=last).ok_or(error)
+ }
+ 
++fn list_metrics() -> &'static [&'static str] {
++    &METRICS[..[1, METRICS.len()][usize::from(slot_stats::is_on())]]
++}
++
+ fn read_order(metric: &[u8], mut options: &[Key]) -> Outcome<Order> {
+-    let is_known = metric.eq_ignore_ascii_case(b"key-count");
+-    is_known.then_some(()).ok_or(BAD_METRIC)?;
++    let mut shown = list_metrics().iter();
++    let metric = shown.position(|name| metric.eq_ignore_ascii_case(name.as_bytes()));
++    let metric = metric.ok_or(BAD_METRIC)?;
+     let (mut limit, mut is_rising) = (None, None);
+     while let [option, rest @ ..] = options {
+         let (is_new, rest) = match (&*option.to_ascii_uppercase(), rest) {
+@@ -74,6 +88,7 @@ fn read_order(metric: &[u8], mut options: &[Key]) -> Outcome<Order> {
+         options = rest;
+     }
+     Ok(Order {
++        metric,
+         limit: limit.unwrap_or(SLOTS),
+         is_rising: is_rising.unwrap_or(false),
+     })
+@@ -93,22 +108,23 @@ fn read_wanted(word: &Key, words: &[Key]) -> Result<Wanted, String> {
+     }
+ }
+ 
+-fn count_keys(slots: Vec<usize>, held: &mut Locks) -> Option<Vec<(usize, usize)>> {
+-    let counts = slots.into_iter().map(|slot| {
+-        let count = keys::read_present(slot, held, |table| table.rows.items.len());
+-        Some((slot, count?))
++fn read_rows(slots: Vec<usize>, held: &mut Locks) -> Option<Vec<Row>> {
++    let rows = slots.into_iter().map(|slot| {
++        let count = keys::read_present(slot, held, |table| table.rows.items.len())?;
++        let [spent, received, sent] = slot_stats::read(slot);
++        Some((slot, [count as u64, spent, received, sent]))
+     });
+-    counts.collect()
++    rows.collect()
+ }
+ 
+ impl Order {
+-    fn sort(&self, counts: &mut Vec<(usize, usize)>) {
++    fn sort(&self, rows: &mut Vec<Row>) {
+         if self.is_rising {
+-            counts.sort_by_key(|(_, count)| *count);
++            rows.sort_by_key(|(_, counts)| counts[self.metric]);
+         } else {
+-            counts.sort_by_key(|(_, count)| Reverse(*count));
++            rows.sort_by_key(|(_, counts)| Reverse(counts[self.metric]));
+         }
+-        counts.truncate(self.limit);
++        rows.truncate(self.limit);
+     }
+ }
+ 
+@@ -118,19 +134,16 @@ fn write_stats(
+     held: &mut Locks,
+     replies: &mut Vec<u8>,
+ ) -> Option<()> {
+-    let mut counts = count_keys(list_served(wanted.slots)?, held)?;
+-    wanted
+-        .order
+-        .iter()
+-        .for_each(|order| order.sort(&mut counts));
+-    let head = map(protocol, 1);
+-    write!(replies, "*{}\r\n", counts.len()).ok()?;
+-    for (slot, count) in counts {
+-        write!(
+-            replies,
+-            "*2\r\n:{slot}\r\n{head}$9\r\nkey-count\r\n:{count}\r\n"
+-        )
+-        .ok()?;
++    let mut rows = read_rows(list_served(wanted.slots)?, held)?;
++    wanted.order.iter().for_each(|order| order.sort(&mut rows));
++    let metrics = list_metrics();
++    let head = map(protocol, metrics.len());
++    write!(replies, "*{}\r\n", rows.len()).ok()?;
++    for (slot, counts) in rows {
++        write!(replies, "*2\r\n:{slot}\r\n{head}").ok()?;
++        for (name, count) in metrics.iter().zip(counts) {
++            write!(replies, "${}\r\n{name}\r\n:{count}\r\n", name.len()).ok()?;
++        }
+     }
+     Some(())
+ }
+diff --git a/src/slot_stats.rs b/src/slot_stats.rs
+new file mode 100644
+index 0000000..d322390
+--- /dev/null
++++ b/src/slot_stats.rs
+@@ -0,0 +1,105 @@
++use std::cell::Cell;
++use std::collections::VecDeque;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++use std::time::Duration;
++
++use crate::measures::{self, SLOTS_COUNTED};
++use crate::slots::{SLOTS, find_slot};
++use crate::{Key, Name, cluster, commands, replicas};
++
++pub const SETTING: &str = "cluster-slot-stats-enabled";
++pub const SPENT: usize = 0;
++pub const RECEIVED: usize = 1;
++pub const SENT: usize = 2;
++
++static IS_ON: AtomicBool = AtomicBool::new(false);
++static COUNTS: [[AtomicU64; SLOTS]; 3] = [const { [const { AtomicU64::new(0) }; SLOTS] }; 3];
++
++pub struct Counted {
++    is_on: bool,
++    slot: Option<usize>,
++    head: usize,
++}
++
++thread_local! {
++    static CHOSEN: Cell<Option<Option<usize>>> = const { Cell::new(None) };
++}
++
++impl Counted {
++    pub fn read(requests: &VecDeque<(Name, Vec<Key>)>) -> Counted {
++        let is_on = measures::counts_slots() && !replicas::is_applying();
++        let mut used = requests.iter().filter(|_| is_on);
++        Counted {
++            is_on,
++            slot: used.find_map(|(name, request)| find_used(name, request)),
++            head: count_line(requests.len()),
++        }
++    }
++
++    pub fn note(&mut self, written: usize) {
++        self.slot = self.slot.and(take_chosen().unwrap_or(self.slot));
++        if let Some(slot) = self.slot {
++            add(SENT, slot, (self.head + written) as u64);
++        }
++    }
++
++    pub fn end(self) {
++        choose(self.is_on.then_some(self.slot));
++    }
++}
++
++pub fn is_on() -> bool {
++    IS_ON.load(Relaxed)
++}
++
++pub fn switch(is_on: bool) {
++    IS_ON.store(is_on, Relaxed);
++    measures::change_flag(SLOTS_COUNTED, is_on && cluster::is_on());
++}
++
++pub fn add(kind: usize, slot: usize, count: u64) {
++    COUNTS[kind][slot].fetch_add(count, Relaxed);
++}
++
++pub fn read(slot: usize) -> [u64; 3] {
++    let [spent, received, sent] = COUNTS.each_ref().map(|counts| counts[slot].load(Relaxed));
++    [spent / 1000, received, sent]
++}
++
++pub fn forget(slots: impl Iterator<Item = usize>) {
++    for slot in slots {
++        COUNTS
++            .iter()
++            .for_each(|counts| counts[slot].store(0, Relaxed));
++    }
++}
++
++pub fn choose(slot: Option<Option<usize>>) {
++    CHOSEN.set(slot);
++}
++
++pub fn take_chosen() -> Option<Option<usize>> {
++    CHOSEN.take()
++}
++
++pub fn find_used(name: &[u8], request: &[Key]) -> Option<usize> {
++    let mut keys = commands::find_valid_keys(name, request)?;
++    keys.next().map(|key| find_slot(key))
++}
++
++fn count_line(number: usize) -> usize {
++    b"$\r\n".len() + number.checked_ilog10().unwrap_or(0) as usize + 1
++}
++
++pub fn find_length(request: &[Key]) -> usize {
++    let words = request
++        .iter()
++        .map(|word| count_line(word.len()) + word.len() + 2);
++    count_line(request.len()) + words.sum::<usize>()
++}
++
++pub fn add_request(slot: usize, spent: Duration, received: usize, sent: usize) {
++    add(SPENT, slot, spent.as_nanos() as u64);
++    add(RECEIVED, slot, received as u64);
++    add(SENT, slot, sent as u64);
++}
+diff --git a/tests/pending/tests/cluster_slot_metrics.planned b/tests/required/tests/cluster_slot_metrics.planned
+similarity index 100%
+rename from tests/pending/tests/cluster_slot_metrics.planned
+rename to tests/required/tests/cluster_slot_metrics.planned
+diff --git a/tests/pending/tests/cluster_slot_metrics.rs b/tests/required/tests/cluster_slot_metrics.rs
+similarity index 100%
+rename from tests/pending/tests/cluster_slot_metrics.rs
+rename to tests/required/tests/cluster_slot_metrics.rs
+-- 
+2.43.0
+

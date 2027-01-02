@@ -1,0 +1,454 @@
+From 941d6db333adda05decd12f1a62def6c6f9ba130 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 03:05:27 +0000
+Subject: [PATCH 6/7] Show host names and the chosen endpoints in clusters
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0136vKdMrauh91AfgCSuYnTT
+---
+ src/cluster.rs                                | 97 +++++++++++++++++--
+ src/cluster_state.rs                          | 52 +++++++++-
+ src/main.rs                                   |  5 +
+ src/operating.rs                              | 13 ++-
+ src/server.rs                                 |  6 +-
+ .../tests/cluster_host_names.planned          |  0
+ .../tests/cluster_host_names.rs               |  0
+ 7 files changed, 160 insertions(+), 13 deletions(-)
+ rename tests/{pending => required}/tests/cluster_host_names.planned (100%)
+ rename tests/{pending => required}/tests/cluster_host_names.rs (100%)
+
+diff --git a/src/cluster.rs b/src/cluster.rs
+index 7e7c1e2..5fd0354 100644
+--- a/src/cluster.rs
++++ b/src/cluster.rs
+@@ -23,8 +23,8 @@ use crate::measures::{NODE_TIMEOUT, SETTINGS, hold};
+ use crate::slots::{SLOTS, find_slot};
+ use crate::{
+     Key, Locks, NOT_A_NUMBER, Outcome, PASSWORD, SHARDS, SYNTAX_ERROR, blocking, bulk, bulks,
+-    channels, commands, hash_key, keys, lock_shard, migrate, now, parse_number, random, replicas,
+-    scripts, show_text, write_integer,
++    channels, commands, hash_key, keys, lock_shard, migrate, missing, now, parse_number, random,
++    replicas, scripts, show_text, write_integer,
+ };
+ 
+ pub const MESSAGE: &[u8] = b"HOTKEEPMESSAGE";
+@@ -66,6 +66,8 @@ const NOT_EMPTY: &str = "-ERR DB must be empty to perform CLUSTER FLUSHSLOTS.\r\
+ const BAD_ACTION: &str = "-ERR Invalid CLUSTER SETSLOT action or number of arguments. \
+     Try CLUSTER HELP\r\n";
+ 
++static HOST_NAME: Mutex<String> = Mutex::new(String::new());
++static ENDPOINT: AtomicU8 = AtomicU8::new(0);
+ static IS_ON: AtomicBool = AtomicBool::new(false);
+ static IS_HOLDING: AtomicBool = AtomicBool::new(false);
+ static CONTACT_UNTIL: AtomicU64 = AtomicU64::new(0);
+@@ -81,6 +83,18 @@ static OWNERS: [AtomicU8; SLOTS] = [const { AtomicU8::new(NOBODY) }; SLOTS];
+ static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+ static WRITING: Mutex<()> = Mutex::new(());
+ 
++pub const TEXT_SETTINGS: [&str; 2] = [
++    "cluster-announce-hostname",
++    "cluster-preferred-endpoint-type",
++];
++const ENDPOINTS: [&str; 3] = ["ip", "hostname", "unknown-endpoint"];
++const BY_ADDRESS: u8 = 0;
++const BY_NAME: u8 = 1;
++const LONGEST_NAME: usize = 255;
++const LONG_NAME: &str = "Hostnames must be less than 256 characters";
++const BAD_NAME: &str = "Hostnames may only contain alphanumeric characters, hyphens or dots";
++const BAD_ENDPOINT: &str =
++    "argument(s) must be one of the following: ip, hostname, unknown-endpoint";
+ const NOBODY: u8 = 0;
+ const STOPPED: u8 = 1;
+ const HERE: u8 = 2;
+@@ -108,6 +122,11 @@ pub struct Settings {
+     pub file: String,
+ }
+ 
++pub enum Text {
++    Name(String),
++    Endpoint(u8),
++}
++
+ pub struct Switch {
+     name: &'static str,
+     is_on: AtomicBool,
+@@ -198,13 +217,65 @@ pub fn read_switch(text: &[u8]) -> Result<bool, &'static str> {
+         .ok_or("argument must be 'yes' or 'no'")
+ }
+ 
++fn read_name(text: &[u8]) -> Result<Text, &'static str> {
++    (text.len() <= LONGEST_NAME)
++        .then_some(())
++        .ok_or(LONG_NAME)?;
++    let is_known = |byte: &u8| byte.is_ascii_alphanumeric() || b"-.".contains(byte);
++    text.iter().all(is_known).then_some(()).ok_or(BAD_NAME)?;
++    Ok(Text::Name(String::from_utf8_lossy(text).into()))
++}
++
++pub fn read_text(name: &str, text: &[u8]) -> Result<Text, &'static str> {
++    if name == TEXT_SETTINGS[0] {
++        return read_name(text);
++    }
++    let mut kinds = ENDPOINTS.iter();
++    let kind = kinds.position(|kind| text.eq_ignore_ascii_case(kind.as_bytes()));
++    Ok(Text::Endpoint(kind.ok_or(BAD_ENDPOINT)? as u8))
++}
++
++pub fn set_text(text: Text) {
++    match text {
++        Text::Name(name) => *hold(&HOST_NAME) = name,
++        Text::Endpoint(kind) => ENDPOINT.store(kind, Relaxed),
++    }
++}
++
++pub fn show_name() -> String {
++    hold(&HOST_NAME).clone()
++}
++
++pub fn show_endpoint() -> String {
++    ENDPOINTS[usize::from(ENDPOINT.load(Relaxed))].into()
++}
++
++fn find_endpoint(place: Place, name: &str) -> Option<String> {
++    match ENDPOINT.load(Relaxed) {
++        BY_ADDRESS => Some(place.show_address()),
++        BY_NAME => Some([name, "?"][usize::from(name.is_empty())].into()),
++        _ => None,
++    }
++}
++
++fn show_details(place: Place, name: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
++    let kind = ENDPOINT.load(Relaxed);
++    let has_address = kind != BY_ADDRESS;
++    let has_name = kind != BY_NAME && !name.is_empty();
++    let details = map(protocol, usize::from(has_address) + usize::from(has_name));
++    replies.extend(details.into_bytes());
++    let address = place.show_address();
++    bulks_alone(&["ip", &address][..2 * usize::from(has_address)], replies)?;
++    bulks_alone(&["hostname", name][..2 * usize::from(has_name)], replies)
++}
++
+ fn find_timeout() -> u64 {
+     let timeout = SETTINGS[NODE_TIMEOUT].get() as u64;
+     timeout.min(LONGEST_TIMEOUT)
+ }
+ 
+ pub fn follow_settings(held: &mut Locks) -> Option<()> {
+-    is_on().then(|| change(held, |_| Some(Vec::new())))?
++    is_on().then(|| change(held, |cluster| Some(cluster.tell_all())))?
+ }
+ 
+ impl Queue {
+@@ -273,6 +344,8 @@ impl State {
+         self.cluster.timeout = find_timeout();
+         self.cluster.needs_all_slots = NEEDS_ALL_SLOTS.is_on();
+         self.cluster.joins_takers = JOINS_TAKERS.is_on();
++        let me = self.cluster.me;
++        self.cluster.nodes.get_mut(&me)?.name = show_name();
+         let letters = work(&mut self.cluster)?;
+         self.renew();
+         IS_HOLDING.fetch_or(self.cluster.is_holding(), Relaxed);
+@@ -850,7 +923,7 @@ fn point_to(slot: usize, state: u8) -> Option<String> {
+         _ => return None,
+     };
+     let place = cluster.find_place(id)?;
+-    let address = place.show_address();
++    let address = find_endpoint(place, cluster.name_of(id)).unwrap_or_default();
+     Some(format!("-{word} {slot} {address}:{}\r\n", place.port))
+ }
+ 
+@@ -1191,7 +1264,6 @@ fn show_slots(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Option
+     });
+     let mut ranges = ranges.collect::<Vec<_>>();
+     ranges.sort_by_key(|(first, ..)| *first);
+-    let details = map(protocol, 0);
+     write_integer(b'*', ranges.len() as i64, replies);
+     for (first, last, id, place) in ranges {
+         let replicas = cluster.replicas_of(id).filter(|node| !node.failed);
+@@ -1202,10 +1274,14 @@ fn show_slots(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Option
+         write_integer(b':', last as i64, replies);
+         for (id, place) in nodes {
+             replies.extend(b"*4\r\n");
+-            bulk(place.show_address().as_bytes(), replies)?;
++            let name = cluster.name_of(id);
++            match find_endpoint(place, name) {
++                Some(endpoint) => bulk(endpoint.as_bytes(), replies)?,
++                None => missing(protocol, replies),
++            }
+             write_integer(b':', place.port.into(), replies);
+             bulk(id.to_string().as_bytes(), replies)?;
+-            replies.extend_from_slice(details.as_bytes());
++            show_details(place, name, protocol, replies)?;
+         }
+     }
+     Some(())
+@@ -1234,14 +1310,17 @@ fn show_shards(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Optio
+         }
+         write!(replies, "$5\r\nnodes\r\n*{}\r\n", nodes.len()).ok()?;
+         for node in nodes {
+-            replies.extend(map(protocol, 7).into_bytes());
++            let has_name = usize::from(!node.name.is_empty());
++            replies.extend(map(protocol, 7 + has_name).into_bytes());
+             let (id, address) = (node.id.to_string(), node.place.show_address());
+             let port = node.place.port;
+             let role = ["master", "replica"][usize::from(node.primary.is_some())];
+             let health = ["online", "fail"][usize::from(node.failed)];
+             bulks_alone(&["id", &id], replies)?;
+             write!(replies, "$4\r\nport\r\n:{port}\r\n").ok()?;
+-            bulks_alone(&["ip", &address, "endpoint", &address], replies)?;
++            let endpoint = find_endpoint(node.place, &node.name).unwrap_or_default();
++            bulks_alone(&["ip", &address, "endpoint", &endpoint], replies)?;
++            bulks_alone(&["hostname", &node.name][..2 * has_name], replies)?;
+             bulks_alone(&["role", role], replies)?;
+             let offset = [node.offset, cluster.offset][usize::from(node.id == cluster.me)];
+             write!(replies, "$18\r\nreplication-offset\r\n:{offset}\r\n").ok()?;
+diff --git a/src/cluster_state.rs b/src/cluster_state.rs
+index f86f3d4..5f3d1bd 100644
+--- a/src/cluster_state.rs
++++ b/src/cluster_state.rs
+@@ -36,6 +36,8 @@ const BY_HAND_TIME: u64 = 5000;
+ const ASK_AGAIN_PAUSE: u64 = 100;
+ const ELECTION_PAUSE: u64 = 500;
+ const RANK_PAUSE: u64 = 1000;
++const NAME_PART: usize = 20;
++const NAME_LEFT_OUT: u8 = 255;
+ const NO_SLOTS: [u8; SLOTS / 8] = [0; SLOTS / 8];
+ const EPOCH_WITH_OTHERS: &str = "-ERR The user can assign a config epoch only when the node \
+     does not know any other node.\r\n";
+@@ -66,6 +68,8 @@ pub struct Node {
+     answered: u64,
+     unproven_until: Option<u64>,
+     reports: BTreeMap<Id, u64>,
++    pub name: String,
++    reads_names: bool,
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -113,6 +117,8 @@ pub struct Message {
+     open: BTreeMap<u16, Open>,
+     gossip: Vec<Gossip>,
+     forgotten: Vec<Id>,
++    name: Option<String>,
++    reads_names: bool,
+ }
+ 
+ pub struct Letter {
+@@ -237,6 +243,8 @@ impl Message {
+             open: BTreeMap::new(),
+             gossip: Vec::new(),
+             forgotten: Vec::new(),
++            name: None,
++            reads_names: false,
+         }
+     }
+ 
+@@ -292,6 +300,8 @@ impl Message {
+             open: BTreeMap::new(),
+             gossip: Vec::new(),
+             forgotten: Vec::new(),
++            name: None,
++            reads_names: false,
+         };
+         for _ in 0..u16::from_be_bytes(take(rest)?) {
+             let slot = u16::from_be_bytes(take(rest)?);
+@@ -313,11 +323,33 @@ impl Message {
+ 
+     pub fn read_letter(mut rest: &[u8]) -> Option<Message> {
+         let mut message = Message::read(&mut rest)?;
++        message.reads_names = rest.len() % NAME_PART == 1;
++        if message.reads_names {
++            (rest, message.name) = split_name(rest)?;
++        }
+         message.forgotten = iter::from_fn(|| take(&mut rest).map(Id)).collect();
+         Some(message)
+     }
+ }
+ 
++fn split_name(bytes: &[u8]) -> Option<(&[u8], Option<String>)> {
++    let (parts, rest) = bytes.split_last()?;
++    if *parts == NAME_LEFT_OUT {
++        return Some((rest, None));
++    }
++    let start = rest.len().checked_sub(usize::from(*parts) * NAME_PART)?;
++    let (rest, name) = rest.split_at(start);
++    let name = String::from_utf8_lossy(name);
++    Some((rest, Some(name.trim_end_matches('\0').into())))
++}
++
++fn write_name(name: &str, bytes: &mut Vec<u8>) {
++    let parts = name.len().div_ceil(NAME_PART);
++    bytes.extend(name.as_bytes());
++    bytes.resize(bytes.len() + parts * NAME_PART - name.len(), 0);
++    bytes.push(parts as u8);
++}
++
+ fn find_ranges(owners: &[Option<Id>]) -> Ranges {
+     let mut found = Ranges::new();
+     let mut first = 0;
+@@ -436,6 +468,10 @@ impl Cluster {
+         known.find_map(|(known, place)| (known == id).then_some(place))
+     }
+ 
++    pub fn name_of(&self, id: Id) -> &str {
++        self.nodes.get(&id).map_or("", |node| &node.name)
++    }
++
+     pub fn is_primary(&self, id: Id) -> bool {
+         let node = self.nodes.get(&id);
+         node.is_none_or(|node| node.primary.is_none())
+@@ -709,6 +745,12 @@ impl Cluster {
+         self.turn += 1;
+         let mut bytes = message.write();
+         bytes.extend(self.told_to_forget.keys().flat_map(|id| id.0));
++        let mut nodes = self.nodes.values();
++        if nodes.any(|node| node.reads_names && node.place.is_at(&place)) {
++            write_name(self.name_of(self.me), &mut bytes);
++        } else {
++            bytes.push(NAME_LEFT_OUT);
++        }
+         Some(Letter { place, bytes })
+     }
+ 
+@@ -990,6 +1032,8 @@ impl Cluster {
+             answered: now * u64::from(is_direct),
+             unproven_until: Some(unproven_until),
+             reports: BTreeMap::new(),
++            name: String::new(),
++            reads_names: false,
+         });
+         (is_direct | (message.epoch > node.epoch)).then_some(())?;
+         let is_same_role = node.primary == message.primary;
+@@ -999,6 +1043,10 @@ impl Cluster {
+         node.shard = message.shard;
+         if is_direct {
+             node.place = message.place;
++            node.reads_names = message.reads_names;
++            let none = (!message.reads_names).then(String::new);
++            let name = message.name.clone().or(none);
++            node.name = name.unwrap_or(mem::take(&mut node.name));
+             node.offset = message.offset;
+             node.seen = now;
+             node.suspected = false;
+@@ -1388,11 +1436,13 @@ impl Cluster {
+         let down = usize::from(node.suspected) + usize::from(node.failed);
+         let role = ["master", "slave"][usize::from(node.primary.is_some())];
+         format!(
+-            "{} {}:{}@{} {}{}{} {} {} {} {} {}{}{}\n",
++            "{} {}:{}@{}{}{} {}{}{} {} {} {} {} {}{}{}\n",
+             node.id,
+             node.place.show_address(),
+             node.place.port,
+             node.place.bus_port,
++            [",", ""][usize::from(node.name.is_empty())],
++            node.name,
+             ["", "myself,"][is_me],
+             [role, "handshake"][usize::from(node.unproven_until.is_some())],
+             ["", ",fail?", ",fail"][down],
+diff --git a/src/main.rs b/src/main.rs
+index 4bbffb4..79a1eef 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -151,6 +151,8 @@ type Outcome<T> = std::result::Result<T, &'static str>;
+ const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
+     [--cluster-enabled yes|no] [--cluster-port <port>] [--cluster-config-file <name>] \
+     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
++    [--cluster-announce-hostname <name>] \
++    [--cluster-preferred-endpoint-type ip|hostname|unknown-endpoint] \
+     [--cluster-allow-replica-migration yes|no] [--enable-debug-command yes|no] \
+     [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \
+     [--maxmemory-policy allkeys-lru|noeviction|volatile-lru|volatile-ttl|allkeys-lfu]";
+@@ -2445,6 +2447,9 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
+             "--maxmemory-policy" => {
+                 POLICY.store(read_memory_policy(value.as_bytes()).ok()?, Relaxed);
+             }
++            "--cluster-announce-hostname" | "--cluster-preferred-endpoint-type" => {
++                cluster::set_text(cluster::read_text(&name[2..], value.as_bytes()).ok()?);
++            }
+             "--cluster-config-file" => settings.file = value.clone(),
+             "--masteruser" | "--primaryuser" | "--masterauth" | "--primaryauth" => {
+                 replicas::set_login(&name[2..], value.as_bytes());
+diff --git a/src/operating.rs b/src/operating.rs
+index c6a4724..15384cf 100644
+--- a/src/operating.rs
++++ b/src/operating.rs
+@@ -154,7 +154,8 @@ fn refuse_repeats(pairs: &[Key]) -> Result<(), String> {
+         let shown = String::from_utf8_lossy(&pair[0]);
+         let name = shown.to_lowercase();
+         let is_measured = SETTINGS.iter().any(|setting| setting.name == name);
+-        if !is_measured && !OTHER_SETTINGS.contains(&&*name) {
++        let is_text = cluster::TEXT_SETTINGS.contains(&&*name);
++        if !is_measured && !is_text && !OTHER_SETTINGS.contains(&&*name) {
+             return Err(unknown_setting(&pair[0]));
+         }
+         let start = "-ERR CONFIG SET failed (possibly related to argument";
+@@ -171,7 +172,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
+     let mut changes = Vec::new();
+     let (mut password, mut memory_limit, mut memory_policy) = (None, None, None);
+     let (mut chosen, mut logins) = (None, Vec::new());
+-    let mut switches = Vec::new();
++    let (mut switches, mut texts) = (Vec::new(), Vec::new());
+     for pair in pairs.chunks(2) {
+         let mut name = String::from_utf8_lossy(&pair[0]).to_lowercase();
+         let value = pair.get(1);
+@@ -210,6 +211,13 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
+             switches.push((switch, read.map_err(|error| format!("{start}{error}\r\n"))?));
+             continue;
+         }
++        if cluster::TEXT_SETTINGS.contains(&&*name)
++            && let Some(value) = value
++        {
++            let read = cluster::read_text(&name, value);
++            texts.push(read.map_err(|error| format!("{start}{error}\r\n"))?);
++            continue;
++        }
+         if replicas::LOGIN_SETTINGS.contains(&&*name)
+             && let Some(value) = value
+         {
+@@ -249,6 +257,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
+     for (switch, is_on) in switches {
+         switch.set(is_on);
+     }
++    texts.into_iter().for_each(cluster::set_text);
+     cluster::follow_settings(held);
+     Ok(())
+ }
+diff --git a/src/server.rs b/src/server.rs
+index 7719a63..828312b 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -16,10 +16,12 @@ use crate::{
+ 
+ const MANY: usize = usize::MAX;
+ const PATTERN_BYTES: &[u8] = b"*?[";
+-const OTHER_SETTINGS: [&str; 13] = [
++const OTHER_SETTINGS: [&str; 15] = [
+     "appendonly",
+     "cluster-allow-replica-migration",
++    "cluster-announce-hostname",
+     "cluster-databases",
++    "cluster-preferred-endpoint-type",
+     "cluster-require-full-coverage",
+     "databases",
+     "dir",
+@@ -221,7 +223,9 @@ fn read_setting(name: &str) -> String {
+     match name {
+         "appendonly" => "no".into(),
+         "cluster-allow-replica-migration" => cluster::JOINS_TAKERS.show(),
++        "cluster-announce-hostname" => cluster::show_name(),
+         "cluster-databases" => "1".into(),
++        "cluster-preferred-endpoint-type" => cluster::show_endpoint(),
+         "cluster-require-full-coverage" => cluster::NEEDS_ALL_SLOTS.show(),
+         "databases" => database_count().to_string(),
+         "dir" => {
+diff --git a/tests/pending/tests/cluster_host_names.planned b/tests/required/tests/cluster_host_names.planned
+similarity index 100%
+rename from tests/pending/tests/cluster_host_names.planned
+rename to tests/required/tests/cluster_host_names.planned
+diff --git a/tests/pending/tests/cluster_host_names.rs b/tests/required/tests/cluster_host_names.rs
+similarity index 100%
+rename from tests/pending/tests/cluster_host_names.rs
+rename to tests/required/tests/cluster_host_names.rs
+-- 
+2.43.0
+
+

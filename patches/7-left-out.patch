@@ -1,0 +1,28 @@
+From b878afb0812b053db8b521d526f0d62d5af7fd53 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 03:28:50 +0000
+Subject: [PATCH 5/5] Run one more test of Valkey
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0136vKdLsZffrhYycqjGF62W
+---
+ tests/valkey-tests/left-out.txt | 3 ---
+ 1 file changed, 3 deletions(-)
+
+diff --git a/tests/valkey-tests/left-out.txt b/tests/valkey-tests/left-out.txt
+index c1991f5..9afba45 100644
+--- a/tests/valkey-tests/left-out.txt
++++ b/tests/valkey-tests/left-out.txt
+@@ -187,9 +187,6 @@ cluster/replica-redirect: keyless commands inside MULTI are individually redirec
+ cluster/replica-redirect: EXEC with all-keyless commands is redirected after failover with redirect capa
+ cluster/replica-redirect: redirect capa handles both keyed and keyless redirects
+ 
+-# Needs CONFIG REWRITE
+-introspection-2: COMMAND LIST FILTERBY PATTERN - list all commands/subcommands
+-
+ # Needs the event expire-cycle of LATENCY, with the setting lazyfree-lazy-expire
+ latency-monitor: LATENCY of expire events are correctly collected
+ 
+-- 
+2.43.0
+

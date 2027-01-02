@@ -1,0 +1,304 @@
+From 9d3300638b98a95e519ba1c3ee6b2e9e467d0f16 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 03:24:47 +0000
+Subject: [PATCH 4/4] Take the settings of the changes kept for replicas
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0136vKdPszYpaVz3npb4gAWa
+---
+ src/backlog.rs                                | 40 +++++++++++-------
+ src/main.rs                                   |  9 ++++
+ src/measures.rs                               | 41 +++++++++++++++----
+ src/operating.rs                              |  5 ++-
+ src/server.rs                                 |  4 +-
+ .../tests/settings_of_the_changes.planned     |  0
+ .../tests/settings_of_the_changes.rs          |  0
+ 7 files changed, 74 insertions(+), 25 deletions(-)
+ rename tests/{pending => required}/tests/settings_of_the_changes.planned (100%)
+ rename tests/{pending => required}/tests/settings_of_the_changes.rs (100%)
+
+diff --git a/src/backlog.rs b/src/backlog.rs
+index ff54c22..b91b8a9 100644
+--- a/src/backlog.rs
++++ b/src/backlog.rs
+@@ -8,14 +8,15 @@ use tokio::sync::Notify;
+ use tokio::task::AbortHandle;
+ use tokio::time::sleep;
+ 
++use crate::measures::{BACKLOG_SIZE, BACKLOG_TIME, PING_PERIOD, SETTINGS};
+ use crate::replicas::{WERE_THERE, change_replicas, new_name, write_request, write_select};
+ use crate::valkey_feed::count_followers;
+ use crate::{PIECE, hold};
+ 
+-const SIZE: usize = 10 * 1024 * 1024;
++const LEAST_SIZE: usize = 16 * 1024;
++const FIRST_ROOM: usize = 10 * 1024 * 1024;
+ const LIMIT: usize = 256 * 1024 * 1024;
+-const PING_PAUSE: Duration = Duration::from_secs(10);
+-const PAUSES_ALONE: usize = 3;
++const SECOND: Duration = Duration::from_secs(1);
+ 
+ static IS_ON: AtomicBool = AtomicBool::new(false);
+ static BACKLOG: Mutex<Option<Backlog>> = Mutex::new(None);
+@@ -47,11 +48,11 @@ impl Backlog {
+     fn new() -> Backlog {
+         Backlog {
+             id: new_name(),
+-            kept: VecDeque::with_capacity(SIZE),
++            kept: VecDeque::with_capacity(find_size().min(FIRST_ROOM)),
+             places: BTreeMap::new(),
+             next: 1,
+             database: None,
+-            pings: tokio::spawn(ping()).abort_handle(),
++            pings: tokio::spawn(tend()).abort_handle(),
+         }
+     }
+ 
+@@ -68,15 +69,16 @@ impl Backlog {
+     }
+ 
+     fn push(&mut self, bytes: &[u8]) {
++        let size = find_size();
+         let next = self.next + bytes.len() as u64;
+         let oldest = self.places.values().min().map_or(u64::MAX, |place| *place);
+-        let first = next.saturating_sub(SIZE as u64).min(oldest);
+-        let first = first.max(next.saturating_sub(LIMIT as u64));
++        let first = next.saturating_sub(size as u64).min(oldest);
++        let first = first.max(next.saturating_sub(LIMIT.max(size) as u64));
+         let gone = first.saturating_sub(self.first()) as usize;
+         let gone_before = gone.min(self.kept.len());
+         self.kept.drain(..gone_before);
+-        if self.kept.len() <= SIZE && self.kept.capacity() > 2 * SIZE {
+-            self.kept.shrink_to(SIZE);
++        if self.kept.len() <= size && self.kept.capacity() / 2 > size {
++            self.kept.shrink_to(size);
+         }
+         self.kept.extend(&bytes[gone - gone_before..]);
+         self.next = next;
+@@ -94,6 +96,10 @@ impl Backlog {
+     }
+ }
+ 
++fn find_size() -> usize {
++    (SETTINGS[BACKLOG_SIZE].get() as usize).max(LEAST_SIZE)
++}
++
+ pub fn is_on() -> bool {
+     IS_ON.load(Relaxed)
+ }
+@@ -191,17 +197,21 @@ pub async fn wait_and_read(id: &str, from: u64, bytes: &mut Vec<u8>) -> Option<(
+     }
+ }
+ 
+-async fn ping() {
++async fn tend() {
+     let mut bytes = Vec::new();
+     write_request(&[b"PING"], &mut bytes);
+     let mut alone = 0;
+-    loop {
+-        sleep(PING_PAUSE).await;
+-        alone = [alone + 1, 0][usize::from(count_followers() > 0)];
+-        if alone >= PAUSES_ALONE && end_alone() {
++    for second in 1.. {
++        sleep(SECOND).await;
++        let is_alone = count_followers() == 0;
++        alone = [0, alone + 1][usize::from(is_alone)];
++        let most = SETTINGS[BACKLOG_TIME].get();
++        if most > 0 && alone > most && end_alone() {
+             return;
+         }
+-        add(None, &bytes);
++        if !is_alone && second % SETTINGS[PING_PERIOD].get() == 0 {
++            add(None, &bytes);
++        }
+     }
+ }
+ 
+diff --git a/src/main.rs b/src/main.rs
+index fd79336..0ec3b39 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -156,6 +156,8 @@ const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
+     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
+     [--cluster-allow-replica-migration yes|no] [--enable-debug-command yes|no] \
+     [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \
++    [--repl-ping-replica-period <seconds>] [--repl-backlog-ttl <seconds>] \
++    [--repl-backlog-size <bytes>] \
+     [--maxmemory-policy allkeys-lru|noeviction|volatile-lru|volatile-ttl|allkeys-lfu]";
+ const REDIS_VERSION: &str = "7.2.4";
+ const VALKEY_VERSION: &str = "9.2.2";
+@@ -2449,6 +2451,13 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
+                 POLICY.store(read_memory_policy(value.as_bytes()).ok()?, Relaxed);
+             }
+             "--cluster-config-file" => settings.file = value.clone(),
++            "--repl-ping-replica-period"
++            | "--repl-ping-slave-period"
++            | "--repl-backlog-ttl"
++            | "--repl-backlog-size" => {
++                let setting = measures::find_setting(&name[2..])?;
++                setting.set(setting.read(value.as_bytes()).ok()?);
++            }
+             "--masteruser" | "--primaryuser" | "--masterauth" | "--primaryauth" => {
+                 replicas::set_login(&name[2..], value.as_bytes());
+             }
+diff --git a/src/measures.rs b/src/measures.rs
+index f791653..cc94a0f 100644
+--- a/src/measures.rs
++++ b/src/measures.rs
+@@ -11,7 +11,9 @@ use crate::calls;
+ use crate::clients::{self, Client};
+ use crate::commands::{self, Shards};
+ use crate::counts::add_to_command;
+-use crate::{Key, NAME_LIMIT, PASSWORD, REPLIES_LIMIT, channels, parse_number, random};
++use crate::{
++    Key, NAME_LIMIT, PASSWORD, REPLIES_LIMIT, channels, parse_number, random, read_memory_limit,
++};
+ 
+ pub const MONITORED: u8 = 1;
+ pub const ALL_TIMED: u8 = 2;
+@@ -63,7 +65,7 @@ macro_rules! settings {
+     };
+ }
+ 
+-pub static SETTINGS: [Setting; 11] = settings! {
++pub static SETTINGS: [Setting; 14] = settings! {
+     "slowlog-log-slower-than" => 10_000, -1..=i64::MAX;
+     "commandlog-request-larger-than" => 1 << 20, -1..=i64::MAX;
+     "commandlog-reply-larger-than" => 1 << 20, -1..=i64::MAX;
+@@ -75,12 +77,18 @@ pub static SETTINGS: [Setting; 11] = settings! {
+     "hotkeys-sampling-percentage" => 1, 1..=100;
+     "busy-reply-threshold" => 5000, 0..=i64::MAX;
+     "maxclients" => 10_000, 1..=0xffff_ffff;
++    "repl-ping-replica-period" => 10, 1..=0x7fff_ffff;
++    "repl-backlog-ttl" => 3600, 0..=i64::MAX;
++    "repl-backlog-size" => 10 << 20, 1..=i64::MAX;
+ };
+ const LATENCY: usize = 6;
+ const TOP: usize = 7;
+ const PERCENTAGE: usize = 8;
+ pub const BUSY: usize = 9;
+ pub const MOST_CLIENTS: usize = 10;
++pub const PING_PERIOD: usize = 11;
++pub const BACKLOG_TIME: usize = 12;
++pub const BACKLOG_SIZE: usize = 13;
+ 
+ type Name = ([u8; NAME_LIMIT], usize);
+ type Times = [AtomicU64; BUCKETS];
+@@ -169,6 +177,14 @@ pub struct Meter {
+     watched: Option<Watched>,
+ }
+ 
++pub fn find_setting(name: &str) -> Option<&'static Setting> {
++    let name = match name {
++        "repl-ping-slave-period" => SETTINGS[PING_PERIOD].name,
++        name => name,
++    };
++    SETTINGS.iter().find(|setting| setting.name == name)
++}
++
+ impl Setting {
+     pub fn get(&self) -> i64 {
+         self.value.load(Relaxed)
+@@ -176,16 +192,27 @@ impl Setting {
+ 
+     pub fn read(&self, text: &[u8]) -> Result<i64, String> {
+         let (least, most) = (self.least, self.most);
+-        let number = parse_number(text, i64::MIN..=i64::MAX)
+-            .ok_or("argument couldn't be parsed into an integer".to_string())?;
+-        (least..=most)
+-            .contains(&number)
+-            .then_some(number)
++        let number = self.read_number(text)?;
++        i64::try_from(number)
++            .ok()
++            .filter(|number| (least..=most).contains(number))
+             .ok_or(format!(
+                 "argument must be between {least} and {most} inclusive"
+             ))
+     }
+ 
++    fn read_number(&self, text: &[u8]) -> Result<i128, &'static str> {
++        if self.name == SETTINGS[BACKLOG_SIZE].name {
++            let size = str::from_utf8(text).ok().and_then(read_memory_limit);
++            return size
++                .map(|size| size as i128)
++                .ok_or("argument must be a memory value");
++        }
++        parse_number(text, i64::MIN..=i64::MAX)
++            .map(i128::from)
++            .ok_or("argument couldn't be parsed into an integer")
++    }
++
+     pub fn set(&self, value: i64) {
+         self.value.store(value, Relaxed);
+         let [slow, request, reply, ..] = &SETTINGS;
+diff --git a/src/operating.rs b/src/operating.rs
+index 1e32046..c36cee1 100644
+--- a/src/operating.rs
++++ b/src/operating.rs
+@@ -42,7 +42,7 @@ const AFTER_ATTRIBUTE: &str = "$39\r\nSome real reply following the attribute\r\
+ const WITH_PUSH: &str = "$40\r\nSome real reply following the push reply\r\n\
+     >2\r\n$16\r\nserver-cpu-usage\r\n:42\r\n";
+ const BIG_NUMBER: &str = "1234567999999999999999999999999999999";
+-const OTHER_SETTINGS: [&str; 9] = [
++const OTHER_SETTINGS: [&str; 10] = [
+     "lua-time-limit",
+     "masterauth",
+     "masteruser",
+@@ -51,6 +51,7 @@ const OTHER_SETTINGS: [&str; 9] = [
+     "notify-keyspace-events",
+     "primaryauth",
+     "primaryuser",
++    "repl-ping-slave-period",
+     "requirepass",
+ ];
+ 
+@@ -205,7 +206,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
+             logins.push((name, value));
+             continue;
+         }
+-        let found = SETTINGS.iter().find(|setting| setting.name == name);
++        let found = measures::find_setting(&name);
+         let (setting, value) = found.zip(value).ok_or(unknown_setting(&pair[0]))?;
+         let read = setting.read(value);
+         let read = read.map_err(|error| format!("{start}{error}\r\n"))?;
+diff --git a/src/server.rs b/src/server.rs
+index 964a168..3bd8f4f 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -16,7 +16,7 @@ use crate::{
+ 
+ const MANY: usize = usize::MAX;
+ const PATTERN_BYTES: &[u8] = b"*?[";
+-const OTHER_SETTINGS: [&str; 11] = [
++const OTHER_SETTINGS: [&str; 12] = [
+     "appendonly",
+     "cluster-databases",
+     "databases",
+@@ -28,6 +28,7 @@ const OTHER_SETTINGS: [&str; 11] = [
+     "notify-keyspace-events",
+     "primaryuser",
+     "save",
++    "repl-ping-slave-period",
+ ];
+ const NO_IDLE_TIME: &str = "-ERR An LFU maxmemory policy is selected, idle time not tracked. \
+     Please note that when switching between policies at runtime LRU and LFU data \
+@@ -228,6 +229,7 @@ fn read_setting(name: &str) -> String {
+         "maxmemory" => MEMORY_LIMIT.load(Relaxed).to_string(),
+         "maxmemory-policy" => POLICY_NAMES[usize::from(POLICY.load(Relaxed))].into(),
+         "notify-keyspace-events" => events::show(),
++        "repl-ping-slave-period" => read_setting("repl-ping-replica-period"),
+         "lua-time-limit" => measures::SETTINGS[measures::BUSY].get().to_string(),
+         _ => {
+             let mut measured = measures::SETTINGS.iter();
+diff --git a/tests/pending/tests/settings_of_the_changes.planned b/tests/required/tests/settings_of_the_changes.planned
+similarity index 100%
+rename from tests/pending/tests/settings_of_the_changes.planned
+rename to tests/required/tests/settings_of_the_changes.planned
+diff --git a/tests/pending/tests/settings_of_the_changes.rs b/tests/required/tests/settings_of_the_changes.rs
+similarity index 100%
+rename from tests/pending/tests/settings_of_the_changes.rs
+rename to tests/required/tests/settings_of_the_changes.rs
+-- 
+2.43.0
+
