@@ -17,13 +17,13 @@ struct NewFields<'a> {
 }
 
 impl NewFields<'_> {
-    fn check(&self, hash: &Hash) -> Result<bool, String> {
+    fn check(&self, hash: &Hash, now: i64) -> Result<bool, String> {
         let exists = hash.len() > 0;
         if self.key_exists.is_some_and(|wanted| wanted != exists) {
             return Ok(false);
         }
         self.expiry.clone()?;
-        let mut fields = self.pairs.iter().map(|[field, _]| hash.get(field));
+        let mut fields = self.pairs.iter().map(|[field, _]| hash.get_at(field, now));
         Ok(self
             .fields_exist
             .is_none_or(|wanted| fields.all(|value| value.is_some() == wanted)))
@@ -39,10 +39,10 @@ impl NewFields<'_> {
         replaced
     }
 
-    fn remove(&self, hash: &mut Hash, now: i64) -> Vec<Key> {
+    fn remove(&self, hash: &mut Hash) -> Vec<Key> {
         let fields = self.pairs.iter();
         fields
-            .filter_map(|[field, _]| hash.remove(field, now))
+            .filter_map(|[field, _]| hash.remove(field, NEVER))
             .collect()
     }
 }
@@ -161,17 +161,17 @@ pub fn set(key: &[u8], words: &mut [Key], held: &mut Locks, replies: &mut Vec<u8
         let Group::Hash(hash) = group else {
             return Err(WRONG_TYPE);
         };
-        let is_set = new.check(hash);
+        let is_set = new.check(hash, now);
         let writes = is_set == Ok(true) && !removes;
         if writes {
             replaced = new.write(hash, now);
         } else if is_set == Ok(true) {
-            replaced = new.remove(hash, now);
+            replaced = new.remove(hash);
         }
         Ok((is_set, usize::from(writes) * new.pairs.len()))
     })?;
     let is_set = match changed {
-        Ok(is_set) => is_set.unwrap_or_else(|| new.check(&Hash::default())),
+        Ok(is_set) => is_set.unwrap_or_else(|| new.check(&Hash::default(), NEVER)),
         Err(error) => Err(error.into()),
     };
     match is_set {

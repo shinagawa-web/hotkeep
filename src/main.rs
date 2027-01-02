@@ -1075,10 +1075,8 @@ impl Hash {
     }
 
     fn remove(&mut self, field: &[u8], now: i64) -> Option<Key> {
-        let position = self.find(field)?;
-        let is_present = !field_expiry::is_past(self.expiry(position), now);
-        let removed = self.remove_at(position);
-        is_present.then_some(removed)
+        let position = self.find_unexpired(field, now)?;
+        Some(self.remove_at(position))
     }
 
     fn remove_at(&mut self, position: usize) -> Key {
@@ -4136,7 +4134,8 @@ fn change_group_at<T>(
     change_stored(memory, item.limited_memory());
     let new_first = item.value().first_expiry();
     shard.change_field_end(position, first, new_first);
-    if after == 0 {
+    let now = now.unwrap_or(NEVER);
+    if after == 0 || field_expiry::is_past(new_first, now) && shard.has_ended_at(position, now) {
         removed = Some(shard.remove_at(position));
         shard.count_changes(changes.saturating_sub(1) as i64);
     } else if changes > usize::from(is_new) {
