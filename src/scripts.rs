@@ -789,14 +789,13 @@ fn is_stored(hash: &str) -> bool {
     found.is_some_and(|found| found.is_ok_and(|(known, _)| known == hash))
 }
 
-fn forget_removed(always_collects: bool) {
+fn forget_removed(find_most: impl Fn(usize) -> usize) {
     STATE.with_borrow_mut(|state| {
         if let Some(state) = state {
             let before = state.compiled.len();
             state.compiled.retain(|hash, _| is_stored(hash));
-            let most = state.collected.saturating_add(SMALL_GAIN);
-            let has_grown = state.lua.used_memory() > most;
-            if (always_collects && has_grown) || state.compiled.len() < before {
+            let has_grown = state.lua.used_memory() > find_most(state.collected);
+            if has_grown || state.compiled.len() < before {
                 collect(&state.lua);
                 state.collected = state.lua.used_memory();
                 state.note_memory();
@@ -813,10 +812,10 @@ fn collect(lua: &Lua) {
     }
 }
 
-pub fn give_memory_back() {
-    forget_removed(true);
+pub fn give_memory_back(is_empty: bool) {
+    forget_removed(|collected| [collected.saturating_add(SMALL_GAIN), 0][usize::from(is_empty)]);
     for worker in WORKERS.get().into_iter().flatten() {
-        worker.spawn(async { forget_removed(false) });
+        worker.spawn(async { forget_removed(|_| usize::MAX) });
     }
 }
 
@@ -928,7 +927,7 @@ fn load(text: &[u8], stays: bool) -> Option<Result<Found, Vec<u8>>> {
     let added = scripts.add(&hash, script.clone(), stays);
     drop(scripts);
     if let Err(error) = added {
-        forget_removed(false);
+        forget_removed(|_| usize::MAX);
         return Some(Err(error.into()));
     }
     Some(Ok((hash, script)))
