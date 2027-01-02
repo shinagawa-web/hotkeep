@@ -10,13 +10,14 @@ use tokio::time::{sleep, timeout};
 
 use crate::counts;
 use crate::hyperloglog;
+use crate::measures::hold;
 use crate::valkey_format::{BAD_DATA, SKIPS_SUMS};
 use crate::valkey_writer::write_dump;
 use crate::watch::Watching;
 use crate::{
-    CLOCK, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REMOVE_PAUSE, SYNTAX_ERROR, Table,
-    Value, View, bulk, bulks, cluster, commands, find_shard, hash_key, keys, lock_shard, missing,
-    now, parse_number, read_line, scripts, uses, valkey_format, values,
+    CLOCK, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, PIECE, REMOVE_PAUSE, SYNTAX_ERROR,
+    Table, Value, View, bulk, bulks, cluster, commands, find_shard, hash_key, keys, lock_shard,
+    missing, now, parse_number, read_line, scripts, uses, valkey_format, values,
 };
 
 const BUSY: &str = "-BUSYKEY Target key name already exists.\r\n";
@@ -83,7 +84,7 @@ struct Batch {
     sent: Vec<Sent>,
 }
 
-struct Target {
+pub struct Target {
     stream: BufReader<TcpStream>,
     limit: Duration,
 }
@@ -148,7 +149,7 @@ fn read_restore(options: &[Key]) -> Outcome<RestoreOptions> {
     Ok(read)
 }
 
-fn read_value(time: &[u8], bytes: &[u8], is_end: bool) -> Outcome<(Value, i64)> {
+pub fn read_value(time: &[u8], bytes: &[u8], is_end: bool) -> Outcome<(Value, i64)> {
     let time = parse_number(time, i64::MIN..=i64::MAX).ok_or(NOT_A_NUMBER)?;
     let start = if is_end { 0 } else { now() };
     let expiry = match time {
@@ -449,6 +450,38 @@ pub fn holds(name: &[u8], request: &[Key], held: &Locks) -> bool {
 }
 
 impl Target {
+    pub async fn open(address: &str, limit: Duration) -> Result<Target, String> {
+        let stream = timeout(limit, TcpStream::connect(address)).await;
+        let stream = stream.map_err(io::Error::from).flatten();
+        let stream = stream.map_err(|error| {
+            let error = error.to_string();
+            let reason = error.split(" (os error").next().unwrap_or_default();
+            format!("Unable to connect to target node: {reason}")
+        })?;
+        let stream = BufReader::new(stream);
+        let mut target = Target { stream, limit };
+        let password = hold(&PASSWORD).clone();
+        let login = cluster::build(&[b"AUTH", &password]);
+        let login = login.filter(|_| !password.is_empty());
+        let count = usize::from(login.is_some());
+        target.ask(&login.unwrap_or_default(), count).await?;
+        Ok(target)
+    }
+
+    pub async fn ask(&mut self, requests: &[u8], count: usize) -> Result<(), String> {
+        self.write(requests).await?;
+        for _ in 0..count {
+            let answer = self.read_reply().await?;
+            answer.map_err(|error| String::from_utf8_lossy(&error).into_owned())?;
+        }
+        Ok(())
+    }
+
+    pub async fn ask_once(&mut self, request: &[u8]) -> Option<Result<(), Vec<u8>>> {
+        self.write(request).await.ok()?;
+        self.read_reply().await.ok()
+    }
+
     async fn write(&mut self, bytes: &[u8]) -> Outcome<()> {
         for piece in bytes.chunks(PIECE) {
             within(self.limit, self.stream.write_all(piece), NOT_WRITTEN).await?;
@@ -474,8 +507,11 @@ async fn within<T>(
 }
 
 fn is_unread(error: &[u8]) -> bool {
-    let error = error.strip_prefix(TARGET_ERROR);
-    error == Some(&valkey_format::DAMAGED.as_bytes()[1..])
+    is_error(error, valkey_format::DAMAGED)
+}
+
+pub fn is_error(error: &[u8], expected: &str) -> bool {
+    error.strip_prefix(TARGET_ERROR) == Some(&expected.as_bytes()[1..])
 }
 
 fn is_present(database: usize, key: &[u8]) -> bool {

@@ -22,9 +22,9 @@ use crate::commands::TAKE_NO_KEYS;
 use crate::measures::{NODE_TIMEOUT, SETTINGS, hold};
 use crate::slots::{SLOTS, find_slot};
 use crate::{
-    Key, Locks, NOT_A_NUMBER, Outcome, PASSWORD, SHARDS, SYNTAX_ERROR, blocking, bulk, bulks,
-    channels, commands, hash_key, keys, lock_shard, migrate, now, parse_number, random, replicas,
-    scripts, show_text, slot_moves, write_integer,
+    Key, Locks, NOT_A_NUMBER, Outcome, PASSWORD, SHARDS, SYNTAX_ERROR, Value, blocking, bulk,
+    bulks, channels, commands, hash_key, keys, lock_shard, migrate, now, parse_number, random,
+    replicas, scripts, show_text, slot_moves, write_integer,
 };
 
 pub const MESSAGE: &[u8] = b"HOTKEEPMESSAGE";
@@ -69,6 +69,7 @@ const BAD_ACTION: &str = "-ERR Invalid CLUSTER SETSLOT action or number of argum
 
 static IS_ON: AtomicBool = AtomicBool::new(false);
 static IS_HOLDING: AtomicBool = AtomicBool::new(false);
+static HOLDS_SOME: AtomicBool = AtomicBool::new(false);
 static CONTACT_UNTIL: AtomicU64 = AtomicU64::new(0);
 pub static NEEDS_ALL_SLOTS: Switch = Switch {
     name: "cluster-require-full-coverage",
@@ -122,6 +123,7 @@ struct Picture {
     health: Option<(bool, bool)>,
     primary: Option<(String, u16)>,
     shard: Option<Id>,
+    held: BTreeSet<usize>,
     version: u64,
 }
 
@@ -141,6 +143,8 @@ struct State {
     waiting: VecDeque<(u64, Letter)>,
     links: BTreeMap<(IpAddr, u16), Arc<Link>>,
     incoming: Vec<Weak<Incoming>>,
+    held: BTreeSet<usize>,
+    holds_all: bool,
     runtime: Handle,
 }
 
@@ -276,7 +280,7 @@ impl State {
         self.cluster.joins_takers = JOINS_TAKERS.is_on();
         let letters = work(&mut self.cluster)?;
         self.renew();
-        IS_HOLDING.fetch_or(self.cluster.is_holding(), Relaxed);
+        IS_HOLDING.fetch_or(self.is_holding(), Relaxed);
         let version = self.next.version;
         let letters = letters.into_iter().map(|letter| (version, letter));
         self.waiting.extend(letters);
@@ -285,6 +289,10 @@ impl State {
             CONTACT_UNTIL.store(self.cluster.contact_until(), Relaxed);
         }
         Some(())
+    }
+
+    fn is_holding(&self) -> bool {
+        self.cluster.is_holding() | (self.holds_all & !self.held.is_empty())
     }
 
     fn is_linked(&self, place: &Place) -> bool {
@@ -332,6 +340,7 @@ impl State {
         let health = Some((is_ok, is_holding));
         let primary = self.cluster.followed_place().map(show_place);
         let is_same = (health, &primary) == (self.next.health, &self.next.primary);
+        let is_same = is_same && self.held == self.next.held;
         if bytes != self.next.bytes || !is_same {
             self.next = Picture {
                 bytes,
@@ -340,6 +349,7 @@ impl State {
                 health,
                 primary,
                 shard: self.cluster.followed_shard(),
+                held: self.held.clone(),
                 version: self.next.version + 1,
             };
         }
@@ -354,7 +364,8 @@ impl State {
             let is_open = open.is_some_and(|open| open.is_taken | primary.is_none());
             let is_open = usize::from(is_open);
             let state = [[ELSEWHERE, TAKING], [HERE, GIVING]][is_here][is_open];
-            let state = [state, HELD][usize::from(is_holding) & is_here];
+            let is_held = is_holding | self.held.contains(&slot);
+            let state = [state, HELD][usize::from(is_held) & is_here];
             let state = [state, FOLLOWED][usize::from(primary.is_some() && *owner == primary)];
             [state, STOPPED][usize::from(is_stopped)] * u8::from(owner.is_some())
         });
@@ -546,6 +557,8 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
         waiting: VecDeque::new(),
         links: BTreeMap::new(),
         incoming: Vec::new(),
+        held: BTreeSet::new(),
+        holds_all: false,
         runtime: runtime.handle().clone(),
     };
     state.renew();
@@ -573,6 +586,7 @@ async fn beat() {
             cluster.offset = offset;
             Some(cluster.tick(now() as u64))
         });
+        slot_moves::end_silent();
         let pause = (find_timeout() / 10).clamp(1, LONGEST_BEAT);
         sleep(Duration::from_millis(pause)).await;
     }
@@ -665,7 +679,7 @@ fn apply(version: u64, held: &mut Locks) -> Option<()> {
     state.follow()?;
     state.settle(version);
     let is_behind = state.applied < state.next.version;
-    IS_HOLDING.store(is_behind | state.cluster.is_holding(), Relaxed);
+    IS_HOLDING.store(is_behind | state.is_holding(), Relaxed);
     state.start_to_remove();
     let has_taker = state.cluster.has_taker();
     has_taker.then(|| state.runtime.spawn_blocking(join_taker));
@@ -820,6 +834,112 @@ pub fn publish(name: &[u8], channel: &[u8], text: &[u8]) -> Option<()> {
     Some(())
 }
 
+pub fn run_beside(work: impl Future<Output = ()> + Send + 'static) {
+    let runtime = STATE.get().map(|state| hold(state).runtime.clone());
+    runtime.map(|runtime| {
+        let inner = runtime.clone();
+        runtime.spawn_blocking(move || inner.block_on(work))
+    });
+}
+
+pub fn my_id() -> Id {
+    STATE
+        .get()
+        .map_or(Id([0; 20]), |state| hold(state).cluster.me)
+}
+
+pub fn find_known(name: &[u8]) -> Option<Id> {
+    let state = hold(STATE.get()?);
+    find_target(&state.cluster, name, "").ok()
+}
+
+pub fn find_address(id: Id) -> Option<String> {
+    let place = hold(STATE.get()?).cluster.find_place(id)?;
+    Some(format!("{}:{}", place.show_address(), place.port))
+}
+
+pub fn silence() -> Duration {
+    Duration::from_millis(find_timeout())
+}
+
+pub fn can_take() -> bool {
+    STATE
+        .get()
+        .is_some_and(|state| !hold(state).cluster.is_replica())
+}
+
+pub fn owns(slots: &[usize], id: Id) -> bool {
+    let owners = STATE.get().map(|state| hold(state).cluster.owners.clone());
+    owners.is_some_and(|owners| slots.iter().all(|slot| owners[*slot] == Some(id)))
+}
+
+pub fn hold_slots(slots: &[usize]) -> Option<bool> {
+    let mut state = hold(STATE.get()?);
+    state.held.extend(slots);
+    state.holds_all = true;
+    HOLDS_SOME.store(true, Relaxed);
+    drop(state);
+    change(&mut Locks::new(0), |_| Some(Vec::new()))?;
+    Some(slots.iter().all(|slot| OWNERS[*slot].load(Relaxed) == HELD))
+}
+
+pub fn hold_others(is_wanted: bool) -> Option<()> {
+    hold(STATE.get()?).holds_all = is_wanted;
+    change(&mut Locks::new(0), |_| Some(Vec::new()))
+}
+
+pub fn end_hold(slots: &[usize], target: Option<Id>) -> Option<()> {
+    let mut state = hold(STATE.get()?);
+    slots.iter().for_each(|slot| {
+        state.held.remove(slot);
+    });
+    let me = state.cluster.me;
+    state.note(|cluster| {
+        let mine = slots
+            .iter()
+            .filter(|slot| cluster.owners[**slot] == Some(me));
+        for (slot, target) in mine
+            .copied()
+            .zip(target.into_iter().cycle())
+            .collect::<Vec<_>>()
+        {
+            cluster.give(slot, target, now() as u64);
+        }
+        Some(cluster.tell_all())
+    })?;
+    let version = state.next.version;
+    drop(state);
+    apply(version, &mut Locks::new(0))?;
+    let state = hold(STATE.get()?);
+    HOLDS_SOME.store(!state.held.is_empty(), Relaxed);
+    Some(())
+}
+
+pub fn take_slots(
+    slots: &[usize],
+    staged: BTreeMap<Key, (Value, i64)>,
+    held: &mut Locks,
+) -> Option<()> {
+    let mut state = hold(STATE.get()?);
+    slots.iter().for_each(|slot| {
+        state.lost.remove(slot);
+        state.unowned.remove(slot);
+    });
+    drop(state);
+    for slot in slots {
+        keys::remove_from(*slot, usize::MAX, held)?;
+    }
+    for (key, (value, expiry)) in staged {
+        let hash = hash_key(&key);
+        lock_shard(hash, held)?.insert_unless_past(hash, key, value, expiry);
+    }
+    change(held, |cluster| {
+        let (me, now) = (cluster.me, now() as u64);
+        slots.iter().for_each(|slot| cluster.give(*slot, me, now));
+        Some(cluster.tell_all())
+    })
+}
+
 pub fn is_on() -> bool {
     IS_ON.load(Relaxed)
 }
@@ -833,7 +953,7 @@ pub fn is_leaving(slot: usize) -> bool {
 }
 
 pub fn is_unheld(slot: Option<usize>) -> bool {
-    slot.is_some_and(|slot| OWNERS[slot].load(Relaxed) == HERE)
+    !HOLDS_SOME.load(Relaxed) && slot.is_some_and(|slot| OWNERS[slot].load(Relaxed) == HERE)
 }
 
 fn point_to(slot: usize, state: u8) -> Option<String> {
@@ -1032,12 +1152,9 @@ fn set_slot(cluster: &mut Cluster, words: &[Key], count: usize) -> Result<(), St
     Ok(())
 }
 
-fn move_slots(words: &[Key], replies: &mut Vec<u8>) -> Option<()> {
-    let state = STATE.get()?.lock().ok()?;
-    let checked = slot_moves::check(&state.cluster, words);
-    let reply = checked.err().unwrap_or(NOT_YET.into());
-    replies.extend(reply.into_bytes());
-    Some(())
+pub fn check_moves(words: &[Key]) -> Result<(), String> {
+    let cluster = STATE.get().map(hold);
+    cluster.map_or(Ok(()), |state| slot_moves::check(&state.cluster, words))
 }
 
 fn forget(cluster: &mut Cluster, name: &[u8]) -> Result<(), String> {
@@ -1378,6 +1495,9 @@ pub fn run(
             _,
             true,
         ) => show(subcommand, protocol, replies)?,
+        (b"GETSLOTMIGRATIONS", _, true) => slot_moves::show(protocol, replies)?,
+        (b"MIGRATESLOTS", _, true) => slot_moves::start(words, replies),
+        (b"SYNCSLOTS", [_, ..], true) => slot_moves::receive(words, held, replies)?,
         (b"SAVECONFIG", _, true) => save_file(replies)?,
         (b"REPLICAS" | b"SLAVES", [name], true) => show_replicas(name, replies)?,
         (b"COUNT-FAILURE-REPORTS", [name], true) => count_reports(name, replies)?,
@@ -1397,8 +1517,6 @@ pub fn run(
             })??,
             Err(error) => replies.extend(error.as_bytes()),
         },
-        (b"MIGRATESLOTS", words, true) => move_slots(words, replies)?,
-        (b"GETSLOTMIGRATIONS", _, true) => replies.extend(b"*0\r\n"),
         (b"CANCELSLOTMIGRATIONS", _, true) => replies.extend(NO_MOVES.as_bytes()),
         (_, _, is_on) => replies.extend([DISABLED, NOT_YET][usize::from(is_on)].as_bytes()),
     }

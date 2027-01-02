@@ -10,6 +10,7 @@ use crate::clients::Client;
 use crate::counts::{self, FREED_LARGE};
 use crate::due_blocks::DueBlocks;
 use crate::ends::Due;
+use crate::slot_moves;
 use crate::watch::count_changes;
 use crate::{
     DATA, DATABASES, DUE, Item, Key, LOCK_PAUSE, LOCK_STARTS, Locked, Locks, MEMORY_LIMIT, NEVER,
@@ -42,6 +43,7 @@ type Contents = (Rows<Item>, DueBlocks, BTreeSet<Due>);
 
 impl Table {
     fn empty(&mut self) -> Contents {
+        slot_moves::note_emptied(self.number);
         self.mark_all_changed();
         let room = self.rows.items.capacity();
         let contents = (
