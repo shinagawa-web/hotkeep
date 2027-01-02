@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, VecDeque};
 use std::pin::pin;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -11,6 +12,7 @@ use crate::replicas::{WERE_THERE, change_replicas, new_name, write_request, writ
 use crate::{PIECE, hold};
 
 const SIZE: usize = 10 * 1024 * 1024;
+const LIMIT: usize = 256 * 1024 * 1024;
 const PING_PAUSE: Duration = Duration::from_secs(10);
 
 static IS_ON: AtomicBool = AtomicBool::new(false);
@@ -19,7 +21,8 @@ static CHANGED: Notify = Notify::const_new();
 
 struct Backlog {
     id: String,
-    ring: Vec<u8>,
+    kept: VecDeque<u8>,
+    copies: BTreeMap<u64, u64>,
     next: u64,
     database: Option<usize>,
     pings: AbortHandle,
@@ -42,7 +45,8 @@ impl Backlog {
     fn new() -> Backlog {
         Backlog {
             id: new_name(),
-            ring: vec![0; SIZE],
+            kept: VecDeque::with_capacity(SIZE),
+            copies: BTreeMap::new(),
             next: 1,
             database: None,
             pings: tokio::spawn(ping()).abort_handle(),
@@ -50,11 +54,7 @@ impl Backlog {
     }
 
     fn first(&self) -> u64 {
-        self.next.saturating_sub(self.ring.len() as u64).max(1)
-    }
-
-    fn place(&self, offset: u64) -> usize {
-        (offset % self.ring.len() as u64) as usize
+        self.next - self.kept.len() as u64
     }
 
     fn select(&mut self, database: usize) {
@@ -66,21 +66,28 @@ impl Backlog {
     }
 
     fn push(&mut self, bytes: &[u8]) {
-        self.next += bytes.len() as u64;
-        let kept = &bytes[bytes.len().saturating_sub(self.ring.len())..];
-        let place = self.place(self.next - kept.len() as u64);
-        let (head, tail) = kept.split_at(kept.len().min(self.ring.len() - place));
-        self.ring[place..][..head.len()].copy_from_slice(head);
-        self.ring[..tail.len()].copy_from_slice(tail);
+        let next = self.next + bytes.len() as u64;
+        let oldest = self.copies.values().min().map_or(u64::MAX, |place| *place);
+        let first = next.saturating_sub(SIZE as u64).min(oldest);
+        let first = first.max(next.saturating_sub(LIMIT as u64));
+        let gone = first.saturating_sub(self.first()) as usize;
+        let gone_before = gone.min(self.kept.len());
+        self.kept.drain(..gone_before);
+        if self.copies.is_empty() && self.kept.capacity() > SIZE {
+            self.kept.shrink_to(SIZE);
+        }
+        self.kept.extend(&bytes[gone - gone_before..]);
+        self.next = next;
     }
 
     fn read(&self, from: u64, bytes: &mut Vec<u8>) -> Option<()> {
         (self.first()..=self.next).contains(&from).then_some(())?;
-        let count = (self.next - from).min(PIECE as u64) as usize;
-        let place = self.place(from);
-        let head = count.min(self.ring.len() - place);
-        bytes.extend(&self.ring[place..][..head]);
-        bytes.extend(&self.ring[..count - head]);
+        let start = (from - self.first()) as usize;
+        let end = self.kept.len().min(start + PIECE);
+        let (head, tail) = self.kept.as_slices();
+        let middle = head.len();
+        bytes.extend(&head[start.min(middle)..end.min(middle)]);
+        bytes.extend(&tail[start.saturating_sub(middle)..end.saturating_sub(middle)]);
         Some(())
     }
 }
@@ -132,6 +139,28 @@ pub fn state() -> Option<State> {
 
 pub fn last() -> Option<u64> {
     hold(&BACKLOG).as_ref().map(|backlog| backlog.next - 1)
+}
+
+fn change(change: impl FnOnce(&mut BTreeMap<u64, u64>, u64)) -> Option<()> {
+    let mut backlog = hold(&BACKLOG);
+    let backlog = backlog.as_mut()?;
+    change(&mut backlog.copies, backlog.next);
+    Some(())
+}
+
+pub fn start_copy(client: u64, next: u64) {
+    change(|copies, _| copies.extend([(client, next)]));
+}
+
+pub fn note_copy(client: u64, next: u64, is_sent: bool) {
+    change(|copies, end| {
+        copies.retain(|id, _| *id != client || !is_sent || next < end);
+        copies.entry(client).and_modify(|place| *place = next);
+    });
+}
+
+pub fn end_copy(client: u64) {
+    change(|copies, _| copies.retain(|id, _| *id != client));
 }
 
 pub fn ask_for_offsets() {
