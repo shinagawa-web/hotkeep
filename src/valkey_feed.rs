@@ -239,7 +239,8 @@ pub async fn feed(
         let id = [String::new(), format!(" {}", state.id)];
         let line = format!("+CONTINUE{}\r\n", id[usize::from(announced.takes_id)]);
         send(output, &mut line.into_bytes()).await?;
-        feed.write_changes(next, output).await
+        hold(&feed.merge).go_on_at(next);
+        first_of(feed.write_waiting(output), feed.collect()).await
     };
     first_of(feed.read(input), writing)
         .await
@@ -293,9 +294,7 @@ impl Feed {
             }
             self.write_waiting(output).await
         };
-        first_of(sending, self.collect()).await?;
-        let next = hold(&self.merge).next;
-        self.write_changes(next, output).await
+        first_of(sending, self.collect()).await
     }
 
     async fn collect(&self) -> io::Result<()> {
@@ -359,27 +358,12 @@ impl Feed {
     async fn write_waiting(&self, output: &mut WriteHalf<'_>) -> io::Result<()> {
         self.update(|follower| follower.is_copied = true);
         loop {
-            let (mut bytes, is_plain) = hold(&self.merge).hand_out();
-            if !bytes.is_empty() {
-                send(output, &mut bytes).await?;
-            } else if is_plain {
-                return Ok(());
-            } else {
+            let mut bytes = mem::take(&mut hold(&self.merge).ready);
+            if bytes.is_empty() {
                 self.added.notified().await;
+            } else {
+                send(output, &mut bytes).await?;
             }
-        }
-    }
-
-    async fn write_changes(&self, mut next: u64, output: &mut WriteHalf<'_>) -> io::Result<()> {
-        self.update(|follower| follower.is_copied = true);
-        let id = hold(&self.merge).id.clone();
-        let mut bytes = Vec::new();
-        loop {
-            let read = backlog::wait_and_read(&id, next, &mut bytes).await;
-            read.ok_or_else(|| io::Error::other(TOO_SLOW))?;
-            next += bytes.len() as u64;
-            send(output, &mut bytes).await?;
-            yield_now().await;
         }
     }
 }
@@ -434,8 +418,9 @@ impl Merge {
         self.become_plain();
     }
 
-    fn hand_out(&mut self) -> (Vec<u8>, bool) {
-        (mem::take(&mut self.ready), self.is_plain)
+    fn go_on_at(&mut self, next: u64) {
+        self.next = next;
+        self.is_plain = true;
     }
 
     fn take(&mut self, bytes: &[u8]) -> Outcome<()> {
