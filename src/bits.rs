@@ -5,10 +5,9 @@ use std::ops::Range;
 use crate::counts;
 use crate::{
     Item, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, Value, View, WRONG_TYPE,
-    change_stored, find_range, from_start, hash_key, lock_shard, parse_number,
+    change_stored, find_range, from_start, hash_key, limits, lock_shard, parse_number,
 };
 
-const LAST_OFFSET: i64 = 4294967295;
 const BAD_OFFSET: &str = "-ERR bit offset is not an integer or out of range\r\n";
 const BAD_BIT: &str = "-ERR bit is not an integer or out of range\r\n";
 const NOT_ZERO_OR_ONE: &str = "-ERR The bit argument must be 1 or 0.\r\n";
@@ -61,7 +60,7 @@ fn read_number(word: &[u8]) -> Outcome<i64> {
 }
 
 fn read_offset(word: &[u8]) -> Outcome<usize> {
-    let offset = parse_number(word, 0..=LAST_OFFSET).ok_or(BAD_OFFSET)?;
+    let offset = parse_number(word, 0..=limits::last_bit()).ok_or(BAD_OFFSET)?;
     Ok(offset as usize)
 }
 

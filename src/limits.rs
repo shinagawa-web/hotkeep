@@ -13,7 +13,8 @@ use tokio::time::timeout;
 use crate::clients::Client;
 use crate::counts::{self, REJECTED, REJECTED_PREFERRED, TOO_LONG};
 use crate::measures::{
-    BACKLOG_SIZE, CLIENT_MEMORY, MOST_CLIENTS, MOST_UNREAD, RESERVED, SETTINGS, Setting, hold,
+    BACKLOG_SIZE, CLIENT_MEMORY, LONGEST_TEXT, MOST_CLIENTS, MOST_UNREAD, RESERVED, SETTINGS,
+    Setting, hold,
 };
 use crate::{
     MEMORY_LIMIT, Outcome, cluster, is_same, listening, mode, parse_number, read_memory_limit,
@@ -133,6 +134,14 @@ pub fn has_place(all: usize, preferred: usize, is_preferred: bool) -> bool {
 
 pub fn most_clients() -> usize {
     SETTINGS[MOST_CLIENTS].get() as usize
+}
+
+pub fn longest_text() -> i64 {
+    SETTINGS[LONGEST_TEXT].get()
+}
+
+pub fn last_bit() -> i64 {
+    ((longest_text() as u64).min(1 << 60) * 8 - 1) as i64
 }
 
 pub fn most_unread(queued: Option<usize>) -> usize {

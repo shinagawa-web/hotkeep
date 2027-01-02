@@ -81,6 +81,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("primaryuser", "string", &["sensitive"]),
     ("priority-subnets", "string", &[]),
     ("protected-mode", "bool", &[]),
+    ("proto-max-bulk-len", "numeric", &["debug"]),
     (valkey_format::SETTING, "enum", &[]),
     ("replica-announce-ip", "string", &[]),
     ("replica-announced", "bool", &[]),

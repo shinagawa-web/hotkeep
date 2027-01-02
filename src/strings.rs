@@ -5,11 +5,11 @@ use crate::counts;
 use crate::long_float::LongFloat;
 use crate::sorted_set::NOT_A_FLOAT;
 use crate::{
-    Item, Key, LENGTH_LIMIT, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, SetOptions,
-    SetReply, Table, Value, View, WRONG_TYPE, add, bit_fields, bit_operations, bits, bulk,
-    change_stored, find_range, from_start, get_all, get_and_remove, hash_key, hyperloglog,
-    lock_shard, missing, now, parse_number, read_expiry, read_options, read_positions, set,
-    set_all, strings_with_options, wrong_number,
+    Item, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, SetOptions, SetReply, Table,
+    Value, View, WRONG_TYPE, add, bit_fields, bit_operations, bits, bulk, change_stored,
+    find_range, from_start, get_all, get_and_remove, hash_key, hyperloglog, limits, lock_shard,
+    missing, now, parse_number, read_expiry, read_options, read_positions, set, set_all,
+    strings_with_options, wrong_number,
 };
 
 pub const NOT_FINITE: &str = "-ERR increment would produce NaN or Infinity\r\n";
@@ -100,7 +100,7 @@ fn write(
     };
     let start = position.unwrap_or(length);
     let end = start.saturating_add(added.len());
-    if end > LENGTH_LIMIT as usize {
+    if end > limits::longest_text() as usize {
         replies.extend(TOO_LONG.as_bytes());
         return Some(());
     }

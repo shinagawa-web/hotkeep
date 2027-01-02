@@ -233,7 +233,6 @@ const LEAST_PART: usize = b"$0\r\n\r\n".len();
 const LINE_LIMIT: u64 = 65536;
 const COUNT_LIMIT: i64 = 2147483647;
 const FEWEST_WITH_ROOM: usize = 1024;
-const LENGTH_LIMIT: i64 = 536870912;
 const ERROR_LIMIT: usize = 128;
 const REPLIES_LIMIT: usize = 65536;
 const BULK_EXTRA: usize = 32;
@@ -3456,7 +3455,7 @@ fn fetch_ahead(mut buffer: &[u8], database: usize) -> Option<usize> {
 }
 
 fn buffered_part<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let length = buffered_number(rest, b'$', 0..=LENGTH_LIMIT)?;
+    let length = buffered_number(rest, b'$', 0..=i64::MAX)?;
     let (part, after) = rest.split_at_checked(usize::try_from(length).ok()?)?;
     *rest = after.strip_prefix(b"\r\n")?;
     Some(part)
@@ -3558,8 +3557,9 @@ async fn read_part(
         let first = char::from(*first.unwrap_or(&b' '));
         protocol_error(&format!("expected '$', got '{first}'"))
     })?;
-    let length = parse_number(length, 0..=LENGTH_LIMIT)
-        .ok_or_else(|| protocol_error("invalid bulk length"))?;
+    let longest = queued.map_or(i64::MAX, |_| limits::longest_text());
+    let length =
+        parse_number(length, 0..=longest).ok_or_else(|| protocol_error("invalid bulk length"))?;
     if !logged_in && length > LENGTH_LIMIT_BEFORE_LOGIN {
         return Err(protocol_error("unauthenticated bulk length"));
     }

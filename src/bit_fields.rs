@@ -5,8 +5,8 @@ use Overflow::{Fail, Limit, Wrap};
 
 use crate::strings::{change_text, read_text};
 use crate::{
-    Item, Key, LENGTH_LIMIT, Locks, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, View, WRONG_TYPE,
-    hash_key, lock_shard, missing, parse_number,
+    Item, Key, Locks, NOT_A_NUMBER, Outcome, SYNTAX_ERROR, View, WRONG_TYPE, hash_key, limits,
+    lock_shard, missing, parse_number,
 };
 
 const BAD_TYPE: &str = "-ERR Invalid bitfield type. Use something like i16 u8. \
@@ -48,7 +48,7 @@ impl Field {
             [b'#', number @ ..] => (number, width),
             _ => (offset, 1),
         };
-        let number = parse_number(number, 0..=(LENGTH_LIMIT * 8 - 1) / unit).ok_or(BAD_OFFSET)?;
+        let number = parse_number(number, 0..=limits::last_bit() / unit).ok_or(BAD_OFFSET)?;
         Ok(Field {
             is_signed,
             width: width as usize,
