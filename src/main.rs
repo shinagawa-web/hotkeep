@@ -187,7 +187,9 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--protected-mode yes|no] \
     [--cluster-enabled yes|no] [--cluster-port <port>] [--cluster-config-file <name>] \
     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
-    [--cluster-announce-hostname <name>] \
+    [--cluster-announce-hostname <name>] [--cluster-announce-human-nodename <name>] \
+    [--cluster-announce-ip <address>] [--cluster-announce-port <number>] \
+    [--cluster-announce-bus-port <number>] [--cluster-replica-no-failover yes|no] \
     [--cluster-preferred-endpoint-type ip|hostname|unknown-endpoint] \
     [--cluster-forward-requests yes|no] \
     [--cluster-allow-replica-migration yes|no] [--cluster-slot-stats-enabled yes|no] \
