@@ -3,10 +3,10 @@ use std::fmt::Write;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::users::{self, Known, UNKNOWN, User};
-use crate::{Key, now};
+use crate::users::{self, DEFAULT, Known, UNKNOWN, User};
+use crate::{Key, hold, now};
 
 const NO_FILE: &str = "-ERR This instance is not configured to use an ACL file. You may want to \
     specify users via the ACL SETUSER command and then issue a CONFIG REWRITE (assuming you have \
@@ -16,12 +16,41 @@ const NOT_SAVED: &str = "-ERR There was an error trying to save the ACLs. Please
 const UNCHANGED: &str = "WARNING: ACL errors detected, no change to the previously active ACL \
     rules was performed";
 
+const FROM_BOTH: &str = "users come from the file of --aclfile or from --user and --role, not both";
+
 /// The file that was named at the start.
 pub static PATH: OnceLock<String> = OnceLock::new();
 
 /// The name of the file, if there is one.
 pub fn find_path() -> Option<&'static String> {
     PATH.get().filter(|path| !path.is_empty())
+}
+
+/// The users and roles that were given at the start, as lines of a file.
+static GIVEN: Mutex<Vec<(usize, Vec<Key>)>> = Mutex::new(Vec::new());
+
+pub fn give<'a>(words: impl Iterator<Item = &'a str>) {
+    let mut given = hold(&GIVEN);
+    let line = given.len() + 1;
+    given.push((line, words.map(|word| word.as_bytes().into()).collect()));
+}
+
+/// Takes the users that were given at the start, or those of the file.
+pub fn load_first() -> Result<(), String> {
+    let given = hold(&GIVEN);
+    match (find_path(), given.is_empty()) {
+        (Some(_), false) => Err(FROM_BOTH.into()),
+        (Some(path), true) => load(path).map(drop),
+        (None, true) => Ok(()),
+        (None, false) => {
+            let mut known = build("arguments", &given)?;
+            if let Some(user) = users::find(DEFAULT) {
+                known.users.entry(DEFAULT.into()).or_insert(user);
+            }
+            users::replace(known);
+            Ok(())
+        }
+    }
 }
 
 /// The errors of the lines, all in one text.
@@ -98,17 +127,21 @@ impl Reader<'_> {
 }
 
 fn read(path: &str, text: &[u8]) -> Result<Known, String> {
-    let mut reader = Reader {
-        path,
-        errors: String::new(),
-    };
     let lines = text.split(|byte| *byte == b'\n').map(<[u8]>::trim_ascii);
     let lines = lines.enumerate().filter(|(_, line)| !line.is_empty());
     let lines = lines.map(|(place, line)| {
         let words = line.split(|byte| *byte == b' ').map(Key::from);
         (place + 1, words.collect::<Vec<_>>())
     });
-    let lines: Vec<_> = lines.collect();
+    build(path, &lines.collect::<Vec<_>>()).map_err(|errors| errors + UNCHANGED)
+}
+
+/// Reads the roles first, as users need them.
+fn build(path: &str, lines: &[(usize, Vec<Key>)]) -> Result<Known, String> {
+    let mut reader = Reader {
+        path,
+        errors: String::new(),
+    };
     let mut known = Known::default();
     for (line, words) in lines.iter().filter(|(_, words)| *words[0] == *b"role") {
         reader.read_role(&mut known, *line, &words[1..]);
@@ -121,7 +154,7 @@ fn read(path: &str, text: &[u8]) -> Result<Known, String> {
         }
     }
     let errors = reader.errors;
-    errors.is_empty().then_some(known).ok_or(errors + UNCHANGED)
+    errors.is_empty().then_some(known).ok_or(errors)
 }
 
 /// Takes the users of the file in place of all others. Returns the names of those that are gone.
