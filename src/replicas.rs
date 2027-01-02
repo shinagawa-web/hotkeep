@@ -191,6 +191,7 @@ impl Changes {
         self.write_texts();
         let start = self.bytes.len();
         add(self);
+        self.write_texts();
         self.for_valkey.push((start..self.bytes.len(), for_valkey));
     }
 
@@ -214,16 +215,21 @@ impl Changes {
         }
     }
 
-    pub fn put(&mut self, item: &Item) {
-        let expiry = end(item);
-        match (item.value(), expiry) {
-            (View::Text(text), 0) => self.add_text(item.key(), text),
-            (View::Text(text), _) => {
+    pub fn put_text(&mut self, item: &Item, text: &[u8]) {
+        match end(item) {
+            0 => self.add_text(item.key(), text),
+            expiry => {
                 let expiry = expiry.to_string();
                 self.add(&[b"SET", item.key(), text, b"PXAT", expiry.as_bytes()]);
             }
-            (value, _) => {
-                let (expiry, value) = (expiry.to_string(), values::to_bytes(value));
+        }
+    }
+
+    pub fn put(&mut self, item: &Item) {
+        match item.value() {
+            View::Text(text) => self.put_text(item, text),
+            value => {
+                let (expiry, value) = (end(item).to_string(), values::to_bytes(value));
                 let words = [b"RESTORE", item.key(), expiry.as_bytes(), &value];
                 self.add(&[&words[..], &[b"ABSTTL", b"REPLACE"]].concat());
             }
@@ -231,7 +237,7 @@ impl Changes {
     }
 
     fn put_changed(&mut self, item: &Item) {
-        if backlog::is_on() && matches!(item.value(), View::Group(_)) {
+        if backlog::is_on() && valkey_words::has_own_form(item) {
             self.add_both(valkey_words::put(item), |changes| changes.put(item));
         } else {
             self.put(item);

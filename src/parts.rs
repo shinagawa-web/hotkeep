@@ -287,8 +287,9 @@ impl Command {
                 held.changes.collect_ended(table);
                 table.dirty.remove(&before.key);
                 held.changes.select(held.database);
-                if self.is_unknown && backlog::is_on() {
-                    let item = &table.rows.items[position];
+                let item = &table.rows.items[position];
+                let is_unknown = self.is_unknown || valkey_words::is_hyperloglog(item);
+                if is_unknown && backlog::is_on() {
                     let for_valkey = valkey_words::change(item, &request);
                     let add = |changes: &mut Changes| changes.add_written(request);
                     held.changes.add_both(for_valkey, add);

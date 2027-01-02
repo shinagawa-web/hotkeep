@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::hyperloglog::{for_valkey, is_own};
 use crate::parts::PART_OF_GROUP;
 use crate::replicas::{Changes, end};
 use crate::stream::{Id, Stream};
@@ -24,11 +25,20 @@ pub fn has_paths(item: &Item) -> bool {
     matches!(item.value(), View::Group(Group::Paths(_)))
 }
 
+pub fn is_hyperloglog(item: &Item) -> bool {
+    matches!(item.value(), View::Text(text) if is_own(text))
+}
+
+pub fn has_own_form(item: &Item) -> bool {
+    matches!(item.value(), View::Group(_)) || is_hyperloglog(item)
+}
+
 pub fn put(item: &Item) -> Changes {
     let mut changes = Changes::default();
     let (key, mut bytes) = (item.key(), Vec::new());
-    if matches!(item.value(), View::Text(_)) {
-        changes.put(item);
+    if let View::Text(text) = item.value() {
+        let converted = for_valkey(text);
+        changes.put_text(item, converted.as_deref().unwrap_or(text));
     } else if write_dump(item.value(), &mut bytes).is_ok() {
         let expiry = end(item).to_string();
         let words = [b"RESTORE", key, expiry.as_bytes(), &bytes];

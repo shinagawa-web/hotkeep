@@ -177,7 +177,7 @@ fn write_run(text: &mut Vec<u8>, length: usize, rank: u8) {
     }
 }
 
-fn pack(ranks: &[u8]) -> Vec<u8> {
+pub fn pack(ranks: &[u8]) -> Vec<u8> {
     let mut text = start(SPARSE);
     for run in ranks.chunk_by(|one, other| one == other) {
         write_run(&mut text, run.len(), run[0]);

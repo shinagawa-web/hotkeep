@@ -1,3 +1,4 @@
+use crate::hyperloglog::for_valkey;
 use crate::stream::{Block, Entry, Id, Stream};
 use crate::stream_groups::{Pending, Readers};
 use crate::valkey_format::add_up;
@@ -59,7 +60,8 @@ pub fn find_kind(value: View) -> Outcome<u8> {
 pub fn write_content(value: View, bytes: &mut Vec<u8>) -> Outcome<()> {
     let group = match value {
         View::Text(text) => {
-            write_text(text, bytes);
+            let converted = for_valkey(text);
+            write_text(converted.as_deref().unwrap_or(text), bytes);
             return Ok(());
         }
         View::Group(group) => group,
