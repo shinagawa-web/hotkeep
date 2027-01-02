@@ -3,7 +3,9 @@ use std::fmt::Write;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::slice;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed,
+};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -20,7 +22,7 @@ use crate::replicas::Wait;
 use crate::saving::Saving;
 use crate::{
     CLOSE_LIMIT, ERROR_LIMIT, Key, SYNTAX_ERROR, Transaction, bulk, check_client_name,
-    database_count, help, missing, parse_number, pause, shorten, show_text,
+    database_count, help, limits, missing, parse_number, pause, shorten, show_text,
 };
 
 const SUBCOMMANDS: [(&str, usize); 16] = [
@@ -60,10 +62,12 @@ const BAD_ID: &str = "-ERR client-id should be greater than 0\r\n";
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static CLIENTS: Mutex<BTreeMap<u64, Arc<Listed>>> = Mutex::new(BTreeMap::new());
+static PREFERRED: AtomicUsize = AtomicUsize::new(0);
 
 pub struct Listed {
     id: u64,
     address: SocketAddr,
+    is_preferred: bool,
     local_address: SocketAddr,
     file: i32,
     start: Instant,
@@ -135,11 +139,15 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(stream: &TcpStream, address: SocketAddr, limit: usize) -> Option<Client> {
+    pub fn new(stream: &TcpStream, address: SocketAddr, is_link: bool) -> Option<Client> {
         let id = NEXT_ID.fetch_add(1, Relaxed);
         let listed = Arc::new(Listed::new(id, stream, address));
+        let is_preferred = listed.is_preferred;
         let mut clients = hold(&CLIENTS);
-        (clients.len() < limit).then(|| clients.insert(id, listed.clone()))?;
+        let (all, preferred) = (clients.len(), PREFERRED.load(Relaxed));
+        let is_let_in = is_link || limits::has_place(all, preferred, is_preferred);
+        is_let_in.then(|| clients.insert(id, listed.clone()))?;
+        PREFERRED.fetch_add(is_preferred.into(), Relaxed);
         drop(clients);
         Some(Client {
             id,
@@ -246,7 +254,10 @@ impl Client {
     }
 
     pub fn leave(&self) {
-        hold(&CLIENTS).remove(&self.id);
+        let mut clients = hold(&CLIENTS);
+        if let Some(listed) = clients.remove(&self.id) {
+            PREFERRED.fetch_sub(listed.is_preferred.into(), Relaxed);
+        }
     }
 }
 
@@ -261,6 +272,7 @@ impl Listed {
         Listed {
             id,
             address,
+            is_preferred: limits::is_preferred(address.ip()),
             local_address: stream.local_addr().unwrap_or(address),
             file: stream.as_raw_fd(),
             start: Instant::now(),
@@ -578,6 +590,10 @@ fn read_seconds(option: &[u8], value: &[u8]) -> Result<Wanted, Vec<u8>> {
 
 pub fn count() -> usize {
     hold(&CLIENTS).len()
+}
+
+pub fn count_preferred() -> usize {
+    PREFERRED.load(Relaxed)
 }
 
 pub fn check(subcommand: &[u8], count: usize) -> Result<&'static str, Vec<u8>> {

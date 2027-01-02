@@ -63,7 +63,7 @@ macro_rules! settings {
     };
 }
 
-pub static SETTINGS: [Setting; 11] = settings! {
+pub static SETTINGS: [Setting; 12] = settings! {
     "slowlog-log-slower-than" => 10_000, -1..=i64::MAX;
     "commandlog-request-larger-than" => 1 << 20, -1..=i64::MAX;
     "commandlog-reply-larger-than" => 1 << 20, -1..=i64::MAX;
@@ -75,12 +75,14 @@ pub static SETTINGS: [Setting; 11] = settings! {
     "hotkeys-sampling-percentage" => 1, 1..=100;
     "busy-reply-threshold" => 5000, 0..=i64::MAX;
     "maxclients" => 10_000, 1..=0xffff_ffff;
+    "maxclients-reserved" => 0, 0..=0xffff_ffff;
 };
 const LATENCY: usize = 6;
 const TOP: usize = 7;
 const PERCENTAGE: usize = 8;
 pub const BUSY: usize = 9;
 pub const MOST_CLIENTS: usize = 10;
+pub const RESERVED: usize = 11;
 
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];

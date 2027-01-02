@@ -17,7 +17,7 @@ use crate::{
 
 const MANY: usize = usize::MAX;
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 11] = [
+const OTHER_SETTINGS: [&str; 12] = [
     "appendonly",
     "cluster-databases",
     "databases",
@@ -28,6 +28,7 @@ const OTHER_SETTINGS: [&str; 11] = [
     "maxmemory-policy",
     "notify-keyspace-events",
     "primaryuser",
+    "priority-subnets",
     "save",
 ];
 const NO_IDLE_TIME: &str = "-ERR An LFU maxmemory policy is selected, idle time not tracked. \
@@ -229,6 +230,7 @@ fn read_setting(name: &str) -> String {
         "maxmemory" => MEMORY_LIMIT.load(Relaxed).to_string(),
         "maxmemory-policy" => POLICY_NAMES[usize::from(POLICY.load(Relaxed))].into(),
         "notify-keyspace-events" => events::show(),
+        "priority-subnets" => limits::show_preferred(),
         "lua-time-limit" => measures::SETTINGS[measures::BUSY].get().to_string(),
         _ => {
             let mut measured = measures::SETTINGS.iter();

@@ -27,7 +27,8 @@ pub const RECEIVED: usize = 8;
 pub const SENT: usize = 9;
 pub const EXPIRED_FIELDS: usize = 10;
 pub const FREED_LARGE: usize = 11;
-const TOTALS: usize = 12;
+pub const REJECTED_PREFERRED: usize = 12;
+const TOTALS: usize = 13;
 
 pub const KEYS: usize = 0;
 const ENDING: usize = 1;
