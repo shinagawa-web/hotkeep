@@ -433,12 +433,15 @@ fn a_replica_that_reads_too_slowly_is_dropped() {
     let (mut replica, _) = Replica::copy(&server);
     replica.wait_until_online(&mut connection);
     let text = vec![b'x'; LARGE];
-    for _ in 0..40 {
+    let mut is_kept_after_write = || {
         connection.send(&request(&[b"SET", b"large", &text]));
         connection.expect_reply(OK);
-    }
+        let text = ask_text(&mut connection, "INFO replication");
+        text.contains("connected_slaves:1")
+    };
+    assert!((0..200).all(|_| is_kept_after_write()), "dropped too early");
+    wait_until(|| !is_kept_after_write());
     let _ = replica.stream.read_to_end(&mut Vec::new());
-    wait_until(|| ask_text(&mut connection, "INFO replication").contains("connected_slaves:0"));
 }
 
 #[test]
