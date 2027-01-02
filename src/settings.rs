@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use crate::measures::SETTINGS;
 use crate::server::is_wanted;
-use crate::{Key, bulk, bulks, write_integer};
+use crate::{Key, bulk, bulks, cluster, write_integer};
 
 const POLICIES: [&str; 8] = [
     "volatile-lru",
@@ -26,12 +26,14 @@ const ALIASES: [(&str, &str); 6] = [
     ("slowlog-max-len", "commandlog-slow-execution-max-len"),
 ];
 pub const CHANNELS: [&str; 2] = ["allchannels", "resetchannels"];
-const OTHERS: [(&str, &str, &[&str]); 20] = [
+const OTHERS: [(&str, &str, &[&str]); 22] = [
     ("acl-pubsub-default", "enum", &[]),
     ("aclfile", "string", &["immutable"]),
     ("appendonly", "bool", &["deny-loading"]),
     ("cluster-allow-replica-migration", "bool", &[]),
+    ("cluster-announce-hostname", "string", &[]),
     ("cluster-databases", "numeric", &["immutable"]),
+    ("cluster-preferred-endpoint-type", "enum", &[]),
     ("cluster-forward-requests", "bool", &[]),
     ("cluster-require-full-coverage", "bool", &[]),
     ("cluster-slot-stats-enabled", "bool", &[]),
@@ -87,8 +89,11 @@ fn describe(shown: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
         _ if shown == *newer => Some(*alias),
         _ => None,
     });
-    let is_about_channels = name == "acl-pubsub-default";
-    let choices = [&POLICIES[..], &CHANNELS][usize::from(is_about_channels)];
+    let choices: &[&str] = match name {
+        "acl-pubsub-default" => &CHANNELS,
+        "cluster-preferred-endpoint-type" => &cluster::ENDPOINTS,
+        _ => &POLICIES,
+    };
     let values: Option<(&str, Vec<Cow<str>>)> = match kind {
         "enum" => Some(("values", choices.iter().copied().map(Cow::from).collect())),
         "numeric" => Some(("range", find_range(name).map(Cow::from).into())),
