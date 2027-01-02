@@ -14,7 +14,8 @@ use tokio::time::{sleep, timeout};
 use crate::measures::{ENDING_TIME, SETTINGS};
 use crate::saving::{self, NOT_SAVED, Saving};
 use crate::{
-    Key, LOCK_PAUSE, Outcome, SYNTAX_ERROR, failover, hold, listening, now, replicas, scripts,
+    Key, LOCK_PAUSE, Outcome, SYNTAX_ERROR, failover, hold, listening, now, pid_file, replicas,
+    scripts,
 };
 
 const NO_SHUTDOWN: &str = "-ERR No shutdown in progress.\r\n";
@@ -98,6 +99,7 @@ impl Ending {
         let save = || Saving::start_instead().is_some_and(Saving::save);
         if !is_refused && (!self.saves || save() || self.forces) {
             listening::remove_unix_socket();
+            pid_file::remove();
             process::exit(0);
         }
         IS_STOPPING.store(false, Relaxed);

@@ -15,8 +15,8 @@ use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
     bulks, calls, channels, cluster, commands, config_file, digests, events, hash_key, help,
     importing, keys, latency_graph, limits, listening, lock_shard, missing, now, parse_number,
-    read_memory_limit, read_memory_policy, replicas, set_kind, settings, shorten, show_text,
-    slot_stats, source, tracking, users, uses, valkey_format, wrong_number, zone,
+    pid_file, read_memory_limit, read_memory_policy, replicas, set_kind, settings, shorten,
+    show_text, slot_stats, source, tracking, users, uses, valkey_format, wrong_number, zone,
 };
 
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
@@ -114,6 +114,7 @@ const REFUSED_SETTINGS: &[(&str, &str)] = &[
     ("databases", IMMUTABLE),
     ("dbfilename", PROTECTED),
     ("dir", PROTECTED),
+    (pid_file::SETTING, IMMUTABLE),
     ("replicaof", IMMUTABLE),
     ("slaveof", IMMUTABLE),
     ("unixsocket", IMMUTABLE),

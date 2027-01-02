@@ -121,6 +121,7 @@ mod packed;
 mod parts;
 mod path_hashes;
 mod pause;
+mod pid_file;
 mod places;
 mod reader;
 mod refusals;
@@ -2543,6 +2544,7 @@ fn main() -> Result<()> {
     scripts::WORKERS.get_or_init(|| handles.collect());
     listening::open_unix_socket(arguments.unix_socket)?;
     listening::open(addresses, port)?;
+    pid_file::write();
     let entered = workers[0].enter();
     ending::end_on_signal()?;
     if let Some([host, port]) = primary {
@@ -2652,6 +2654,7 @@ impl Arguments {
             "dir" => env::set_current_dir(value?).ok()?,
             "dbfilename" => saving::name_file(value?)?,
             "aclfile" => user_file::PATH.set(value?.clone()).ok()?,
+            pid_file::SETTING => pid_file::PATH.set(value?.clone()).ok()?,
             "cluster-port" => settings.bus_port = Some(value?.parse().ok()?),
             "cluster-config-file" => settings.file = value?.clone(),
             "cluster-enabled" => self.is_cluster = is_yes(value?)?,
