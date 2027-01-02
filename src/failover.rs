@@ -118,7 +118,7 @@ fn start(words: &[Key]) -> Outcome<()> {
     (!replicas::is_following())
         .then_some(())
         .ok_or(IS_REPLICA)?;
-    replicas::are_there().then_some(()).ok_or(NO_REPLICAS)?;
+    replicas::are_connected().then_some(()).ok_or(NO_REPLICAS)?;
     let has_both = options.target.is_some() && options.limit.is_some();
     (has_both || !options.is_forced)
         .then_some(())

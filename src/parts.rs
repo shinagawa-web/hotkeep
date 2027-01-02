@@ -2,9 +2,10 @@ use crate::field_expiry::is_past;
 use crate::stream::{Id, Stream};
 use crate::streams::{find_new_id, read_id, read_streams};
 use crate::{
-    Group, Hash, Item, Key, Locks, NEVER, SHARDS, Table, View, commands, find_shard, hash_key,
-    keys, lists, now, parse_number, read_buffered,
+    Group, Hash, Item, Key, Locks, NEVER, SHARDS, Table, View, backlog, commands, find_shard,
+    hash_key, keys, lists, now, parse_number, read_buffered,
     replicas::{self, write_request},
+    valkey_words,
 };
 
 pub const PART_OF_GROUP: &[u8] = b"HOTKEEP.GROUP";
@@ -268,7 +269,7 @@ impl Command {
         })
     }
 
-    pub fn note(mut self, held: &mut Locks, reply: &[u8]) -> Option<()> {
+    pub fn note(mut self, name: &[u8], held: &mut Locks, reply: &[u8]) -> Option<()> {
         held.is_noted_later = false;
         let mut written = self.written.take();
         for before in &self.keys {
@@ -284,7 +285,12 @@ impl Command {
                 held.changes.collect_ended(table);
                 table.dirty.remove(&before.key);
                 held.changes.select(held.database);
-                held.changes.add_written(request);
+                let item = &table.rows.items[position];
+                if backlog::is_on() {
+                    valkey_words::add_written(&mut held.changes, name, item, request);
+                } else {
+                    held.changes.add_written(request);
+                }
             }
         }
         Some(())

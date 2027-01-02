@@ -58,6 +58,7 @@ use unused::{Candidate, SAMPLES};
 use watch::{Mark, Watching};
 use whole::{Whole, read_whole};
 
+mod backlog;
 mod bit_fields;
 mod bit_operations;
 mod bits;
@@ -138,11 +139,14 @@ mod strings_with_options;
 mod unused;
 mod uses;
 mod valkey_copy;
+mod valkey_feed;
 mod valkey_file;
 mod valkey_format;
 mod valkey_link;
 mod valkey_small;
 mod valkey_streams;
+mod valkey_words;
+mod valkey_writer;
 mod values;
 mod watch;
 mod whole;
@@ -575,7 +579,7 @@ impl Locks {
             return;
         }
         self.collect();
-        mem::take(&mut self.changes).send();
+        self.changes.send();
         self.count_new();
         self.tables.clear();
     }
@@ -3017,6 +3021,11 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 send(&mut output, &mut replies).await?;
                 return Box::pin(replicas::feed(&port, client, &mut input, &mut output)).await;
             }
+            if let Some(asked) = client.asked.take() {
+                send(&mut output, &mut replies).await?;
+                let feeding = valkey_feed::feed(asked, client, &mut input, &mut output);
+                return Box::pin(feeding).await;
+            }
             if let Some(wait) = client.wait.take() {
                 client.listed.set(BLOCKED, true);
                 Box::pin(wait.run(&mut input, &mut output, &mut replies)).await?;
@@ -3409,6 +3418,7 @@ fn check_request(
     Some(checked?.err())
 }
 
+#[inline(always)]
 fn is_usual() -> bool {
     !cluster::is_holding(b"")
         && !replicas::were_there()
@@ -3550,6 +3560,19 @@ async fn answer(
     {
         return replicas::accept(port, client, replies);
     }
+    if name == b"REPLCONF" && transaction.is_none() {
+        valkey_feed::announce(request, client, replies);
+        return Some(());
+    }
+    if name == b"PSYNC"
+        && transaction.is_none()
+        && let [_, id, offset] = &**request
+    {
+        if replicas::has_whole(replies)? {
+            valkey_feed::ask(id, offset, client, replies);
+        }
+        return Some(());
+    }
     if name == b"MGET"
         && request.len() > 1
         && transaction.is_none()
@@ -3681,7 +3704,7 @@ fn run_noted(
     let watch = events::Watch::start(name, request, held);
     let done = run_command(name, request, client, held, replies);
     watch.into_iter().for_each(events::Watch::end);
-    command.and_then(|command| command.note(held, &replies[start..]));
+    command.and_then(|command| command.note(name, held, &replies[start..]));
     repeated.and_then(|repeated| repeated.note(held));
     done
 }

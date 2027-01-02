@@ -20,6 +20,7 @@ use crate::measures::hold;
 use crate::migrate::Migration;
 use crate::replicas::Wait;
 use crate::saving::Saving;
+use crate::valkey_feed::{Announced, Asked};
 use crate::{
     CLOSE_LIMIT, ERROR_LIMIT, Key, SYNTAX_ERROR, Transaction, bulk, check_client_name,
     database_count, help, importing, limits, missing, parse_number, pause, shorten, show_text,
@@ -120,6 +121,8 @@ pub struct Client {
     pub migration: Option<Box<Migration>>,
     pub stopped: Option<Box<Transaction>>,
     pub follower: Option<Key>,
+    pub announced: Announced,
+    pub asked: Option<Asked>,
     pub wait: Option<Wait>,
     pub written: u64,
     pub saving: Option<Box<Saving>>,
@@ -163,6 +166,8 @@ impl Client {
             migration: None,
             stopped: None,
             follower: None,
+            announced: Announced::default(),
+            asked: None,
             wait: None,
             written: 0,
             saving: None,
