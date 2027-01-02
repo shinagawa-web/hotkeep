@@ -1618,7 +1618,8 @@ pub fn describe() -> Option<String> {
         let confirmed = replica.confirmed.load(Relaxed);
         let lag = find_lag(replica.heard.load(Relaxed));
         lines.push(format!(
-            "slave{number}:ip={host},port={port},state={state},offset={confirmed},lag={lag}"
+            "slave{number}:ip={host},port={port},state={state},offset={confirmed},lag={lag},\
+            type=replica"
         ));
     }
     let mut number = replicas.len();
@@ -1627,10 +1628,12 @@ pub fn describe() -> Option<String> {
         let lag = find_lag(follower.heard);
         let state = ["send_bulk", "online"][usize::from(follower.is_copied)];
         lines.push(format!(
-            "slave{number}:ip={host},port={port},state={state},offset={offset},lag={lag}"
+            "slave{number}:ip={host},port={port},state={state},offset={offset},lag={lag},\
+            type=replica"
         ));
         number += 1;
     });
+    lines.push("replicas_waiting_psync:0".into());
     lines.push(format!("master_replid:{name}"));
     lines.push(format!("master_replid2:{}", "0".repeat(name.len())));
     lines.push(format!("master_repl_offset:{offset}"));
