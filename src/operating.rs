@@ -49,7 +49,7 @@ const WITH_PUSH: &str = "$40\r\nSome real reply following the push reply\r\n\
     >2\r\n$16\r\nserver-cpu-usage\r\n:42\r\n";
 const BIG_NUMBER: &str = "1234567999999999999999999999999999999";
 const WRONG_CHANNELS: &str = "argument(s) must be one of the following: allchannels, resetchannels";
-const OTHER_SETTINGS: [&str; 19] = [
+const OTHER_SETTINGS: [&str; 21] = [
     "acl-pubsub-default",
     "cluster-allow-replica-migration",
     "cluster-require-full-coverage",
@@ -61,6 +61,8 @@ const OTHER_SETTINGS: [&str; 19] = [
     "masteruser",
     "maxmemory",
     "maxmemory-policy",
+    "min-slaves-max-lag",
+    "min-slaves-to-write",
     "notify-keyspace-events",
     "primaryauth",
     "primaryuser",

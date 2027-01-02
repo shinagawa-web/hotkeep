@@ -17,7 +17,7 @@ use crate::{
 
 const MANY: usize = usize::MAX;
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 22] = [
+const OTHER_SETTINGS: [&str; 24] = [
     "acl-pubsub-default",
     "aclfile",
     "appendonly",
@@ -33,6 +33,8 @@ const OTHER_SETTINGS: [&str; 22] = [
     "masteruser",
     "maxmemory",
     "maxmemory-policy",
+    "min-slaves-max-lag",
+    "min-slaves-to-write",
     "notify-keyspace-events",
     "primaryuser",
     "priority-subnets",
