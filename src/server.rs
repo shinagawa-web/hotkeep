@@ -17,7 +17,7 @@ use crate::{
 
 const MANY: usize = usize::MAX;
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 19] = [
+const OTHER_SETTINGS: [&str; 20] = [
     "appendonly",
     "cluster-allow-replica-migration",
     "cluster-databases",
@@ -34,6 +34,7 @@ const OTHER_SETTINGS: [&str; 19] = [
     "notify-keyspace-events",
     "primaryuser",
     "priority-subnets",
+    "repl-ping-slave-period",
     "save",
     "slowlog-log-slower-than",
     "slowlog-max-len",
@@ -244,9 +245,7 @@ fn read_setting(name: &str) -> String {
         "notify-keyspace-events" => events::show(),
         "priority-subnets" => limits::show_preferred(),
         _ => {
-            let name = settings::find_name(name);
-            let mut measured = measures::SETTINGS.iter();
-            let found = measured.find(|setting| setting.name == name);
+            let found = measures::find_setting(name);
             found.map_or_else(String::new, |setting| setting.get().to_string())
         }
     }
