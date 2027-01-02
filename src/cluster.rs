@@ -171,6 +171,7 @@ static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static WRITING: Mutex<()> = Mutex::new(());
 pub static LINK_MEMORY: AtomicUsize = AtomicUsize::new(0);
 static OVERFULL: AtomicU64 = AtomicU64::new(0);
+static OPENED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static COUNTS: [[AtomicU64; TYPES.len()]; 2] =
     [const { [const { AtomicU64::new(0) }; TYPES.len()] }; 2];
 static DROPPED: AtomicI64 = AtomicI64::new(DROPS_NOTHING);
@@ -610,6 +611,7 @@ impl State {
         task: &Arc<OnceLock<AbortHandle>>,
     ) {
         if link.as_ref().is_none_or(|link| link.node != node) {
+            OPENED[RECEIVED].fetch_add(link.is_none().into(), Relaxed);
             let created = link.as_ref().map_or(now() as u64, |link| link.created);
             let task = task.clone();
             let new = Arc::new(Incoming {
@@ -832,6 +834,7 @@ async fn carry(address: (IpAddr, u16), link: Arc<Link>) {
             let opened = timeout(LINK_LIMIT, connect(address)).await;
             stream = opened.ok().and_then(Result::ok);
             link.created.store(now() as u64, Relaxed);
+            OPENED[SENT].fetch_add(stream.is_some().into(), Relaxed);
         }
         let Some(open) = stream.take() else {
             *hold(&link.queue) = Queue::default();
@@ -1167,7 +1170,7 @@ fn change_slots(slots: &[usize], held: &mut Locks) -> Option<()> {
 
 pub fn reset_counts() {
     let counts = COUNTS.iter().flatten();
-    let counts = counts.chain([&OVERFULL]);
+    let counts = counts.chain(&OPENED).chain([&OVERFULL]);
     counts.for_each(|count| count.store(0, Relaxed));
 }
 
@@ -1183,7 +1186,18 @@ fn show_counts() -> String {
         text += &format!("cluster_stats_messages_{direction}:{sum}\r\n");
     }
     let closed = OVERFULL.load(Relaxed);
-    text + &format!("total_cluster_links_buffer_limit_exceeded:{closed}\r\n")
+    let [to, from] = OPENED.each_ref().map(|count| count.load(Relaxed));
+    text + &format!(
+        "total_cluster_links_buffer_limit_exceeded:{closed}\r\n\
+        total_cluster_links_established_inbound:{from}\r\n\
+        total_cluster_links_established_outbound:{to}\r\n"
+    )
+}
+
+pub fn describe() -> Option<String> {
+    let state = STATE.get()?.lock().ok()?;
+    let is_ok = state.is_serving && !is_late();
+    Some(state.cluster.show_information(is_ok) + &show_counts())
 }
 
 pub fn drop_messages(kind: i64) {
@@ -1898,14 +1912,12 @@ fn show_links(links: &[ShownLink], protocol: i64, replies: &mut Vec<u8>) -> Opti
 }
 
 fn show(subcommand: &[u8], protocol: i64, is_v6: bool, replies: &mut Vec<u8>) -> Option<()> {
+    if subcommand == b"INFO" {
+        return show_text(&describe()?, protocol, replies);
+    }
     let state = STATE.get()?.lock().ok()?;
     let cluster = &state.cluster;
     match subcommand {
-        b"INFO" => show_text(
-            &(cluster.show_information(state.is_serving && !is_late()) + &show_counts()),
-            protocol,
-            replies,
-        ),
         b"LINKS" => show_links(&state.shown_links(), protocol, replies),
         b"MYID" => bulk(cluster.me.to_string().as_bytes(), replies),
         b"MYSHARDID" => {
