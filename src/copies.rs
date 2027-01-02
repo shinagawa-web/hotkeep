@@ -6,9 +6,10 @@ use tokio::sync::{Mutex as Turns, MutexGuard as Turn};
 
 use crate::clients::Client;
 use crate::replicas::Arrived;
+use crate::valkey_file::Entry;
 use crate::{
-    BESIDE, DATA, DATABASES, Key, Locks, blocking, database_count, hold, keys, open, parse_number,
-    replicas, run,
+    BESIDE, DATA, DATABASES, Key, Locks, blocking, database_count, hash_key, hold, keys,
+    lock_shard, migrate, open, parse_number, replicas, run,
 };
 
 static TURNS: Turns<()> = Turns::const_new(());
@@ -49,6 +50,23 @@ impl Copy {
             }
             b"FUNCTION" => self.functions.push(request),
             _ => self.arrived.take(request, round, client)?,
+        }
+        Some(())
+    }
+
+    pub fn put(&mut self, entry: Entry) -> Option<()> {
+        let database = BESIDE + entry.database as usize;
+        open(database);
+        let hash = hash_key(&entry.key);
+        let mut held = Locks::new(database);
+        let mut shard = lock_shard(hash, &mut held)?;
+        let frequency = entry.frequency.map(i64::from);
+        let used = migrate::find_used(entry.idle.map(|idle| idle as i64), frequency);
+        shard.insert(hash, entry.key.clone(), entry.value, entry.expiry);
+        if let Some(used) = used
+            && let Some(item) = shard.get(hash, &entry.key)
+        {
+            item.used.store(used, Relaxed);
         }
         Some(())
     }

@@ -63,13 +63,21 @@ pub fn next_library(rest: &mut &[u8]) -> Option<Result<Key, &'static str>> {
 }
 
 fn add_up(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0, |sum, byte| {
+    add_up_after(0, bytes)
+}
+
+pub fn add_up_after(sum: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(sum, |sum, byte| {
         (sum >> 8) ^ SUMS[usize::from(sum as u8 ^ byte)]
     })
 }
 
 fn read_value(rest: &mut &[u8]) -> Option<Value> {
     let [kind] = read_array(rest)?;
+    read_value_of(kind, rest)
+}
+
+pub fn read_value_of(kind: u8, rest: &mut &[u8]) -> Option<Value> {
     if kind == TEXT {
         return read_text(rest).map(Value::Text);
     }
