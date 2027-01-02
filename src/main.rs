@@ -203,6 +203,7 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--min-replicas-to-write <number>] [--min-replicas-max-lag <seconds>] \
     [--replica-serve-stale-data yes|no] \
     [--lfu-decay-time <minutes>] \
+    [--latency-tracking yes|no] [--latency-tracking-info-percentiles <number> ...] \
     [--shutdown-timeout <seconds>] [--stop-writes-on-bgsave-error yes|no] \
     [--client-query-buffer-limit <bytes>] \
     [--maxmemory-clients <bytes>|<percent>%] \
@@ -2587,6 +2588,12 @@ impl Arguments {
             (!values.is_empty()).then_some(())?;
             let read = limits::read_output(&values.join(&b' '));
             return read.ok().map(limits::follow_output).map(|()| true);
+        }
+        if name == calls::PERCENTILES {
+            let is_spaced = values.len() > 1 && values.iter().any(|value| value.contains(&b' '));
+            let text = (!is_spaced).then(|| values.join(&b' '))?;
+            self.change(name, &text);
+            return Some(true);
         }
         if operating::is_changeable(settings::find_name(name)) {
             self.change(settings::find_name(name), value?);

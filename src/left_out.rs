@@ -58,8 +58,6 @@ const UNUSED: &[&str] = &[
     "io-threads",
     "io-threads-do-reads",
     "jemalloc-bg-thread",
-    "latency-tracking",
-    "latency-tracking-info-percentiles",
     "lazyfree-lazy-eviction",
     "lazyfree-lazy-user-del",
     "lazyfree-lazy-user-flush",

@@ -9,11 +9,11 @@ use crate::commands::{self, Command, KeyPlaces::*, NAMES};
 use crate::slots::find_slot;
 use crate::{
     CLOCK, ERROR_LIMIT, Item, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome, POLICY,
-    POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, channels, cluster, config_file,
-    counts, database_count, descriptions, documents, events, functions, hash_key, help, importing,
-    limits, listening, lock_shard, measures, memory_reports, missing, operating, parse_number,
-    replicas, saving, scan, scripts, settings, shorten, slot_commands, slot_stats, user_file,
-    users, uses, valkey_format, wrong_number, zone,
+    POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, calls, channels, cluster,
+    config_file, counts, database_count, descriptions, documents, events, functions, hash_key,
+    help, importing, limits, listening, lock_shard, measures, memory_reports, missing, operating,
+    parse_number, replicas, saving, scan, scripts, settings, shorten, slot_commands, slot_stats,
+    user_file, users, uses, valkey_format, wrong_number, zone,
 };
 
 const MANY: usize = usize::MAX;
@@ -42,6 +42,8 @@ const OTHER_SETTINGS: &[&str] = &[
     "dbfilename",
     "dir",
     "import-mode",
+    calls::TRACKING,
+    calls::PERCENTILES,
     "lazyfree-lazy-expire",
     "lazyfree-lazy-server-del",
     "lua-time-limit",
@@ -280,6 +282,8 @@ pub fn read_setting(name: &str) -> String {
             let directory = env::current_dir().unwrap_or_default();
             directory.to_string_lossy().into()
         }
+        calls::TRACKING => ["no", "yes"][usize::from(measures::is_timed())].into(),
+        calls::PERCENTILES => calls::show_percentiles(),
         "lazyfree-lazy-expire" => operating::show_switch(&operating::FREES_LATER),
         "lazyfree-lazy-server-del" => operating::show_switch(&operating::DELETES_LATER),
         "masteruser" | "primaryuser" => replicas::show_user(),

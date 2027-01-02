@@ -1,23 +1,29 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::mem;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 use crate::clients::Client;
 use crate::counts::{self, ERRORS, OF_COMMAND, add_to_command};
 use crate::measures::{self, Histogram, hold};
-use crate::{Key, commands};
+use crate::{Key, Outcome, commands};
 
 pub const DONE: usize = 0;
 pub const FAILED: usize = 1;
 pub const REJECTED: usize = 2;
 const NANOS: usize = 3;
 const WORDS: usize = 128;
-const PERCENTILES: [f64; 3] = [50.0, 99.0, 99.9];
+const WRONG_PERCENTILES: &str = "Invalid latency-tracking-info-percentiles parameters";
+const FAR_PERCENTILES: &str =
+    "latency-tracking-info-percentiles parameters should sit between [0.0,100.0]";
+
+pub const TRACKING: &str = "latency-tracking";
+pub const PERCENTILES: &str = "latency-tracking-info-percentiles";
 const OTHER_WORDS: &str = "ERRORSTATS_OVERFLOW";
 
 static NAMES: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static CHOSEN: LazyLock<Mutex<Vec<f64>>> = LazyLock::new(|| Mutex::new(vec![50.0, 99.0, 99.9]));
 static FIRST_WORDS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 
 thread_local! {
@@ -184,6 +190,34 @@ pub fn list_times(is_wanted: impl Fn(&[u8]) -> bool) -> Vec<(Vec<u8>, Histogram)
         .collect()
 }
 
+fn read_percentile(text: &[u8]) -> Outcome<f64> {
+    let number = str::from_utf8(text).ok().and_then(|text| text.parse().ok());
+    let number = number.filter(|number: &f64| !number.is_nan());
+    let number = number.ok_or(WRONG_PERCENTILES)?;
+    let is_near = (0.0..=100.0).contains(&number);
+    is_near.then_some(number).ok_or(FAR_PERCENTILES)
+}
+
+pub fn read_percentiles(text: &[u8]) -> Outcome<Vec<f64>> {
+    let parts = text.split(|byte| *byte == b' ');
+    let parts = parts.filter(|_| !text.is_empty());
+    parts.map(read_percentile).collect()
+}
+
+pub fn choose_percentiles(percentiles: Vec<f64>) {
+    *hold(&CHOSEN) = percentiles;
+}
+
+fn show_percentile(percentile: &f64) -> String {
+    let text = format!("{percentile:.6}");
+    text.trim_end_matches('0').trim_end_matches('.').into()
+}
+
+pub fn show_percentiles() -> String {
+    let shown: Vec<_> = hold(&CHOSEN).iter().map(show_percentile).collect();
+    shown.join(" ")
+}
+
 fn find_percentile(times: &Histogram, percentile: f64) -> u64 {
     let calls = times.iter().sum::<u64>() as f64;
     let wanted = (calls * percentile / 100.0).round().max(1.0) as u64;
@@ -197,15 +231,19 @@ fn find_percentile(times: &Histogram, percentile: f64) -> u64 {
 
 fn describe_percentiles((name, times): (Vec<u8>, Histogram)) -> String {
     let name = String::from_utf8_lossy(&name);
-    let values = PERCENTILES.map(|percentile| {
-        let micros = find_percentile(&times, percentile);
-        format!("p{percentile}={micros}.000")
+    let chosen = hold(&CHOSEN);
+    let values = chosen.iter().map(|percentile| {
+        let micros = find_percentile(&times, *percentile);
+        format!("p{}={micros}.000", show_percentile(percentile))
     });
+    let values: Vec<_> = values.collect();
     format!("latency_percentiles_usec_{name}:{}\r\n", values.join(","))
 }
 
 pub fn describe_times() -> Option<String> {
-    let lines = list_times(|_| true).into_iter().map(describe_percentiles);
+    let lines = list_times(|_| measures::is_timed())
+        .into_iter()
+        .map(describe_percentiles);
     Some(format!("# Latencystats\r\n{}", lines.collect::<String>()))
 }
 
