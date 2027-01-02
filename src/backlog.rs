@@ -22,7 +22,7 @@ static CHANGED: Notify = Notify::const_new();
 struct Backlog {
     id: String,
     kept: VecDeque<u8>,
-    copies: BTreeMap<u64, u64>,
+    places: BTreeMap<u64, u64>,
     next: u64,
     database: Option<usize>,
     pings: AbortHandle,
@@ -46,7 +46,7 @@ impl Backlog {
         Backlog {
             id: new_name(),
             kept: VecDeque::with_capacity(SIZE),
-            copies: BTreeMap::new(),
+            places: BTreeMap::new(),
             next: 1,
             database: None,
             pings: tokio::spawn(ping()).abort_handle(),
@@ -67,13 +67,13 @@ impl Backlog {
 
     fn push(&mut self, bytes: &[u8]) {
         let next = self.next + bytes.len() as u64;
-        let oldest = self.copies.values().min().map_or(u64::MAX, |place| *place);
+        let oldest = self.places.values().min().map_or(u64::MAX, |place| *place);
         let first = next.saturating_sub(SIZE as u64).min(oldest);
         let first = first.max(next.saturating_sub(LIMIT as u64));
         let gone = first.saturating_sub(self.first()) as usize;
         let gone_before = gone.min(self.kept.len());
         self.kept.drain(..gone_before);
-        if self.copies.is_empty() && self.kept.capacity() > SIZE {
+        if self.kept.len() <= SIZE && self.kept.capacity() > 2 * SIZE {
             self.kept.shrink_to(SIZE);
         }
         self.kept.extend(&bytes[gone - gone_before..]);
@@ -141,26 +141,18 @@ pub fn last() -> Option<u64> {
     hold(&BACKLOG).as_ref().map(|backlog| backlog.next - 1)
 }
 
-fn change(change: impl FnOnce(&mut BTreeMap<u64, u64>, u64)) -> Option<()> {
-    let mut backlog = hold(&BACKLOG);
-    let backlog = backlog.as_mut()?;
-    change(&mut backlog.copies, backlog.next);
-    Some(())
+fn change(change: impl FnOnce(&mut BTreeMap<u64, u64>)) {
+    if let Some(backlog) = &mut *hold(&BACKLOG) {
+        change(&mut backlog.places);
+    }
 }
 
-pub fn start_copy(client: u64, next: u64) {
-    change(|copies, _| copies.extend([(client, next)]));
+pub fn note_place(client: u64, next: u64) {
+    change(|places| places.extend([(client, next)]));
 }
 
-pub fn note_copy(client: u64, next: u64, is_sent: bool) {
-    change(|copies, end| {
-        copies.retain(|id, _| *id != client || !is_sent || next < end);
-        copies.entry(client).and_modify(|place| *place = next);
-    });
-}
-
-pub fn end_copy(client: u64) {
-    change(|copies, _| copies.retain(|id, _| *id != client));
+pub fn forget_place(client: u64) {
+    change(|places| places.retain(|id, _| *id != client));
 }
 
 pub fn ask_for_offsets() {

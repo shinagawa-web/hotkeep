@@ -120,7 +120,7 @@ impl Drop for Copying {
 impl Drop for Listed {
     fn drop(&mut self) {
         hold(&FOLLOWERS).remove(&self.0);
-        backlog::end_copy(self.0);
+        backlog::forget_place(self.0);
     }
 }
 
@@ -284,7 +284,7 @@ impl Feed {
         output: &mut WriteHalf<'_>,
     ) -> io::Result<()> {
         hold(&self.merge).note_start();
-        backlog::start_copy(self.client, state.last + 1);
+        backlog::note_place(self.client, state.last + 1);
         let line = format!("+FULLRESYNC {} {}\r\n", state.id, state.last);
         send(output, &mut line.into_bytes()).await?;
         let sending = async {
@@ -300,8 +300,8 @@ impl Feed {
 
     async fn collect(&self) -> io::Result<()> {
         loop {
-            let (id, next, is_plain) = hold(&self.merge).find_place();
-            backlog::note_copy(self.client, next, is_plain);
+            let (id, next) = hold(&self.merge).find_place();
+            backlog::note_place(self.client, next);
             let mut bytes = Vec::new();
             let read = backlog::wait_and_read(&id, next, &mut bytes).await;
             let read = read.and_then(|()| read_more(&id, next, &mut bytes));
@@ -411,9 +411,9 @@ impl Merge {
         }
     }
 
-    fn find_place(&self) -> (String, u64, bool) {
+    fn find_place(&self) -> (String, u64) {
         let next = self.next + self.raw.len() as u64;
-        (self.id.clone(), next, self.is_plain)
+        (self.id.clone(), next)
     }
 
     fn end_copy(&mut self) {
