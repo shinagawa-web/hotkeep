@@ -48,7 +48,7 @@ socket-prioritization 3
 networking 1
 type/stream 140
 type/list 289
-type/string 124
+type/string 126
 type/set 121
 type/hash 98
 type/stream-cgroups 68
