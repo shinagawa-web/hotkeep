@@ -65,7 +65,7 @@ enum Marks {
     /// The run before the last one, for registers that come in their order.
     Last(Place),
     /// For each step of registers a run that lies before the run of its first one.
-    Steps([Place; MARKS]),
+    Steps(Box<[Place; MARKS]>),
 }
 
 impl Marks {
@@ -394,7 +394,10 @@ pub fn add(text: &mut Vec<u8>, elements: &[Key]) -> Outcome<usize> {
     }
     check(text)?;
     let places = elements.iter().map(|element| find_place(element));
-    let mut marks = Marks::Steps([FIRST; MARKS]);
+    let mut marks = match elements {
+        [_] => Marks::Last(FIRST),
+        _ => Marks::Steps(Box::new([FIRST; MARKS])),
+    };
     let raised = places.filter(|(register, rank)| raise(text, &mut marks, *register, *rank));
     let raised = raised.count();
     text[HEADER - 1] |= u8::from(raised > 0) * OLD_COUNT;
