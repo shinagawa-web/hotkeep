@@ -319,7 +319,11 @@ fn find_options<'a>(name: &[u8], request: &'a [Key]) -> &'a [Key] {
 
 fn has_end(key: &[u8], held: &mut Locks) -> bool {
     let table = lock_shard(hash_key(key), held);
-    table.is_some_and(|table| table.look_at(key).is_some_and(|item| item.expiry() != NEVER))
+    table.is_some_and(|table| {
+        table
+            .look_at(key)
+            .is_some_and(|item| item.expiry() != NEVER)
+    })
 }
 
 fn plan_each(name: &[u8], request: &[Key], held: &mut Locks) -> Plan {
@@ -383,9 +387,8 @@ fn plan(name: &[u8], request: &[Key], held: &mut Locks) -> Plan {
 }
 
 fn find_absent(name: &[u8], request: &[Key], held: &mut Locks) -> Vec<Key> {
-    let is_told = CHOSEN.load(Relaxed) & mark(b'm') != 0
-        && name != b"SETRANGE"
-        && !commands::is_script(name);
+    let is_told =
+        CHOSEN.load(Relaxed) & mark(b'm') != 0 && name != b"SETRANGE" && !commands::is_script(name);
     let keys = commands::find_valid_keys(name, request).filter(|_| is_told);
     let keys = keys.into_iter().flatten().filter(|key| {
         let table = lock_shard(hash_key(key), held);
