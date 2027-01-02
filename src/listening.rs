@@ -3,13 +3,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, Tc
 use std::os::fd::OwnedFd;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
 use std::{io, mem};
 
-use socket2::{Domain, Socket, Type};
+use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 
-use crate::measures::hold;
+use crate::measures::{self, ALIVE_TIME, hold};
 use crate::replicas::PORT;
 use crate::scripts::WORKERS;
 use crate::{accept, cluster, parse_number, users};
@@ -19,6 +20,7 @@ const SPECIAL: [(&str, IpAddr); 2] = [
     ("*", IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
     ("::*", IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
 ];
+const ASKED: u64 = 3;
 const NO_SUCH_FAMILY: i32 = libc::EAFNOSUPPORT;
 const NO_NUMBER: &str = "argument couldn't be parsed into an integer";
 const OUT_OF_RANGE: &str = "argument must be between 0 and 65535 inclusive";
@@ -158,6 +160,16 @@ pub fn open(addresses: Vec<Address>, port: u16) -> crate::Result<()> {
 
 pub fn start() {
     hold(&OPEN).iter_mut().for_each(Listener::start);
+}
+
+pub fn keep_alive(stream: &tokio::net::TcpStream) {
+    let seconds = measures::SETTINGS[ALIVE_TIME].get() as u64;
+    if seconds > 0 {
+        let pause = Duration::from_secs((seconds / ASKED).max(1));
+        let asking = TcpKeepalive::new().with_time(Duration::from_secs(seconds));
+        let asking = asking.with_interval(pause).with_retries(ASKED as u32);
+        let _ = SockRef::from(stream).set_tcp_keepalive(&asking);
+    }
 }
 
 pub fn denies(address: IpAddr) -> bool {
