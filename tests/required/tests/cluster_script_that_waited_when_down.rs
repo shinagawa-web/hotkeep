@@ -48,9 +48,13 @@ fn run_beside_a_long_script(time: &str, pauses: bool) -> Vec<u8> {
 
 #[test]
 fn a_script_that_waited_until_the_cluster_was_down_runs_or_is_refused() {
-    let reply = run_beside_a_long_script("3.5", true);
-    let text = String::from_utf8_lossy(&reply);
-    assert!([OK, DOWN].contains(&&*reply), "{text}");
+    for _ in 0..TRIES {
+        let reply = run_beside_a_long_script("3.5", true);
+        if reply == DOWN {
+            return;
+        }
+        assert_eq!(reply, OK);
+    }
 }
 
 #[test]
