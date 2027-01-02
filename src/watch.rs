@@ -5,13 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::{
     CHANGES, Key, Locks, REQUEST_LIMIT, SHARDS, Table, copies, events, find_shard, find_table,
-<<<<<<< HEAD
-    hash_key, lock_table, now, replicas, scripts, slot_moves,
-||||||| 2639234
-    hash_key, lock_table, now, replicas, scripts,
-=======
-    hash_key, lock_table, now, replicas, scripts, tracking,
->>>>>>> origin/main
+    hash_key, lock_table, now, replicas, scripts, slot_moves, tracking,
 };
 
 const WATCH_MEMORY: u64 = 256;
