@@ -200,13 +200,13 @@ impl Selector {
 
     fn add_keys(&mut self, rule: &[u8]) -> Done {
         (!self.takes_all_keys).then_some(()).ok_or(NO_KEYS_LEFT)?;
-        let start = rule.iter().position(|byte| *byte == b'~');
-        let start = start.ok_or(WRONG_RULE)?;
-        let rights = match start {
-            0 => Some(BOTH),
-            _ => read_rights(&rule[1..start]),
+        let mut parts = rule.splitn(2, |byte| *byte == b'~');
+        let rights = match parts.next() {
+            Some([b'%', rights @ ..]) => read_rights(rights),
+            _ => Some(BOTH),
         };
-        let pattern = &rule[start + 1..];
+        // Without a sign ~ the pattern is empty, as in Valkey.
+        let pattern = parts.next().unwrap_or_default();
         let rights = rights.filter(|_| is_free(pattern)).ok_or(WRONG_RULE)?;
         let mut known = self.keys.iter_mut();
         match known.find(|(known, _)| **known == *pattern) {

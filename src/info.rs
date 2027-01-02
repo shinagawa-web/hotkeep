@@ -144,6 +144,7 @@ fn describe_scripts() -> Option<[(&'static str, String); 13]> {
     let [libraries, functions, for_functions] = functions::count_known()?;
     let both = for_scripts + for_functions;
     Some([
+        ("mem_not_counted_for_evict", "0".into()),
         ("used_memory_lua", lua.to_string()),
         ("used_memory_vm_eval", lua.to_string()),
         ("used_memory_lua_human", shorten_size(lua)),

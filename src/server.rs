@@ -118,7 +118,8 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
             b"ADDSLOTSRANGE" | b"DELSLOTSRANGE" | b"MEET" | b"MIGRATESLOTS" | b"SETSLOT"
             | b"SLOT-STATS",
         ) => 4..=MANY,
-        (b"ACL", b"CAT" | b"GENPASS" | b"LOG") => 2..=3,
+        (b"ACL", b"CAT") => 2..=MANY,
+        (b"ACL", b"GENPASS" | b"LOG") => 2..=3,
         (b"ACL", b"GETROLE" | b"GETUSER") => 3..=3,
         (b"ACL", b"DELROLE" | b"DELUSER" | b"SETROLE" | b"SETUSER") => 3..=MANY,
         (b"ACL", b"DRYRUN") => 4..=MANY,

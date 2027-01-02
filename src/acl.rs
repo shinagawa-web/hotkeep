@@ -14,6 +14,8 @@ const OF_SELECTOR: i64 = 4;
 const OF_USER: i64 = 4;
 const OF_ROLE: i64 = 2;
 const KEPT_USER: &str = "-ERR The 'default' user cannot be removed\r\n";
+const WRONG_CAT: &str = "-ERR unknown subcommand or wrong number of arguments for 'CAT'. Try ACL \
+    HELP.\r\n";
 const WRONG_BITS: &str = "-ERR ACL GENPASS argument must be the number of bits for the output \
     password, a positive number up to 4096\r\n";
 
@@ -223,6 +225,7 @@ fn answer(
             bulks('*', lines.len(), lines.iter(), replies)
         }
         (b"CAT", [category]) => list_commands(category, replies)?,
+        (b"CAT", [_, _, ..]) => return Err(WRONG_CAT.into()),
         (b"CAT", _) => bulks('*', CATEGORIES.len(), CATEGORIES.iter(), replies),
         (b"GENPASS", words) => bulk(make_password(words.first())?.as_bytes(), replies),
         (b"DRYRUN", [name, request @ ..]) => match try_command(name, request, client.database)? {
