@@ -232,9 +232,7 @@ fn tell_changed() {
 }
 
 pub fn note_all_changed() {
-    if !is_on() {
-        return;
-    }
+    // Keys may be left from clients that no longer track.
     let mut read = hold(&READ);
     read.keys.clear();
     read.pairs = 0;
