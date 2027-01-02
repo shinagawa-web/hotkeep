@@ -118,7 +118,10 @@ impl Figures {
             bytes("overhead.total", overhead),
             bytes("db.dict.rehashing.count", 0),
             bytes("keys.count", keys),
-            bytes("keys.bytes-per-key", grown / keys.max(1) * usize::from(keys > 0)),
+            bytes(
+                "keys.bytes-per-key",
+                grown / keys.max(1) * usize::from(keys > 0),
+            ),
             bytes("dataset.bytes", held),
             Part("dataset.percentage", 100.0 * divide(held, grown)),
             Part("peak.percentage", 100.0 * divide(self.used, self.peak)),
@@ -126,8 +129,14 @@ impl Figures {
             bytes("allocator.active", self.active),
             bytes("allocator.resident", self.mapped),
             bytes("allocator.muzzy", 0),
-            Part("allocator-fragmentation.ratio", divide(self.active, self.used)),
-            Bytes("allocator-fragmentation.bytes", subtract(self.active, self.used)),
+            Part(
+                "allocator-fragmentation.ratio",
+                divide(self.active, self.used),
+            ),
+            Bytes(
+                "allocator-fragmentation.bytes",
+                subtract(self.active, self.used),
+            ),
             Part("allocator-rss.ratio", divide(self.mapped, self.active)),
             Bytes("allocator-rss.bytes", subtract(self.mapped, self.active)),
             Part("rss-overhead.ratio", divide(self.resident, self.mapped)),
@@ -142,9 +151,8 @@ impl Figures {
         if self.used < SMALL {
             return EMPTY.into();
         }
-        let exceeds = |one, other, most: f64| {
-            divide(one, other) > most && subtract(one, other) > MANY_BYTES
-        };
+        let exceeds =
+            |one, other, most: f64| divide(one, other) > most && subtract(one, other) > MANY_BYTES;
         let [clients, replicas] = self.clients;
         let [scripts, _] = self.scripts;
         let issues = [

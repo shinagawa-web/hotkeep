@@ -98,7 +98,9 @@ impl Backlog {
 
 pub fn memory() -> usize {
     let backlog = hold(&BACKLOG);
-    backlog.as_ref().map_or(0, |backlog| backlog.kept.capacity())
+    backlog
+        .as_ref()
+        .map_or(0, |backlog| backlog.kept.capacity())
 }
 
 fn find_size() -> usize {
