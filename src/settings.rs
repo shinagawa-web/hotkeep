@@ -45,6 +45,8 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("cluster-slot-stats-enabled", "bool", &[]),
     ("daemonize", "bool", &["immutable"]),
     ("databases", "numeric", &["immutable"]),
+    ("dbfilename", "string", &["protected"]),
+    ("key-load-delay", "numeric", &["hidden"]),
     ("dir", "special", &["protected", "deny-loading"]),
     ("import-mode", "bool", &["debug"]),
     ("lazyfree-lazy-expire", "bool", &[]),

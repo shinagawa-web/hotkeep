@@ -2,17 +2,19 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::iter::repeat_with;
 use std::mem;
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{
     AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering::Acquire, Ordering::Relaxed,
     Ordering::Release,
 };
 use std::thread::{Builder, sleep};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::task::spawn_blocking;
 
 use crate::cluster::STOPS_WRITES;
+use crate::measures::{LOAD_DELAY, SETTINGS};
 use crate::{
     CHANGES, Key, LOCK_PAUSE, Locks, Outcome, Result, SHARDS, SYNTAX_ERROR, TURN, Table, create,
     database_count, find_shard, find_table, functions, hash_key, hold, keys, lock_table, now, open,
@@ -20,10 +22,8 @@ use crate::{
 };
 
 const FILE: &str = "hotkeep.data";
-const NEW_FILE: &str = "hotkeep.data.new";
 const VERSION: &[u8; 8] = b"hotkeep1";
-const DAMAGED: &str =
-    "hotkeep.data is damaged or of another version; move it away to start without its keys";
+const DAMAGED: &str = "is damaged or of another version; move it away to start without its keys";
 const RUNNING: &str = "-ERR Background save already in progress\r\n";
 const NOT_RUNNING: &str = "-ERR Background saving is currently not in progress or scheduled\r\n";
 const ONLY_CANCEL: &str = "-ERR Cancel cannot be combined with other options\r\n";
@@ -59,6 +59,7 @@ static WAS_EMPTIED: AtomicBool = AtomicBool::new(false);
 static SAVED_CHANGES: AtomicU64 = AtomicU64::new(0);
 static HELD_FOR: AtomicU64 = AtomicU64::new(0);
 static COPIED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static NAME: Mutex<Option<String>> = Mutex::new(None);
 static POINTS: Mutex<Points> = Mutex::new(Vec::new());
 
 pub type Points = Vec<[i64; 2]>;
@@ -78,7 +79,7 @@ pub struct Saving {
 
 impl Drop for Saving {
     fn drop(&mut self) {
-        let _ = fs::remove_file(NEW_FILE);
+        let _ = fs::remove_file(new_file());
         PHASE.store(IDLE, Release);
     }
 }
@@ -172,7 +173,7 @@ impl Saving {
     }
 
     fn write(&mut self) -> io::Result<()> {
-        let mut file = BufWriter::new(File::create(NEW_FILE)?);
+        let mut file = BufWriter::new(File::create(new_file())?);
         file.write_all(VERSION)?;
         let mut sum = 0;
         for piece in mem::take(&mut self.pieces) {
@@ -189,12 +190,26 @@ impl Saving {
         file.write_all(&sum.to_le_bytes())?;
         file.into_inner()?.sync_all()?;
         change_phase(WRITING, RENAMING).ok_or(ErrorKind::Interrupted)?;
-        fs::rename(NEW_FILE, FILE)?;
+        fs::rename(new_file(), show_file())?;
         File::open(".")?.sync_all()?;
         SAVED_AT.store(now() / 1000, Relaxed);
         SAVED_CHANGES.store(self.changes, Relaxed);
         Ok(())
     }
+}
+
+pub fn name_file(name: &str) -> Option<()> {
+    let is_plain = Path::new(name).file_name() == Some(name.as_ref());
+    *hold(&NAME) = Some(is_plain.then(|| name.into())?);
+    Some(())
+}
+
+pub fn show_file() -> String {
+    hold(&NAME).clone().unwrap_or(FILE.into())
+}
+
+fn new_file() -> String {
+    format!("{}.new", show_file())
 }
 
 fn hold_data() -> Option<Locks> {
@@ -382,13 +397,15 @@ pub fn load() -> Result<()> {
     SAVED_AT.store(now() / 1000, Relaxed);
     match load_file(b"REPLACE", &mut Locks::new(0)) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) if error.kind() == ErrorKind::InvalidData => Err(DAMAGED.into()),
+        Err(error) if error.kind() == ErrorKind::InvalidData => {
+            Err(format!("{} {DAMAGED}", show_file()).into())
+        }
         loaded => Ok(loaded?),
     }
 }
 
 fn load_file(policy: &[u8], held: &mut Locks) -> io::Result<()> {
-    let file = File::open(FILE)?;
+    let file = File::open(show_file())?;
     let length = file.metadata()?.len();
     if policy == b"FLUSH" {
         keys::empty_all(held);
@@ -448,6 +465,8 @@ fn load_key(rest: &mut &[u8], policy: &[u8], held: &mut Locks) -> Option<()> {
         *rest = after;
         return functions::restore(read_bytes(rest)?, Some(&policy.into()), false).ok();
     }
+    let delay = SETTINGS[LOAD_DELAY].get().max(0);
+    sleep(Duration::from_micros(delay as u64));
     let (expiry, after) = after.split_first_chunk()?;
     *rest = after;
     let database = usize::from(*database);

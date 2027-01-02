@@ -91,6 +91,7 @@ const REFUSED_SETTINGS: &[(&str, &str)] = &[
     ("cluster-databases", IMMUTABLE),
     ("daemonize", IMMUTABLE),
     ("databases", IMMUTABLE),
+    ("dbfilename", PROTECTED),
     ("dir", PROTECTED),
     ("replicaof", IMMUTABLE),
     ("slaveof", IMMUTABLE),

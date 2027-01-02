@@ -1,12 +1,11 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
-use crate::measures::time_event;
+use crate::measures::{SAMPLES, SETTINGS, time_event};
 use crate::{
     ALL_KEYS, DATA, ENDING, FILLED, Filled, Item, SHARDS, choose_filled, find_table, takes_all,
 };
 
-pub const SAMPLES: usize = 5;
 const KEPT: usize = 16;
 
 pub type Candidate = (i64, usize, usize);
@@ -33,8 +32,7 @@ impl Pool {
         }
     }
 
-    fn keep(&mut self, found: impl Iterator<Item = Candidate>) {
-        self.best.extend(found);
+    fn shorten(&mut self) {
         while self.best.len() > KEPT {
             self.best.pop_last();
         }
@@ -50,19 +48,20 @@ impl Pool {
     }
 
     fn look_in(&mut self, database: usize, filled: &Filled) {
+        let wanted = SETTINGS[SAMPLES].get() as usize;
         let mut seen = 0;
-        for _ in 0..SAMPLES {
-            if seen < SAMPLES {
-                seen += self.look_at_one(database, filled).unwrap_or(0);
+        for _ in 0..wanted {
+            if seen < wanted {
+                seen += self.look_at_one(database, filled, wanted).unwrap_or(0);
             }
         }
     }
 
-    fn look_at_one(&mut self, database: usize, filled: &Filled) -> Option<usize> {
+    fn look_at_one(&mut self, database: usize, filled: &Filled, wanted: usize) -> Option<usize> {
         let number = database * SHARDS + choose_filled(filled)?;
         let mut table = find_table(number)?.try_lock()?;
-        let (seen, found) = table.sample(self.policy);
-        self.keep(found.into_iter().flatten());
+        let seen = table.sample(self.policy, wanted, &mut self.best);
+        self.shorten();
         Some(seen)
     }
 
