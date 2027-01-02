@@ -10,18 +10,19 @@ use crate::slots::find_slot;
 use crate::{
     CLOCK, ERROR_LIMIT, Item, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome, POLICY,
     POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, channels, cluster, counts,
-    database_count, descriptions, documents, events, functions, hash_key, help, limits, lock_shard,
-    measures, missing, operating, parse_number, replicas, saving, scan, scripts, shorten,
-    slot_commands, uses, wrong_number,
+    database_count, descriptions, documents, events, functions, hash_key, help, importing, limits,
+    lock_shard, measures, missing, operating, parse_number, replicas, saving, scan, scripts,
+    shorten, slot_commands, uses, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 12] = [
+const OTHER_SETTINGS: [&str; 13] = [
     "appendonly",
     "cluster-databases",
     "databases",
     "dir",
+    "import-mode",
     "lua-time-limit",
     "masteruser",
     "maxmemory",
@@ -229,6 +230,7 @@ fn read_setting(name: &str) -> String {
         "masteruser" | "primaryuser" => replicas::show_user(),
         "maxmemory" => MEMORY_LIMIT.load(Relaxed).to_string(),
         "maxmemory-policy" => POLICY_NAMES[usize::from(POLICY.load(Relaxed))].into(),
+        "import-mode" => ["no", "yes"][usize::from(importing::is_on())].into(),
         "notify-keyspace-events" => events::show(),
         "priority-subnets" => limits::show_preferred(),
         "lua-time-limit" => measures::SETTINGS[measures::BUSY].get().to_string(),

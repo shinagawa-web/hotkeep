@@ -89,6 +89,7 @@ mod hashes;
 mod held;
 mod help;
 mod hyperloglog;
+mod importing;
 mod info;
 mod item;
 mod keys;
@@ -1641,7 +1642,7 @@ impl Item {
 
     fn is_unexpired(&self) -> bool {
         let expiry = self.expiry();
-        expiry == NEVER || expiry > now() || replicas::is_applying()
+        expiry == NEVER || expiry > now() || replicas::sees_ended()
     }
 
     fn is_unexpired_at(&self, now: i64) -> bool {
@@ -2557,6 +2558,7 @@ fn takes_all(policy: u8) -> bool {
 
 fn can_remove(policy: u8) -> bool {
     match policy {
+        _ if importing::is_on() => false,
         _ if TEXTS.load(Relaxed) >= MEMORY_LIMIT.load(Relaxed) => false,
         ALL_KEYS | LEAST_USED | ANY => true,
         KEEPS_DATA => false,
@@ -2577,7 +2579,7 @@ fn is_refused_now(request: &[Key]) -> bool {
 }
 
 fn removes_at_once(expiry: i64, now: impl FnOnce() -> i64) -> bool {
-    expiry != NEVER && !replicas::is_following() && expiry <= now()
+    expiry != NEVER && !replicas::is_following() && !importing::is_on() && expiry <= now()
 }
 
 fn remove_expired() -> ! {
@@ -2824,7 +2826,9 @@ async fn accept(listener: tokio::net::TcpListener) {
 fn start(mut stream: TcpStream, mut client: Client) {
     counts::add(CONNECTIONS, 1);
     let task = client.task.clone();
+    let listed = client.listed.clone();
     let served = async move { serve(&mut stream, &mut client).await };
+    let served = importing::serve(listed, served);
     task.get_or_init(|| tokio::spawn(served).abort_handle());
 }
 
@@ -3410,6 +3414,7 @@ fn is_usual() -> bool {
         && !replicas::is_following()
         && !scripts::is_busy()
         && !pause::is_on()
+        && !importing::is_on()
         && !events::is_on()
 }
 
@@ -3532,6 +3537,7 @@ async fn answer(
         client.is_reading = false;
         client.listed.set(READING, false);
         client.leaves_idle_time = false;
+        importing::set_source(client, false);
         client.reset_replying();
         client.change(2, Some(&Key::default()));
         client.select(0);
@@ -3841,7 +3847,7 @@ fn run_command(
             let left = match counts::found(shard.look_at(key)).map(Item::expiry) {
                 Some(NEVER) => -1,
                 Some(expiry) if name == b"PTTL" => (expiry - now()).max(0),
-                Some(expiry) => (expiry - now()).saturating_add(500) / 1000,
+                Some(expiry) => (expiry - now()).max(0).saturating_add(500) / 1000,
                 None => -2,
             };
             replies.extend(format!(":{left}\r\n").into_bytes());

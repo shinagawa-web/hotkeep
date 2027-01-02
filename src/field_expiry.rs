@@ -4,6 +4,7 @@ use std::mem;
 use crate::counts::{self, EXPIRED_FIELDS};
 use crate::ends::{Due, change_due};
 use crate::hashes::{WRONG_COUNT, read_fields};
+use crate::importing::removal_time;
 use crate::replicas::field_time;
 use crate::{
     Group, Hash, Item, Key, Locks, NEVER, Outcome, REMOVED_TOGETHER, SYNTAX_ERROR, Table, Value,
@@ -442,7 +443,7 @@ pub fn expire(
         Ok(fields) => fields,
         Err(error) => return reply(Err(error), replies),
     };
-    let now = field_time();
+    let now = now();
     let (unit, start, command) = match name {
         b"HEXPIRE" => (1000, now, "hexpire"),
         b"HPEXPIRE" => (1, now, "hpexpire"),
@@ -457,10 +458,11 @@ pub fn expire(
         }
     };
     let conditions = keys::read_conditions(options);
-    let results = change(key, fields, now, held, |hash, position| {
+    let removal_time = removal_time(now);
+    let results = change(key, fields, field_time(), held, |hash, position| {
         if !keys::allows(conditions, hash.expiry(position), expiry) {
             REFUSED
-        } else if expiry <= now {
+        } else if expiry <= removal_time {
             hash.remove_at(position);
             counts::add(EXPIRED_FIELDS, 1);
             events::add("hexpired");
@@ -503,7 +505,9 @@ pub fn show(
     let start = if name.ends_with(b"TTL") { now } else { 0 };
     let in_milliseconds = name.starts_with(b"HP");
     lists::read_fields(key, held, replies, |hash, replies| {
-        let positions = fields.iter().map(|field| hash.find_unexpired(field, now));
+        let positions = fields
+            .iter()
+            .map(|field| hash.find_unexpired(field, field_time()));
         let times = positions.map(|position| match position.map(|place| hash.expiry(place)) {
             None => MISSING,
             Some(NEVER) => WITHOUT_EXPIRY,

@@ -5,10 +5,11 @@ use crate::cluster::{self, NOT_A_SLOT, read_slot};
 use crate::counts;
 use crate::field_expiry::is_past;
 use crate::keys::next_shard;
+use crate::replicas::{field_time, leaves_ended};
 use crate::slots::{SLOTS, find_slot};
 use crate::{
     ERROR_LIMIT, FREE, Group, Hash, Key, Locks, NOT_A_NUMBER, Outcome, Row, Rows, SYNTAX_ERROR,
-    Set, WRONG_TYPE, bulk, hash_key, lock_shard, now, parse_number, shard_count, shorten,
+    Set, WRONG_TYPE, bulk, hash_key, lock_shard, parse_number, shard_count, shorten,
 };
 
 const DEFAULT_COUNT: usize = 10;
@@ -76,7 +77,8 @@ impl Options<'_> {
             }
             Some(())
         })?;
-        let removed = expired.iter().map(|key| table.remove(hash_key(key), key));
+        let removed = expired.iter().filter(|_| !leaves_ended());
+        let removed = removed.map(|key| table.remove(hash_key(key), key));
         let removed: Vec<_> = removed.collect();
         drop(table);
         drop(removed);
@@ -181,7 +183,7 @@ pub fn keys(cursor: &[u8], options: &[Key], held: &mut Locks, replies: &mut Vec<
     let mut found = Found::default();
     let mut left = options.count;
     let end = (shard_count() as u64) << 32;
-    let now = now();
+    let now = field_time();
     cursor = skip_unused(cursor, held);
     while cursor < end && left > 0 {
         (cursor, left) = options.walk_table(cursor, left, now, held, &mut found)?;
@@ -219,7 +221,7 @@ pub fn cluster_keys(
     let mut cursor = ((first as u64) << 32) + position;
     let end = (last as u64 + 1) << 32;
     let mut left = options.count;
-    let now = now();
+    let now = field_time();
     while cursor < end && left > 0 {
         let after = options.walk_table(cursor, left, now, held, &mut found)?;
         let slot = (cursor >> 32) as usize;

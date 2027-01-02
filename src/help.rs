@@ -16,6 +16,8 @@ GETNAME
     Show the name of this connection.
 ID
     Show the number of this connection.
+IMPORT-SOURCE (ON|OFF)
+    Show this connection keys that are over, while the setting import-mode is on.
 INFO
     Describe this connection.
 KILL <ip:port>

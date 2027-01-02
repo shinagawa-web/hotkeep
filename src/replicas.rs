@@ -28,8 +28,9 @@ use crate::reader::Reader;
 use crate::{
     BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, View, blocking, bulk, bulks, cluster, commands, database_count, failover,
-    find_shard, functions, hash_key, hold, keys, now, operating, parse_number, pause, random,
-    read_buffered, read_line, read_request, send, shard_count, valkey_copy, values, write_integer,
+    find_shard, functions, hash_key, hold, importing, keys, now, operating, parse_number, pause,
+    random, read_buffered, read_line, read_request, send, shard_count, valkey_copy, values,
+    write_integer,
 };
 
 pub const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
@@ -515,7 +516,7 @@ pub fn position() -> u64 {
 }
 
 pub fn leaves_ended() -> bool {
-    is_following() || pause::is_on()
+    is_following() || pause::is_on() || importing::is_on()
 }
 
 pub fn is_following() -> bool {
@@ -549,8 +550,12 @@ pub fn show_once(text: &str) {
     }
 }
 
+pub fn sees_ended() -> bool {
+    is_applying() || importing::sees_ended()
+}
+
 pub fn field_time() -> i64 {
-    if is_applying() { NEVER } else { now() }
+    if sees_ended() { NEVER } else { now() }
 }
 
 pub fn is_current(round: u64) -> bool {
