@@ -141,7 +141,6 @@ fn connections_follow_the_loaded_users() {
     let mut log_in = |name: &str, line: &str| {
         let mut user = server.connect("user: ");
         run(&mut user, &format!("AUTH {name} anything"), OK);
-        ask(&mut user, &["PING"]);
         user.send(&split(line));
         user
     };
