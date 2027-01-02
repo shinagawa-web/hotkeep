@@ -73,15 +73,18 @@ pub fn write_content(value: View, bytes: &mut Vec<u8>) -> Outcome<()> {
         Group::List(list) => list.values().for_each(|value| write_text(&value, bytes)),
         Group::Set(set) => write_set(set, bytes),
         Group::Hash(hash) => write_hash(hash, kind == EXPIRING_HASH, bytes),
-        Group::SortedSet(set) => {
-            for (name, score) in set.in_order() {
-                write_text(name, bytes);
-                bytes.extend(score.to_le_bytes());
-            }
-        }
-        Group::Paths(_) | Group::Stream(_) => {}
+        _ => write_scores(group, bytes),
     }
     Ok(())
+}
+
+fn write_scores(group: &Group, bytes: &mut Vec<u8>) {
+    if let Group::SortedSet(set) = group {
+        for (name, score) in set.in_order() {
+            write_text(name, bytes);
+            bytes.extend(score.to_le_bytes());
+        }
+    }
 }
 
 fn write_set(set: &Set, bytes: &mut Vec<u8>) {

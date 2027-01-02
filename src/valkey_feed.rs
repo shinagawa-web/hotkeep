@@ -14,7 +14,6 @@ use tokio::task::yield_now;
 use crate::backlog::{self, State};
 use crate::clients::{Client, REPLICA};
 use crate::commands::{self, Shards};
-use crate::parts::PART_OF_GROUP;
 use crate::reader::Reader;
 use crate::replicas::{CONFIRMED, first_of, new_name, show_once, write_request};
 use crate::valkey_format::add_up_after;
@@ -478,7 +477,6 @@ impl Merge {
                 self.pass_texts(bytes, &request[1..]);
                 return Ok(());
             }
-            PART_OF_GROUP => vec![find_shard(hash_key(&request[1]))],
             _ => commands::find_shards(name, request).map_or(Vec::new(), Shards::list),
         };
         let held = shards.iter().filter(|shard| self.has_change(**shard));

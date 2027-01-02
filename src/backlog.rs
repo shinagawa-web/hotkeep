@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use tokio::sync::Notify;
+use tokio::task::AbortHandle;
 use tokio::time::sleep;
 
 use crate::replicas::{WERE_THERE, change_replicas, new_name, write_request, write_select};
@@ -21,6 +22,7 @@ struct Backlog {
     ring: Vec<u8>,
     next: u64,
     database: Option<usize>,
+    pings: AbortHandle,
 }
 
 pub struct State {
@@ -30,6 +32,12 @@ pub struct State {
     pub database: Option<usize>,
 }
 
+impl Drop for Backlog {
+    fn drop(&mut self) {
+        self.pings.abort();
+    }
+}
+
 impl Backlog {
     fn new() -> Backlog {
         Backlog {
@@ -37,6 +45,7 @@ impl Backlog {
             ring: vec![0; SIZE],
             next: 1,
             database: None,
+            pings: tokio::spawn(ping()).abort_handle(),
         }
     }
 
@@ -88,9 +97,7 @@ pub fn turn_on() {
 fn start() {
     let mut backlog = hold(&BACKLOG);
     if backlog.is_none() {
-        let new = Backlog::new();
-        tokio::spawn(ping(new.id.clone()));
-        *backlog = Some(new);
+        *backlog = Some(Backlog::new());
         IS_ON.store(true, Relaxed);
     }
 }
@@ -102,9 +109,6 @@ pub fn turn_off() {
 }
 
 pub fn add(databases: Option<[usize; 2]>, bytes: &[u8]) {
-    if !is_on() {
-        return;
-    }
     if let Some(backlog) = &mut *hold(&BACKLOG) {
         if let Some([first, last]) = databases {
             backlog.select(first);
@@ -155,17 +159,11 @@ pub async fn wait_and_read(id: &str, from: u64, bytes: &mut Vec<u8>) -> Option<(
     }
 }
 
-async fn ping(id: String) {
+async fn ping() {
     let mut bytes = Vec::new();
     write_request(&[b"PING"], &mut bytes);
     loop {
         sleep(PING_PAUSE).await;
-        let mut backlog = hold(&BACKLOG);
-        let Some(same) = backlog.as_mut().filter(|backlog| backlog.id == id) else {
-            return;
-        };
-        same.push(&bytes);
-        drop(backlog);
-        CHANGED.notify_waiters();
+        add(None, &bytes);
     }
 }

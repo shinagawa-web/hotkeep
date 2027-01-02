@@ -50,9 +50,7 @@ pub fn change(item: &Item, request: &[u8]) -> Changes {
 fn change_group(stream: &Stream, request: &[u8]) -> Option<Changes> {
     let mut words = Vec::new();
     read_buffered(request, &mut words)?;
-    let [_, key, name, part, taken @ ..] = &*words else {
-        return None;
-    };
+    let ([_, key, name, part], taken) = words.split_first_chunk()?;
     let part = Readers::load(&mut &part[..])?;
     let mut changes = Changes::default();
     if !taken.is_empty() {
