@@ -156,8 +156,6 @@ const ONLY: &[(&str, &[&str])] = &[
     ("locale-collate", &[""]),
     ("proto-max-bulk-len", &["512mb", "536870912"]),
     ("rdma-port", &["0"]),
-    ("shutdown-on-sigint", &["default"]),
-    ("shutdown-on-sigterm", &["default"]),
     ("socket-mark-id", &["0"]),
     ("supervised", &["no", "auto"]),
     ("tls-cluster", &["no"]),

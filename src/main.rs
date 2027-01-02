@@ -2600,6 +2600,10 @@ impl Arguments {
             self.change(name, &text);
             return Some(true);
         }
+        if ending::SIGNALS.contains(&name) {
+            self.change(name, &values.join(&b' '));
+            return Some(true);
+        }
         if operating::is_changeable(settings::find_name(name)) {
             self.change(settings::find_name(name), value?);
             return Some(true);
