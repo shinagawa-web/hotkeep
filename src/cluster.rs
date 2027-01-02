@@ -133,6 +133,10 @@ pub static FLUSHES_LATER: Switch = Switch {
     name: "lazyfree-lazy-user-flush",
     is_on: AtomicBool::new(true),
 };
+pub static DELETES_LATER: Switch = Switch {
+    name: "lazyfree-lazy-user-del",
+    is_on: AtomicBool::new(true),
+};
 pub static PROTECTS: Switch = Switch {
     name: "protected-mode",
     is_on: AtomicBool::new(true),
@@ -346,6 +350,7 @@ pub fn find_switch(name: &str) -> Option<&'static Switch> {
         &PROTECTS,
         &FLUSHES_LATER,
         &GATHERS_CHANGES,
+        &DELETES_LATER,
     ];
     switches.into_iter().find(|switch| switch.name == name)
 }

@@ -51,7 +51,6 @@ const UNUSED: &[&str] = &[
     "io-threads-do-reads",
     "jemalloc-bg-thread",
     "lazyfree-lazy-eviction",
-    "lazyfree-lazy-user-del",
     "list-compress-depth",
     "list-max-listpack-size",
     "list-max-ziplist-entries",

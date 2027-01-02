@@ -2246,7 +2246,7 @@ impl Table {
     }
 
     fn remove(&mut self, hash: u64, key: &[u8]) -> Option<Item> {
-        Some(self.remove_and_check(hash, key)?.0)
+        Some(self.remove_and_check(hash, key, true)?.0)
     }
 
     fn remove_replaced(&mut self, hash: u64, key: &[u8]) -> Option<Item> {
@@ -2270,11 +2270,15 @@ impl Table {
         }
     }
 
-    fn remove_and_check(&mut self, hash: u64, key: &[u8]) -> Option<(Item, bool)> {
+    fn remove_and_check(&mut self, hash: u64, key: &[u8], is_later: bool) -> Option<(Item, bool)> {
         let position = self.find(hash, key)?;
         let is_unexpired = self.rows.items[position].is_unexpired();
         self.note_removed_stream(position, key);
-        let item = self.remove_known(position, is_unexpired);
+        counts::add(EXPIRED, u64::from(!is_unexpired));
+        let item = self.take_out(position, is_unexpired);
+        if is_later {
+            item.note_freed();
+        }
         Some((item, is_unexpired))
     }
 
@@ -4272,7 +4276,8 @@ fn run_command(
         }
         (b"CLUSTERSCAN", [_, _, ..]) => replies.extend(cluster::DISABLED.as_bytes()),
         (b"DEL" | b"UNLINK", [_, _, ..]) => {
-            let deleted = delete(&request[1..], held)?;
+            let is_later = name == b"UNLINK" || cluster::DELETES_LATER.is_on();
+            let deleted = delete(&request[1..], is_later, held)?;
             write_integer(b':', deleted as i64, replies);
         }
         (b"TYPE", [_, key]) => {
@@ -4858,9 +4863,9 @@ fn set(
     Some(())
 }
 
-fn delete(keys: &[Key], held: &mut Locks) -> Option<usize> {
+fn delete(keys: &[Key], is_later: bool, held: &mut Locks) -> Option<usize> {
     if let [key] = keys {
-        return delete_one(hash_key(key), key, held);
+        return delete_one(hash_key(key), key, is_later, held);
     }
     let hashes = lock_all(keys.iter(), held)?;
     let mut deleted = 0;
@@ -4868,14 +4873,14 @@ fn delete(keys: &[Key], held: &mut Locks) -> Option<usize> {
         held.fetch(hashes);
         held.fetch_last(hashes);
         for (hash, key) in hashes.iter().zip(keys) {
-            deleted += delete_one(*hash, key, held)?;
+            deleted += delete_one(*hash, key, is_later, held)?;
         }
     }
     Some(deleted)
 }
 
-fn delete_one(hash: u64, key: &[u8], held: &mut Locks) -> Option<usize> {
-    let removed = lock_shard(hash, held)?.remove_and_check(hash, key);
+fn delete_one(hash: u64, key: &[u8], is_later: bool, held: &mut Locks) -> Option<usize> {
+    let removed = lock_shard(hash, held)?.remove_and_check(hash, key, is_later);
     let was_present = removed.as_ref().is_some_and(|(_, present)| *present);
     let is_long =
         |(item, _): &(Item, bool)| item.value().group().map_or(0, Group::len) > FREED_AT_ONCE;

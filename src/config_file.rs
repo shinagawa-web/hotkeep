@@ -32,6 +32,7 @@ const PLAIN: &[&str] = &[
     calls::TRACKING,
     "lazyfree-lazy-expire",
     "lazyfree-lazy-server-del",
+    "lazyfree-lazy-user-del",
     "protected-mode",
     "replica-announced",
     "replica-ignore-maxmemory",

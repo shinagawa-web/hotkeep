@@ -77,6 +77,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     (calls::PERCENTILES, "special", &["multi-arg"]),
     ("lazyfree-lazy-expire", "bool", &[]),
     ("lazyfree-lazy-server-del", "bool", &[]),
+    ("lazyfree-lazy-user-del", "bool", &["debug"]),
     ("maxmemory", "numeric", &[]),
     ("maxmemory-policy", "enum", &[]),
     ("notify-keyspace-events", "special", &[]),
