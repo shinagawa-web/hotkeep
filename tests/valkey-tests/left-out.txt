@@ -25,9 +25,6 @@ expire: Active expiration triggers hashtable shrink
 replybufsize: verify reply buffer limits
 cluster/slot-ownership: Primary lost a slot during the manual failover pausing
 
-# Reads what is sent to a replica, with the command SYNC and settings that hotkeep does not have
-expire: All TTL in commands are propagated as absolute timestamp in replication stream
-
 # Reads the append only file of Valkey
 type/stream: XADD/XTRIM strip redundant LIMIT when rewriting for propagation
 type/stream: XADD/XTRIM strip every repeated LIMIT when rewriting for propagation
@@ -73,9 +70,6 @@ querybuf: query buffer resized correctly when not idle
 querybuf: query buffer resized correctly
 querybuf: query buffer resized correctly with fat argv
 
-# Needs replicas, with settings hotkeep does not have
-multi: exec with read commands and stale replica state change
-
 # Describes a setting that hotkeep does not have
 other: CONFIG INFO with config name - enum type
 other: CONFIG INFO with config name - bool type
@@ -110,10 +104,6 @@ scripting: EVAL does not leak in the Lua stack
 scripting: EVAL does not leak in the Lua stack #2
 scripting: EVAL does not leak in the Lua stack #3
 scripting: EVAL does not leak in the Lua stack #4
-
-# Needs the summaries of COMMAND DOCS
-type/path_hash: Path Hash commands are registered with the PH prefix
-type/path_hash: Command metadata, ACL category, RESP3, and transactions expose the native type
 
 # Needs the settings of TLS
 commandlog: COMMANDLOG slow - Certain commands are omitted that contain sensitive information
