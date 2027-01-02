@@ -138,6 +138,10 @@ pub fn add(place: usize, added: u64) {
     });
 }
 
+pub fn own_misses() -> u64 {
+    OWN.with(|own| own.0[MISSES].load(Relaxed))
+}
+
 #[inline(always)]
 pub fn found<T>(item: Option<T>) -> Option<T> {
     add([HITS, MISSES][usize::from(item.is_none())], 1);

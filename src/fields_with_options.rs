@@ -4,7 +4,7 @@ use crate::strings::read_end;
 use crate::strings_with_options::{CONDITIONS, choose};
 use crate::{
     Group, Hash, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, WRONG_TYPE, bulk, change_group_at,
-    missing, parse_number, replicas::field_time, write_integer,
+    events, missing, parse_number, replicas::field_time, write_integer,
 };
 
 type Expiry = Result<Option<i64>, String>;
@@ -125,6 +125,7 @@ pub fn get(
             }
             if let (Some(position), Some(after)) = (position, after) {
                 if removes {
+                    events::add("hexpired");
                     removed.push(hash.remove_at(position));
                 } else {
                     changes += usize::from(hash.expiry(position).max(after) != NEVER);
@@ -166,6 +167,7 @@ pub fn set(key: &[u8], words: &mut [Key], held: &mut Locks, replies: &mut Vec<u8
         if writes {
             replaced = new.write(hash, now);
         } else if is_set == Ok(true) {
+            events::add("hexpired");
             replaced = new.remove(hash);
         }
         Ok((is_set, usize::from(writes) * new.pairs.len()))
