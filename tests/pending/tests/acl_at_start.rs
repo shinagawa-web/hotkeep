@@ -1,7 +1,7 @@
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use support::{Connection, MISSING, OK, bulk, free_port, launch_server, request, run};
-use support::{start_server, start_server_with};
+use support::start_server_with;
 
 const LIMIT: Duration = Duration::from_secs(20);
 const PAUSE: Duration = Duration::from_millis(20);
@@ -99,8 +99,6 @@ fn users_given_twice_or_wrong_prevent_the_start() {
 
 #[test]
 fn users_come_from_one_place_only() {
-    let server = start_server();
-    drop(server);
     let arguments = ["--user", "foo", "on", "--aclfile", "/dev/null"];
     expect_no_start(&arguments, "not both");
 }
