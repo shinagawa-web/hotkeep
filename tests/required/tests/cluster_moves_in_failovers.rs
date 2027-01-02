@@ -33,6 +33,7 @@ fn ask(connection: &mut Connection, line: &str) -> String {
     receive(connection)
 }
 
+#[track_caller]
 fn wait_until(mut is_done: impl FnMut() -> bool) {
     let deadline = Instant::now() + LONGEST_WAIT;
     while !is_done() {
@@ -63,10 +64,12 @@ impl Member {
         assert_eq!(ask(&mut self.connection, line), reply, "{line}");
     }
 
+    #[track_caller]
     fn wait_for(&mut self, line: &str, part: &str) {
         wait_until(|| ask(&mut self.connection, line).contains(part));
     }
 
+    #[track_caller]
     fn wait_for_members(&mut self, count: usize) {
         wait_until(|| {
             let nodes = ask(&mut self.connection, "CLUSTER NODES");
@@ -74,11 +77,13 @@ impl Member {
         });
     }
 
+    #[track_caller]
     fn take_over(&mut self) {
         self.check("CLUSTER FAILOVER", "+OK");
         self.wait_for("INFO replication", "role:master");
     }
 
+    #[track_caller]
     fn check_asked(&mut self, line: &str, reply: &str) {
         wait_until(|| {
             self.check("ASKING", "+OK");
@@ -130,8 +135,11 @@ fn create() -> [[Member; 2]; 2] {
             member.wait_for("CLUSTER NODES", line);
         }
     }
-    for [_, replica] in &mut shards {
+    // A primary sends the state of a slot only to a replica that it knows to be online,
+    // which is a little later than the replica says that its link is up.
+    for [primary, replica] in &mut shards {
         replica.wait_for("INFO replication", "master_link_status:up");
+        primary.wait_for("INFO replication", "state=online");
     }
     shards
 }
