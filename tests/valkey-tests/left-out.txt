@@ -34,16 +34,10 @@ cluster/slot-ownership: Primary lost a slot during the manual failover pausing
 
 # Reads what is sent to a replica, with the command SYNC and settings that hotkeep does not have
 type/list: Command being unblocked cause another command to get unblocked execution order test
-type/string: MSETEX with past EXAT/PXAT - key stored but logically expired
 type/string: MSETEX propagate as MSETEX with PXAT to replica
 type/set: SPOP new implementation: code path #1 propagate as DEL or UNLINK
 dump: RESTORE should not store key that are already expired, with REPLACE will propagate it as DEL or UNLINK
 expire: All TTL in commands are propagated as absolute timestamp in replication stream
-expire: RANDOMKEY: Lazy-expire should not be wrapped in MULTI/EXEC
-multi: MULTI / EXEC is propagated correctly (multiple commands)
-multi: MULTI / EXEC is propagated correctly (multiple commands with SELECT)
-multi: MULTI propagation of PUBLISH
-multi: MULTI propagation of XREADGROUP
 scripting: SPOP: We can call scripts rewriting client->argv from Lua
 
 # Needs a field of INFO that hotkeep does not have
@@ -59,9 +53,6 @@ other: EXPIRES after AOF reload (without rewrite)
 type/stream-cgroups: Loading from legacy (Redis <= v6.2.x, rdb_ver < 10) persistence
 type/stream-cgroups: Loading from legacy (Redis <= v7.0.x, rdb_ver < 11) persistence
 
-# Uses the value or the setting of a test that is left out
-expire: Import mode should forbid active expiration
-
 # Checks the address of an object in memory
 type/incr: INCR can modify objects in-place
 
@@ -72,7 +63,6 @@ type/list: BLPOP unblock but the key is expired and then block again - reprocess
 other: Same dataset digest if saving/reloading as AOF?
 functions: FUNCTION - lazy free of restored-over functions does not touch a recreated Lua state
 functions: FUNCTION RESTORE applies the load timeout
-dump: RESTORE key with future RDB version, relaxed version check
 expire: SET - use KEEPTTL option, TTL should not be removed after loadaof
 expire: GETEX use of PERSIST option should remove TTL after loadaof
 introspection: CONFIG sanity
