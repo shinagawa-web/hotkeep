@@ -812,7 +812,7 @@ fn replace_primary(address: Option<Address>, hands_over: bool, keeps_position: b
     let kept = whole.filter(|_| keeps_position || address.is_none());
     let (is_whole, position) = (kept.is_some(), kept.map_or(0, |primary| primary.position));
     if POSITION.fetch_max(position, Relaxed) < position {
-        send_to_all(Vec::new(), None);
+        send_to_all(Vec::new(), None, None);
     }
     let round = address
         .as_ref()
