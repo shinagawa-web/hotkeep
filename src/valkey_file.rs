@@ -1,4 +1,4 @@
-use crate::valkey_format::{add_up_after, read_array, read_length, read_text, read_value_of};
+use crate::valkey_format::{add_up, read_array, read_length, read_text, read_value_of};
 use crate::{Key, LENGTH_LIMIT, NEVER, Result, Value};
 use Part::{Bytes, Each, Length, Text};
 
@@ -250,7 +250,7 @@ impl Known {
     fn read(&mut self, content: &[u8]) -> Result<Option<Found>> {
         let is_last = self.is_started && content[0] == LAST;
         let summed = content.len() - if is_last { SUM_LENGTH } else { 0 };
-        self.sum = add_up_after(self.sum, &content[..summed]);
+        self.sum = add_up(self.sum, &content[..summed]);
         if !self.is_started {
             self.is_started = true;
             check_version(content).ok_or("the file has an unknown start")?;
