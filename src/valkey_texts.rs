@@ -76,7 +76,7 @@ impl Texts {
         let (mut words, time) = match name {
             b"SET" => (leave_out_get(request)?, None),
             b"MSETEX" => leave_out_times(request)?,
-            b"RESTORE" | b"SETNX" => (request.to_vec(), None),
+            b"MSETNX" | b"RESTORE" | b"SETNX" => (request.to_vec(), None),
             _ if COUNTING.contains(&name) => (request.to_vec(), None),
             _ => return None,
         };
@@ -89,6 +89,7 @@ impl Texts {
         lock(keys.iter().map(|(number, _)| *number), held)?;
         let is_known = |(number, key): &(usize, Key)| can_repeat(held, *number, key);
         keys.iter().all(is_known).then_some(())?;
+        (name != b"MSETNX" || replicas::are_copied()).then_some(())?;
         held.is_noted_later = true;
         Some(Texts { words, time, keys })
     }

@@ -2,18 +2,19 @@ use crate::field_expiry::is_past;
 use crate::stream::{Id, Stream};
 use crate::streams::{find_new_id, read_id, read_streams};
 use crate::{
-    Group, Hash, Item, Key, Locks, NEVER, SHARDS, Table, View, backlog, commands, find_shard,
+    Group, Hash, Item, Key, Locks, NEVER, SHARDS, Table, View, backlog, commands, find_shard, geo,
     hash_key, keys, lists, now, parse_number, read_buffered, repeated,
     replicas::{self, write_request},
     valkey_words,
 };
 
 pub const PART_OF_GROUP: &[u8] = b"HOTKEEP.GROUP";
-const REPEATED: [&[u8]; 34] = [
+const REPEATED: [&[u8]; 35] = [
     PART_OF_GROUP,
     b"APPEND",
     b"BITFIELD",
     b"GEOADD",
+    b"HMSET",
     b"HSET",
     b"LINSERT",
     b"LPOP",
@@ -75,13 +76,16 @@ const REWRITTEN: [&[u8]; 28] = [
     b"ZMPOP",
     b"XTRIM",
 ];
-const EMPTYING: [&[u8]; 20] = [
+const AS_CAME: [&[u8]; 5] = [b"HDEL", b"HGETDEL", b"HINCRBY", b"HSETNX", b"ZINCRBY"];
+const EMPTYING: [&[u8]; 22] = [
     b"BLMPOP",
     b"BLPOP",
     b"BRPOP",
     b"BZMPOP",
     b"BZPOPMAX",
     b"BZPOPMIN",
+    b"HDEL",
+    b"HGETDEL",
     b"LMPOP",
     b"LPOP",
     b"LREM",
@@ -275,6 +279,18 @@ fn remove_members(key: &Key, reply: &[u8]) -> Option<Vec<u8>> {
     write_fields(&[b"SREM", key], read_members(reply)?.iter())
 }
 
+fn is_as_came(name: &[u8], keys: &[Before]) -> bool {
+    let is_plain = |before: &Before| before.first_end == NEVER;
+    AS_CAME.contains(&name) && keys.iter().all(is_plain) && replicas::are_all_of_valkey()
+}
+
+fn write_whole(name: &[u8], request: &[Key], keys: &[Before]) -> Option<Vec<u8>> {
+    if name == b"GEOADD" && replicas::are_all_of_valkey() {
+        return Some(write(b"ZADD", &geo::to_scores(request)?));
+    }
+    (REPEATED.contains(&name) || is_as_came(name, keys)).then(|| write(name, request))
+}
+
 fn find_pop(words: &[Key]) -> Option<&'static [u8]> {
     let first = 1 + usize::from(words[0].starts_with(b"B"));
     let count = parse_number(&words[first], 1..=i64::MAX)? as usize;
@@ -305,7 +321,7 @@ impl Command {
         let keys: Vec<_> = known.collect();
         held.is_noted_later = !keys.is_empty();
         held.is_noted_later.then(|| {
-            let written = REPEATED.contains(&name).then(|| write(name, request));
+            let written = write_whole(name, request, &keys);
             let words = match written {
                 Some(_) => Vec::new(),
                 None => [&[name.into()], &request[1..]].concat(),
@@ -370,7 +386,8 @@ impl Command {
             b"BLPOP" | b"BRPOP" | b"BZPOPMAX" | b"BZPOPMIN" => {
                 join(&self.words[0][1..], &[&before.key])
             }
-            _ => {
+            name => {
+                (!AS_CAME.contains(&name)).then_some(())?;
                 let count = before.length.to_string();
                 join(find_pop(&self.words)?, &[&before.key, count.as_bytes()])
             }

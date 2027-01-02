@@ -33,6 +33,12 @@ fn read_places(words: &mut [Key]) -> Result<Vec<Key>, String> {
     Ok(pairs)
 }
 
+pub fn to_scores(request: &[Key]) -> Option<Vec<Key>> {
+    let (start, words) = request.split_at_checked(2)?;
+    let pairs = read_places(&mut words.to_vec()).ok()?;
+    Some([start, &pairs].concat())
+}
+
 fn add(
     key: &[u8],
     words: &mut [Key],
