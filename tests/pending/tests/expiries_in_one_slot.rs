@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use support::{Connection, OK, exchange, request, run, start_server};
+use support::{Connection, OK, exchange, request, run, start_cluster};
 
 const LIMIT: Duration = Duration::from_secs(30);
 const PAUSE: Duration = Duration::from_millis(10);
@@ -46,7 +46,10 @@ fn wait_for_size(connection: &mut Connection, size: usize) {
     let wanted = format!(":{size}\r\n");
     loop {
         connection.send(&line("DBSIZE"));
-        let (reply, _) = connection.receive_for(PAUSE);
+        let mut reply = Vec::new();
+        while !reply.ends_with(b"\r\n") {
+            reply.extend(connection.receive_exactly(1));
+        }
         if reply == wanted.as_bytes() {
             return;
         }
@@ -73,7 +76,7 @@ fn expect_times(connection: &mut Connection, times: &BTreeMap<u64, Option<u64>>)
 
 #[test]
 fn many_changes_of_many_expiries() {
-    let server = start_server();
+    let server = start_cluster(1).remove(0);
     let mut connection = server.connect("");
     let (mut numbers, mut times) = (Numbers(1), BTreeMap::new());
     let start = now() + HOUR;
@@ -141,7 +144,7 @@ fn many_changes_of_many_expiries() {
 
 #[test]
 fn keys_that_end_in_the_order_they_came() {
-    let server = start_server();
+    let server = start_cluster(1).remove(0);
     let mut connection = server.connect("");
     let start = now() + 1000;
     let steps: Vec<_> = (0..KEYS)
@@ -158,7 +161,7 @@ fn keys_that_end_in_the_order_they_came() {
 
 #[test]
 fn only_ending_keys_leave_a_full_slot() {
-    let server = start_server();
+    let server = start_cluster(1).remove(0);
     let mut connection = server.connect("");
     let value = "v".repeat(500);
     let lasting = (0..20 * KEYS).map(|number| format!("SET {{slot}}:lasting:{number} {value}"));
@@ -169,7 +172,7 @@ fn only_ending_keys_leave_a_full_slot() {
         .collect();
     run(
         &mut connection,
-        "CONFIG SET maxmemory-policy volatile-random",
+        "CONFIG SET maxmemory-policy volatile-lru",
         OK,
     );
     run(&mut connection, "CONFIG SET maxmemory 1gb", OK);

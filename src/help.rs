@@ -1,6 +1,12 @@
 use std::io::Write;
 
-const TEXTS: [(&str, &str); 4] = [
+const TEXTS: [(&str, &str); 14] = [
+    (
+        "ACL",
+        "\
+WHOAMI
+    Show the name of the user of this connection.",
+    ),
     (
         "CLIENT",
         "\
@@ -26,10 +32,64 @@ SETINFO <option> <value>
     Note the library of this client. Options are LIB-NAME and LIB-VER.
 SETNAME <name>
     Name this connection.
+PAUSE <timeout> [WRITE|ALL]
+    Hold the commands of all clients, or only writes, for these milliseconds.
 TRACKING OFF
     Accept that keys are not tracked, which is always so.
 UNPAUSE
-    Accept that clients go on, which is always so.",
+    Let the clients go on that PAUSE holds.",
+    ),
+    (
+        "CLUSTER",
+        "\
+ADDSLOTS <slot> [<slot> ...]
+    Give slots without an owner to this node.
+ADDSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...]
+    Give ranges of slots without an owner to this node.
+BUMPEPOCH
+    Raise the config epoch of this node, if it is not the highest one.
+COUNT-FAILURE-REPORTS <node-id>
+    Count the nodes that report this node as failing.
+COUNTKEYSINSLOT <slot>
+    Count the keys of a slot on this node.
+DELSLOTS <slot> [<slot> ...]
+    Leave slots without an owner.
+DELSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...]
+    Leave ranges of slots without an owner.
+FAILOVER [FORCE|TAKEOVER]
+    Make this replica a primary.
+FLUSHSLOTS
+    Leave all slots of this node without an owner.
+FORGET <node-id>
+    Remove a node from those that this node knows.
+GETKEYSINSLOT <slot> <count>
+    List up to this number of keys of a slot on this node.
+INFO
+    Describe the state of the cluster.
+KEYSLOT <key>
+    Show the slot of a key.
+MEET <ip> <port> [<bus-port>]
+    Connect this node with another one.
+MYID
+    Show the id of this node.
+MYSHARDID
+    Show the id of the shard of this node.
+NODES
+    Describe the nodes that this node knows, one in each line.
+REPLICAS <node-id>
+    Describe the replicas of a primary.
+REPLICATE <node-id>
+    Make this node a replica of a primary.
+RESET [HARD|SOFT]
+    Forget the other nodes and all slots, with HARD also the id of this node.
+SET-CONFIG-EPOCH <epoch>
+    Set the config epoch of a new node.
+SETSLOT <slot> (IMPORTING <node-id>|MIGRATING <node-id>|STABLE|NODE <node-id>)
+    Change the state or the owner of a slot.
+SHARDS
+    Describe the shards with their slots and nodes.
+SLOTS
+    List the ranges of slots with their nodes.",
     ),
     (
         "COMMAND",
@@ -44,6 +104,17 @@ INFO [<command-name> ...]
     Describe the named commands, or all without a name.",
     ),
     (
+        "COMMANDLOG",
+        "\
+GET <count> <type>
+    Show the newest entries of a log, or all with a count of -1.
+    Types are slow, large-request and large-reply.
+LEN <type>
+    Count the entries of a log.
+RESET <type>
+    Empty a log.",
+    ),
+    (
         "CONFIG",
         "\
 GET <pattern>
@@ -52,6 +123,61 @@ RESETSTAT
     Start the counts of INFO again.
 SET <directive> <value>
     Change a setting.",
+    ),
+    (
+        "FUNCTION",
+        "\
+DELETE <LIBRARY NAME>
+    Remove a library with its functions.
+DUMP
+    Show all libraries as bytes for RESTORE.
+FLUSH [ASYNC|SYNC]
+    Remove all libraries.
+KILL
+    Stop the function that runs, if it has not written yet.
+LIST [LIBRARYNAME PATTERN] [WITHCODE]
+    Describe the libraries, all or those with names that fit the pattern.
+LOAD [REPLACE] <FUNCTION CODE>
+    Add a library, with REPLACE also in place of one with the same name.
+RESTORE <PAYLOAD> [FLUSH|APPEND|REPLACE]
+    Add the libraries of a DUMP. FLUSH removes all others first, APPEND
+    refuses names that are in use, and REPLACE takes the new libraries.
+STATS
+    Describe the function that runs, and count libraries and functions.",
+    ),
+    (
+        "HOTKEYS",
+        "\
+GET
+    List the keys used most in the last second.
+RESET
+    Forget the counted keys.",
+    ),
+    (
+        "LATENCY",
+        "\
+DOCTOR
+    Describe the slow moments in words.
+HISTOGRAM [COMMAND ...]
+    Show how long calls took, of all commands or of the named ones.
+HISTORY <event>
+    List the slow moments of an event.
+LATEST
+    Show the last slow moment of each event.
+RESET [<event> ...]
+    Forget the slow moments, of all events or of the named ones.",
+    ),
+    (
+        "MEMORY",
+        "\
+USAGE <key> [SAMPLES <count>]
+    Show the bytes that a key and its value take.",
+    ),
+    (
+        "MODULE",
+        "\
+LIST
+    List the loaded modules, which are none here.",
     ),
     (
         "PUBSUB",
@@ -66,6 +192,30 @@ SHARDCHANNELS [<pattern>]
     List the sharded channels with subscribers, as CHANNELS does.
 SHARDNUMSUB [<shardchannel> ...]
     Count the subscribers of each sharded channel.",
+    ),
+    (
+        "SCRIPT",
+        "\
+EXISTS <sha1> [<sha1> ...]
+    Show for each hash if its script is kept.
+FLUSH [ASYNC|SYNC]
+    Forget all scripts.
+KILL
+    Stop the script that runs, if it has not written yet.
+LOAD <script>
+    Keep a script without running it, and show its hash.
+SHOW <sha1>
+    Show the text of a script.",
+    ),
+    (
+        "SLOWLOG",
+        "\
+GET [<count>]
+    Show the newest slow commands, 10 without a count and all with -1.
+LEN
+    Count the entries of the log.
+RESET
+    Empty the log.",
     ),
 ];
 const END: [&str; 2] = ["HELP", "    Print this help."];

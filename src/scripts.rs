@@ -168,7 +168,6 @@ const MISSING_SUBCOMMANDS: [(&[u8], &[&[u8]]); 6] = [
             b"CAPA",
             b"GETREDIR",
             b"IMPORT-SOURCE",
-            b"PAUSE",
             b"REPLY",
             b"TRACKINGINFO",
             b"UNBLOCK",
@@ -856,6 +855,14 @@ pub fn may_change(name: &[u8], request: &[Key]) -> bool {
     !find_known(name, &request[1]).is_some_and(|(_, script)| script.reads_only)
 }
 
+pub fn may_spread(name: &[u8], request: &[Key]) -> bool {
+    let reads_only = name == b"EVAL"
+        && request.len() > 2
+        && request[1].starts_with(b"#!")
+        && read_flags(&request[1]).is_ok_and(|flags| flags.iter().any(|flag| flag == "no-writes"));
+    !reads_only && may_change(name, request)
+}
+
 pub fn keeps_to_keys(name: &[u8], request: &[Key]) -> bool {
     let is_script = name.starts_with(b"EVAL") && request.len() > 2;
     let known = is_script.then(|| find_known(name, &request[1])).flatten();
@@ -1382,7 +1389,7 @@ impl Run<'_> {
         let is_empty = request.is_empty();
         let error = "ERR Please specify at least one argument for this call";
         (!is_empty).then_some(()).ok_or(error)?;
-        if named.is_refused {
+        if named.is_refused && !commands::is_help(name, request) {
             return refuse(named, request);
         }
         let command = named.command.as_ref();

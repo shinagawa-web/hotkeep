@@ -13,12 +13,17 @@ fn connect(server: &OwnServer) -> [Connection; 2] {
     ["first: ", "second: "].map(|name| server.connect(name))
 }
 
+fn receive_line(connection: &mut Connection) -> String {
+    let mut line = String::new();
+    while !line.ends_with("\r\n") {
+        line.push(connection.receive_exactly(1)[0].into());
+    }
+    line
+}
+
 fn information(connection: &mut Connection, field: &str) -> String {
     connection.send(&request(&[b"INFO"]));
-    let mut start = String::new();
-    while !start.ends_with("\r\n") {
-        start.push(connection.receive_exactly(1)[0].into());
-    }
+    let start = receive_line(connection);
     let length = start.trim_end().strip_prefix('$').expect(&start);
     let text = connection.receive_exactly(length.parse::<usize>().unwrap() + 2);
     let text = String::from_utf8(text).unwrap();
@@ -203,10 +208,10 @@ fn nothing_changes_once_the_pause_is_answered() {
         let keys = |connection: &mut Connection| information(connection, "db0");
         run(&mut first, &format!("EXISTS {round}:none"), b":0\r\n");
         first.send(&request(&[b"DBSIZE"]));
-        let (before, _) = first.receive_for(Duration::from_millis(20));
-        sleep(Duration::from_millis(20));
+        let before = receive_line(&mut first);
+        sleep(Duration::from_millis(40));
         first.send(&request(&[b"DBSIZE"]));
-        let (after, _) = first.receive_for(Duration::from_millis(20));
+        let after = receive_line(&mut first);
         assert_eq!(before, after, "{}", keys(&mut first));
         run(&mut first, "CLIENT UNPAUSE", OK);
         for writer in &mut writers {

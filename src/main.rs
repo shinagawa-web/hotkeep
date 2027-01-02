@@ -101,6 +101,7 @@ mod operating;
 mod packed;
 mod parts;
 mod path_hashes;
+mod pause;
 mod places;
 mod reader;
 mod repeated;
@@ -115,6 +116,7 @@ mod script_words;
 mod scripts;
 mod server;
 mod sets;
+mod shared_hyperloglog;
 mod slots;
 mod sort;
 mod sorted_set;
@@ -126,6 +128,7 @@ mod strings;
 mod strings_with_options;
 mod unused;
 mod uses;
+mod valkey_format;
 mod values;
 mod watch;
 mod whole;
@@ -142,6 +145,7 @@ const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--replicaof <host> <port>] \
     [--maxmemory-policy allkeys-lru|noeviction|volatile-lru|volatile-ttl|allkeys-lfu]";
 const REDIS_VERSION: &str = "7.2.4";
+const VALKEY_VERSION: &str = "9.2.2";
 const REQUEST_LIMIT: u64 = 1024 * 1024 * 1024;
 const ARGUMENT_MEMORY: u64 = 56;
 const COUNT_LIMIT_BEFORE_LOGIN: i64 = 10;
@@ -906,6 +910,9 @@ impl Transaction {
             let command = calls::find_place(&name, &request);
             run(&name, &mut request, client, &mut held, replies)?;
             calls::note(command, &request, &replies[before..], client);
+            if replicas::is_applying() {
+                replicas::note_reply(&name, &replies[before..])?;
+            }
             called.push((command, 1));
             if let Some(inner) = inner {
                 measures::show_line(client, client.database, client.address);
@@ -1948,7 +1955,7 @@ impl Table {
     #[cold]
     fn remove_past(&mut self) {
         let places = mem::take(self.past.get_mut());
-        let places = places.into_iter().filter(|_| !replicas::is_following());
+        let places = places.into_iter().filter(|_| !replicas::leaves_ended());
         for position in places.map(|place| place as usize).rev() {
             let item = self.rows.items.get(position);
             if item.is_some_and(|item| !item.is_unexpired()) {
@@ -2604,7 +2611,7 @@ fn is_over_limit() -> bool {
 
 async fn make_room() {
     let mut tried = 0;
-    while is_over_limit() {
+    while is_over_limit() && !pause::is_on() {
         let policy = POLICY.load(Relaxed);
         if !can_remove(policy) {
             return;
@@ -2845,7 +2852,19 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                     if transaction.is_none() {
                         replicas::catch_up(&request).await;
                     }
-                    writing = failover::start_write(&request, transaction.as_ref()).await;
+                    writing = loop {
+                        let open = transaction.as_ref();
+                        if logged_in && pause::holds(&request, open) {
+                            send(&mut output, &mut replies).await?;
+                            client.listed.set(BLOCKED, true);
+                            Box::pin(pause::wait(&request, open)).await;
+                            client.listed.set(BLOCKED, false);
+                        }
+                        let writing = failover::start_write(&request, open).await;
+                        if !logged_in || !pause::holds(&request, open) {
+                            break writing;
+                        }
+                    };
                     position = replicas::position();
                 }
                 let before = replies.len();
@@ -2931,6 +2950,9 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 blocking::serve_ready();
             }
             drop(writing);
+            if mem::take(&mut client.has_paused) {
+                Box::pin(pause::wait_for_writes()).await;
+            }
             if let Some(tasks) = client.killed.take() {
                 Box::pin(clients::wait_for_end(tasks)).await;
             }
@@ -3335,6 +3357,7 @@ fn is_usual() -> bool {
         && !replicas::were_there()
         && !replicas::is_following()
         && !scripts::is_busy()
+        && !pause::is_on()
 }
 
 fn pass_on(name: &[u8], channel: &[u8], text: &[u8]) {
@@ -3982,7 +4005,7 @@ fn read_hash(
     let find = |field: &Key| fields.and_then(|fields| fields.get_at(field, now));
     match name {
         b"HLEN" => {
-            write_integer(b':', count() as i64, replies);
+            write_integer(b':', fields.map_or(0, Hash::len) as i64, replies);
         }
         b"HEXISTS" => {
             let found = i32::from(find(&request[2]).is_some());

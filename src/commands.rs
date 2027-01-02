@@ -616,7 +616,7 @@ pub fn is_write(name: &[u8]) -> bool {
 }
 
 pub fn is_help(name: &[u8], request: &[Key]) -> bool {
-    name == b"XGROUP" && request.len() == 2 && request[1].eq_ignore_ascii_case(b"HELP")
+    has_subcommands(name) && request.len() == 2 && request[1].eq_ignore_ascii_case(b"HELP")
 }
 
 fn adds_data(name: &[u8], request: &[Key]) -> bool {
@@ -724,7 +724,7 @@ fn find_keys<'a>(
         AfterStreams => (streams::find_keys(request)?, &[][..], 1),
         CountedPairs => (&[][..], find_paired(&request[1..])?, 2),
         TargetAndCounted => (&request[1..2], find_counted(&request[2..])?, 1),
-        Migrated => (migrate::read(request).ok()?.keys, &[][..], 1),
+        Migrated => (migrate::find_keys(request), &[][..], 1),
         FirstAndStored | Sorted => (&request[1..2], find_stored(name, request), 1),
     };
     Some(first.iter().chain(rest.iter().step_by(step)))
@@ -752,11 +752,23 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Shards> {
     })
 }
 
+fn has_valid_options(name: &[u8], request: &[Key], places: &KeyPlaces) -> bool {
+    match places {
+        AfterStreams => streams::read_streams(name, request).is_ok(),
+        Migrated => migrate::read(request).is_ok(),
+        _ => true,
+    }
+}
+
 pub fn show_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
     let name = request[0].to_ascii_uppercase();
     match list_keys(request) {
         Ok(_) | Err(WRONG_COUNT) if matches!(find(&name), Some((_, _, AfterStreams))) => {
             let keys = streams::show_keys(&name, request).ok_or(WRONG_COUNT)?;
+            Ok(keys.iter().collect())
+        }
+        Ok(_) | Err(WRONG_COUNT) if name == b"MIGRATE" => {
+            let keys = migrate::show_keys(request).ok_or(WRONG_COUNT)?;
             Ok(keys.iter().collect())
         }
         keys => keys,
@@ -791,7 +803,8 @@ pub fn list_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
     if refused.is_some() || !lengths.contains(&request.len()) {
         return Err(WRONG_LENGTH);
     }
-    match find_keys(&name, request, &places) {
+    let keys = find_keys(&name, request, &places);
+    match keys.filter(|_| has_valid_options(&name, request, &places)) {
         Some(keys) => Ok(keys.collect()),
         None if is_script => Ok(Vec::new()),
         None => Err(WRONG_COUNT),

@@ -177,7 +177,7 @@ impl Voter {
     }
 
     fn is_valkey(&mut self) -> bool {
-        ask(&mut self.connection, "INFO server").contains("valkey_version:")
+        ask(&mut self.connection, "INFO server").contains("server_name:valkey")
     }
 
     fn tell(&mut self, member: Told, kind: u8, current_epoch: u64, down: Option<u8>) {

@@ -67,6 +67,13 @@ impl Member {
         wait_until(|| ask(&mut self.connection, line).contains(part));
     }
 
+    fn wait_for_members(&mut self, count: usize) {
+        wait_until(|| {
+            let nodes = ask(&mut self.connection, "CLUSTER NODES");
+            nodes.matches('@').count() == count && !nodes.contains("handshake")
+        });
+    }
+
     fn take_over(&mut self) {
         self.check("CLUSTER FAILOVER", "+OK");
         self.wait_for("INFO replication", "role:master");
@@ -109,7 +116,7 @@ fn create() -> [[Member; 2]; 2] {
         member.check(&format!("CLUSTER MEET 127.0.0.1 {port} {bus_port}"), "+OK");
     }
     for member in shards.iter_mut().flatten() {
-        member.wait_for("CLUSTER INFO", "cluster_known_nodes:4");
+        member.wait_for_members(4);
         member.wait_for("CLUSTER INFO", "cluster_state:ok");
     }
     for [primary, replica] in &mut shards {

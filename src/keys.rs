@@ -799,7 +799,7 @@ pub fn choose(protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<
         }
     }
     let mut chosen = choose_from_all(now, Item::is_present, held)?;
-    if chosen.is_none() && replicas::is_following() {
+    if chosen.is_none() && replicas::leaves_ended() {
         chosen = choose_from_all(now, |_| true, held)?;
     }
     match chosen {

@@ -20,8 +20,8 @@ fn start_member() -> (OwnServer, u16) {
     (start_server_with(&arguments, &[]), cluster_port)
 }
 
-fn read_cluster_info(connection: &mut Connection) -> String {
-    connection.send(&request(&[b"CLUSTER", b"INFO"]));
+fn read_nodes(connection: &mut Connection) -> String {
+    connection.send(&request(&[b"CLUSTER", b"NODES"]));
     let mut start = String::new();
     while !start.ends_with("\r\n") {
         start.push(connection.receive_exactly(1)[0].into());
@@ -35,8 +35,8 @@ fn read_cluster_info(connection: &mut Connection) -> String {
 fn wait_for_two_servers(connection: &mut Connection) {
     let deadline = Instant::now() + LIMIT;
     loop {
-        let text = read_cluster_info(connection);
-        if text.contains("cluster_known_nodes:2\r\n") {
+        let text = read_nodes(connection);
+        if text.lines().count() == 2 && !text.contains("handshake") {
             return;
         }
         assert!(Instant::now() < deadline, "{text}");

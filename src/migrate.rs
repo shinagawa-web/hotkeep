@@ -13,11 +13,10 @@ use crate::watch::Watching;
 use crate::{
     CLOCK, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REMOVE_PAUSE, SYNTAX_ERROR, Table,
     Value, View, bulk, bulks, cluster, commands, find_shard, hash_key, keys, lock_shard, missing,
-    now, parse_number, read_line, scripts, uses, values,
+    now, parse_number, read_line, scripts, uses, valkey_format, values,
 };
 
 const BUSY: &str = "-BUSYKEY Target key name already exists.\r\n";
-const DAMAGED: &str = "-ERR DUMP payload version or checksum are wrong\r\n";
 const NEGATIVE_TIME: &str = "-ERR Invalid TTL value, must be >= 0\r\n";
 const TOO_LATE: &str = "-ERR invalid expire time in 'restore' command\r\n";
 const BAD_IDLE_TIME: &str = "-ERR Invalid IDLETIME value, must be >= 0\r\n";
@@ -46,9 +45,9 @@ impl RestoreOptions {
         if uses::are_counted() {
             return self.frequency.map(|count| uses::with_count(count as u32));
         }
-        let pauses = self.idle?.saturating_mul(1000) / REMOVE_PAUSE.as_millis() as i64;
-        let pauses = pauses.min(u32::MAX.into()) as u32;
-        Some(CLOCK.load(Relaxed).saturating_sub(pauses))
+        let idle = self.idle? % uses::IDLE_TIMES;
+        let pauses = idle * 1000 / REMOVE_PAUSE.as_millis() as i64;
+        Some(CLOCK.load(Relaxed).saturating_sub(pauses as u32))
     }
 }
 
@@ -137,7 +136,9 @@ fn read_value(time: &[u8], bytes: &[u8], is_end: bool) -> Outcome<(Value, i64)> 
         ..0 => return Err(NEGATIVE_TIME),
         _ => time.checked_add(start).ok_or(TOO_LATE)?,
     };
-    Ok((values::from_bytes(bytes).ok_or(DAMAGED)?, expiry))
+    let value = values::from_bytes(bytes);
+    let value = value.map_or_else(|| valkey_format::from_bytes(bytes), Ok)?;
+    Ok((value, expiry))
 }
 
 pub fn restore(
@@ -181,6 +182,36 @@ pub fn restore(
         Err(error) => replies.extend(error.as_bytes()),
     }
     Some(())
+}
+
+fn find_listed(request: &[Key]) -> Option<&[Key]> {
+    let mut rest = &request[6..];
+    loop {
+        let (word, after) = rest.split_first()?;
+        let skipped = match &*word.to_ascii_uppercase() {
+            b"KEYS" => return Some(after),
+            b"AUTH" => 1,
+            b"AUTH2" => 2,
+            _ => 0,
+        };
+        rest = after.get(skipped..)?;
+    }
+}
+
+pub fn find_keys(request: &[Key]) -> &[Key] {
+    match find_listed(request) {
+        Some(keys) if request[3].is_empty() => keys,
+        Some(_) => &[],
+        None => &request[3..4],
+    }
+}
+
+pub fn show_keys(request: &[Key]) -> Option<&[Key]> {
+    let mut words = request[2..request.len() - 1].iter();
+    if words.any(|word| word.eq_ignore_ascii_case(b"KEYS")) {
+        return Some(find_keys(request)).filter(|keys| !keys.is_empty());
+    }
+    Some(&request[3..4])
 }
 
 pub fn read(request: &[Key]) -> Outcome<MigrateOptions<'_>> {

@@ -41,7 +41,7 @@ impl Watching {
             table.end_fields(hash, key);
             let ended = table.find_expired(hash, key);
             let ended = ended.filter(|position| table.rows.items[*position].is_unexpired());
-            let ended = ended.filter(|_| !replicas::is_following());
+            let ended = ended.filter(|_| !replicas::leaves_ended());
             let removed = ended.map(|position| table.remove_at(position));
             let marks = table.watched.entry(key.clone()).or_default();
             marks.push((self.changed.clone(), start));
