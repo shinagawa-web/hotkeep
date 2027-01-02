@@ -10,7 +10,7 @@ use crate::slots::find_slot;
 use crate::{
     CLOCK, ERROR_LIMIT, Item, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome, POLICY,
     POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, channels, cluster, counts,
-    database_count, descriptions, documents, events, functions, hash_key, help, lock_shard,
+    database_count, descriptions, documents, events, functions, hash_key, help, limits, lock_shard,
     measures, missing, operating, parse_number, replicas, saving, scan, scripts, shorten, uses,
     wrong_number,
 };
