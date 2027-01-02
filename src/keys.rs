@@ -153,7 +153,7 @@ impl Found {
         let takes_all = pattern == b"*";
         for item in items {
             let is_wanted = takes_all || scan::matches(pattern, item.key());
-            if is_wanted && item.is_unexpired_at(now) && !item.value().has_ended() {
+            if is_wanted && item.is_unexpired_at(now) {
                 self.count += 1;
                 bulk(item.key(), &mut self.bulks)?;
             }
@@ -799,7 +799,7 @@ pub fn choose(protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<
             return bulk(&key, replies);
         }
     }
-    let mut chosen = choose_from_all(now, Item::is_present, held)?;
+    let mut chosen = choose_from_all(now, Item::is_unexpired, held)?;
     if chosen.is_none() && replicas::leaves_ended() {
         chosen = choose_from_all(now, |_| true, held)?;
     }
@@ -815,7 +815,7 @@ fn try_shard(shard: usize, now: i64, held: &mut Locks) -> Option<Option<Key>> {
     read_present_at(shard, now, held, |table| {
         let position = random() % room::most(database);
         let item = table.rows.items.get(position);
-        let item = item.filter(|item| item.is_present());
+        let item = item.filter(|item| item.is_unexpired());
         item.map(|item| item.key().into())
     })
 }

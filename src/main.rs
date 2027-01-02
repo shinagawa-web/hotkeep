@@ -131,8 +131,12 @@ mod strings;
 mod strings_with_options;
 mod unused;
 mod uses;
+mod valkey_copy;
+mod valkey_file;
 mod valkey_format;
+mod valkey_link;
 mod valkey_small;
+mod valkey_streams;
 mod values;
 mod watch;
 mod whole;
@@ -1611,8 +1615,8 @@ impl Item {
         }
     }
 
-    fn is_present(&self) -> bool {
-        self.is_unexpired() && !self.value().has_ended()
+    fn is_over(&self) -> bool {
+        !self.is_unexpired() || self.value().has_ended()
     }
 
     fn is_unexpired(&self) -> bool {
@@ -1926,27 +1930,17 @@ impl Table {
         self.item_at(self.find(hash, key)?)
     }
 
-    fn get_with_ended(&self, hash: u64, key: &[u8]) -> Option<&Item> {
-        let position = self.find(hash, key)?;
+    fn unexpired_at(&self, position: usize) -> Option<&Item> {
         let item = &self.rows.items[position];
         if !item.is_unexpired() {
             self.note_past(position);
             return None;
         }
-        Some(item.mark_used())
+        Some(item)
     }
 
     fn item_at(&self, position: usize) -> Option<&Item> {
-        Some(self.present_at(position)?.mark_used())
-    }
-
-    fn present_at(&self, position: usize) -> Option<&Item> {
-        let item = &self.rows.items[position];
-        if !item.is_present() {
-            self.note_past(position);
-            return None;
-        }
-        Some(item)
+        Some(self.unexpired_at(position)?.mark_used())
     }
 
     #[cold]
@@ -1971,12 +1965,11 @@ impl Table {
         self.mark_changed(&key);
         let found = self.find(hash, &key);
         let before = found.map(|position| &self.rows.items[position]);
-        let before = before.filter(|item| item.is_present());
+        let before = before.filter(|item| item.is_unexpired());
         let before = before.map(|item| item.value().kind());
         let was_present = before.is_some();
         if !was_present {
             self.note_move();
-            self.note_replaced(found, &key);
             if found.is_some() {
                 events::tell(events::EXPIRED, self.number / SHARDS, &key);
             }
@@ -2085,14 +2078,14 @@ impl Table {
     ) -> (bool, Option<Item>) {
         if removes_at_once(expiry, || now) {
             let removed = self.remove_as_expired(hash, key);
-            return (removed.as_ref().is_some_and(Item::is_present), removed);
+            return (removed.as_ref().is_some_and(Item::is_unexpired), removed);
         }
         (self.expire(hash, key, expiry), None)
     }
 
     fn remove_as_expired(&mut self, hash: u64, key: &[u8]) -> Option<Item> {
         let removed = self.remove(hash, key);
-        let was_present = removed.as_ref().is_some_and(Item::is_present);
+        let was_present = removed.as_ref().is_some_and(Item::is_unexpired);
         counts::add(EXPIRED, u64::from(was_present));
         if was_present {
             events::tell_ended(events::EXPIRED, self.number, key);
@@ -2122,8 +2115,7 @@ impl Table {
         let is_unexpired = self.rows.items[position].is_unexpired();
         self.note_removed_stream(position, key);
         let item = self.remove_known(position, is_unexpired);
-        let was_present = is_unexpired && !item.value().has_ended();
-        Some((item, was_present))
+        Some((item, is_unexpired))
     }
 
     fn remove_at(&mut self, position: usize) -> Item {
@@ -2317,7 +2309,7 @@ impl Table {
         let Some(position) = self.find(hash, key) else {
             return false;
         };
-        if self.present_at(position).is_none() && !replicas::is_following() {
+        if self.unexpired_at(position).is_none() && !replicas::is_following() {
             return false;
         }
         let item = &self.rows.items[position];
@@ -3715,7 +3707,7 @@ fn run_command(
             channels::publish_sharded(channel, text, replies)?
         }
         (b"PING" | b"ECHO", [_, message]) => bulk(message, replies)?,
-        (b"INFO", [_, sections @ ..]) => info::show(sections, *protocol, replies)?,
+        (b"INFO", [_, sections @ ..]) => info::show(sections, held.is_free(), *protocol, replies)?,
         (b"REPLICAOF" | b"SLAVEOF", [_, host, port]) => replicas::follow(host, port, replies),
         (b"FAILOVER", [_, words @ ..]) => failover::run(words, replies),
         (b"ROLE", [_]) => replicas::describe_role(replies)?,
@@ -3921,7 +3913,7 @@ fn count_held(hashes: &[u64], keys: &[Key], marks: bool, held: &mut Locks) -> Op
 fn is_there(hash: u64, key: &[u8], marks: bool, held: &mut Locks) -> Option<bool> {
     let shard = lock_shard(hash, held)?;
     let position = shard.find(hash, key);
-    let item = position.and_then(|position| shard.present_at(position));
+    let item = position.and_then(|position| shard.unexpired_at(position));
     if marks {
         item.map(Item::mark_used);
     }
@@ -4011,7 +4003,7 @@ fn read_hash(
 ) -> Option<()> {
     let hash = hash_key(&request[1]);
     let shard = lock_shard(hash, held)?;
-    let item = counts::found(shard.get_with_ended(hash, &request[1]));
+    let item = counts::found(shard.get(hash, &request[1]));
     let fields = match item.map(|item| item.value().group()) {
         Some(Ok(Group::Hash(hash))) => Some(hash),
         Some(_) => {
@@ -4020,10 +4012,7 @@ fn read_hash(
         }
         None => None,
     };
-    let counts_ended = name == b"HLEN" && replicas::is_following();
-    let now = fields.filter(|_| !counts_ended);
-    let now = now.map_or(NEVER, Hash::reading_time);
-    let fields = fields.filter(|fields| request.len() > 2 || !fields.has_ended(|| now));
+    let now = fields.map_or(NEVER, Hash::reading_time);
     let count = || fields.map_or(0, |fields| fields.count_unexpired(now));
     let find = |field: &Key| fields.and_then(|fields| fields.get_at(field, now));
     match name {
@@ -4159,8 +4148,7 @@ fn change_group_at<T>(
     change_stored(memory, item.limited_memory());
     let new_first = item.value().first_expiry();
     shard.change_field_end(position, first, new_first);
-    let now = now.unwrap_or(NEVER);
-    if after == 0 || field_expiry::is_past(new_first, now) && shard.has_ended_at(position, now) {
+    if after == 0 {
         removed = Some(shard.remove_at(position));
         shard.count_changes(changes.saturating_sub(1) as i64);
     } else if changes > usize::from(is_new) {

@@ -239,7 +239,8 @@ pub fn start_cluster_with_replicas(primaries: usize, followed: &[usize]) -> Vec<
     };
     let knows_all = |connection: &mut Connection| {
         let nodes = ask_text(connection, "CLUSTER NODES");
-        nodes.matches("slave").count() == followed.len()
+        let has_met = nodes.matches('@').count() == count && !nodes.contains("handshake");
+        has_met && nodes.matches("slave").count() == followed.len()
     };
     while !connections[primaries..].iter_mut().all(is_linked)
         || !connections.iter_mut().all(knows_all)

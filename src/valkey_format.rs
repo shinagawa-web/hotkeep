@@ -1,16 +1,24 @@
 use crate::sorted_set::SortedSet;
 use crate::valkey_small::read_group;
+use crate::valkey_streams::read_stream;
 use crate::{Group, Hash, Key, LENGTH_LIMIT, List, NEVER, Outcome, Set, Value};
 
 const DAMAGED: &str = "-ERR DUMP payload version or checksum are wrong\r\n";
 const BAD_DATA: &str = "-ERR Bad data format\r\n";
+const CUT_LIBRARY: &str = "Failed loading library payload";
+const NO_LIBRARY: &str = "given type is not a function";
+const OLD_LIBRARY: &str = "Pre-GA function format not supported";
+const END_LENGTH: usize = 10;
 const TEXT: u8 = 0;
 const LIST: u8 = 1;
 const SET: u8 = 2;
 const HASH: u8 = 4;
 const SORTED_SET: u8 = 5;
+const STREAM: u8 = 21;
 const EXPIRING_HASH: u8 = 22;
 const WITHOUT_EXPIRY: i64 = -1;
+const LIBRARY: u8 = 0xf5;
+const LIBRARY_BEFORE_RELEASE: u8 = 0xf6;
 const POLYNOMIAL: u64 = 0xad93d23594c935a9_u64.reverse_bits();
 
 static SUMS: [u64; 256] = {
@@ -40,19 +48,42 @@ fn find_content(bytes: &[u8]) -> Option<&[u8]> {
     is_whole.then_some(content)
 }
 
+pub fn check_libraries(bytes: &[u8]) -> Option<&[u8]> {
+    find_content(bytes).map(|_| bytes)
+}
+
+pub fn next_library(rest: &mut &[u8]) -> Option<Result<Key, &'static str>> {
+    let (mark, text) = rest.split_first().filter(|_| rest.len() > END_LENGTH)?;
+    *rest = text;
+    Some(match *mark {
+        LIBRARY => read_text(rest).ok_or(CUT_LIBRARY),
+        LIBRARY_BEFORE_RELEASE => Err(OLD_LIBRARY),
+        _ => Err(NO_LIBRARY),
+    })
+}
+
 fn add_up(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0, |sum, byte| {
+    add_up_after(0, bytes)
+}
+
+pub fn add_up_after(sum: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(sum, |sum, byte| {
         (sum >> 8) ^ SUMS[usize::from(sum as u8 ^ byte)]
     })
 }
 
 fn read_value(rest: &mut &[u8]) -> Option<Value> {
     let [kind] = read_array(rest)?;
+    read_value_of(kind, rest)
+}
+
+pub fn read_value_of(kind: u8, rest: &mut &[u8]) -> Option<Value> {
     if kind == TEXT {
         return read_text(rest).map(Value::Text);
     }
     let group = match kind {
         LIST | SET | HASH | SORTED_SET | EXPIRING_HASH => read_plain(kind, rest)?,
+        STREAM => read_stream(rest)?,
         _ => read_group(kind, rest)?,
     };
     Some(Value::Group(Box::new(group)))

@@ -8,6 +8,7 @@ use crate::cluster::map;
 use crate::replicas::{self, Changes};
 use crate::scan::matches;
 use crate::scripts::{self, Found, Loaded, Script};
+use crate::valkey_format::{check_libraries, next_library};
 use crate::watch::count_changes;
 use crate::{
     ERROR_LIMIT, Key, OUT_OF_MEMORY, bulk, bulks, change_texts, missing, set_kind, shorten, values,
@@ -93,7 +94,7 @@ fn read_function(table: &Table, hash: &str, text: &[u8]) -> Loaded<(String, Func
     Ok((name.to_lowercase(), function))
 }
 
-fn read_library(text: &[u8]) -> Loaded<(String, Library)> {
+fn read_library(text: &[u8]) -> Loaded<(String, Arc<Library>)> {
     let (name, hash) = (read_name(text)?, scripts::sha1(text));
     let functions = scripts::use_state(|state| {
         let tables = state.load_library(text)?;
@@ -104,13 +105,8 @@ fn read_library(text: &[u8]) -> Loaded<(String, Library)> {
     (!functions.is_empty())
         .then_some(())
         .ok_or("No functions registered")?;
-    Ok((
-        name,
-        Library {
-            text: text.into(),
-            functions,
-        },
-    ))
+    let text = text.into();
+    Ok((name, Arc::new(Library { text, functions })))
 }
 
 impl Library {
@@ -152,7 +148,7 @@ impl Libraries {
 
     fn add(
         &mut self,
-        (name, library): (String, Library),
+        (name, library): (String, Arc<Library>),
         replaces: bool,
         quote: &str,
     ) -> Loaded<()> {
@@ -160,8 +156,22 @@ impl Libraries {
         self.remove(&name);
         let keys = library.functions.keys().cloned();
         self.owners.extend(keys.map(|key| (key, name.clone())));
-        self.all.insert(name, Arc::new(library));
+        self.all.insert(name, library);
         Ok(())
+    }
+
+    fn read(&mut self, text: &[u8]) -> Loaded<()> {
+        self.check_name(&read_name(text)?, false, "'")?;
+        self.add(read_library(text)?, false, "'")
+    }
+
+    fn join(&mut self, others: Libraries, replaces: bool) -> Loaded<()> {
+        for name in others.all.keys() {
+            self.check_name(name, replaces, "")?;
+            self.remove(name);
+        }
+        let mut others = others.all.into_iter();
+        others.try_for_each(|library| self.add(library, replaces, ""))
     }
 
     fn remove(&mut self, name: &str) -> Option<()> {
@@ -200,13 +210,22 @@ pub fn dump() -> Option<Vec<u8>> {
 }
 
 fn to_bytes(libraries: &Libraries) -> Vec<u8> {
+    pack(libraries.all.values().map(|library| &library.text))
+}
+
+pub fn pack<'a>(texts: impl Iterator<Item = &'a Key>) -> Vec<u8> {
     let mut bytes = DUMP_START.to_vec();
-    for library in libraries.all.values() {
-        values::write_bytes(&library.text, &mut bytes);
+    for text in texts {
+        values::write_bytes(text, &mut bytes);
     }
     let sum = values::add_up(&bytes);
     bytes.extend(sum.to_le_bytes());
     bytes
+}
+
+pub fn check(text: &[u8]) -> Result<(), String> {
+    let read = read_library(text);
+    read.map(|_| ()).map_err(|error| error.to_string())
 }
 
 fn from_bytes(bytes: &[u8]) -> Option<Vec<Key>> {
@@ -218,6 +237,19 @@ fn from_bytes(bytes: &[u8]) -> Option<Vec<Key>> {
         texts.push(values::read_bytes(&mut rest)?);
     }
     Some(texts)
+}
+
+fn read_libraries(bytes: &[u8]) -> Loaded<Libraries> {
+    let mut libraries = Libraries::new();
+    if let Some(texts) = from_bytes(bytes) {
+        texts.iter().try_for_each(|text| libraries.read(text))?;
+        return Ok(libraries);
+    }
+    let mut rest = check_libraries(bytes).ok_or(DAMAGED)?;
+    while let Some(text) = next_library(&mut rest) {
+        libraries.read(&text?)?;
+    }
+    Ok(libraries)
 }
 
 fn refuse(parts: &[&[u8]], replies: &mut Vec<u8>) {
@@ -246,16 +278,12 @@ pub fn restore(bytes: &[u8], policy: Option<&Key>, is_limited: bool) -> Loaded<(
     let policy = policy.map_or(b"APPEND".to_vec(), |policy| policy.to_ascii_uppercase());
     let is_known = [&b"APPEND"[..], b"REPLACE", b"FLUSH"].contains(&&*policy);
     is_known.then_some(()).ok_or(BAD_POLICY)?;
-    let texts = from_bytes(bytes).ok_or(DAMAGED)?;
-    let read = texts.iter().map(|text| read_library(text));
-    let read = read.collect::<Loaded<Vec<_>>>()?;
+    let read = read_libraries(bytes)?;
     change(is_limited, |libraries| {
         if policy == b"FLUSH" {
             *libraries = Libraries::new();
         }
-        let replaces = policy == b"REPLACE";
-        read.into_iter()
-            .try_for_each(|library| libraries.add(library, replaces, ""))
+        libraries.join(read, policy == b"REPLACE")
     })
 }
 
