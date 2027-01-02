@@ -977,7 +977,7 @@ pub fn manage(subcommand: &[u8], words: &[Key], replies: &mut Vec<u8>) -> Option
         }
         (b"FLUSH", _) => {
             SCRIPTS.lock().ok()?.flush().ok()?;
-            give_memory_back();
+            give_memory_back(true);
             replies.extend(b"+OK\r\n");
         }
         _ => replies.extend(kill(false)?.as_bytes()),
