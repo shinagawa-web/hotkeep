@@ -209,9 +209,8 @@ impl Changes {
         }
         self.select(table.number / SHARDS);
         for (key, fields) in mem::take(&mut table.ended) {
-            let name = [&b"HDEL"[..], b"DEL"][usize::from(fields.is_empty())];
             let fields = fields.iter().map(|field| &**field);
-            let words: Vec<_> = [name, &key].into_iter().chain(fields).collect();
+            let words: Vec<_> = [b"HDEL", &*key].into_iter().chain(fields).collect();
             self.add(&words);
         }
     }

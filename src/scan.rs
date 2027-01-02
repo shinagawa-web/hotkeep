@@ -71,7 +71,7 @@ impl Options<'_> {
                 && self.matches(item.key());
             if is_wanted && !item.is_unexpired_at(now) {
                 expired.push(Key::from(item.key()));
-            } else if is_wanted && !item.value().has_ended() {
+            } else if is_wanted {
                 found.add(item.key())?;
             }
             Some(())

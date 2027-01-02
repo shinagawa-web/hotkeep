@@ -1612,8 +1612,8 @@ impl Item {
         }
     }
 
-    fn is_present(&self) -> bool {
-        self.is_unexpired() && !self.value().has_ended()
+    fn is_over(&self) -> bool {
+        !self.is_unexpired() || self.value().has_ended()
     }
 
     fn is_unexpired(&self) -> bool {
@@ -1927,10 +1927,6 @@ impl Table {
         self.item_at(self.find(hash, key)?)
     }
 
-    fn get_with_ended(&self, hash: u64, key: &[u8]) -> Option<&Item> {
-        Some(self.unexpired_at(self.find(hash, key)?)?.mark_used())
-    }
-
     fn unexpired_at(&self, position: usize) -> Option<&Item> {
         let item = &self.rows.items[position];
         if !item.is_unexpired() {
@@ -1941,16 +1937,7 @@ impl Table {
     }
 
     fn item_at(&self, position: usize) -> Option<&Item> {
-        Some(self.present_at(position)?.mark_used())
-    }
-
-    fn present_at(&self, position: usize) -> Option<&Item> {
-        let item = &self.rows.items[position];
-        if !item.is_present() {
-            self.note_past(position);
-            return None;
-        }
-        Some(item)
+        Some(self.unexpired_at(position)?.mark_used())
     }
 
     #[cold]
@@ -1975,12 +1962,11 @@ impl Table {
         self.mark_changed(&key);
         let found = self.find(hash, &key);
         let before = found.map(|position| &self.rows.items[position]);
-        let before = before.filter(|item| item.is_present());
+        let before = before.filter(|item| item.is_unexpired());
         let before = before.map(|item| item.value().kind());
         let was_present = before.is_some();
         if !was_present {
             self.note_move();
-            self.note_replaced(found, &key);
             if found.is_some() {
                 events::tell(events::EXPIRED, self.number / SHARDS, &key);
             }
@@ -2089,14 +2075,14 @@ impl Table {
     ) -> (bool, Option<Item>) {
         if removes_at_once(expiry, || now) {
             let removed = self.remove_as_expired(hash, key);
-            return (removed.as_ref().is_some_and(Item::is_present), removed);
+            return (removed.as_ref().is_some_and(Item::is_unexpired), removed);
         }
         (self.expire(hash, key, expiry), None)
     }
 
     fn remove_as_expired(&mut self, hash: u64, key: &[u8]) -> Option<Item> {
         let removed = self.remove(hash, key);
-        let was_present = removed.as_ref().is_some_and(Item::is_present);
+        let was_present = removed.as_ref().is_some_and(Item::is_unexpired);
         counts::add(EXPIRED, u64::from(was_present));
         if was_present {
             events::tell_ended(events::EXPIRED, self.number, key);
@@ -2126,8 +2112,7 @@ impl Table {
         let is_unexpired = self.rows.items[position].is_unexpired();
         self.note_removed_stream(position, key);
         let item = self.remove_known(position, is_unexpired);
-        let was_present = is_unexpired && !item.value().has_ended();
-        Some((item, was_present))
+        Some((item, is_unexpired))
     }
 
     fn remove_at(&mut self, position: usize) -> Item {
@@ -2321,7 +2306,7 @@ impl Table {
         let Some(position) = self.find(hash, key) else {
             return false;
         };
-        if self.present_at(position).is_none() && !replicas::is_following() {
+        if self.unexpired_at(position).is_none() && !replicas::is_following() {
             return false;
         }
         let item = &self.rows.items[position];
@@ -4015,7 +4000,7 @@ fn read_hash(
 ) -> Option<()> {
     let hash = hash_key(&request[1]);
     let shard = lock_shard(hash, held)?;
-    let item = counts::found(shard.get_with_ended(hash, &request[1]));
+    let item = counts::found(shard.get(hash, &request[1]));
     let fields = match item.map(|item| item.value().group()) {
         Some(Ok(Group::Hash(hash))) => Some(hash),
         Some(_) => {

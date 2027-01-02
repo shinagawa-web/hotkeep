@@ -206,17 +206,6 @@ impl Hash {
         }
     }
 
-    fn last_expired(&self, now: i64) -> Option<i64> {
-        let mut last = None;
-        if let Hash::Small(packed) = self {
-            last = packed.times().filter(|time| is_past(*time, now)).max();
-        } else if let Hash::Expiring(expiring) = self {
-            let expired = expiring.order.range(..Due::new(now + 1, 0)).next_back();
-            last = expired.map(|due| due.expiry());
-        }
-        last
-    }
-
     fn name_expired(&self, now: i64, most: usize) -> Vec<Key> {
         let expired: Vec<_> = match self {
             Hash::Expiring(expiring) => {
@@ -311,19 +300,6 @@ impl Group {
 }
 
 impl Table {
-    pub fn end_fields(&mut self, hash: u64, key: &[u8]) {
-        let now = field_time();
-        if replicas::leaves_ended() || self.find_expired(hash, key).is_some() {
-            return;
-        }
-        if let Some(position) = self.find(hash, key)
-            && is_past(self.rows.items[position].value().first_expiry(), now)
-        {
-            let most = [REMOVED_TOGETHER, usize::MAX][usize::from(replicas::are_there())];
-            self.remove_fields(position, now, most);
-        }
-    }
-
     pub fn find_current(&self, hash: u64, key: &[u8], time: Option<i64>) -> Option<(usize, i64)> {
         let position = self.find(hash, key)?;
         let item = &self.rows.items[position];
@@ -345,7 +321,6 @@ impl Table {
         let item = &mut self.rows.items[position];
         let (memory, before) = (item.memory(), item.value().first_expiry());
         let hash = item.value().hash();
-        let last = hash.and_then(|hash| hash.last_expired(now));
         let is_told = replicas::are_there() && !self.dirty.contains(item.key());
         let names = hash.filter(|_| is_told);
         let names = names.map_or(Vec::new(), |hash| hash.name_expired(now, most));
@@ -356,16 +331,14 @@ impl Table {
                 group.remove_expired(now, most)
             }
         });
-        if let Some(last) = last {
-            let key = Key::from(item.key());
-            change_stored(memory, item.memory());
-            let after = item.value().first_expiry();
-            self.change_field_end(position, before, after);
-            self.mark_expired(&key, last);
-            events::tell_ended(events::ENDED_FIELDS, self.number, &key);
-            if is_told {
-                self.note_ended(&key, names);
-            }
+        let key = Key::from(item.key());
+        change_stored(memory, item.memory());
+        let after = item.value().first_expiry();
+        self.change_field_end(position, before, after);
+        self.mark_expired(&key, i64::MAX);
+        events::tell_ended(events::ENDED_FIELDS, self.number, &key);
+        if is_told {
+            self.note_ended(&key, names);
         }
         removed
     }
@@ -377,11 +350,11 @@ impl Table {
             && due.expiry() <= now
         {
             let position = due.position();
-            if self.rows.items[position].is_present() {
+            if self.rows.items[position].is_over() {
+                removed.push(self.remove_at(position).into_value());
+            } else {
                 let most = REMOVED_TOGETHER - removed.len();
                 removed.extend(self.remove_fields(position, now, most));
-            } else {
-                removed.push(self.remove_at(position).into_value());
             }
         }
         removed
@@ -390,7 +363,7 @@ impl Table {
     pub fn remove_ended_hashes(&mut self, now: i64) -> Vec<Item> {
         let due = self.field_expiries.range(..Due::new(now + 1, 0));
         let due = due.map(|due| due.position());
-        let ended = due.filter(|position| !self.rows.items[*position].is_present());
+        let ended = due.filter(|position| self.rows.items[*position].is_over());
         let mut ended = ended.collect::<Vec<_>>();
         ended.sort_unstable();
         let ended = ended.into_iter().rev();
