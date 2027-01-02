@@ -19,7 +19,7 @@ use crate::{
     let_others_run, lock_shard, lock_table, missing, now, parse_number, random, room, run_noted,
     scan, select, shard_count, shorten, wait_for,
 };
-use crate::{commands, copies, measures, operating, replicas, scripts};
+use crate::{commands, copies, measures, operating, replicas, scripts, tracking};
 
 pub const NO_KEY: &str = "-ERR no such key\r\n";
 const NO_SWAP: &str = "-ERR SWAPDB is not allowed in cluster mode\r\n";
@@ -515,6 +515,9 @@ pub fn swap(first: &[u8], second: &[u8], held: &mut Locks, replies: &mut Vec<u8>
     } else {
         exchange(first, second, held)?;
     }
+    if first != second {
+        tracking::note_all_changed();
+    }
     held.let_go();
     replies.extend(b"+OK\r\n");
     Some(())
@@ -918,6 +921,7 @@ pub fn remove_all(
     let removed = empty_tables(numbers, held);
     let freed: usize = removed.iter().map(|contents| contents.0.items.len()).sum();
     counts::add(FREED_LARGE, u64::from(!is_at_once) * freed as u64);
+    tracking::note_all_changed();
     held.let_go();
     let_others_run(|| drop(removed));
     replies.extend(b"+OK\r\n");
@@ -931,6 +935,7 @@ pub fn is_mode(option: &Key) -> bool {
 pub fn empty_all(held: &mut Locks) {
     held.note(&[b"FLUSHALL"]);
     drop(empty_tables(0..DATABASES * SHARDS, held));
+    tracking::note_all_changed();
 }
 
 fn empty_tables(numbers: Range<usize>, held: &mut Locks) -> Vec<Contents> {

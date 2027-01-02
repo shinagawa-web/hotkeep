@@ -9,7 +9,7 @@ use std::task::Poll;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
 
-use crate::clients::{Client, MONITOR, NAMES_MEMORY};
+use crate::clients::{Client, Listed, MONITOR, NAMES_MEMORY, TRACKING};
 use crate::measures::{MONITORED, change_flag, hold};
 use crate::slots::find_slot;
 use crate::{ERROR_LIMIT, Key, REPLIES_LIMIT, bulk, bulks, missing, scan, shorten};
@@ -18,6 +18,11 @@ const WAITING_LIMIT: usize = 32 * 1024 * 1024;
 const MESSAGE_MEMORY: usize = 64;
 const SHARDED: usize = 2;
 const ENDED: u8 = b'-';
+pub const TOLD: u8 = b'k';
+pub const FORWARDED: u8 = b'f';
+pub const LOST: u8 = b'l';
+const IN_PUSH: &[u8] = b">2\r\n$10\r\ninvalidate\r\n";
+const IN_CHANNEL: &[u8] = b"*3\r\n$7\r\nmessage\r\n$20\r\n__redis__:invalidate\r\n";
 
 type Message = Arc<Vec<u8>>;
 type Names = BTreeMap<Key, BTreeMap<u64, Arc<Subscriber>>>;
@@ -25,6 +30,13 @@ type Names = BTreeMap<Key, BTreeMap<u64, Arc<Subscriber>>>;
 static CHANNELS: Mutex<[Names; 3]> = Mutex::new([const { BTreeMap::new() }; 3]);
 
 static MONITORS: Mutex<BTreeMap<u64, Arc<Subscriber>>> = Mutex::new(BTreeMap::new());
+
+/// The way to a client, and the other end while the client has not taken it.
+#[derive(Default)]
+pub struct Inbox {
+    subscriber: Option<Arc<Subscriber>>,
+    offered: Option<UnboundedReceiver<Message>>,
+}
 
 struct Subscriber {
     queue: UnboundedSender<Message>,
@@ -34,6 +46,7 @@ struct Subscriber {
 
 pub struct Subscriptions {
     id: u64,
+    client: Arc<Listed>,
     subscriber: Arc<Subscriber>,
     queue: UnboundedReceiver<Message>,
     names: [BTreeSet<Key>; 3],
@@ -51,19 +64,35 @@ impl Subscriber {
     }
 }
 
-impl Subscriptions {
-    fn new(client: &Client) -> Box<Subscriptions> {
-        let (sender, queue) = unbounded_channel();
-        let subscriber = Subscriber {
+impl Inbox {
+    fn open(&mut self, client: &Listed) -> Arc<Subscriber> {
+        let (sender, queue) = match &self.subscriber {
+            Some(subscriber) => return subscriber.clone(),
+            None => unbounded_channel(),
+        };
+        let subscriber = Arc::new(Subscriber {
             queue: sender,
             waiting: Arc::default(),
             task: client.task.clone(),
-        };
-        client.listed.note_messages(&subscriber.waiting);
+        });
+        client.note_messages(&subscriber.waiting);
+        self.offered = Some(queue);
+        self.subscriber = Some(subscriber.clone());
+        subscriber
+    }
+}
+
+impl Subscriptions {
+    fn new(client: &Client) -> Box<Subscriptions> {
+        let mut inbox = hold(&client.listed.inbox);
+        let subscriber = inbox.open(&client.listed);
+        let queue = inbox.offered.take();
+        client.listed.offer(false);
         Box::new(Subscriptions {
             id: client.id,
-            subscriber: Arc::new(subscriber),
-            queue,
+            client: client.listed.clone(),
+            subscriber,
+            queue: queue.unwrap_or(unbounded_channel().1),
             names: Default::default(),
             memory: 0,
         })
@@ -78,8 +107,21 @@ impl Subscriptions {
         }
     }
 
+    fn has_names(&self) -> bool {
+        self.names.iter().any(|names| !names.is_empty())
+    }
+
+    // No message comes between the check and the end, as senders hold the inbox too.
     fn is_over(&self) -> bool {
-        self.names.iter().all(BTreeSet::is_empty) && self.queue.is_empty()
+        if self.has_names() || self.client.has(TRACKING) {
+            return false;
+        }
+        let mut inbox = hold(&self.client.inbox);
+        let is_over = self.queue.is_empty();
+        if is_over {
+            *inbox = Inbox::default();
+        }
+        is_over
     }
 
     fn join(&mut self, group: usize, name: &Key) -> Option<()> {
@@ -129,13 +171,46 @@ impl Subscriptions {
             replies.extend(&message[..message.len() * usize::from(!misses_lines)]);
             return;
         }
+        if let [kind @ (TOLD | FORWARDED | LOST), text @ ..] = &message[..] {
+            self.write_told(*kind, text, protocol, replies);
+            return;
+        }
         replies.push(start(protocol));
         replies.extend(&**message);
+    }
+
+    fn write_told(&self, kind: u8, text: &[u8], protocol: i64, replies: &mut Vec<u8>) {
+        if kind == LOST {
+            if protocol == 3 {
+                replies.extend(b">2\r\n$21\r\ntracking-redir-broken\r\n:");
+                replies.extend(text);
+                replies.extend(b"\r\n");
+            }
+            return;
+        }
+        if protocol == 3 {
+            replies.extend(IN_PUSH);
+        } else if kind == FORWARDED && self.has_names() {
+            replies.extend(IN_CHANNEL);
+        } else {
+            return;
+        }
+        if text.is_empty() {
+            missing(protocol, replies);
+        } else {
+            replies.extend(text);
+        }
     }
 }
 
 impl Drop for Subscriptions {
     fn drop(&mut self) {
+        let mut inbox = hold(&self.client.inbox);
+        let own = inbox.subscriber.as_ref();
+        if own.is_some_and(|own| Arc::ptr_eq(own, &self.subscriber)) {
+            *inbox = Inbox::default();
+        }
+        drop(inbox);
         let mut monitors = hold(&MONITORS);
         monitors.remove(&self.id);
         change_flag(MONITORED, !monitors.is_empty());
@@ -151,11 +226,17 @@ impl Drop for Subscriptions {
 impl Client {
     pub fn only_listens(&self) -> bool {
         let subscriptions = self.subscriptions.as_ref();
-        self.protocol == 2
-            && subscriptions.is_some_and(|all| all.names.iter().any(|names| !names.is_empty()))
+        self.protocol == 2 && subscriptions.is_some_and(|all| all.has_names())
+    }
+
+    pub fn take_offer(&mut self) {
+        if self.listed.is_offered() {
+            open(self);
+        }
     }
 
     pub fn take_messages(&mut self, limit: usize, replies: &mut Vec<u8>) {
+        self.take_offer();
         let misses_lines = self.misses_lines();
         if let Some(subscriptions) = &mut self.subscriptions {
             while replies.len() < limit
@@ -179,6 +260,7 @@ impl Client {
     ) -> Option<T> {
         let misses_lines = self.misses_lines();
         poll_fn(|context| {
+            self.take_offer();
             if let Some(subscriptions) = &mut self.subscriptions
                 && let Poll::Ready(Some(message)) = subscriptions.queue.poll_recv(context)
             {
@@ -194,6 +276,23 @@ impl Client {
 
 fn find_memory(name: &Key) -> usize {
     name.len() + size_of::<Key>()
+}
+
+pub fn open(client: &mut Client) {
+    if client.subscriptions.is_none() {
+        client.subscriptions = Some(Subscriptions::new(client));
+    }
+}
+
+pub fn send_to(client: &Listed, kind: u8, text: &[u8]) {
+    let message = Arc::new([&[kind], text].concat());
+    let mut inbox = hold(&client.inbox);
+    inbox.open(client).send(&message);
+    if inbox.offered.is_some() {
+        client.offer(true);
+        drop(inbox);
+        client.wake();
+    }
 }
 
 fn start(protocol: i64) -> u8 {
