@@ -371,7 +371,7 @@ impl Changes {
 
 impl Replica {
     fn has_all(&self, position: u64) -> bool {
-        self.is_copied.load(Relaxed) && self.confirmed.load(Relaxed) >= position
+        self.is_copied.load(Relaxed) && self.confirmed.load(Relaxed) >= position.max(1)
     }
 
     fn address(&self) -> Address {
