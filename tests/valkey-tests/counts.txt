@@ -62,7 +62,7 @@ introspection-2 65
 bitops 50
 commandlog 25
 bitfield 18
-latency-monitor 15
+latency-monitor 16
 info-command 5
 acl 129
 acl-v2 82
