@@ -98,6 +98,8 @@ settings! {
     "maxmemory-clients" => 0, -100..=i64::MAX;
     "maxmemory-samples" => 5, 1..=64;
     "key-load-delay" => 0, -0x8000_0000..=0x7fff_ffff;
+    "cluster-announce-port" => 0, 0..=65_535;
+    "cluster-announce-bus-port" => 0, 0..=65_535;
 }
 const LATENCY: usize = 6;
 const TOP: usize = 7;
@@ -121,6 +123,8 @@ pub const MOST_UNREAD: usize = 24;
 pub const CLIENT_MEMORY: usize = 25;
 pub const SAMPLES: usize = 26;
 pub const LOAD_DELAY: usize = 27;
+pub const ANNOUNCED_PORT: usize = 28;
+pub const ANNOUNCED_BUS_PORT: usize = 29;
 
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];

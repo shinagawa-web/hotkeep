@@ -22,6 +22,7 @@ const PLAIN: &[&str] = &[
     "maxmemory-policy",
     "cluster-allow-replica-migration",
     "cluster-preferred-endpoint-type",
+    "cluster-replica-no-failover",
     "cluster-require-full-coverage",
     slot_stats::SETTING,
     "import-mode",
@@ -35,6 +36,8 @@ const PLAIN: &[&str] = &[
 const QUOTED: &[&str] = &[
     zone::SETTING,
     "cluster-announce-hostname",
+    "cluster-announce-human-nodename",
+    "cluster-announce-ip",
     "notify-keyspace-events",
     "priority-subnets",
 ];
