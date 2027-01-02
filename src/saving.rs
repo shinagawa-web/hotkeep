@@ -366,7 +366,9 @@ fn load_key(rest: &mut &[u8], policy: &[u8], held: &mut Locks) -> Option<()> {
     [create, open][usize::from(held.tables.is_empty())](database);
     let mut table = lock_table(database * SHARDS + find_shard(hash), held)?;
     (policy != b"APPEND" || table.get(hash, key).is_none()).then_some(())?;
-    table.insert_unless_past(hash, key.into(), value, expiry);
+    if !value.view().has_ended() {
+        table.insert_unless_past(hash, key.into(), value, expiry);
+    }
     Some(())
 }
 

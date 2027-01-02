@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 
 use crate::hyperloglog::{for_valkey, is_own};
-use crate::parts::PART_OF_GROUP;
+use crate::parts::{PART_OF_GROUP, lock};
 use crate::replicas::{Changes, end};
 use crate::stream::{Id, Stream};
 use crate::stream_groups::Readers;
 use crate::valkey_writer::write_dump;
-use crate::{Group, Item, View, read_buffered};
+use crate::{
+    Group, Item, Key, Locks, SHARDS, View, backlog, commands, find_shard, hash_key, read_buffered,
+};
 
 const UNKNOWN: [&[u8]; 6] = [
     PART_OF_GROUP,
@@ -17,6 +19,41 @@ const UNKNOWN: [&[u8]; 6] = [
     b"XREADGROUP",
 ];
 
+const DELETING: [&[u8]; 3] = [b"DEL", b"DELIFEQ", b"GETDEL"];
+
+pub struct Deleted(Vec<(usize, Key)>);
+
+impl Deleted {
+    pub fn read(name: &[u8], request: &[Key], held: &mut Locks) -> Option<Deleted> {
+        if !backlog::is_on() || !DELETING.contains(&name) {
+            return None;
+        }
+        let first = held.database * SHARDS;
+        let place = |key: &Key| (first + find_shard(hash_key(key)), key.clone());
+        let keys = commands::find_valid_keys(name, request)?;
+        let mut keys: Vec<_> = keys.map(place).collect();
+        lock(keys.iter().map(|(number, _)| *number), held)?;
+        keys.retain(|(number, key)| {
+            let table = held.tables.get(*number);
+            table.is_some_and(|table| table.look_at(key).is_some())
+        });
+        held.is_noted_later = true;
+        Some(Deleted(keys))
+    }
+
+    pub fn note(self, held: &mut Locks) -> Option<()> {
+        held.is_noted_later = false;
+        for (number, key) in self.0 {
+            let place = held.tables.find(number).ok()?;
+            let table = held.tables.at(place);
+            if table.dirty.contains(&key) {
+                table.deleted.insert(key);
+            }
+        }
+        Some(())
+    }
+}
+
 #[inline(never)]
 pub fn add_written(changes: &mut Changes, name: &[u8], item: &Item, request: Vec<u8>) {
     if UNKNOWN.contains(&name) || is_hyperloglog(item) {
@@ -25,6 +62,25 @@ pub fn add_written(changes: &mut Changes, name: &[u8], item: &Item, request: Vec
     } else {
         changes.add_written(request);
     }
+}
+
+pub fn add_new(changes: &mut Changes, name: &[u8], item: &Item, request: Vec<u8>) {
+    let for_valkey = if UNKNOWN.contains(&name) || is_hyperloglog(item) {
+        put(item)
+    } else {
+        take(request)
+    };
+    changes.add_both(for_valkey, |changes| changes.put(item));
+}
+
+pub fn add_emptying(changes: &mut Changes, key: &[u8], request: Vec<u8>) {
+    changes.add_both(take(request), |changes| changes.add(&[b"DEL", key]));
+}
+
+fn take(request: Vec<u8>) -> Changes {
+    let mut changes = Changes::default();
+    changes.add_written(request);
+    changes
 }
 
 pub fn has_paths(item: &Item) -> bool {

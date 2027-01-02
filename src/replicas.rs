@@ -30,9 +30,9 @@ use crate::writer::Writer;
 use crate::{
     BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, View, backlog, blocking, bulk, bulks, cluster, commands, database_count, failover,
-    find_shard, functions, hash_key, hold, importing, keys, now, operating, parse_number, pause,
-    random, read_buffered, read_line, read_request, send, shard_count, valkey_copy, valkey_feed,
-    valkey_words, values, write_integer,
+    find_shard, functions, hash_key, hold, importing, keys, measures, now, operating, parse_number,
+    pause, random, read_buffered, read_line, read_request, send, shard_count, slot_stats,
+    valkey_copy, valkey_feed, valkey_words, values, write_integer,
 };
 
 pub const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
@@ -145,10 +145,12 @@ pub struct Changes {
     texts: Vec<u8>,
     text_count: usize,
     for_valkey: Vec<Part>,
+    slot: usize,
 }
 
 struct Part {
     place: Range<usize>,
+    replaced: usize,
     bytes: Vec<u8>,
     count: usize,
 }
@@ -200,15 +202,23 @@ impl Changes {
 
     pub fn add_both(&mut self, mut for_valkey: Changes, add: impl FnOnce(&mut Changes)) {
         self.write_texts();
-        let start = self.bytes.len();
+        let (start, count) = (self.bytes.len(), self.count);
         add(self);
         self.write_texts();
         for_valkey.write_texts();
         self.for_valkey.push(Part {
             place: start..self.bytes.len(),
+            replaced: self.count - count,
             bytes: for_valkey.bytes,
             count: for_valkey.count,
         });
+    }
+
+    pub fn append(&mut self, mut other: Changes) {
+        self.write_texts();
+        other.write_texts();
+        self.count += other.count;
+        self.bytes.append(&mut other.bytes);
     }
 
     fn add_text(&mut self, key: &[u8], text: &[u8]) {
@@ -260,6 +270,16 @@ impl Changes {
         }
     }
 
+    fn remove(&mut self, key: &[u8], is_deleted: bool) {
+        if backlog::is_on() && !is_deleted {
+            let mut for_valkey = Changes::default();
+            for_valkey.add(&[b"UNLINK", key]);
+            self.add_both(for_valkey, |changes| changes.add(&[b"DEL", key]));
+        } else {
+            self.add(&[b"DEL", key]);
+        }
+    }
+
     pub fn collect_ended(&mut self, table: &mut Table) {
         if table.ended.is_empty() {
             return;
@@ -273,24 +293,27 @@ impl Changes {
     }
 
     pub fn collect(&mut self, table: &mut Table) {
+        self.slot = table.number % SHARDS;
         self.collect_ended(table);
         if table.dirty.is_empty() {
             return;
         }
         let dirty = mem::take(&mut table.dirty);
+        let deleted = mem::take(&mut table.deleted);
         self.select(table.number / SHARDS);
         for key in dirty {
             match table.find(hash_key(&key), &key) {
                 Some(position) => self.put_changed(&table.rows.items[position]),
-                None => self.add(&[b"DEL", &key]),
+                None => self.remove(&key, deleted.contains(&key)),
             }
         }
     }
 
     fn take_for_valkey(&mut self) -> Vec<u8> {
         let parts = mem::take(&mut self.for_valkey);
+        let replaced: usize = parts.iter().map(|part| part.replaced).sum();
         let mut changes = Changes {
-            count: self.count - parts.len(),
+            count: self.count - replaced,
             ..Changes::default()
         };
         let mut start = 0;
@@ -325,7 +348,10 @@ impl Changes {
                 self.join();
             }
             self.count = 0;
-            send_to_all(mem::take(&mut self.bytes), for_valkey, databases);
+            let sent = send_to_all(mem::take(&mut self.bytes), for_valkey, databases);
+            if measures::counts_slots() {
+                slot_stats::add(slot_stats::SENT, self.slot, sent as u64);
+            }
         }
     }
 }
@@ -541,11 +567,18 @@ pub fn change_replicas<T>(change: impl FnOnce(&mut BTreeMap<u64, Replica>) -> T)
     Some(result)
 }
 
-fn send_to_all(bytes: Vec<u8>, for_valkey: Option<Vec<u8>>, databases: Option<[usize; 2]>) {
+fn send_to_all(
+    bytes: Vec<u8>,
+    for_valkey: Option<Vec<u8>>,
+    databases: Option<[usize; 2]>,
+) -> usize {
     let length = bytes.len();
-    change_replicas(|replicas| {
+    let sent = change_replicas(|replicas| {
+        let mut sent = 0;
         if backlog::is_on() {
-            backlog::add(databases, for_valkey.as_ref().unwrap_or(&bytes));
+            let bytes = for_valkey.as_ref().unwrap_or(&bytes);
+            backlog::add(databases, bytes);
+            sent = bytes.len() * valkey_feed::count_followers();
         }
         let position = POSITION.fetch_add(length as u64, Relaxed) + length as u64;
         let message = Arc::new(Message {
@@ -558,7 +591,9 @@ fn send_to_all(bytes: Vec<u8>, for_valkey: Option<Vec<u8>>, databases: Option<[u
             let _ = replica.queue.send(message.clone());
             waiting <= QUEUE_LIMIT
         });
+        sent + length * replicas.len()
     });
+    sent.unwrap_or_default()
 }
 
 pub fn are_connected() -> bool {
@@ -567,6 +602,10 @@ pub fn are_connected() -> bool {
 
 pub fn are_there() -> bool {
     ARE_THERE.load(Relaxed)
+}
+
+pub fn are_all_of_valkey() -> bool {
+    backlog::is_on() && hold(&REPLICAS).is_empty()
 }
 
 pub fn are_copied() -> bool {
@@ -814,7 +853,7 @@ pub fn show_user() -> String {
     String::from_utf8_lossy(&hold(&LOGIN)[0]).into()
 }
 
-fn list_login() -> Vec<Vec<u8>> {
+pub fn list_login() -> Vec<Vec<u8>> {
     let [user, password] = hold(&LOGIN).clone();
     let own = hold(&crate::PASSWORD).clone();
     let login = if password.is_empty() && cluster::is_on() {
@@ -1045,7 +1084,8 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     stream.set_nodelay(true)?;
     let address = stream.peer_addr()?;
     let login = list_login();
-    let client = Client::new(&stream, address, true).ok_or("refused")?;
+    let mut client = Client::new(&stream, address, true).ok_or("refused")?;
+    client.trust();
     client.listed.set(FROM_PRIMARY, true);
     let socket = std::net::TcpStream::from(stream.as_fd().try_clone_to_owned()?);
     let (input, mut output) = stream.split();

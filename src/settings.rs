@@ -14,21 +14,27 @@ const POLICIES: [&str; 8] = [
     "allkeys-random",
     "noeviction",
 ];
-const ALIASES: [(&str, &str); 5] = [
+const ALIASES: [(&str, &str); 6] = [
     ("lua-time-limit", "busy-reply-threshold"),
     ("masterauth", "primaryauth"),
     ("masteruser", "primaryuser"),
+    ("repl-ping-slave-period", "repl-ping-replica-period"),
     (
         "slowlog-log-slower-than",
         "commandlog-execution-slower-than",
     ),
     ("slowlog-max-len", "commandlog-slow-execution-max-len"),
 ];
-const OTHERS: [(&str, &str, &[&str]); 16] = [
+pub const CHANNELS: [&str; 2] = ["allchannels", "resetchannels"];
+const OTHERS: [(&str, &str, &[&str]); 20] = [
+    ("acl-pubsub-default", "enum", &[]),
+    ("aclfile", "string", &["immutable"]),
     ("appendonly", "bool", &["deny-loading"]),
     ("cluster-allow-replica-migration", "bool", &[]),
     ("cluster-databases", "numeric", &["immutable"]),
+    ("cluster-forward-requests", "bool", &[]),
     ("cluster-require-full-coverage", "bool", &[]),
+    ("cluster-slot-stats-enabled", "bool", &[]),
     ("databases", "numeric", &["immutable"]),
     ("dir", "special", &["protected", "deny-loading"]),
     ("import-mode", "bool", &["debug"]),
@@ -81,8 +87,10 @@ fn describe(shown: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
         _ if shown == *newer => Some(*alias),
         _ => None,
     });
+    let is_about_channels = name == "acl-pubsub-default";
+    let choices = [&POLICIES[..], &CHANNELS][usize::from(is_about_channels)];
     let values: Option<(&str, Vec<Cow<str>>)> = match kind {
-        "enum" => Some(("values", POLICIES.map(Cow::from).into())),
+        "enum" => Some(("values", choices.iter().copied().map(Cow::from).collect())),
         "numeric" => Some(("range", find_range(name).map(Cow::from).into())),
         _ => None,
     };

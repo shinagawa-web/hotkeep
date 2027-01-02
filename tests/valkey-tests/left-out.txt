@@ -26,7 +26,7 @@ type/zset: ZADD overflows the maximum allowed elements in a listpack - single_mu
 type/zset: Lex range commands agree across encodings on mixed-score sets
 type/stream: XTRIM with ~ is limited
 
-# Needs DEBUG RELOAD or another DEBUG command that hotkeep does not have
+# Needs DEBUG LOADAOF, which loads the append only file that hotkeep does not have
 type/stream: XADD with MAXLEN > xlen can propagate correctly
 type/stream: XADD with MINID > lastid can propagate correctly
 type/stream: Empty stream can be rewrite into AOF correctly
@@ -35,21 +35,16 @@ type/stream-cgroups: XREADGROUP with NOACK creates consumer
 type/stream-cgroups: Consumer without PEL is present in AOF after AOFRW
 type/stream-cgroups: Empty stream with no lastid can be rewrite into AOF correctly
 type/stream-cgroups: AOF rewrite keeps PEL entries whose stream entry was deleted
-type/path_hash: RESTORE rejects malformed path hash payloads without destabilizing the server
 type/path_hash: AOF rewrite and reload preserve populated Path Hash values and final deletion
-dump: RESTORE rejects zipmap with overlong field length encoding (CVE-2026-25243)
-hashexpire: Hash is skipped when all fields are expired during RDB load on primary
-introspection-2: Operations in no-touch mode do not alter the last access time of a key
-expire: Active expiration triggers hashtable shrink
 other: Same dataset digest if saving/reloading as AOF?
-querybuf: query buffer resized correctly when not idle
+type/stream: XADD with ~ MAXLEN can propagate correctly
+type/stream: XADD with ~ MINID can propagate correctly
+
+# Needs another DEBUG command that hotkeep does not have
+expire: Active expiration triggers hashtable shrink
 replybufsize: verify reply buffer limits
 cluster/cluster-multiple-meets: Multiple MEETs from Node 1 to Node 0 should work
 cluster/slot-ownership: Primary lost a slot during the manual failover pausing
-cluster/replica-detach: Replica survives CLUSTER REPLICATE sent by its primary
-cluster/replica-detach: Replica full syncs after CLUSTER REPLICATE NO ONE sent by its primary
-type/stream: XADD with ~ MAXLEN can propagate correctly
-type/stream: XADD with ~ MINID can propagate correctly
 
 # Reads what is sent to a replica, with the command SYNC and settings that hotkeep does not have
 type/zset: ZMPOP propagate as pop with count command to replica
@@ -179,6 +174,7 @@ hyperloglog: PFMERGE results with simd
 hyperloglog: PFDEBUG GETREG returns the HyperLogLog raw registers
 
 # Reads bytes of the format of Valkey for a HyperLogLog or for DUMP
+type/path_hash: RESTORE rejects malformed path hash payloads without destabilizing the server
 hyperloglog: PFADD propagates elements applied before a corrupted sparse HLL error
 hyperloglog: PFADD / PFCOUNT cache invalidation works
 dump: RESTORE rejects stream with shared NACK across consumers
@@ -186,6 +182,7 @@ hyperloglog: Corrupted dense HyperLogLogs are detected: Wrong length
 hashexpire: RESTORE rejects a hash payload that repeats an expired field
 
 # Needs the field qbuf of CLIENT LIST
+querybuf: query buffer resized correctly when not idle
 querybuf: query buffer resized correctly
 querybuf: query buffer resized correctly with fat argv
 
