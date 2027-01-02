@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::mem;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use crate::{
@@ -12,6 +13,7 @@ const WRONG_LETTER: &str = "Invalid event class character. Use 'Ag$lshzxeKEtmdnp
 pub const EXPIRED: Told = (b'x', "expired");
 pub const ENDED_FIELDS: Told = (b'h', "hexpired");
 pub const DELETED: Told = (b'g', "del");
+const RESTORED: Told = (b'g', "restore");
 const EXPIRY_WORDS: [&[u8]; 4] = [b"EX", b"PX", b"EXAT", b"PXAT"];
 const OF_STORED: &[&[u8]] = &[
     b"BITOP",
@@ -23,6 +25,8 @@ const OF_STORED: &[&[u8]] = &[
     b"GEOSEARCHSTORE",
     b"GETDEL",
     b"MIGRATE",
+    b"RESTORE",
+    b"RESTORE-ASKING",
     b"SDIFFSTORE",
     b"SINTERSTORE",
     b"SORT",
@@ -142,6 +146,7 @@ thread_local! {
 struct Notes {
     list: Vec<Note>,
     added: Option<&'static str>,
+    had_ended_fields: bool,
 }
 
 struct Note {
@@ -151,6 +156,7 @@ struct Note {
     is_removed: bool,
     was_removed: bool,
     added: Option<&'static str>,
+    had_ended_fields: bool,
 }
 
 enum Plan {
@@ -242,17 +248,23 @@ fn change_note(table: usize, key: &[u8], change: impl FnOnce(&mut Note)) {
                 is_removed: false,
                 was_removed: false,
                 added: None,
+                had_ended_fields: false,
             });
             notes.list.len() - 1
         });
         let note = &mut notes.list[place];
         note.added = notes.added.take().or(note.added);
+        note.had_ended_fields |= mem::take(&mut notes.had_ended_fields);
         change(note);
     });
 }
 
 pub fn note_change(table: usize, key: &[u8]) {
     change_note(table, key, |note| note.is_removed = false);
+}
+
+pub fn note_told(database: usize, key: &[u8]) {
+    change_note(database * SHARDS, key, |_| {});
 }
 
 pub fn note_new(table: usize, key: &[u8]) {
@@ -271,6 +283,14 @@ pub fn add(event: &'static str) {
     NOTES.with_borrow_mut(|notes| {
         if let Some(notes) = notes {
             notes.added = Some(event);
+        }
+    });
+}
+
+pub fn add_ended_fields() {
+    NOTES.with_borrow_mut(|notes| {
+        if let Some(notes) = notes {
+            notes.had_ended_fields = true;
         }
     });
 }
@@ -449,8 +469,12 @@ impl Watch {
 
     fn tell_note(&self, note: &Note, told: Option<Told>, then: Option<Told>) {
         let (database, key) = (note.database, &note.key);
-        if note.is_new {
+        let is_restored = told == Some(RESTORED) && !note.is_removed;
+        if note.is_new || is_restored {
             tell((b'n', "new"), database, key);
+        }
+        if note.had_ended_fields {
+            tell(ENDED_FIELDS, database, key);
         }
         let letter = told.map_or(b't', |(letter, _)| letter);
         let added = note.added.map(|event| (letter, event));
