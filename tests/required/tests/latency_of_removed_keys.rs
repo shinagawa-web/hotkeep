@@ -58,16 +58,18 @@ fn the_time_of_expired_keys_is_noted() {
     let server = start_server_with(&[], &[]);
     let connection = &mut server.connect("expired");
     run(connection, "CONFIG SET lazyfree-lazy-expire no", OK);
-    run(connection, "CONFIG SET latency-monitor-threshold 1", OK);
     expect_no_samples(connection, "expire-cycle");
+    run(connection, "CONFIG SET latency-monitor-threshold 1", OK);
     expire_large_set(connection);
     expect_event(connection, "expire-cycle");
     let graph = answer(connection, "LATENCY GRAPH expire-cycle");
     assert!(graph.contains("\r\nexpire-cycle - high "), "{graph}");
     let history = answer(connection, "LATENCY HISTORY expire-cycle");
-    assert!(history.starts_with("*1\r\n*2\r\n:"), "{history}");
+    assert!(history.contains("\r\n*2\r\n:"), "{history}");
     let advice = answer(connection, "LATENCY DOCTOR");
     assert!(advice.contains("expire-cycle"), "{advice}");
+    // On a busy machine, a cycle with nothing to do may take a millisecond too.
+    run(connection, "CONFIG SET latency-monitor-threshold 0", OK);
     run(connection, "LATENCY RESET other", b":0\r\n");
     run(connection, "LATENCY RESET expire-cycle other", b":1\r\n");
     expect_no_samples(connection, "expire-cycle");

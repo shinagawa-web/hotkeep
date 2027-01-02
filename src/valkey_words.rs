@@ -1,9 +1,7 @@
-use std::collections::BTreeMap;
-
 use crate::hyperloglog::{for_valkey, is_own};
 use crate::parts::{PART_OF_GROUP, lock};
-use crate::replicas::{Changes, end};
-use crate::stream::{Id, Stream};
+use crate::replicas::{Changes, are_all_of_valkey, end};
+use crate::stream::Stream;
 use crate::stream_groups::Readers;
 use crate::valkey_writer::write_dump;
 use crate::{
@@ -18,6 +16,8 @@ const UNKNOWN: [&[u8]; 6] = [
     b"XCLAIM",
     b"XREADGROUP",
 ];
+
+const CLAIMING: [&[u8]; 2] = [b"XAUTOCLAIM", b"XCLAIM"];
 
 const DELETING: [&[u8]; 3] = [b"DEL", b"DELIFEQ", b"GETDEL"];
 
@@ -54,10 +54,27 @@ impl Deleted {
     }
 }
 
+pub fn hold_ended(name: &[u8], request: &[Key], held: &mut Locks) -> Option<()> {
+    if held.is_noted_later || request.len() < 3 || !are_all_of_valkey() {
+        return None;
+    }
+    let first = held.database * SHARDS;
+    let keys: Vec<_> = commands::find_valid_keys(name, request)?.collect();
+    let number = |key: &Key| first + find_shard(hash_key(key));
+    lock(keys.iter().map(|key| number(key)), held)?;
+    let is_ended = |key: &&&Key| {
+        let table = held.tables.get(number(key));
+        table.is_some_and(|table| table.find_expired(hash_key(key), key).is_some())
+    };
+    let count = keys.iter().filter(is_ended).count();
+    held.is_noted_later = count > 1;
+    held.is_noted_later.then_some(())
+}
+
 #[inline(never)]
 pub fn add_written(changes: &mut Changes, name: &[u8], item: &Item, request: Vec<u8>) {
     if UNKNOWN.contains(&name) || is_hyperloglog(item) {
-        let for_valkey = change(item, &request);
+        let for_valkey = change(item, name, &request);
         changes.add_both(for_valkey, |changes| changes.add_written(request));
     } else {
         changes.add_written(request);
@@ -111,15 +128,15 @@ pub fn put(item: &Item) -> Changes {
     changes
 }
 
-fn change(item: &Item, request: &[u8]) -> Changes {
+fn change(item: &Item, name: &[u8], request: &[u8]) -> Changes {
     let part = match item.value() {
-        View::Group(Group::Stream(stream)) => change_group(stream, request),
+        View::Group(Group::Stream(stream)) => change_group(stream, name, request),
         _ => None,
     };
     part.unwrap_or_else(|| put(item))
 }
 
-fn change_group(stream: &Stream, request: &[u8]) -> Option<Changes> {
+fn change_group(stream: &Stream, command: &[u8], request: &[u8]) -> Option<Changes> {
     let mut words = Vec::new();
     read_buffered(request, &mut words)?;
     let ([_, key, name, part], taken) = words.split_first_chunk()?;
@@ -131,32 +148,43 @@ fn change_group(stream: &Stream, request: &[u8]) -> Option<Changes> {
         changes.add(&[&start, &*taken].concat());
     }
     let consumer = part.consumers.keys().next()?;
-    changes.add(&[b"XGROUP", b"CREATECONSUMER", key, name, consumer]);
-    claim(stream, &part, [key, name, consumer], &mut changes);
+    let is_claim = CLAIMING.contains(&command);
+    if !claim(stream, &part, [key, name, consumer], is_claim, &mut changes) {
+        changes.add(&[b"XGROUP", b"CREATECONSUMER", key, name, consumer]);
+    } else if is_claim {
+        return Some(changes);
+    }
     let (last, read) = (part.last().text(), part.read.unwrap_or(-1).to_string());
     let words = [&b"XGROUP"[..], b"SETID", key, name, &last];
     changes.add(&[&words[..], &[b"ENTRIESREAD", read.as_bytes()]].concat());
     Some(changes)
 }
 
-fn claim(stream: &Stream, part: &Readers, names: [&[u8]; 3], changes: &mut Changes) {
-    let mut same: BTreeMap<(i64, u64), Vec<Id>> = BTreeMap::new();
+fn claim(
+    stream: &Stream,
+    part: &Readers,
+    names: [&[u8]; 3],
+    is_claim: bool,
+    changes: &mut Changes,
+) -> bool {
     let pending = part.pending.iter();
-    for (id, pending) in pending.filter(|(id, _)| stream.find(**id).is_some()) {
-        let ids = same.entry((pending.time, pending.count)).or_default();
-        ids.push(*id);
-    }
-    for ((time, count), ids) in same {
-        let ids: Vec<_> = ids.iter().map(|id| id.text()).collect();
-        let ids: Vec<_> = ids.iter().map(|id| &**id).collect();
-        let (time, count) = (time.to_string(), count.to_string());
+    let kept = pending.filter(|(id, _)| stream.find(**id).is_some());
+    let mut is_changed = false;
+    for (id, pending) in kept {
+        let last = [*id, part.last()][usize::from(is_claim)].text();
+        let (time, count) = (pending.time.to_string(), pending.count.to_string());
+        let id = id.text();
         let options = [
-            &b"TIME"[..],
+            &b"0"[..],
+            &id,
+            b"TIME",
             time.as_bytes(),
             b"RETRYCOUNT",
             count.as_bytes(),
         ];
-        let start = [&[&b"XCLAIM"[..]], &names[..], &[b"0"]].concat();
-        changes.add(&[&start, &ids, &options[..], &[&b"FORCE"[..], b"JUSTID"]].concat());
+        let end = [&b"FORCE"[..], b"JUSTID", b"LASTID", &last];
+        changes.add(&[&[&b"XCLAIM"[..]], &names[..], &options, &end].concat());
+        is_changed = true;
     }
+    is_changed
 }

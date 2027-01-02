@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use crate::measures::SETTINGS;
 use crate::server::is_wanted;
-use crate::{Key, bulk, bulks, cluster, write_integer};
+use crate::{Key, bulk, bulks, cluster, valkey_format, write_integer, zone};
 
 const POLICIES: [&str; 8] = [
     "volatile-lru",
@@ -14,10 +14,12 @@ const POLICIES: [&str; 8] = [
     "allkeys-random",
     "noeviction",
 ];
-const ALIASES: [(&str, &str); 6] = [
+const ALIASES: [(&str, &str); 8] = [
     ("lua-time-limit", "busy-reply-threshold"),
     ("masterauth", "primaryauth"),
     ("masteruser", "primaryuser"),
+    ("min-slaves-max-lag", "min-replicas-max-lag"),
+    ("min-slaves-to-write", "min-replicas-to-write"),
     ("repl-ping-slave-period", "repl-ping-replica-period"),
     (
         "slowlog-log-slower-than",
@@ -26,10 +28,11 @@ const ALIASES: [(&str, &str); 6] = [
     ("slowlog-max-len", "commandlog-slow-execution-max-len"),
 ];
 pub const CHANNELS: [&str; 2] = ["allchannels", "resetchannels"];
-const OTHERS: [(&str, &str, &[&str]); 22] = [
+const OTHERS: [(&str, &str, &[&str]); 24] = [
     ("acl-pubsub-default", "enum", &[]),
     ("aclfile", "string", &["immutable"]),
     ("appendonly", "bool", &["deny-loading"]),
+    (zone::SETTING, "string", &[]),
     ("cluster-allow-replica-migration", "bool", &[]),
     ("cluster-announce-hostname", "string", &[]),
     ("cluster-databases", "numeric", &["immutable"]),
@@ -47,6 +50,7 @@ const OTHERS: [(&str, &str, &[&str]); 22] = [
     ("primaryauth", "string", &["sensitive"]),
     ("primaryuser", "string", &["sensitive"]),
     ("priority-subnets", "string", &[]),
+    (valkey_format::SETTING, "enum", &[]),
     ("requirepass", "string", &["sensitive"]),
     ("save", "special", &["multi-arg"]),
 ];
@@ -92,6 +96,7 @@ fn describe(shown: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     let choices: &[&str] = match name {
         "acl-pubsub-default" => &CHANNELS,
         "cluster-preferred-endpoint-type" => &cluster::ENDPOINTS,
+        valkey_format::SETTING => &valkey_format::CHECKS,
         _ => &POLICIES,
     };
     let values: Option<(&str, Vec<Cow<str>>)> = match kind {

@@ -4,7 +4,9 @@ use std::io::{self, ErrorKind, Write};
 use std::ops::Range;
 use std::os::fd::AsFd;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU16, AtomicU64, AtomicUsize, Ordering::Relaxed,
+};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -24,6 +26,7 @@ use crate::blocking::Caller;
 use crate::clients::{Client, PRIMARY as FROM_PRIMARY, REPLICA};
 use crate::copies::Copy;
 use crate::counts::Input;
+use crate::measures::{FEWEST_REPLICAS, MOST_LAG, SETTINGS};
 use crate::parts::PART_OF_GROUP;
 use crate::reader::Reader;
 use crate::writer::Writer;
@@ -35,7 +38,8 @@ use crate::{
     valkey_copy, valkey_feed, valkey_words, values, write_integer,
 };
 
-pub const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
+const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
+const TOO_FEW: &str = "-NOREPLICAS Not enough good replicas to write.\r\n";
 const NOT_IN_CLUSTER: &str = "-ERR REPLICAOF not allowed in cluster mode.\r\n";
 const FAILING_OVER: &str = "-ERR REPLICAOF not allowed while failing over.\r\n";
 const NO_LINK: &str = "-NOMASTERLINK This replica has no whole copy yet.\r\n";
@@ -60,7 +64,9 @@ const CATCH_UP_LIMIT: Duration = Duration::from_secs(1);
 pub static PORT: AtomicU16 = AtomicU16::new(0);
 static NAME: LazyLock<String> = LazyLock::new(new_name);
 static ARE_THERE: AtomicBool = AtomicBool::new(false);
-pub static WERE_THERE: AtomicBool = AtomicBool::new(false);
+static WERE_THERE: AtomicBool = AtomicBool::new(false);
+// Whether writes may have to be refused or sent on, so that the short way is not enough.
+static ARE_NOTED: AtomicBool = AtomicBool::new(false);
 static POSITION: AtomicU64 = AtomicU64::new(0);
 static REPLICAS: Mutex<BTreeMap<u64, Replica>> = Mutex::new(BTreeMap::new());
 pub static CONFIRMED: Notify = Notify::const_new();
@@ -92,6 +98,7 @@ pub struct Replica {
     queue: UnboundedSender<Arc<Message>>,
     waiting: Arc<AtomicUsize>,
     confirmed: Arc<AtomicU64>,
+    heard: Arc<AtomicI64>,
     is_copied: Arc<AtomicBool>,
     task: Arc<OnceLock<AbortHandle>>,
 }
@@ -101,6 +108,7 @@ struct Feed {
     queue: UnboundedReceiver<Arc<Message>>,
     waiting: Arc<AtomicUsize>,
     confirmed: Arc<AtomicU64>,
+    heard: Arc<AtomicI64>,
     is_copied: Arc<AtomicBool>,
     position: u64,
     database: usize,
@@ -146,6 +154,7 @@ pub struct Changes {
     text_count: usize,
     for_valkey: Vec<Part>,
     slot: usize,
+    pub is_apart: bool,
 }
 
 struct Part {
@@ -324,7 +333,7 @@ impl Changes {
             start = part.place.end;
         }
         changes.bytes.extend(&self.bytes[start..]);
-        if changes.count > 1 {
+        if changes.count > 1 && !self.is_apart {
             changes.join();
         }
         changes.bytes
@@ -432,6 +441,7 @@ impl Feed {
             queue,
             waiting: Arc::default(),
             confirmed: Arc::default(),
+            heard: Arc::default(),
             is_copied: Arc::default(),
             position: 0,
             database: 0,
@@ -442,10 +452,11 @@ impl Feed {
             queue: sender,
             waiting: feed.waiting.clone(),
             confirmed: feed.confirmed.clone(),
+            heard: feed.heard.clone(),
             is_copied: feed.is_copied.clone(),
             task,
         };
-        WERE_THERE.store(true, Relaxed);
+        note_there();
         change_replicas(|replicas| {
             feed.position = POSITION.fetch_max(1, Relaxed).max(1);
             replicas.insert(id, replica)
@@ -625,6 +636,44 @@ pub fn are_behind() -> bool {
     })
 }
 
+pub fn note_there() {
+    WERE_THERE.store(true, Relaxed);
+    ARE_NOTED.store(true, Relaxed);
+}
+
+pub fn are_noted() -> bool {
+    ARE_NOTED.load(Relaxed)
+}
+
+fn needs_good() -> bool {
+    [FEWEST_REPLICAS, MOST_LAG]
+        .iter()
+        .all(|setting| SETTINGS[*setting].get() > 0)
+}
+
+pub fn note_settings() {
+    ARE_NOTED.fetch_or(needs_good(), Relaxed);
+}
+
+/// The replicas that have everything and have answered lately.
+fn count_good() -> usize {
+    let first = now() - 1000 * SETTINGS[MOST_LAG].get();
+    let replicas = hold(&REPLICAS);
+    let good = replicas
+        .values()
+        .filter(|replica| replica.is_copied.load(Relaxed) && replica.heard.load(Relaxed) >= first);
+    good.count() + valkey_feed::count_good(first)
+}
+
+/// Why no client may write now.
+pub fn find_refusal() -> Option<&'static str> {
+    if is_following() {
+        return Some(READ_ONLY);
+    }
+    let is_short = needs_good() && (count_good() as i64) < SETTINGS[FEWEST_REPLICAS].get();
+    is_short.then_some(TOO_FEW)
+}
+
 pub fn were_there() -> bool {
     WERE_THERE.load(Relaxed)
 }
@@ -728,12 +777,13 @@ pub async fn feed(
     let host = input.socket().peer_addr()?.ip().to_string();
     client.listed.set(REPLICA, true);
     let feed = Feed::new(client.id, host, port, client.task.clone());
-    let confirmed = feed.confirmed.clone();
+    let (confirmed, heard) = (feed.confirmed.clone(), feed.heard.clone());
     let reading = async {
         loop {
             let line = read_line(input, "").await?;
             let position = parse_number(&line, 0..=i64::MAX).ok_or(ErrorKind::InvalidData)?;
             confirmed.store(position as u64, Relaxed);
+            heard.store(now(), Relaxed);
             CONFIRMED.notify_waiters();
         }
     };
@@ -847,6 +897,10 @@ pub fn wait(
 pub fn set_login(name: &str, value: &[u8]) {
     let place = LOGIN_SETTINGS.iter().position(|known| *known == name);
     place.inspect(|place| hold(&LOGIN)[place / 2] = value.to_vec());
+}
+
+pub fn login() -> [Vec<u8>; 2] {
+    hold(&LOGIN).clone()
 }
 
 pub fn show_user() -> String {
@@ -1302,11 +1356,13 @@ pub fn describe() -> Option<String> {
             }
         }
     }
+    let good = needs_good().then(|| format!("min_slaves_good_slaves:{}", count_good()));
     let replicas = REPLICAS.lock().ok()?;
     lines.push(format!(
         "connected_slaves:{}",
         replicas.len() + valkey_feed::count_followers()
     ));
+    lines.extend(good);
     for (number, replica) in replicas.values().enumerate() {
         let (host, port) = (&replica.host, &replica.port);
         let state = ["send_bulk", "online"][usize::from(replica.is_copied.load(Relaxed))];

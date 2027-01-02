@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::{
     CHANGES, Key, Locks, REQUEST_LIMIT, SHARDS, Table, copies, events, find_shard, find_table,
-    hash_key, lock_table, now, replicas, scripts, tracking,
+    hash_key, lock_table, now, replicas, scripts, slot_moves, tracking,
 };
 
 const WATCH_MEMORY: u64 = 256;
@@ -98,7 +98,13 @@ impl Table {
         (!self.rows.items[position].is_unexpired()).then_some(position)
     }
 
+    pub fn has_only_removed(&self) -> bool {
+        let is_removed = |key: &Key| self.find(hash_key(key), key).is_none();
+        self.dirty.iter().all(is_removed)
+    }
+
     pub fn note_dirty(&mut self, key: &[u8]) {
+        slot_moves::note_change(self.number, key);
         if replicas::are_there() && !copies::is_beside(self.number / SHARDS) {
             self.dirty.insert(key.into());
         }

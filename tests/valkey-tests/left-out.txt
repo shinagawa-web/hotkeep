@@ -26,20 +26,6 @@ type/zset: ZADD overflows the maximum allowed elements in a listpack - single_mu
 type/zset: Lex range commands agree across encodings on mixed-score sets
 type/stream: XTRIM with ~ is limited
 
-# Needs DEBUG LOADAOF, which loads the append only file that hotkeep does not have
-type/stream: XADD with MAXLEN > xlen can propagate correctly
-type/stream: XADD with MINID > lastid can propagate correctly
-type/stream: Empty stream can be rewrite into AOF correctly
-type/stream: Stream can be rewrite into AOF correctly after XDEL lastid
-type/stream-cgroups: XREADGROUP with NOACK creates consumer
-type/stream-cgroups: Consumer without PEL is present in AOF after AOFRW
-type/stream-cgroups: Empty stream with no lastid can be rewrite into AOF correctly
-type/stream-cgroups: AOF rewrite keeps PEL entries whose stream entry was deleted
-type/path_hash: AOF rewrite and reload preserve populated Path Hash values and final deletion
-other: Same dataset digest if saving/reloading as AOF?
-type/stream: XADD with ~ MAXLEN can propagate correctly
-type/stream: XADD with ~ MINID can propagate correctly
-
 # Needs another DEBUG command that hotkeep does not have
 expire: Active expiration triggers hashtable shrink
 replybufsize: verify reply buffer limits
@@ -89,6 +75,7 @@ type/incr: INCR can modify objects in-place
 type/list: BLPOP unblock but the key is expired and then block again - reprocessing command
 
 # Needs another setting of Valkey that hotkeep does not have
+other: Same dataset digest if saving/reloading as AOF?
 functions: FUNCTION - lazy free of restored-over functions does not touch a recreated Lua state
 functions: FUNCTION RESTORE applies the load timeout
 dump: RESTORE key with future RDB version, relaxed version check
@@ -132,9 +119,6 @@ introspection: CLIENT command unhappy path coverage
 # Needs an address of IPv6 in start-as-valkey.sh, or the sizes of buffers in CLIENT LIST and CLIENT INFO
 introspection: CLIENT LIST with IPv6 filter
 introspection: CLIENT LIST with IPv6 negative filter
-
-# Needs CONFIG REWRITE
-introspection-2: COMMAND LIST FILTERBY PATTERN - list all commands/subcommands
 
 # Needs the event expire-cycle of LATENCY, with the setting lazyfree-lazy-expire
 latency-monitor: LATENCY of expire events are correctly collected

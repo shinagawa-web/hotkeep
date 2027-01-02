@@ -25,6 +25,11 @@ const LIBRARY: u8 = 0xf5;
 const LIBRARY_BEFORE_RELEASE: u8 = 0xf6;
 const POLYNOMIAL: u64 = 0xad93d23594c935a9_u64.reverse_bits();
 
+pub const SETTING: &str = "rdb-version-check";
+pub const CHECKS: [&str; 2] = ["strict", "relaxed"];
+const BAD_CHECK: &str = "argument(s) must be one of the following: strict, relaxed";
+
+static IS_RELAXED: AtomicBool = AtomicBool::new(false);
 pub static SKIPS_SUMS: AtomicBool = AtomicBool::new(false);
 
 static SUMS: [[u64; 256]; 16] = {
@@ -47,6 +52,24 @@ static SUMS: [[u64; 256]; 16] = {
     sums
 };
 
+pub fn read_check(text: &[u8]) -> Outcome<bool> {
+    let is_one = |check: &str| text.eq_ignore_ascii_case(check.as_bytes());
+    let place = CHECKS.into_iter().position(is_one);
+    place.map(|place| place > 0).ok_or(BAD_CHECK)
+}
+
+pub fn relax(is_relaxed: bool) {
+    IS_RELAXED.store(is_relaxed, Relaxed);
+}
+
+pub fn show_check() -> String {
+    CHECKS[usize::from(IS_RELAXED.load(Relaxed))].into()
+}
+
+pub fn takes_any(version: u16) -> bool {
+    version > 0 && IS_RELAXED.load(Relaxed)
+}
+
 pub fn from_bytes(bytes: &[u8]) -> Outcome<Value> {
     let mut rest = find_content(bytes).ok_or(DAMAGED)?;
     read_value(&mut rest).ok_or(BAD_DATA)
@@ -55,7 +78,8 @@ pub fn from_bytes(bytes: &[u8]) -> Outcome<Value> {
 fn find_content(bytes: &[u8]) -> Option<&[u8]> {
     let (summed, sum) = bytes.split_last_chunk()?;
     let (content, version) = summed.split_last_chunk()?;
-    let is_known = matches!(u16::from_le_bytes(*version), 1..=11 | 80 | 81);
+    let version = u16::from_le_bytes(*version);
+    let is_known = matches!(version, 1..=11 | 80 | 81) || takes_any(version);
     let is_whole = || add_up(0, summed) == u64::from_le_bytes(*sum);
     (is_known && (SKIPS_SUMS.load(Relaxed) || is_whole())).then_some(content)
 }

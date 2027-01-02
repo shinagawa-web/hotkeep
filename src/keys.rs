@@ -10,6 +10,7 @@ use crate::clients::Client;
 use crate::counts::{self, FREED_LARGE};
 use crate::due_blocks::DueBlocks;
 use crate::ends::Due;
+use crate::slot_moves;
 use crate::watch::count_changes;
 use crate::{
     DATA, DATABASES, DUE, Item, Key, LOCK_PAUSE, LOCK_STARTS, Locked, Locks, MEMORY_LIMIT, NEVER,
@@ -42,6 +43,7 @@ type Contents = (Rows<Item>, DueBlocks, BTreeSet<Due>);
 
 impl Table {
     fn empty(&mut self) -> Contents {
+        slot_moves::note_emptied(self.number);
         self.mark_all_changed();
         let room = self.rows.items.capacity();
         let contents = (
@@ -803,7 +805,10 @@ fn count_one_by_one(held: &mut Locks) -> Option<usize> {
 }
 
 pub fn choose(protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
-    let now = operating::removal_time();
+    let mut now = operating::removal_time();
+    if replicas::are_all_of_valkey() && !replicas::leaves_ended() {
+        now = crate::now();
+    }
     for _ in 0..MOST_TRIES {
         let Some(shard) = room::choose(held.database) else {
             break;

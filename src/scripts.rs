@@ -34,8 +34,8 @@ use crate::{
     ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, NOT_AWAITED, OUT_OF_MEMORY, Outcome,
     POLICY, REDIS_VERSION, SHARDS, SPINS, TURN, bulk, change_texts, cluster, counted,
     database_count, find_shard, functions, hash_key, is_full, keys, migrate, missing, operating,
-    parse_number, read_buffered, replicas, rights, script_keys, script_libraries, select, shorten,
-    split_words, takes_all, wait_for,
+    parse_number, read_buffered, renamed, replicas, rights, script_keys, script_libraries, select,
+    shorten, split_words, takes_all, wait_for,
 };
 
 const BUSY: &str =
@@ -859,7 +859,7 @@ pub fn adds_data(name: &[u8], text: &[u8]) -> bool {
 }
 
 pub fn is_write(name: &[u8], request: &[Key]) -> bool {
-    if !replicas::is_following() || !commands::is_script(name) || request.len() < 3 {
+    if replicas::find_refusal().is_none() || !commands::is_script(name) || request.len() < 3 {
         return false;
     }
     let text = &request[1];
@@ -1400,6 +1400,7 @@ fn explain(error: &str, name: &[u8]) -> String {
 
 impl Run<'_> {
     fn call_counted(&mut self, mut request: Vec<Key>) -> Reply {
+        renamed::restore(&mut request);
         let mut named = mem::take(&mut self.named);
         let word = request.first().map_or(&b""[..], |word| word);
         if *word != *named.word {
@@ -1536,8 +1537,8 @@ impl Run<'_> {
         if self.reads_only {
             return Err(ONLY_READS);
         }
-        if replicas::is_following() {
-            return Err(replicas::READ_ONLY.trim_start_matches('-').trim_end());
+        if let Some(refusal) = replicas::find_refusal() {
+            return Err(refusal.trim_start_matches('-').trim_end());
         }
         let limit = MEMORY_LIMIT.load(Relaxed);
         let added = ENTRY_MEMORY + request.iter().map(|part| part.len()).sum::<usize>();

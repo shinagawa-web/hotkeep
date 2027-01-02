@@ -1,6 +1,7 @@
 use std::ffi::{CStr, c_char};
 use std::sync::LazyLock;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
 use std::{mem, process};
 
 use libc::{RUSAGE_SELF, getrusage, timeval, uname};
@@ -8,8 +9,8 @@ use libc::{RUSAGE_SELF, getrusage, timeval, uname};
 use crate::counts::{self, shorten_size};
 use crate::{
     DATA, Key, MEMORY_LIMIT, POLICY, POLICY_NAMES, REDIS_VERSION, VALKEY_VERSION, blocking, calls,
-    channels, clients, cluster, counted, database_count, functions, limits, mode, pause, refusals,
-    replicas, saving, scripts, show_text, tracking,
+    channels, clients, cluster, config_file, counted, database_count, functions, limits, mode,
+    pause, refusals, replicas, saving, scripts, show_text, tracking, zone,
 };
 
 const DAY: u64 = 24 * 60 * 60;
@@ -82,6 +83,8 @@ fn describe_server() -> Option<String> {
         ("process_id", process::id().to_string()),
         ("run_id", RUN_ID.clone()),
         ("tcp_port", replicas::PORT.load(Relaxed).to_string()),
+        ("config_file", config_file::show_path()),
+        ("availability_zone", zone::show()),
         ("uptime_in_seconds", seconds.to_string()),
         ("uptime_in_days", (seconds / DAY).to_string()),
     ];
@@ -214,12 +217,20 @@ fn show_time(time: timeval) -> String {
     format!("{}.{:06}", time.tv_sec, time.tv_usec)
 }
 
+fn show_active_time() -> String {
+    let workers = scripts::WORKERS.get().into_iter().flatten();
+    let times = workers.map(|worker| worker.metrics().worker_total_busy_duration(0));
+    let time = times.sum::<Duration>();
+    format!("{}.{:06}", time.as_secs(), time.subsec_micros())
+}
+
 fn describe_processor() -> Option<String> {
     let mut usage = unsafe { mem::zeroed() };
     unsafe { getrusage(RUSAGE_SELF, &mut usage) };
     let fields = [
         ("used_cpu_sys", show_time(usage.ru_stime)),
         ("used_cpu_user", show_time(usage.ru_utime)),
+        ("used_active_time_main_thread", show_active_time()),
     ];
     write_section("CPU", &fields)
 }
