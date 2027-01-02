@@ -39,7 +39,7 @@ fn the_setting_has_two_names() {
     let server = start_server();
     let mut connection = server.connect("");
     for name in [NAME, OLD_NAME] {
-        for value in ["yes", "no"] {
+        for value in ["yes", "if-empty", "no"] {
             run(&mut connection, &format!("CONFIG SET {name} {value}"), OK);
             for shown in [NAME, OLD_NAME] {
                 let reply = array(&[shown, value]);
@@ -47,12 +47,16 @@ fn the_setting_has_two_names() {
             }
         }
         let start = "-ERR CONFIG SET failed (possibly related to argument";
-        let error = format!("{start} '{name}') - argument must be 'yes' or 'no'\r\n");
+        let reason = "argument(s) must be one of the following: no, yes, if-empty";
+        let error = format!("{start} '{name}') - {reason}\r\n");
         let line = format!("CONFIG SET {name} perhaps");
         run(&mut connection, &line, error.as_bytes());
     }
     let shown = ask(&mut connection, &format!("CONFIG INFO {NAME}"));
-    let wanted = format!("$4\r\ntype\r\n$4\r\nbool\r\n$5\r\nflags\r\n*0\r\n$5\r\nalias\r\n$25\r\n{OLD_NAME}\r\n");
+    let wanted = format!(
+        "$4\r\ntype\r\n$4\r\nenum\r\n$5\r\nflags\r\n*0\r\n$5\r\nalias\r\n$25\r\n{OLD_NAME}\r\n\
+        $6\r\nvalues\r\n*3\r\n$2\r\nno\r\n$3\r\nyes\r\n$8\r\nif-empty\r\n"
+    );
     assert!(shown.contains(&wanted), "{shown}");
 }
 
@@ -61,18 +65,10 @@ fn all_servers_see_it() {
     let servers = start_cluster_with_replicas(1, &[0]);
     let [mut primary, mut replica] = [0, 1].map(|at| servers[at].connect(""));
     switch(&mut replica, "yes");
-    wait_for(
-        &mut replica,
-        "CLUSTER NODES",
-        " myself,slave,nofailover ",
-    );
+    wait_for(&mut replica, "CLUSTER NODES", " myself,slave,nofailover ");
     wait_for(&mut primary, "CLUSTER NODES", " slave,nofailover ");
     switch(&mut primary, "yes");
-    wait_for(
-        &mut primary,
-        "CLUSTER NODES",
-        " myself,master,nofailover ",
-    );
+    wait_for(&mut primary, "CLUSTER NODES", " myself,master,nofailover ");
     wait_for(&mut replica, "CLUSTER NODES", " master,nofailover ");
     for connection in [&mut primary, &mut replica] {
         switch(connection, "no");
@@ -94,7 +90,7 @@ fn a_replica_does_not_take_over_by_itself() {
         assert!(shown.contains("role:slave"), "{shown}");
         sleep(PAUSE);
     }
-    switch(&mut replica, "no");
+    switch(&mut replica, "if-empty");
     wait_for(&mut replica, "INFO replication", "role:master");
 }
 

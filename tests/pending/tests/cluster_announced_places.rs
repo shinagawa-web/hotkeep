@@ -131,7 +131,7 @@ fn settings_can_be_read_and_changed() {
         (IP, "", &["192.0.2.1", "2001:db8::1", ""][..]),
         (PORT, "0", &["1", "65535", "0"]),
         (BUS_PORT, "0", &["1", "65535", "0"]),
-        (NAME, "", &["one", "a b-c_d.e", ""]),
+        (NAME, "", &["one", "a-b_c.d:e/f", ""]),
     ] {
         expect_setting(&mut connection, name, first);
         for value in values {
@@ -154,7 +154,7 @@ fn wrong_values_are_refused() {
         expect_refused(&mut connection, name, "x", reason);
         expect_setting(&mut connection, name, "0");
     }
-    for name in ["a!", "a;b", "<a>"] {
+    for name in ["a!", "a b", "a\\b", "<a>"] {
         let reason = "Announced human node name contained invalid character";
         expect_refused(&mut connection, NAME, name, reason);
     }
@@ -206,7 +206,7 @@ fn a_server_shows_what_it_announces() {
     wait_for(
         &mut connection,
         "CLUSTER SLOTS",
-        "*3 $9 192.0.2.1 :7000 $40 ",
+        "*4 $9 192.0.2.1 :7000 $40 ",
     );
     wait_for(
         &mut connection,
