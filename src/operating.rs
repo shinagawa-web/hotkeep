@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
+use std::iter;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
@@ -554,6 +555,11 @@ fn debug(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) 
     match (&*subcommand, &words[1..]) {
         (b"DIGEST", []) => return digests::show_all(held, replies),
         (b"DIGEST-VALUE", keys) => return digests::show(keys, held, replies),
+        (b"REPLICATE", request @ [_, ..]) => {
+            replicate(request, held)?;
+            replies.extend(b"+OK\r\n");
+            return Ok(());
+        }
         (b"RELOAD", options) => {
             saving::reload(options, held)?;
             replies.extend(b"+OK\r\n");
@@ -580,6 +586,15 @@ fn debug(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) 
         }
     }
     replies.extend(b"+OK\r\n");
+    Ok(())
+}
+
+fn replicate(request: &[Key], held: &mut Locks) -> Outcome<()> {
+    let name = request[0].to_ascii_uppercase();
+    commands::find_shards(&name, request).ok_or(SYNTAX_ERROR)?;
+    let rest = request[1..].iter().map(|word| &**word);
+    let words: Vec<_> = iter::once(&*name).chain(rest).collect();
+    held.note(&words);
     Ok(())
 }
 
