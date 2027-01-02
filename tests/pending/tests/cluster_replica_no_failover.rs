@@ -80,7 +80,9 @@ fn all_servers_see_it() {
 #[test]
 fn a_replica_does_not_take_over_by_itself() {
     let servers = start_cluster_with_replicas(3, &[0]);
-    let mut replica = servers[3].connect("");
+    let [mut primary, mut replica] = [0, 3].map(|at| servers[at].connect(""));
+    run(&mut primary, "SET bar 1", OK);
+    run(&mut primary, "WAIT 1 5000", b":1\r\n");
     switch(&mut replica, "yes");
     servers[0].kill();
     wait_for(&mut replica, "CLUSTER NODES", " master,fail ");
