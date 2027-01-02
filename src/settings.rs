@@ -14,7 +14,7 @@ const POLICIES: [&str; 8] = [
     "allkeys-random",
     "noeviction",
 ];
-const ALIASES: [(&str, &str); 14] = [
+const ALIASES: &[(&str, &str)] = &[
     ("cluster-slave-no-failover", "cluster-replica-no-failover"),
     ("lua-time-limit", "busy-reply-threshold"),
     ("masterauth", "primaryauth"),
@@ -25,6 +25,7 @@ const ALIASES: [(&str, &str); 14] = [
     ("slave-priority", "replica-priority"),
     ("slave-announce-ip", "replica-announce-ip"),
     ("slave-announce-port", "replica-announce-port"),
+    ("slave-read-only", "replica-read-only"),
     ("slave-serve-stale-data", "replica-serve-stale-data"),
     ("slaveof", "replicaof"),
     (
@@ -73,6 +74,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     (valkey_format::SETTING, "enum", &[]),
     ("replica-announce-ip", "string", &[]),
     ("replica-announced", "bool", &[]),
+    ("replica-read-only", "bool", &["debug"]),
     ("replica-serve-stale-data", "bool", &[]),
     ("replicaof", "special", &["immutable", "multi-arg"]),
     ("requirepass", "string", &["sensitive"]),

@@ -51,7 +51,7 @@ const NO_COMMAND: &[u8] = b"-ERR unknown command";
 const SAME_PRIMARY: &str = "+OK Already connected to specified master\r\n";
 const BAD_PORT: &str = "-ERR Invalid master port\r\n";
 const NO_WAIT: &str = "-ERR WAIT cannot be used with replica instances. \
-    Writes to a replica are refused, so that there is nothing to wait for.\r\n";
+    Writes to a replica are not sent on, so that there is nothing to wait for.\r\n";
 pub const NOT_APPLIED: &str = "not applied";
 pub const LOGIN_SETTINGS: [&str; 4] = ["masteruser", "primaryuser", "masterauth", "primaryauth"];
 const WITH_WHOLE_VALUES: [&[u8]; 4] = [b"SET", b"MSET", b"RESTORE", b"FUNCTION"];
@@ -361,7 +361,11 @@ impl Changes {
                 self.join();
             }
             self.count = 0;
-            let sent = send_to_all(mem::take(&mut self.bytes), for_valkey, databases);
+            let bytes = mem::take(&mut self.bytes);
+            if is_following() && takes_writes() && !is_applying() {
+                return;
+            }
+            let sent = send_to_all(bytes, for_valkey, databases);
             if measures::counts_slots() {
                 slot_stats::add(slot_stats::SENT, self.slot, sent as u64);
             }
@@ -421,7 +425,8 @@ impl Primary {
             lines.push(format!("master_link_down_since_seconds:{seconds}"));
         }
         lines.push(format!("slave_priority:{}", SETTINGS[PRIORITY].get()));
-        lines.push("slave_read_only:1".into());
+        let is_read_only = u8::from(cluster::READS_ONLY.is_on());
+        lines.push(format!("slave_read_only:{is_read_only}"));
         let is_announced = u8::from(cluster::IS_ANNOUNCED.is_on());
         lines.push(format!("replica_announced:{is_announced}"));
         lines
@@ -718,7 +723,7 @@ fn count_good() -> usize {
 /// Why no client may write now.
 pub fn find_refusal() -> Option<&'static str> {
     if is_following() {
-        return Some(READ_ONLY);
+        return (!takes_writes()).then_some(READ_ONLY);
     }
     let is_short = needs_good() && (count_good() as i64) < SETTINGS[FEWEST_REPLICAS].get();
     saving::find_refusal().or(is_short.then_some(TOO_FEW))
@@ -753,6 +758,10 @@ pub fn leaves_ended() -> bool {
 
 pub fn is_following() -> bool {
     ROUND.load(Relaxed) != 0
+}
+
+pub fn takes_writes() -> bool {
+    !is_following() || !cluster::READS_ONLY.is_on()
 }
 
 pub fn is_applying() -> bool {
