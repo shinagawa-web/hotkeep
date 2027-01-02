@@ -138,7 +138,7 @@ fn connections_follow_the_loaded_users() {
     let text = "user alice on nopass ~* &* +@all\nuser bob on nopass &* +@all\n";
     let users = Users::new("load", text);
     let (server, mut connection) = users.start();
-    let mut log_in = |name: &str, line: &str| {
+    let log_in = |name: &str, line: &str| {
         let mut user = server.connect("user: ");
         run(&mut user, &format!("AUTH {name} anything"), OK);
         user.send(&split(line));
