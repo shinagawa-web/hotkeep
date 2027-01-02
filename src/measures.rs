@@ -12,8 +12,8 @@ use crate::clients::{self, Client};
 use crate::commands::{self, Shards};
 use crate::counts::add_to_command;
 use crate::{
-    Key, NAME_LIMIT, PASSWORD, QUEUED, REPLIES_LIMIT, channels, parse_number, random,
-    read_memory_limit, settings, slot_stats,
+    Key, NAME_LIMIT, QUEUED, REPLIES_LIMIT, channels, parse_number, random, read_memory_limit,
+    settings, slot_stats,
 };
 
 pub const MONITORED: u8 = 1;
@@ -278,10 +278,6 @@ pub fn sleep_for_all(time: Duration) {
     thread::sleep(time);
     change_flag(ASLEEP, false);
     drop(held);
-}
-
-pub fn has_password() -> bool {
-    !hold(&PASSWORD).is_empty()
 }
 
 pub fn logs() -> MutexGuard<'static, [Log; 3]> {

@@ -44,7 +44,7 @@ use ends::{Due, End, change_due, move_due};
 use field_expiry::ExpiringHash;
 use item::{Item, View};
 use large_list::LargeList;
-use measures::{Meter, has_password, hold};
+use measures::{Meter, hold};
 use numbers::{Entry, MOST, Numbers};
 use packed::{Packed, Spot};
 use path_hashes::PathHash;
@@ -148,6 +148,7 @@ mod strings;
 mod strings_with_options;
 mod tracking;
 mod unused;
+mod user_file;
 mod users;
 mod uses;
 mod valkey_copy;
@@ -178,6 +179,7 @@ const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--cluster-allow-replica-migration yes|no] [--cluster-slot-stats-enabled yes|no] \
     [--enable-debug-command yes|no] \
     [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \
+    [--aclfile <name>] \
     [--repl-ping-replica-period <seconds>] [--repl-backlog-ttl <seconds>] \
     [--repl-backlog-size <bytes>] \
     [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
@@ -2438,7 +2440,10 @@ fn main() -> Result<()> {
         users::set_password(&password);
         *hold(&PASSWORD) = password;
     }
-    let is_safe = has_password() || addresses.iter().all(IpAddr::is_loopback);
+    if let Some(path) = user_file::find_path() {
+        user_file::load(path)?;
+    }
+    let is_safe = users::needs_login() || addresses.iter().all(IpAddr::is_loopback);
     is_safe.then_some(()).ok_or(PASSWORD_NEEDED)?;
     replicas::PORT.store(port.get(), Relaxed);
     let links = settings.map(|settings| cluster::start(port.get(), settings));
@@ -2531,6 +2536,7 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
             "--cluster-announce-hostname" | "--cluster-preferred-endpoint-type" => {
                 cluster::set_text(cluster::read_text(&name[2..], value.as_bytes()).ok()?);
             }
+            "--aclfile" => user_file::PATH.set(value.clone()).ok()?,
             "--cluster-config-file" => settings.file = value.clone(),
             "--repl-ping-replica-period"
             | "--repl-ping-slave-period"
