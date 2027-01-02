@@ -1,8 +1,5 @@
 # Checks what Valkey does at a limit for its encodings, which hotkeep does not have
 type/path_hash: PHSCAN handles payload promotion between calls
-type/stream: XADD with ~ MAXLEN and LIMIT can propagate correctly
-type/stream: XADD with ~ MINID and LIMIT can propagate correctly
-type/stream: XTRIM with ~ MAXLEN can propagate correctly
 sort: SORT STORE quicklist with the right options
 
 # Passes without a check: changes.tcl ignores the limit for the encodings that the test is about
@@ -29,8 +26,6 @@ replybufsize: verify reply buffer limits
 cluster/slot-ownership: Primary lost a slot during the manual failover pausing
 
 # Reads what is sent to a replica, with the command SYNC and settings that hotkeep does not have
-type/list: Command being unblocked cause another command to get unblocked execution order test
-type/string: MSETEX propagate as MSETEX with PXAT to replica
 expire: All TTL in commands are propagated as absolute timestamp in replication stream
 
 # Reads the append only file of Valkey
@@ -43,6 +38,7 @@ type/incr: INCR can modify objects in-place
 
 # Passes only sometimes: the time it takes depends on the load of the machine
 type/list: BLPOP unblock but the key is expired and then block again - reprocessing command
+type/list: Command being unblocked cause another command to get unblocked execution order test
 
 # Needs another setting of Valkey that hotkeep does not have
 other: Same dataset digest if saving/reloading as AOF?
@@ -57,7 +53,6 @@ introspection: CONFIG GET hidden configs
 introspection: CONFIG GET multiple args
 cluster/cluster-shards: Test the replica reports a loading state while it's loading
 cluster/manual-takeover: Replica resyncs when its primary changes while it loads a full sync
-cluster/consistency-check: Slave expired keys is loaded when restarted: appendonly=no
 cluster/consistency-check: Slave expired keys is loaded when restarted: appendonly=yes
 cluster/diskless-load-swapdb: Main db not affected when fail to diskless load
 cluster/replica-in-sync: Replica in loading state is hidden
@@ -130,3 +125,6 @@ type/path_hash: Command metadata, ACL category, RESP3, and transactions expose t
 
 # Needs the settings of TLS
 commandlog: COMMANDLOG slow - Certain commands are omitted that contain sensitive information
+
+# Restores a stream in a format of Redis that no public document describes
+type/stream-cgroups: Loading from legacy (Redis <= v7.0.x, rdb_ver < 11) persistence
