@@ -693,7 +693,7 @@ fn lock_used(held: &mut Locks) -> Option<Vec<usize>> {
 }
 
 pub fn find(pattern: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
-    let now = now();
+    let now = replicas::field_time();
     let mut found = Found::default();
     if scan::is_plain(pattern) {
         let hash = hash_key(pattern);

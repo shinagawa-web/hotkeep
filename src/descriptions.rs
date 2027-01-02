@@ -214,7 +214,8 @@ const SUBCOMMANDS: &str = "\
     noscript loading stale allow_busy|slow connection||client getname:2 id:2 no-touch:3 setinfo:4 \
         setname:3\n\
     loading stale|slow connection||client help:2\n\
-    noscript loading stale|slow connection||client info:2 tracking:-3\n\
+    noscript loading stale|slow connection||client import-source:3 info:2 \
+        tracking:-3\n\
     admin noscript loading stale|admin slow dangerous connection||client kill:-3 list:-2 \
         pause:-3 unblock:-3 unpause:2\n\
     admin noscript loading stale allow_busy|admin slow dangerous connection||client no-evict:3\n\
