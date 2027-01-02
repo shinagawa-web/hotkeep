@@ -10,8 +10,8 @@ use crate::measures::{self, SETTINGS, SPIKED, hold};
 use crate::saving::{self, After, Saving};
 use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
-    bulks, calls, channels, commands, events, hash_key, help, keys, limits, lock_shard, missing,
-    now, parse_number, read_memory_limit, read_memory_policy, replicas, set_kind, shorten,
+    bulks, calls, channels, commands, digests, events, hash_key, help, keys, limits, lock_shard,
+    missing, now, parse_number, read_memory_limit, read_memory_policy, replicas, set_kind, shorten,
     show_text, uses, wrong_number,
 };
 
@@ -226,11 +226,13 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     Ok(())
 }
 
-pub fn changes_limit(name: &[u8], request: &[Key]) -> bool {
+pub fn takes_all(name: &[u8], request: &[Key]) -> bool {
     let is_limit = |pair: &[Key]| pair[0].eq_ignore_ascii_case(b"maxmemory");
-    name == b"CONFIG"
-        && request[1].eq_ignore_ascii_case(b"SET")
-        && request[2..].chunks(2).any(is_limit)
+    let is_digest = || request[1].eq_ignore_ascii_case(b"DIGEST");
+    name == b"DEBUG" && is_digest()
+        || name == b"CONFIG"
+            && request[1].eq_ignore_ascii_case(b"SET")
+            && request[2..].chunks(2).any(is_limit)
 }
 
 fn refuse_get(subcommand: &[u8]) -> Vec<u8> {
@@ -434,6 +436,11 @@ fn wait_for_file(words: &[Key], replies: &mut Vec<u8>) -> Outcome<()> {
 fn debug(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) -> Outcome<()> {
     DEBUG_ALLOWED.get().ok_or(NO_DEBUG)?;
     let subcommand = words[0].to_ascii_uppercase();
+    match (&*subcommand, &words[1..]) {
+        (b"DIGEST", []) => return digests::show_all(held, replies),
+        (b"DIGEST-VALUE", keys) => return digests::show(keys, held, replies),
+        _ => {}
+    }
     let word = words.get(1).ok_or(SYNTAX_ERROR)?;
     match &*subcommand {
         b"PROTOCOL" => return show_kind(word, protocol, replies),

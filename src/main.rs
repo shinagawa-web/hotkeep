@@ -72,6 +72,7 @@ mod conditions;
 mod copies;
 mod counts;
 mod descriptions;
+mod digests;
 mod due_blocks;
 mod encodings;
 mod ending;
@@ -654,7 +655,7 @@ impl Index<&usize> for Locks {
 }
 
 fn find_whole(name: &[u8], request: &[Key]) -> usize {
-    DATABASES * usize::from(operating::changes_limit(name, request))
+    DATABASES * usize::from(operating::takes_all(name, request))
 }
 
 impl Name {

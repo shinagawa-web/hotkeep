@@ -503,7 +503,7 @@ pub fn frozen_time() -> Option<Duration> {
     TIME.get()
 }
 
-pub fn sha1(text: &[u8]) -> String {
+pub fn add_up(text: &[u8]) -> [u32; 5] {
     let mut state = [
         0x67452301u32,
         0xefcdab89,
@@ -544,11 +544,19 @@ pub fn sha1(text: &[u8]) -> String {
             *part = part.wrapping_add(added);
         }
     }
-    let bytes = state.into_iter().flat_map(u32::to_be_bytes);
+    state
+}
+
+pub fn show_digits(numbers: [u32; 5]) -> String {
+    let bytes = numbers.into_iter().flat_map(u32::to_be_bytes);
     let digits = bytes.flat_map(|byte| [byte >> 4, byte & 15]);
     digits
         .map(|digit| char::from(b"0123456789abcdef"[usize::from(digit)]))
         .collect()
+}
+
+pub fn sha1(text: &[u8]) -> String {
+    show_digits(add_up(text))
 }
 
 fn find_hash(text: &[u8]) -> String {
