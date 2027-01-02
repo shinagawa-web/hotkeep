@@ -60,27 +60,42 @@ fn sparse_limit() -> usize {
     SETTINGS[SPARSE_BYTES].get() as usize
 }
 
-/// Where to start to look for a register: for each step of them a run that lies before the run of
-/// its first register, so that the run before the one that is found is always known.
-struct Marks([Place; MARKS]);
+/// Where to start to look for a register, so that the run before the one that is found is known.
+enum Marks {
+    /// The run before the last one, for registers that come in their order.
+    Last(Place),
+    /// For each step of registers a run that lies before the run of its first one.
+    Steps([Place; MARKS]),
+}
 
 impl Marks {
-    fn new() -> Marks {
-        Marks([FIRST; MARKS])
-    }
-
     fn find(&mut self, text: &[u8], register: usize) -> Option<(Place, Place, Place, u8)> {
-        let mark = &mut self.0[register / STEP];
-        (*mark, ..) = find_run(text, *mark, register / STEP * STEP)?;
-        find_run(text, *mark, register)
+        match self {
+            Marks::Last(last) => {
+                let mut found = find_run(text, *last, register)?;
+                if found.0.offset == found.1.offset {
+                    found = find_run(text, FIRST, register)?;
+                }
+                *last = found.0;
+                Some(found)
+            }
+            Marks::Steps(marks) => {
+                let mark = &mut marks[register / STEP];
+                (*mark, ..) = find_run(text, *mark, register / STEP * STEP)?;
+                find_run(text, *mark, register)
+            }
+        }
     }
 
     /// Takes in that the runs between the two places have changed, the second as it is now.
     fn change(&mut self, start: usize, end: usize, length_before: usize, length: usize) {
-        let kept = self.0.iter().filter(|mark| mark.offset < start);
+        let Marks::Steps(marks) = self else {
+            return;
+        };
+        let kept = marks.iter().filter(|mark| mark.offset < start);
         let last = kept.max_by_key(|mark| mark.offset).copied();
         let last = last.unwrap_or(FIRST);
-        for mark in self.0.iter_mut().filter(|mark| mark.offset >= start) {
+        for mark in marks.iter_mut().filter(|mark| mark.offset >= start) {
             let moved = mark.offset + length - length_before;
             if moved >= end {
                 mark.offset = moved;
@@ -379,7 +394,7 @@ pub fn add(text: &mut Vec<u8>, elements: &[Key]) -> Outcome<usize> {
     }
     check(text)?;
     let places = elements.iter().map(|element| find_place(element));
-    let mut marks = Marks::new();
+    let mut marks = Marks::Steps([FIRST; MARKS]);
     let raised = places.filter(|(register, rank)| raise(text, &mut marks, *register, *rank));
     let raised = raised.count();
     text[HEADER - 1] |= u8::from(raised > 0) * OLD_COUNT;
@@ -486,7 +501,7 @@ pub fn merge(target: &mut Vec<u8>, texts: &[&[u8]]) {
         return merge_into(target, texts);
     }
     target[HEADER - 1] |= OLD_COUNT;
-    let mut marks = Marks::new();
+    let mut marks = Marks::Last(FIRST);
     for (register, rank) in unpack(&sparse).into_iter().enumerate() {
         if rank > 0 {
             raise(target, &mut marks, register, rank);
@@ -549,7 +564,7 @@ pub fn test() -> Outcome<()> {
     let (mut sparse, mut dense) = (NEW.to_vec(), NEW.to_vec());
     make_dense(&mut dense);
     let seed = random() as u64;
-    let mut marks = Marks::new();
+    let mut marks = Marks::Steps([FIRST; MARKS]);
     let mut next = 1;
     for number in 1..=MOST_TESTED {
         let (register, rank) = find_place(&(seed ^ number as u64).to_le_bytes());
@@ -560,9 +575,8 @@ pub fn test() -> Outcome<()> {
         }
         next *= 10;
         let is_short = number <= SPARSE_TESTED && number < sparse_limit() / 8;
-        if is_short && sparse[KIND] != SPARSE {
-            return Err(BAD_FORM);
-        }
+        let is_right = !is_short || sparse[KIND] == SPARSE;
+        is_right.then_some(()).ok_or(BAD_FORM)?;
         let [one, other] = [&sparse, &dense].map(|text| estimate(&unpack(&[text])));
         (one == other).then_some(()).ok_or(BAD_MATCH)?;
         let most = (ERROR * 6.0 * number as f64).ceil() as u64;

@@ -52,7 +52,6 @@ const UNUSED: &[&str] = &[
     "jemalloc-bg-thread",
     "lazyfree-lazy-eviction",
     "lazyfree-lazy-user-del",
-    "lazyfree-lazy-user-flush",
     "list-compress-depth",
     "list-max-listpack-size",
     "list-max-ziplist-entries",

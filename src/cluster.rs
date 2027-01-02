@@ -129,6 +129,10 @@ pub static GATHERS_CHANGES: Switch = Switch {
     name: "repl-disable-tcp-nodelay",
     is_on: AtomicBool::new(false),
 };
+pub static FLUSHES_LATER: Switch = Switch {
+    name: "lazyfree-lazy-user-flush",
+    is_on: AtomicBool::new(true),
+};
 pub static PROTECTS: Switch = Switch {
     name: "protected-mode",
     is_on: AtomicBool::new(true),
@@ -340,6 +344,7 @@ pub fn find_switch(name: &str) -> Option<&'static Switch> {
         &IGNORES_LIMIT,
         &STOPS_WRITES,
         &PROTECTS,
+        &FLUSHES_LATER,
         &GATHERS_CHANGES,
     ];
     switches.into_iter().find(|switch| switch.name == name)

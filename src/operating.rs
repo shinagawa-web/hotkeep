@@ -102,6 +102,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "slowlog-max-len",
     source::SETTING,
     "repl-disable-tcp-nodelay",
+    "lazyfree-lazy-user-flush",
     "stop-writes-on-bgsave-error",
 ];
 
