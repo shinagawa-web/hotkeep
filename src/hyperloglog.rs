@@ -21,7 +21,7 @@ const SMALL_LIMIT: usize = 1000;
 const LARGE_LENGTH: usize = MARK.len() + REGISTERS / 4 * 3;
 const SUM_FACTOR: u64 = 0x9e37_79b9_7f4a_7c15;
 const CHECK_FACTOR: u32 = 0x9e37_79b1;
-const EXACT_RANK: u32 = 14;
+pub const EXACT_RANK: u32 = 14;
 const NOT_COUNTED: u32 = 1 << 31;
 const TOGETHER: usize = 64;
 const PACKED_TOGETHER: usize = TOGETHER / 4 * 3;
@@ -294,7 +294,7 @@ fn find_place(element: &[u8]) -> (usize, u8) {
     (register as usize, rest.leading_zeros() as u8 + 1)
 }
 
-pub fn weigh_rank(rank: u8) -> f64 {
+fn weigh_rank(rank: u8) -> f64 {
     f64::from(u8::from(rank > 0)) * f64::from_bits((1023 - u64::from(rank)) << 52)
 }
 
@@ -685,9 +685,10 @@ fn check_all<'a>(hashes: &[u64], keys: &[Key], held: &'a Locks) -> Outcome<Vec<&
 }
 
 fn count_all(texts: &[&[u8]]) -> Outcome<i64> {
-    Ok(match shared::merge(texts)? {
-        Some(ranks) => shared::estimate(&ranks),
-        None => add_up_merged(&merge_texts(texts)).estimate(),
+    Ok(if shared::are_shared(texts)? {
+        shared::estimate(&shared::unpack(texts))
+    } else {
+        add_up_merged(&merge_texts(texts)).estimate()
     })
 }
 
@@ -707,14 +708,22 @@ fn store(key: &mut Key, merged: &[u8], held: &mut Locks) -> Option<Option<Item>>
     Some(shard.insert(hash, mem::take(key), text, expiry.unwrap_or(NEVER)))
 }
 
-fn take_large(hash: u64, key: &[u8], held: &mut Locks) -> Option<Vec<u8>> {
+fn is_full(text: &[u8]) -> bool {
+    text.len() == LARGE_LENGTH && has_many_filled(text)
+}
+
+fn take_if(
+    is_right: fn(&[u8]) -> bool,
+    hash: u64,
+    key: &[u8],
+    held: &mut Locks,
+) -> Option<Vec<u8>> {
     let mut shard = lock_shard(hash, held)?;
     shard.get(hash, key)?;
     let found = shard.find(hash, key)?;
     let item = &mut shard.rows.items[found];
     let text = item.text_mut()?;
-    let is_large = text.len() == LARGE_LENGTH && has_many_filled(text);
-    is_large.then_some(())?;
+    is_right(text).then_some(())?;
     let mut taken = Vec::new();
     item.change_text(|text| taken = mem::take(text));
     Some(taken)
@@ -733,7 +742,7 @@ fn find_texts<'a>(hashes: &[u64], keys: &[Key], held: &'a Locks) -> Vec<&'a [u8]
 
 fn merge_in_place(hashes: &[u64], keys: &[Key], held: &mut Locks) -> Option<()> {
     let (hash, key) = (hashes[0], &keys[0]);
-    let mut target = take_large(hash, key, held)?;
+    let mut target = take_if(is_full, hash, key, held)?;
     let mut texts = find_texts(hashes, keys, held);
     texts.retain(|text| !text.is_empty());
     merge_into(&mut target, &texts);
@@ -744,11 +753,30 @@ fn merge_in_place(hashes: &[u64], keys: &[Key], held: &mut Locks) -> Option<()> 
     Some(())
 }
 
+fn merge_shared_in_place(hashes: &[u64], keys: &[Key], held: &mut Locks) -> Option<()> {
+    let (hash, key) = (hashes[0], &keys[0]);
+    let mut target = take_if(shared::is_dense, hash, key, held)?;
+    shared::merge_into(&mut target, &find_texts(hashes, keys, held));
+    let mut shard = lock_shard(hash, held)?;
+    let found = shard.find(hash, key)?;
+    shard.rows.items[found].change_text(|text| *text = target);
+    shard.mark_changed(key);
+    Some(())
+}
+
+fn merge_shared(hashes: &[u64], keys: &mut [Key], held: &mut Locks) -> Option<Option<Item>> {
+    if merge_shared_in_place(hashes, keys, held).is_some() {
+        return Some(None);
+    }
+    let merged = shared::merge(find_texts(hashes, keys, held));
+    store(&mut keys[0], &merged, held)
+}
+
 fn merge_keys(hashes: &[u64], keys: &mut [Key], held: &mut Locks) -> Option<Outcome<Option<Item>>> {
-    match check_all(hashes, keys, held).and_then(|texts| shared::merge(&texts)) {
+    match check_all(hashes, keys, held).and_then(|texts| shared::are_shared(&texts)) {
         Err(error) => return Some(Err(error)),
-        Ok(Some(ranks)) => return store(&mut keys[0], &shared::pack(&ranks), held).map(Ok),
-        Ok(None) => {}
+        Ok(true) => return merge_shared(hashes, keys, held).map(Ok),
+        Ok(false) => {}
     }
     if merge_in_place(hashes, keys, held).is_some() {
         return Some(Ok(None));

@@ -1,6 +1,7 @@
 use std::iter;
+use std::ops::Range;
 
-use crate::hyperloglog::{DAMAGED, NOT_VALID, REGISTER_BITS, REGISTERS, Sums, weigh_rank};
+use crate::hyperloglog::{DAMAGED, EXACT_RANK, NOT_VALID, REGISTER_BITS, REGISTERS, Sums};
 use crate::{Key, Outcome};
 
 const MARK: &[u8] = b"HYLL";
@@ -10,6 +11,7 @@ const SPARSE: u8 = 1;
 const COUNT: usize = 8;
 const HEADER: usize = COUNT + size_of::<u64>();
 const NOT_COUNTED: u64 = 1 << 63;
+const OLD_COUNT: u8 = 1 << 7;
 const DENSE_LENGTH: usize = HEADER + REGISTERS / 4 * 3;
 const SPARSE_LIMIT: usize = 3000;
 const SPARSE_RANKS: u8 = 32;
@@ -19,6 +21,16 @@ const HASH_BITS: u32 = u64::BITS - REGISTER_BITS;
 const HASH_START: u64 = 0xadc8_3b19;
 const HASH_FACTOR: u64 = 0xc6a4_a793_5bd1_e995;
 const HASH_SHIFT: u32 = 47;
+const TOGETHER: usize = 64;
+const PACKED_TOGETHER: usize = TOGETHER / 4 * 3;
+const OUTER: &[u8] = [[0x3f, 0, 0xfc]; PACKED_TOGETHER / 3].as_flattened();
+const INNER_FROM_BEFORE: &[u8] = [[0, 0x0c, 0x0f]; PACKED_TOGETHER / 3].as_flattened();
+const INNER_FROM_SAME: &[u8] = [[0, 0xf0, 0x30]; PACKED_TOGETHER / 3].as_flattened();
+const PACKED_FROM_SAME: &[u8] = [[0, 0x0f, 0x03]; PACKED_TOGETHER / 3].as_flattened();
+const PACKED_FROM_NEXT: &[u8] = [[0xc0, 0xf0, 0]; PACKED_TOGETHER / 3].as_flattened();
+const WORD: usize = 6;
+
+type Block = [u8; PACKED_TOGETHER];
 
 pub fn is_shared(text: &[u8]) -> bool {
     text.starts_with(MARK)
@@ -28,6 +40,17 @@ fn check_header(text: &[u8]) -> Outcome<()> {
     let is_dense = text.len() == DENSE_LENGTH && text[KIND] == DENSE;
     let is_valid = is_dense || text.len() >= HEADER && text[KIND] == SPARSE;
     is_valid.then_some(()).ok_or(NOT_VALID)
+}
+
+pub fn is_dense(text: &[u8]) -> bool {
+    is_shared(text) && text[KIND] == DENSE
+}
+
+pub fn are_shared(texts: &[&[u8]]) -> Outcome<bool> {
+    let filled = texts.iter().copied().filter(|text| text.len() > MARK.len());
+    let (shared, own): (Vec<_>, Vec<_>) = filled.partition(|text| is_shared(text));
+    let is_mixed = !shared.is_empty() && !own.is_empty();
+    (!is_mixed).then_some(!shared.is_empty()).ok_or(NOT_VALID)
 }
 
 pub fn check(text: &[u8]) -> Outcome<&[u8]> {
@@ -57,18 +80,71 @@ fn runs(text: &[u8]) -> impl Iterator<Item = (usize, u8)> {
     })
 }
 
-fn unpack(text: &[u8]) -> Vec<u8> {
-    if text[KIND] == SPARSE {
-        let mut ranks = Vec::with_capacity(REGISTERS);
-        runs(text).for_each(|(length, rank)| ranks.resize(ranks.len() + length, rank));
-        return ranks;
+fn filled_runs(text: &[u8]) -> impl Iterator<Item = (Range<usize>, u8)> {
+    let places = runs(text).scan(0, |end, (length, rank)| {
+        *end += length;
+        Some((*end - length..*end, rank))
+    });
+    places.filter(|(_, rank)| *rank > 0)
+}
+
+fn to_word([first, second, third, fourth, fifth, sixth]: [u8; WORD]) -> u64 {
+    u64::from_le_bytes([first, second, third, fourth, fifth, sixth, 0, 0])
+}
+
+fn spread(packed: u64) -> u64 {
+    let halves = packed & 0xff_ffff | (packed & 0xffff_ff00_0000) << 8;
+    let pairs = halves & 0x0000_0fff_0000_0fff | (halves & 0x00ff_f000_00ff_f000) << 4;
+    pairs & 0x003f_003f_003f_003f | (pairs & 0x0fc0_0fc0_0fc0_0fc0) << 2
+}
+
+fn split_block(block: &Block) -> [u8; TOGETHER] {
+    let mut words = [0; TOGETHER / 8];
+    for (word, bytes) in words.iter_mut().zip(block.as_chunks().0) {
+        *word = to_word(*bytes);
     }
-    let mut ranks = vec![0; REGISTERS];
-    let groups = text[HEADER..].as_chunks().0;
-    for (ranks, group) in ranks.as_chunks_mut().0.iter_mut().zip(groups) {
-        *ranks = split_group(*group);
+    let mut ranks = [0; TOGETHER];
+    for (ranks, word) in ranks.as_chunks_mut().0.iter_mut().zip(words) {
+        *ranks = spread(word).to_le_bytes();
     }
     ranks
+}
+
+fn split_dense(text: &[u8]) -> Vec<u8> {
+    let mut ranks = vec![0; REGISTERS];
+    let groups = ranks.as_chunks_mut().0;
+    for (group, block) in groups.iter_mut().zip(text[HEADER..].as_chunks().0) {
+        *group = split_block(block);
+    }
+    ranks
+}
+
+fn split_kinds<'a>(texts: &[&'a [u8]]) -> (Vec<&'a [u8]>, Vec<&'a [u8]>) {
+    let shared = texts.iter().copied().filter(|text| is_shared(text));
+    shared.partition(|text| is_dense(text))
+}
+
+fn split_highest(dense: &[&[u8]]) -> Vec<u8> {
+    match dense {
+        [] => vec![0; REGISTERS],
+        [text] => split_dense(text),
+        [first, rest @ ..] => {
+            let mut joined = first.to_vec();
+            raise_blocks(&mut joined, rest);
+            split_dense(&joined)
+        }
+    }
+}
+
+pub fn unpack(texts: &[&[u8]]) -> Vec<u8> {
+    let (dense, sparse) = split_kinds(texts);
+    let mut highest = split_highest(&dense);
+    for (places, rank) in sparse.into_iter().flat_map(filled_runs) {
+        for before in &mut highest[places] {
+            *before = (*before).max(rank);
+        }
+    }
+    highest
 }
 
 fn split_group([first, second, third]: [u8; 3]) -> [u8; 4] {
@@ -101,7 +177,7 @@ fn write_run(text: &mut Vec<u8>, length: usize, rank: u8) {
     }
 }
 
-pub fn pack(ranks: &[u8]) -> Vec<u8> {
+fn pack(ranks: &[u8]) -> Vec<u8> {
     let mut text = start(SPARSE);
     for run in ranks.chunk_by(|one, other| one == other) {
         write_run(&mut text, run.len(), run[0]);
@@ -172,10 +248,10 @@ pub fn add(text: &mut Vec<u8>, elements: &[Key]) -> Outcome<usize> {
     if text[KIND] == DENSE {
         let raised = places.filter(|(register, rank)| raise_dense(text, *register, *rank));
         let raised = raised.count();
-        text[HEADER - 1] |= u8::from(raised > 0) << 7;
+        text[HEADER - 1] |= u8::from(raised > 0) * OLD_COUNT;
         return Ok(raised);
     }
-    let mut ranks = unpack(text);
+    let mut ranks = unpack(&[text]);
     let raised = places.filter(|(register, rank)| raise(&mut ranks, *register, *rank));
     let raised = raised.count();
     if raised > 0 {
@@ -184,9 +260,35 @@ pub fn add(text: &mut Vec<u8>, elements: &[Key]) -> Outcome<usize> {
     Ok(raised)
 }
 
+fn add_exactly(sums: &mut [f32; 16], ranks: &[u8; TOGETHER]) {
+    for group in ranks.as_chunks::<16>().0 {
+        for (sum, rank) in sums.iter_mut().zip(group) {
+            *sum += f32::from_bits((127 - u32::from(*rank)) << 23);
+        }
+    }
+}
+
+fn add_high(sums: &mut [f64; 16], ranks: &[u8; TOGETHER]) {
+    for group in ranks.as_chunks::<16>().0 {
+        for (sum, rank) in sums.iter_mut().zip(group) {
+            *sum += f64::from_bits((1023 - u64::from(*rank)) << 52);
+        }
+    }
+}
+
 pub fn estimate(ranks: &[u8]) -> i64 {
-    let empty = ranks.iter().map(|rank| u32::from(*rank == 0)).sum();
-    Sums::new(ranks.iter().map(|rank| weigh_rank(*rank)).sum(), empty).estimate()
+    let (mut sums, mut high, mut empty) = ([0.0; 16], [0.0; 16], 0);
+    for group in ranks.as_chunks::<TOGETHER>().0 {
+        let most = group.iter().fold(0, |most, rank| (*rank).max(most));
+        if u32::from(most) <= EXACT_RANK {
+            add_exactly(&mut sums, group);
+        } else {
+            add_high(&mut high, group);
+        }
+        empty += u32::from(group.iter().map(|rank| u8::from(*rank == 0)).sum::<u8>());
+    }
+    let sum = sums.map(f64::from).iter().chain(&high).sum::<f64>();
+    Sums::new(sum - f64::from(empty), empty).estimate()
 }
 
 pub fn count(text: &mut [u8]) -> Outcome<(i64, bool)> {
@@ -196,20 +298,67 @@ pub fn count(text: &mut [u8]) -> Outcome<(i64, bool)> {
     if kept < NOT_COUNTED {
         return Ok((kept as i64, false));
     }
-    let count = estimate(&unpack(check(text)?));
+    let count = estimate(&unpack(&[check(text)?]));
     text[COUNT..HEADER].copy_from_slice(&count.to_le_bytes());
     Ok((count, true))
 }
 
-pub fn merge(texts: &[&[u8]]) -> Outcome<Option<Vec<u8>>> {
-    let filled = texts.iter().copied().filter(|text| text.len() > MARK.len());
-    let (shared, own): (Vec<_>, Vec<_>) = filled.partition(|text| is_shared(text));
-    let all = shared.into_iter().map(unpack);
-    let merged = all.reduce(|mut merged, ranks| {
-        let pairs = merged.iter_mut().zip(ranks);
-        pairs.for_each(|(rank, other)| *rank = (*rank).max(other));
-        merged
-    });
-    let is_mixed = merged.is_some() && !own.is_empty();
-    (!is_mixed).then_some(merged).ok_or(NOT_VALID)
+fn raise_block(outer: &mut Block, inner: &mut Block, before: &Block, same: &Block) {
+    for place in 0..PACKED_TOGETHER {
+        outer[place] = outer[place].max(same[place] & OUTER[place]);
+        let rank = before[place] >> 4 & INNER_FROM_BEFORE[place];
+        let rank = rank | same[place] << 4 & INNER_FROM_SAME[place];
+        inner[place] = inner[place].max(rank);
+    }
+}
+
+fn pack_block(outer: &Block, inner: &Block) -> Block {
+    let mut next = [0; PACKED_TOGETHER];
+    next[..PACKED_TOGETHER - 1].copy_from_slice(&inner[1..]);
+    let mut block = [0; PACKED_TOGETHER];
+    for place in 0..PACKED_TOGETHER {
+        let moved = inner[place] >> 4 & PACKED_FROM_SAME[place];
+        block[place] = outer[place] | moved | next[place] << 4 & PACKED_FROM_NEXT[place];
+    }
+    block
+}
+
+fn blocks(text: &[u8]) -> impl Iterator<Item = (&Block, &Block)> {
+    let before = text[HEADER - 1..].as_chunks().0;
+    before.iter().zip(text[HEADER..].as_chunks().0)
+}
+
+fn raise_blocks(target: &mut [u8], texts: &[&[u8]]) {
+    let mut sources: Vec<_> = texts.iter().map(|text| blocks(text)).collect();
+    let mut before = [0; PACKED_TOGETHER];
+    for block in target[HEADER..].as_chunks_mut::<PACKED_TOGETHER>().0 {
+        before[1..].copy_from_slice(&block[..PACKED_TOGETHER - 1]);
+        let (mut outer, mut inner) = ([0; PACKED_TOGETHER], [0; PACKED_TOGETHER]);
+        raise_block(&mut outer, &mut inner, &before, block);
+        for (before, same) in sources.iter_mut().filter_map(Iterator::next) {
+            raise_block(&mut outer, &mut inner, before, same);
+        }
+        *block = pack_block(&outer, &inner);
+    }
+}
+
+pub fn merge_into(target: &mut [u8], texts: &[&[u8]]) {
+    target[HEADER - 1] |= OLD_COUNT;
+    let (dense, sparse) = split_kinds(texts);
+    raise_blocks(target, &dense);
+    for (places, rank) in sparse.into_iter().flat_map(filled_runs) {
+        for register in places {
+            raise_dense(target, register, rank);
+        }
+    }
+}
+
+pub fn merge(mut texts: Vec<&[u8]>) -> Vec<u8> {
+    let Some(place) = texts.iter().position(|text| is_dense(text)) else {
+        return pack(&unpack(&texts));
+    };
+    let mut merged = texts.swap_remove(place).to_vec();
+    merged[..HEADER].copy_from_slice(&start(DENSE));
+    merge_into(&mut merged, &texts);
+    merged
 }
