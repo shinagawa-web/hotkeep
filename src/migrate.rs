@@ -10,6 +10,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::counts;
 use crate::hyperloglog;
+use crate::valkey_format::{BAD_DATA, SKIPS_SUMS};
 use crate::valkey_writer::write_dump;
 use crate::watch::Watching;
 use crate::{
@@ -155,9 +156,16 @@ fn read_value(time: &[u8], bytes: &[u8], is_end: bool) -> Outcome<(Value, i64)> 
         ..0 => return Err(NEGATIVE_TIME),
         _ => time.checked_add(start).ok_or(TOO_LATE)?,
     };
+    Ok((read_dumped(bytes)?, expiry))
+}
+
+fn read_dumped(bytes: &[u8]) -> Outcome<Value> {
     let value = values::from_bytes(bytes);
-    let value = value.map_or_else(|| valkey_format::from_bytes(bytes), Ok)?;
-    Ok((value, expiry))
+    let value = value.map_or_else(|| valkey_format::from_bytes(bytes), Ok);
+    if SKIPS_SUMS.load(Relaxed) && bytes.starts_with(&[values::VERSION]) {
+        return value.or_else(|_| values::from_unchecked(bytes).ok_or(BAD_DATA));
+    }
+    value
 }
 
 pub fn restore(

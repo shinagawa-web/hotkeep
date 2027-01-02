@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 
 use mlua::Table;
@@ -9,7 +10,7 @@ use crate::cluster::map;
 use crate::replicas::{self, Changes};
 use crate::scan::matches;
 use crate::scripts::{self, Found, Loaded, Script};
-use crate::valkey_format::{check_libraries, next_library};
+use crate::valkey_format::{SKIPS_SUMS, check_libraries, next_library};
 use crate::watch::count_changes;
 use crate::{
     ERROR_LIMIT, Key, OUT_OF_MEMORY, bulk, bulks, change_texts, missing, set_kind, shorten, values,
@@ -279,7 +280,9 @@ pub fn check(text: &[u8]) -> Result<(), String> {
 fn from_bytes(bytes: &[u8]) -> Option<Vec<Key>> {
     let (content, sum) = bytes.split_last_chunk()?;
     let is_whole = values::add_up(content) == u64::from_le_bytes(*sum);
-    let mut rest = is_whole.then_some(content)?.strip_prefix(DUMP_START)?;
+    let mut rest = (is_whole || SKIPS_SUMS.load(Relaxed))
+        .then_some(content)?
+        .strip_prefix(DUMP_START)?;
     let mut texts = Vec::new();
     while !rest.is_empty() {
         texts.push(values::read_bytes(&mut rest)?);

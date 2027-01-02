@@ -1,10 +1,12 @@
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use crate::sorted_set::SortedSet;
 use crate::valkey_small::read_group;
 use crate::valkey_streams::read_stream;
 use crate::{Group, Hash, Key, LENGTH_LIMIT, List, NEVER, Outcome, Set, Value};
 
 pub const DAMAGED: &str = "-ERR DUMP payload version or checksum are wrong\r\n";
-const BAD_DATA: &str = "-ERR Bad data format\r\n";
+pub const BAD_DATA: &str = "-ERR Bad data format\r\n";
 const CUT_LIBRARY: &str = "Failed loading library payload";
 const NO_LIBRARY: &str = "given type is not a function";
 const OLD_LIBRARY: &str = "Pre-GA function format not supported";
@@ -20,6 +22,8 @@ const WITHOUT_EXPIRY: i64 = -1;
 const LIBRARY: u8 = 0xf5;
 const LIBRARY_BEFORE_RELEASE: u8 = 0xf6;
 const POLYNOMIAL: u64 = 0xad93d23594c935a9_u64.reverse_bits();
+
+pub static SKIPS_SUMS: AtomicBool = AtomicBool::new(false);
 
 static SUMS: [[u64; 256]; 16] = {
     let mut sums = [[0; 256]; 16];
@@ -50,8 +54,8 @@ fn find_content(bytes: &[u8]) -> Option<&[u8]> {
     let (summed, sum) = bytes.split_last_chunk()?;
     let (content, version) = summed.split_last_chunk()?;
     let is_known = matches!(u16::from_le_bytes(*version), 1..=11 | 80 | 81);
-    let is_whole = is_known && add_up(0, summed) == u64::from_le_bytes(*sum);
-    is_whole.then_some(content)
+    let is_whole = || add_up(0, summed) == u64::from_le_bytes(*sum);
+    (is_known && (SKIPS_SUMS.load(Relaxed) || is_whole())).then_some(content)
 }
 
 pub fn check_libraries(bytes: &[u8]) -> Option<&[u8]> {
