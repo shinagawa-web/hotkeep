@@ -2677,6 +2677,10 @@ impl Arguments {
             "dbfilename" => saving::name_file(value?)?,
             "aclfile" => user_file::PATH.set(value?.clone()).ok()?,
             log_file::SETTING => log_file::start(value?)?,
+            valkey_format::SUMS_SETTING => {
+                let writes = cluster::read_switch(value?.as_bytes()).ok()?;
+                valkey_format::WRITES_SUMS.store(writes, Relaxed);
+            }
             pid_file::SETTING => pid_file::PATH.set(value?.clone()).ok()?,
             "cluster-port" => settings.bus_port = Some(value?.parse().ok()?),
             "cluster-config-file" => settings.file = value?.clone(),

@@ -88,6 +88,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("protected-mode", "bool", &[]),
     ("proto-max-bulk-len", "numeric", &["debug"]),
     (valkey_format::SETTING, "enum", &[]),
+    (valkey_format::SUMS_SETTING, "bool", &["immutable"]),
     ("replica-announce-ip", "string", &[]),
     ("replica-announced", "bool", &[]),
     ("replica-ignore-maxmemory", "bool", &[]),

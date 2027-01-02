@@ -45,6 +45,7 @@ const PLAIN: &[&str] = &[
     "stop-writes-on-bgsave-error",
     "unixsocketperm",
     valkey_format::SETTING,
+    valkey_format::SUMS_SETTING,
 ];
 const QUOTED: &[&str] = &[
     zone::SETTING,

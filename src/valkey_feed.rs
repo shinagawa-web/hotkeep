@@ -18,7 +18,7 @@ use crate::reader::Reader;
 use crate::replicas::{
     CONFIRMED, choose_packets, end_when_silent, first_of, new_name, show_once, write_request,
 };
-use crate::valkey_format::add_up;
+use crate::valkey_format::{WRITES_SUMS, add_up};
 use crate::valkey_writer::{find_kind, write_content, write_length, write_text};
 use crate::{
     DATABASES, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
@@ -740,7 +740,9 @@ impl Writer {
     }
 
     fn add_up(&mut self) {
-        self.sum = add_up(self.sum, &self.bytes[self.summed..]);
+        if WRITES_SUMS.load(Relaxed) {
+            self.sum = add_up(self.sum, &self.bytes[self.summed..]);
+        }
         self.summed = self.bytes.len();
     }
 
