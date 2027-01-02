@@ -1,6 +1,6 @@
 use std::io;
 use std::process;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{self, RecvTimeoutError::Disconnected, Sender};
 use std::sync::{Mutex, PoisonError, RwLock};
 use std::thread;
@@ -13,7 +13,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::measures::{ENDING_TIME, SETTINGS};
 use crate::saving::{self, NOT_SAVED, Saving};
-use crate::{Key, LOCK_PAUSE, Outcome, SYNTAX_ERROR, failover, hold, replicas, scripts};
+use crate::{Key, LOCK_PAUSE, Outcome, SYNTAX_ERROR, failover, hold, now, replicas, scripts};
 
 const NO_SHUTDOWN: &str = "-ERR No shutdown in progress.\r\n";
 const ABORTED_REPLY: &[u8] = b"-ERR Errors trying to SHUTDOWN. Check logs.\r\n";
@@ -22,6 +22,7 @@ const PAUSE: Duration = Duration::from_millis(5);
 const TURNS: usize = 8;
 
 static WAITING: AtomicUsize = AtomicUsize::new(0);
+static LAST_MOMENT: AtomicI64 = AtomicI64::new(0);
 static ABORTED: Notify = Notify::const_new();
 static IS_STOPPING: AtomicBool = AtomicBool::new(false);
 static STOP: RwLock<()> = RwLock::new(());
@@ -135,6 +136,10 @@ pub fn end_on_signal() -> io::Result<()> {
     Ok(())
 }
 
+pub fn time_left() -> Option<i64> {
+    (WAITING.load(Relaxed) > 0).then(|| (LAST_MOMENT.load(Relaxed) - now()).max(0))
+}
+
 fn abort() -> Outcome<()> {
     (WAITING.load(Relaxed) > 0)
         .then_some(())
@@ -145,8 +150,9 @@ fn abort() -> Outcome<()> {
 
 async fn wait_for_replicas() -> Option<Option<Held>> {
     let aborted = ABORTED.notified();
-    WAITING.fetch_add(1, Relaxed);
     let longest = Duration::from_secs(SETTINGS[ENDING_TIME].get() as u64);
+    LAST_MOMENT.store(now() + longest.as_millis() as i64, Relaxed);
+    WAITING.fetch_add(1, Relaxed);
     let same = async { Some(timeout(longest, hold_until_same()).await.ok()) };
     let stopped = async {
         aborted.await;
