@@ -24,8 +24,8 @@ use crate::measures::{NODE_TIMEOUT, SETTINGS, hold};
 use crate::slots::{SLOTS, find_slot};
 use crate::{
     Key, Locks, NOT_A_NUMBER, Outcome, SHARDS, SYNTAX_ERROR, blocking, bulk, bulks, channels,
-    commands, hash_key, keys, lock_shard, migrate, now, parse_number, random, replicas, scripts,
-    show_text, slot_moves, slot_stats, write_integer,
+    commands, hash_key, keys, lock_shard, migrate, missing, now, parse_number, random, replicas,
+    scripts, show_text, slot_moves, slot_stats, write_integer,
 };
 
 pub const MESSAGE: &[u8] = b"HOTKEEPMESSAGE";
@@ -68,6 +68,8 @@ const NOT_EMPTY: &str = "-ERR DB must be empty to perform CLUSTER FLUSHSLOTS.\r\
 const BAD_ACTION: &str = "-ERR Invalid CLUSTER SETSLOT action or number of arguments. \
     Try CLUSTER HELP\r\n";
 
+static HOST_NAME: Mutex<String> = Mutex::new(String::new());
+static ENDPOINT: AtomicU8 = AtomicU8::new(0);
 static IS_ON: AtomicBool = AtomicBool::new(false);
 static IS_HOLDING: AtomicBool = AtomicBool::new(false);
 static CONTACT_UNTIL: AtomicU64 = AtomicU64::new(0);
@@ -88,6 +90,18 @@ static OWNERS: [AtomicU8; SLOTS] = [const { AtomicU8::new(NOBODY) }; SLOTS];
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static WRITING: Mutex<()> = Mutex::new(());
 
+pub const TEXT_SETTINGS: [&str; 2] = [
+    "cluster-announce-hostname",
+    "cluster-preferred-endpoint-type",
+];
+pub const ENDPOINTS: [&str; 3] = ["ip", "hostname", "unknown-endpoint"];
+const BY_ADDRESS: u8 = 0;
+const BY_NAME: u8 = 1;
+const LONGEST_NAME: usize = 255;
+const LONG_NAME: &str = "Hostnames must be less than 256 characters";
+const BAD_NAME: &str = "Hostnames may only contain alphanumeric characters, hyphens or dots";
+const BAD_ENDPOINT: &str =
+    "argument(s) must be one of the following: ip, hostname, unknown-endpoint";
 const NOBODY: u8 = 0;
 const STOPPED: u8 = 1;
 const HERE: u8 = 2;
@@ -113,6 +127,11 @@ const REMOVE_PAUSE: Duration = Duration::from_micros(50);
 pub struct Settings {
     pub bus_port: Option<u16>,
     pub file: String,
+}
+
+pub enum Text {
+    Name(String),
+    Endpoint(u8),
 }
 
 pub struct Switch {
@@ -205,6 +224,58 @@ pub fn read_switch(text: &[u8]) -> Result<bool, &'static str> {
         .ok_or("argument must be 'yes' or 'no'")
 }
 
+fn read_name(text: &[u8]) -> Result<Text, &'static str> {
+    (text.len() <= LONGEST_NAME)
+        .then_some(())
+        .ok_or(LONG_NAME)?;
+    let is_known = |byte: &u8| byte.is_ascii_alphanumeric() || b"-.".contains(byte);
+    text.iter().all(is_known).then_some(()).ok_or(BAD_NAME)?;
+    Ok(Text::Name(String::from_utf8_lossy(text).into()))
+}
+
+pub fn read_text(name: &str, text: &[u8]) -> Result<Text, &'static str> {
+    if name == TEXT_SETTINGS[0] {
+        return read_name(text);
+    }
+    let mut kinds = ENDPOINTS.iter();
+    let kind = kinds.position(|kind| text.eq_ignore_ascii_case(kind.as_bytes()));
+    Ok(Text::Endpoint(kind.ok_or(BAD_ENDPOINT)? as u8))
+}
+
+pub fn set_text(text: Text) {
+    match text {
+        Text::Name(name) => *hold(&HOST_NAME) = name,
+        Text::Endpoint(kind) => ENDPOINT.store(kind, Relaxed),
+    }
+}
+
+pub fn show_name() -> String {
+    hold(&HOST_NAME).clone()
+}
+
+pub fn show_endpoint() -> String {
+    ENDPOINTS[usize::from(ENDPOINT.load(Relaxed))].into()
+}
+
+fn find_endpoint(place: Place, name: &str) -> Option<String> {
+    match ENDPOINT.load(Relaxed) {
+        BY_ADDRESS => Some(place.show_address()),
+        BY_NAME => Some([name, "?"][usize::from(name.is_empty())].into()),
+        _ => None,
+    }
+}
+
+fn show_details(place: Place, name: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
+    let kind = ENDPOINT.load(Relaxed);
+    let has_address = kind != BY_ADDRESS;
+    let has_name = kind != BY_NAME && !name.is_empty();
+    let details = map(protocol, usize::from(has_address) + usize::from(has_name));
+    replies.extend(details.into_bytes());
+    let address = place.show_address();
+    bulks_alone(&["ip", &address][..2 * usize::from(has_address)], replies)?;
+    bulks_alone(&["hostname", name][..2 * usize::from(has_name)], replies)
+}
+
 fn find_timeout() -> u64 {
     let timeout = SETTINGS[NODE_TIMEOUT].get() as u64;
     timeout.min(LONGEST_TIMEOUT)
@@ -215,7 +286,7 @@ pub fn time_limit() -> Duration {
 }
 
 pub fn follow_settings(held: &mut Locks) -> Option<()> {
-    is_on().then(|| change(held, |_| Some(Vec::new())))?
+    is_on().then(|| change(held, |cluster| Some(cluster.tell_all())))?
 }
 
 impl Queue {
@@ -284,6 +355,8 @@ impl State {
         self.cluster.timeout = find_timeout();
         self.cluster.needs_all_slots = NEEDS_ALL_SLOTS.is_on();
         self.cluster.joins_takers = JOINS_TAKERS.is_on();
+        let me = self.cluster.me;
+        self.cluster.nodes.get_mut(&me)?.name = show_name();
         let letters = work(&mut self.cluster)?;
         self.renew();
         IS_HOLDING.fetch_or(self.cluster.is_holding(), Relaxed);
@@ -869,7 +942,7 @@ fn point_to(slot: usize, state: u8) -> Option<String> {
         _ => return None,
     };
     let place = cluster.find_place(id)?;
-    let address = place.show_address();
+    let address = find_endpoint(place, cluster.name_of(id)).unwrap_or_default();
     Some(format!("-{word} {slot} {address}:{}\r\n", place.port))
 }
 
@@ -1223,7 +1296,6 @@ fn show_slots(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Option
     });
     let mut ranges = ranges.collect::<Vec<_>>();
     ranges.sort_by_key(|(first, ..)| *first);
-    let details = map(protocol, 0);
     write_integer(b'*', ranges.len() as i64, replies);
     for (first, last, id, place) in ranges {
         let replicas = cluster.replicas_of(id).filter(|node| !node.failed);
@@ -1234,10 +1306,14 @@ fn show_slots(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Option
         write_integer(b':', last as i64, replies);
         for (id, place) in nodes {
             replies.extend(b"*4\r\n");
-            bulk(place.show_address().as_bytes(), replies)?;
+            let name = cluster.name_of(id);
+            match find_endpoint(place, name) {
+                Some(endpoint) => bulk(endpoint.as_bytes(), replies)?,
+                None => missing(protocol, replies),
+            }
             write_integer(b':', place.port.into(), replies);
             bulk(id.to_string().as_bytes(), replies)?;
-            replies.extend_from_slice(details.as_bytes());
+            show_details(place, name, protocol, replies)?;
         }
     }
     Some(())
@@ -1266,14 +1342,17 @@ fn show_shards(cluster: &Cluster, protocol: i64, replies: &mut Vec<u8>) -> Optio
         }
         write!(replies, "$5\r\nnodes\r\n*{}\r\n", nodes.len()).ok()?;
         for node in nodes {
-            replies.extend(map(protocol, 7).into_bytes());
+            let has_name = usize::from(!node.name.is_empty());
+            replies.extend(map(protocol, 7 + has_name).into_bytes());
             let (id, address) = (node.id.to_string(), node.place.show_address());
             let port = node.place.port;
             let role = ["master", "replica"][usize::from(node.primary.is_some())];
             let health = ["online", "fail"][usize::from(node.failed)];
             bulks_alone(&["id", &id], replies)?;
             write!(replies, "$4\r\nport\r\n:{port}\r\n").ok()?;
-            bulks_alone(&["ip", &address, "endpoint", &address], replies)?;
+            let endpoint = find_endpoint(node.place, &node.name).unwrap_or_default();
+            bulks_alone(&["ip", &address, "endpoint", &endpoint], replies)?;
+            bulks_alone(&["hostname", &node.name][..2 * has_name], replies)?;
             bulks_alone(&["role", role], replies)?;
             let offset = [node.offset, cluster.offset][usize::from(node.id == cluster.me)];
             write!(replies, "$18\r\nreplication-offset\r\n:{offset}\r\n").ok()?;

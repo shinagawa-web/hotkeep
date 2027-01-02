@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::thread::sleep;
+use std::thread::{scope, sleep};
 use std::time::{Duration, Instant};
 use support::{Connection, MISSING, OK, OwnServer, bulk, get, request, run, set, start_server};
 
@@ -209,11 +209,6 @@ fn a_cut_in_the_file_keeps_the_old_data() {
 
 #[test]
 fn a_file_that_cannot_be_taken_keeps_the_old_data_and_is_shown_once() {
-    let Some((_server, mut replica)) = start_replica() else {
-        return;
-    };
-    set(&mut replica, b"text", b"old");
-    let primary = Primary::start(&mut replica);
     let new = entry(b"text", b"new");
     let library = [b"\xf5", &*text(b"#!lua name=broken\nno lua")].concat();
     let wrong_sum = [START, &new, b"\xff\x01\0\0\0\0\0\0\0"].concat();
@@ -224,10 +219,23 @@ fn a_file_that_cannot_be_taken_keeps_the_old_data_and_is_shown_once() {
         wrong_sum.clone(),
         wrong_sum,
     ];
+    scope(|scope| {
+        for (pair, shown) in files.windows(2).zip([2, 2, 2, 1]) {
+            scope.spawn(move || refuse_files(pair, shown));
+        }
+    });
+}
+
+fn refuse_files(files: &[Vec<u8>], shown: usize) {
+    let Some((_server, mut replica)) = start_replica() else {
+        return;
+    };
+    set(&mut replica, b"text", b"old");
+    let primary = Primary::start(&mut replica);
     for file in files {
         let mut link = primary.accept_copy();
         let started = Instant::now();
-        link.write_counted(&file);
+        link.write_counted(file);
         link.expect_dropped();
         get(&mut replica, b"text", &bulk(b"old"));
         drop(primary.accept());
@@ -236,7 +244,7 @@ fn a_file_that_cannot_be_taken_keeps_the_old_data_and_is_shown_once() {
     }
     let log = read_log(&mut replica);
     let lines = log.lines().filter(|line| line.contains("the copy"));
-    assert_eq!(lines.count(), 4, "{log}");
+    assert_eq!(lines.count(), shown, "{log}");
 }
 
 #[test]
