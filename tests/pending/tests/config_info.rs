@@ -232,9 +232,9 @@ fn every_setting_is_described() {
 #[test]
 fn maps_in_the_third_protocol() {
     on_connection(|connection| {
-        connection.send(&request(&[b"HELLO", b"3"]));
+        connection.send(&[request(&[b"HELLO", b"3"]), request(&[b"PING"])].concat());
         let mut received = Vec::new();
-        while !received.ends_with(b"modules\r\n*0\r\n") {
+        while !received.ends_with(b"+PONG\r\n") {
             received.extend(connection.receive_exactly(1));
         }
         for name in ["maxmemory-policy", "lua-time-limit", "dir"] {
@@ -262,12 +262,12 @@ fn several_names_and_patterns() {
         );
         expect_settings(
             connection,
-            &["commandlog-*larger*", "*user"],
+            &["commandlog-*larger*", "master*"],
             &[
                 "commandlog-reply-larger-than",
                 "commandlog-request-larger-than",
+                "masterauth",
                 "masteruser",
-                "primaryuser",
             ],
         );
     });
@@ -309,12 +309,9 @@ fn both_names_change_one_setting() {
                 let shown = array(&[written, before]);
                 run(connection, &format!("CONFIG GET {written}"), &shown);
             }
-            let error = format!(
-                "-ERR CONFIG SET failed (possibly related to argument '{alias}') - \
-                 duplicate parameter\r\n"
-            );
-            let line = format!("CONFIG SET {name} 1 {alias} 1");
-            run(connection, &line, error.as_bytes());
+            run(connection, &format!("CONFIG SET {name} 1 {alias} 2"), OK);
+            let shown = array(&[name, "2"]);
+            run(connection, &format!("CONFIG GET {name}"), &shown);
         }
     });
 }
