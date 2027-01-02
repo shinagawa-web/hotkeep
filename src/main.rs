@@ -88,6 +88,7 @@ mod events;
 mod failover;
 mod field_expiry;
 mod fields_with_options;
+mod forwarding;
 mod functions;
 mod geo;
 mod geo_search;
@@ -174,6 +175,7 @@ type Outcome<T> = std::result::Result<T, &'static str>;
 const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--cluster-enabled yes|no] [--cluster-port <port>] [--cluster-config-file <name>] \
     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
+    [--cluster-forward-requests yes|no] \
     [--cluster-allow-replica-migration yes|no] [--cluster-slot-stats-enabled yes|no] \
     [--enable-debug-command yes|no] \
     [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \
@@ -2554,6 +2556,7 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
             name => {
                 let switches = [
                     "--cluster-enabled",
+                    "--cluster-forward-requests",
                     "--cluster-require-full-coverage",
                     "--cluster-allow-replica-migration",
                     "--cluster-slot-stats-enabled",
@@ -3115,6 +3118,9 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 blocking::serve_ready();
             }
             drop(writing);
+            if let Some(forwarding) = client.forwarding.take() {
+                Box::pin(forwarding.run(&mut replies)).await;
+            }
             if mem::take(&mut client.has_paused) {
                 Box::pin(pause::wait_for_writes()).await;
             }
@@ -3811,6 +3817,12 @@ async fn answer(
             break (error, held);
         }
     };
+    if transaction.is_none()
+        && let Some(forwarding) = forwarding::prepare(name, request, error.as_deref(), client)
+    {
+        client.forwarding = Some(forwarding);
+        return Some(());
+    }
     let full = is_refused(name, request).then(|| OUT_OF_MEMORY.into());
     if let Some(error) = error.or(full) {
         if let Some(open) = transaction {
