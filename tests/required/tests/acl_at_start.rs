@@ -34,7 +34,6 @@ fn expect_no_start(arguments: &[&str], error: &str) {
         sleep(PAUSE);
     }
     let log = server.log();
-    let log = String::from_utf8_lossy(&log);
     assert!(log.contains(error), "{log}");
 }
 
