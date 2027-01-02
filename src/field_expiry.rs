@@ -337,12 +337,8 @@ impl Table {
                 return Some((position, now));
             }
         }
-        self.item_at(position).map(|_| (position, time_read))
-    }
-
-    pub fn has_ended_at(&self, position: usize, now: i64) -> bool {
-        let hash = self.rows.items[position].value().hash();
-        hash.is_some_and(|hash| hash.has_ended(|| now))
+        self.unexpired_at(position)?.mark_used();
+        Some((position, time_read))
     }
 
     fn remove_fields(&mut self, position: usize, now: i64, most: usize) -> Vec<Value> {
