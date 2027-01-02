@@ -183,6 +183,13 @@ pub struct Arrived {
     pub in_multi: bool,
 }
 
+impl Link<'_> {
+    pub fn count_input(&mut self) {
+        let waiting = self.input.buffer().len();
+        self.input.get_mut().count_from_primary(waiting);
+    }
+}
+
 impl Changes {
     pub fn is_empty(&self) -> bool {
         self.count + self.text_count == 0
@@ -540,6 +547,7 @@ impl Feed {
     }
 
     async fn write(mut self, output: &mut Writer<'_>) -> io::Result<()> {
+        output.is_to_replica = true;
         let mut bytes = Vec::new();
         write_select(self.database, &mut bytes);
         write_request(&[b"FLUSHALL"], &mut bytes);
@@ -1294,7 +1302,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
     let mut words = vec![&b"HOTKEEP.FOLLOW"[..], &port];
     words.extend(host);
     let line = ask_line(&words, &mut input, &mut output).await?;
-    let link = Link {
+    let mut link = Link {
         input,
         output,
         socket,
@@ -1305,6 +1313,7 @@ async fn follow_once((host, port): &Address, round: u64, hands_over: &mut bool) 
         return valkey_copy::follow(link, &port, host).await;
     }
     line.starts_with(b"+").then_some(()).ok_or("refused")?;
+    link.count_input();
     follow_hotkeep(link).await
 }
 

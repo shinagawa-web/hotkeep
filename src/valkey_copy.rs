@@ -63,7 +63,9 @@ struct Following<'a> {
 }
 
 pub async fn follow(mut link: Link<'_>, port: &[u8], host: Option<&[u8]>) -> Result<()> {
-    let (kept, confirmed) = match ask_start(&mut link, port, host).await? {
+    let start = ask_start(&mut link, port, host).await?;
+    link.count_input();
+    let (kept, confirmed) = match start {
         Start::Whole(id, offset) => (take_copy(&mut link, id, offset).await?, 0),
         Start::GoesOn(kept) => (kept.clone(), kept.offset),
     };

@@ -40,7 +40,9 @@ pub const WHOLE_SYNCS: usize = 17;
 pub const SHORT_SYNCS: usize = 18;
 pub const REFUSED_SYNCS: usize = 19;
 pub const TOO_SLOW: usize = 20;
-const TOTALS: usize = 21;
+pub const FROM_PRIMARY: usize = 21;
+pub const TO_REPLICAS: usize = 22;
+const TOTALS: usize = 23;
 
 pub const KEYS: usize = 0;
 const ENDING: usize = 1;
@@ -55,7 +57,7 @@ const COMMANDS_START: usize = TOTALS + DATABASES * OF_DATABASE;
 const IN_HAND: usize = COMMANDS_START + COMMAND_NAMES * OF_COMMAND;
 const PLACES: usize = IN_HAND + 1;
 const MOVING: [usize; 4] = [CONNECTIONS, RECEIVED, SENT, IN_HAND];
-const RATED: [usize; 3] = [COMMANDS, RECEIVED, SENT];
+const RATED: [usize; 5] = [COMMANDS, RECEIVED, SENT, FROM_PRIMARY, TO_REPLICAS];
 const RATE_SAMPLES: usize = 16;
 const ENDS_START: i64 = 1_767_225_600_000;
 const FARTHEST: i64 = 1 << 40;
@@ -76,6 +78,7 @@ struct Rate {
 pub struct Input<'a> {
     half: ReadHalf<'a>,
     in_hand: u64,
+    is_from_primary: bool,
 }
 
 pub struct Memory {
@@ -102,7 +105,16 @@ thread_local! {
 
 impl<'a> Input<'a> {
     pub fn new(half: ReadHalf<'a>) -> Self {
-        Input { half, in_hand: 0 }
+        Input {
+            half,
+            in_hand: 0,
+            is_from_primary: false,
+        }
+    }
+
+    pub fn count_from_primary(&mut self, waiting: usize) {
+        self.is_from_primary = true;
+        add(FROM_PRIMARY, waiting as u64);
     }
 
     fn note_in_hand(&mut self, in_hand: u64) {
@@ -136,6 +148,9 @@ impl AsyncRead for Input<'_> {
         let received = buffer.filled().len() - before;
         add(RECEIVED, received as u64);
         add(READS, u64::from(received > 0));
+        if self.is_from_primary {
+            add(FROM_PRIMARY, received as u64);
+        }
         self.note_in_hand(u64::from(received > 0));
         read
     }

@@ -275,6 +275,7 @@ pub async fn feed(
         let id = [String::new(), format!(" {}", state.id)];
         let line = format!("+CONTINUE{}\r\n", id[usize::from(announced.takes_id)]);
         send(output, &mut line.into_bytes()).await?;
+        output.is_to_replica = true;
         hold(&feed.merge).go_on_at(next);
         first_of(feed.write_waiting(output), feed.collect()).await
     };
@@ -335,6 +336,7 @@ impl Feed {
             let line = format!("+FULLRESYNC {} {}\r\n", state.id, state.last);
             send(output, &mut line.into_bytes()).await?;
         }
+        output.is_to_replica = true;
         let takes_mark = client.announced.takes_mark;
         let sending = async {
             self.write_file(state, takes_mark, output).await?;
