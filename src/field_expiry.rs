@@ -9,7 +9,7 @@ use crate::replicas::field_time;
 use crate::{
     Group, Hash, Item, Key, Locks, NEVER, Outcome, REMOVED_TOGETHER, SYNTAX_ERROR, Table, Value,
     View, WRONG_TYPE, allocated, change_group_at, change_stored, events, fitting, keys, lists, now,
-    read_expiry, replicas, write_integer,
+    read_expiry, replicas, tracking, write_integer,
 };
 
 type Show<'a> = dyn FnMut(&[u8], &[u8]) -> Option<()> + 'a;
@@ -338,6 +338,7 @@ impl Table {
         let after = item.value().first_expiry();
         self.change_field_end(position, before, after);
         self.mark_expired(&key, i64::MAX);
+        tracking::without_client(|| tracking::note_change(self.number, &key));
         events::tell_ended(events::ENDED_FIELDS, self.number, &key);
         if is_told {
             self.note_ended(&key, names);

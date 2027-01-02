@@ -10,10 +10,14 @@ WHOAMI
     (
         "CLIENT",
         "\
+CACHING (YES|NO)
+    Track the keys of the next command with OPTIN, or leave them out with OPTOUT.
 CAPA <option> [<option> ...]
     Note what this client can do. The option REDIRECT shows r in the field capa.
 GETNAME
     Show the name of this connection.
+GETREDIR
+    Show the number of the client that is told of changed keys for this one.
 ID
     Show the number of this connection.
 IMPORT-SOURCE (ON|OFF)
@@ -40,8 +44,10 @@ SETNAME <name>
     Name this connection.
 PAUSE <timeout> [WRITE|ALL]
     Hold the commands of all clients, or only writes, for these milliseconds.
-TRACKING OFF
-    Accept that keys are not tracked, which is always so.
+TRACKING (ON|OFF) [REDIRECT <id>] [BCAST] [PREFIX <prefix> [...]] [OPTIN] [OPTOUT] [NOLOOP]
+    Tell this connection when keys change that it has read, or all keys with a prefix.
+TRACKINGINFO
+    Show how this connection tracks keys.
 UNBLOCK <clientid> [TIMEOUT|ERROR]
     End the waiting command of this client, as if its time was over or with an error.
 UNPAUSE
