@@ -11,7 +11,7 @@ use tokio::net::TcpStream;
 use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
 
-use crate::blocking::{Waiter, Waiting};
+use crate::blocking::{Caller, UNBLOCKED, Waiting};
 use crate::channels::Subscriptions;
 use crate::ending::Ending;
 use crate::measures::hold;
@@ -23,7 +23,7 @@ use crate::{
     database_count, help, missing, parse_number, pause, shorten, show_text,
 };
 
-const SUBCOMMANDS: [(&str, usize); 15] = [
+const SUBCOMMANDS: [(&str, usize); 16] = [
     ("capa", 3),
     ("getname", 2),
     ("help", 2),
@@ -38,6 +38,7 @@ const SUBCOMMANDS: [(&str, usize); 15] = [
     ("setinfo", 4),
     ("setname", 3),
     ("tracking", 3),
+    ("unblock", 3),
     ("unpause", 2),
 ];
 
@@ -53,6 +54,8 @@ const KNOWN_FLAGS: &[u8] = b"bcdehirtuxABEHIMNOPRSTU";
 const END_PAUSE: Duration = Duration::from_millis(1);
 const NO_CLIENT: &str = "-ERR No such client\r\n";
 const REDIRECT: &[u8] = b"r";
+const NOT_AN_ID: &str = "-ERR value is not an integer or out of range\r\n";
+const WRONG_REASON: &str = "-ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR\r\n";
 const BAD_ID: &str = "-ERR client-id should be greater than 0\r\n";
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -66,7 +69,7 @@ pub struct Listed {
     start: Instant,
     task: Arc<OnceLock<AbortHandle>>,
     names: Mutex<[Key; 3]>,
-    waiter: Mutex<Weak<Waiter>>,
+    caller: Mutex<Weak<Caller>>,
     protocol: AtomicU8,
     database: AtomicU8,
     last_use: AtomicU32,
@@ -263,7 +266,7 @@ impl Listed {
             start: Instant::now(),
             task: Arc::default(),
             names: Mutex::default(),
-            waiter: Mutex::default(),
+            caller: Mutex::default(),
             protocol: AtomicU8::new(2),
             database: AtomicU8::new(0),
             last_use: AtomicU32::new(0),
@@ -304,8 +307,16 @@ impl Listed {
         self.set(SUBSCRIBED, counts != [0; 3]);
     }
 
-    pub fn note_waiter(&self, waiter: &Arc<Waiter>) {
-        *hold(&self.waiter) = Arc::downgrade(waiter);
+    pub fn note_caller(&self, caller: &Arc<Caller>) {
+        *hold(&self.caller) = Arc::downgrade(caller);
+    }
+
+    fn unblock(&self, is_error: bool) -> bool {
+        let caller = hold(&self.caller).upgrade();
+        let sender = caller.and_then(|caller| hold(&caller).take());
+        let sender = sender.filter(|sender| !sender.is_closed());
+        let sent = sender.map(|sender| is_error.then(|| sender.send(UNBLOCKED.into())));
+        sent.is_some()
     }
 
     pub fn set(&self, flag: usize, is_on: bool) {
@@ -324,8 +335,8 @@ impl Listed {
         self.is_killed.store(true, Relaxed);
         let task = self.task.get().cloned();
         task.as_ref().inspect(|task| task.abort());
-        let waiter = hold(&self.waiter).upgrade();
-        waiter.inspect(|waiter| waiter.cut());
+        let caller = hold(&self.caller).upgrade();
+        caller.inspect(|caller| drop(hold(caller).take()));
         task
     }
 
@@ -573,7 +584,7 @@ pub fn check(subcommand: &[u8], count: usize) -> Result<&'static str, Vec<u8>> {
     let mut known = SUBCOMMANDS.iter();
     match known.find(|(name, _)| subcommand.eq_ignore_ascii_case(name.as_bytes())) {
         Some((name, expected)) if *expected == count => Ok(name),
-        Some((name @ ("capa" | "tracking" | "list" | "kill" | "pause"), least))
+        Some((name @ ("capa" | "tracking" | "list" | "kill" | "pause" | "unblock"), least))
             if *least < count =>
         {
             Ok(name)
@@ -648,6 +659,10 @@ pub fn run(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Optio
             client.has_paused = true;
             pause::start(&request[2..]).map_err(Into::into)
         }
+        Ok("unblock") => {
+            replies.extend(unblock(&request[2..]).unwrap_or_else(Into::into));
+            return Some(());
+        }
         Ok("unpause") => {
             pause::end();
             Ok(())
@@ -662,6 +677,20 @@ pub fn run(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Optio
         Err(error) => replies.extend(error),
     }
     Some(())
+}
+
+fn unblock(words: &[Key]) -> Result<Vec<u8>, &'static str> {
+    let reason = words.get(1).filter(|_| words.len() == 2);
+    let is_error = match reason.map(|reason| reason.to_ascii_uppercase()) {
+        None => false,
+        Some(reason) if reason == b"TIMEOUT" => false,
+        Some(reason) if reason == b"ERROR" => true,
+        _ => return Err(WRONG_REASON),
+    };
+    let id = parse_number(&words[0], i64::MIN..=i64::MAX).ok_or(NOT_AN_ID)?;
+    let found = hold(&CLIENTS).get(&(id as u64)).cloned();
+    let is_unblocked = found.is_some_and(|client| client.unblock(is_error));
+    Ok(format!(":{}\r\n", u8::from(is_unblocked)).into())
 }
 
 fn kill(words: &[Key], client: &mut Client) -> Result<Vec<u8>, Vec<u8>> {

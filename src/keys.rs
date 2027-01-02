@@ -900,6 +900,21 @@ pub fn remove_all(
     let is_at_once = options
         .iter()
         .any(|option| option.eq_ignore_ascii_case(b"SYNC"));
+    let removed = empty_tables(numbers, held);
+    let freed: usize = removed.iter().map(|contents| contents.0.items.len()).sum();
+    counts::add(FREED_LARGE, u64::from(!is_at_once) * freed as u64);
+    held.let_go();
+    let_others_run(|| drop(removed));
+    replies.extend(b"+OK\r\n");
+    Some(())
+}
+
+pub fn empty_all(held: &mut Locks) {
+    held.note(&[b"FLUSHALL"]);
+    drop(empty_tables(0..DATABASES * SHARDS, held));
+}
+
+fn empty_tables(numbers: Range<usize>, held: &mut Locks) -> Vec<Contents> {
     let mut removed = Vec::new();
     let tables = held.tables.values_mut();
     let tables = tables.filter(|table| numbers.contains(&table.number));
@@ -910,15 +925,10 @@ pub fn remove_all(
         }
         let contents = table.empty();
         table.forget_counts(&contents);
-        let count = contents.0.items.len();
-        table.count_changes(count as i64);
-        counts::add(FREED_LARGE, u64::from(!is_at_once) * count as u64);
+        table.count_changes(contents.0.items.len() as i64);
         removed.push(contents);
     }
-    held.let_go();
-    let_others_run(|| drop(removed));
-    replies.extend(b"+OK\r\n");
-    Some(())
+    removed
 }
 
 fn lock_all_used(databases: Range<usize>, held: &mut Locks) -> Option<bool> {

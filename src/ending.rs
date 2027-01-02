@@ -64,7 +64,7 @@ impl Ending {
             let _ = spawn_blocking(move || end(self.saves, self.gives_way)).await;
         }
         let is_late = self.gives_way && scripts::is_busy();
-        let failed = [NOT_SAVED, scripts::busy_reply().as_bytes()][usize::from(is_late)];
+        let failed = [NOT_SAVED.as_bytes(), scripts::busy_reply().as_bytes()][usize::from(is_late)];
         replies.extend([failed, ABORTED_REPLY][usize::from(held.is_none())]);
     }
 }

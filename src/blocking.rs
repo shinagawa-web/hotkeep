@@ -34,6 +34,7 @@ const NEGATIVE: &str = "-ERR timeout is negative\r\n";
 const NOTHING: [&[u8]; 3] = [b"$-1\r\n", b"*-1\r\n", b"_\r\n"];
 pub const ROLE_CHANGED: &str = "-UNBLOCKED force unblock from blocking operation, \
     instance state changed (master -> replica?)\r\n";
+pub const UNBLOCKED: &str = "-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n";
 const LOOK_PAUSE: Duration = Duration::from_millis(100);
 
 const KINDS: [&str; 4] = ["list", "zset", "group", "stream"];
@@ -46,6 +47,8 @@ thread_local! {
     static READY: RefCell<Vec<(usize, Key)>> = const { RefCell::new(Vec::new()) };
 }
 
+pub type Caller = Mutex<Option<Sender<Vec<u8>>>>;
+
 pub struct Waiter {
     name: Key,
     request: Vec<Key>,
@@ -54,7 +57,7 @@ pub struct Waiter {
     protocol: i64,
     database: usize,
     is_reader: bool,
-    sender: Mutex<Option<Sender<Vec<u8>>>>,
+    caller: Arc<Caller>,
 }
 
 pub struct Waiting {
@@ -116,16 +119,12 @@ impl Table {
 }
 
 impl Waiter {
-    pub fn cut(&self) {
-        hold(&self.sender).take();
-    }
-
     fn is_allowed(&self) -> bool {
         self.kind == "stream" || !is_following()
     }
 
     fn leave(self: &Arc<Waiter>, held: &mut Locks) -> Option<Sender<Vec<u8>>> {
-        let sender = self.sender.lock().ok()?.take();
+        let sender = self.caller.lock().ok()?.take();
         for key in &self.keys {
             let mut table = lock_shard(hash_key(key), held)?;
             table.change_waiters(key, |waiters| {
@@ -419,10 +418,10 @@ pub fn run(
         protocol: client.protocol,
         database: held.database,
         is_reader: client.is_reading && kind == "stream",
-        sender: Mutex::new(Some(sender)),
+        caller: Arc::new(Mutex::new(Some(sender))),
     });
-    client.listed.note_waiter(&waiter);
-    hold(&waiter.sender).take_if(|_| client.listed.is_killed());
+    client.listed.note_caller(&waiter.caller);
+    hold(&waiter.caller).take_if(|_| client.listed.is_killed());
     for key in &waiter.keys {
         let mut table = lock_shard(hash_key(key), held)?;
         table.change_waiters(key, |waiters| waiters.push(waiter.clone()));
