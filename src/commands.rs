@@ -1,8 +1,9 @@
 use std::ops::RangeInclusive;
 
 use crate::{
-    COUNT_LIMIT, Key, Outcome, SYNTAX_ERROR, clients, conditions, find_shard, functions, hash_key,
-    migrate, operating, parse_number, scripts, server, shard_count, sort, streams,
+    COUNT_LIMIT, Key, Outcome, SYNTAX_ERROR, clients, conditions, descriptions, find_shard,
+    functions, hash_key, migrate, operating, parse_number, scripts, server, shard_count, sort,
+    streams,
 };
 use KeyPlaces::{
     AfterStreams, All, AllAfterFirst, AllButLast, AllNotInMulti, AllShards, Counted, CountedPairs,
@@ -675,6 +676,11 @@ pub fn changes_keys(name: &[u8], request: &[Key]) -> bool {
 pub fn is_valid_write(name: &[u8], request: &[Key]) -> bool {
     let is_change = changes_keys(name, request) || functions::is_change(name, request);
     is_change && find_valid(name, request).is_some()
+}
+
+pub fn is_valid_read(name: &[u8], request: &[Key]) -> bool {
+    let shown = show_name(name, request);
+    descriptions::is_read(&String::from_utf8_lossy(&shown)) && find_valid(name, request).is_some()
 }
 
 pub fn is_refused_to_listeners(name: &[u8], request: &[Key]) -> bool {

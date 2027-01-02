@@ -20,7 +20,7 @@ use crate::clients::Client;
 use crate::commands::find_shards;
 use crate::measures::hold;
 use crate::parts::Command;
-use crate::replicas::{first_of, is_following};
+use crate::replicas::{find_redirect, first_of, is_following};
 use crate::sorted_set::read_float;
 use crate::{
     Key, Locks, OUT_OF_MEMORY, Outcome, Table, events, hash_key, is_refused, keys, lists,
@@ -57,6 +57,7 @@ pub struct Waiter {
     protocol: i64,
     database: usize,
     is_reader: bool,
+    can_redirect: bool,
     caller: Arc<Caller>,
 }
 
@@ -119,6 +120,11 @@ impl Table {
 }
 
 impl Waiter {
+    fn describe_new_role(&self) -> String {
+        let redirect = self.can_redirect.then(find_redirect).flatten();
+        redirect.unwrap_or(ROLE_CHANGED.into())
+    }
+
     fn is_allowed(&self) -> bool {
         self.kind == "stream" || !is_following()
     }
@@ -155,7 +161,7 @@ impl Waiting {
             false => self.changed.as_mut().poll(context).map(|()| None),
         });
         let served = match timeout(self.timeout, first_of(receiver, changed)).await {
-            Ok(None) => return ROLE_CHANGED.into(),
+            Ok(None) => return self.waiter.describe_new_role().into(),
             Ok(Some(served)) => served,
             Err(_) => {
                 self.leave();
@@ -418,6 +424,7 @@ pub fn run(
         protocol: client.protocol,
         database: held.database,
         is_reader: client.is_reading && kind == "stream",
+        can_redirect: client.listed.can_redirect(),
         caller: Arc::new(Mutex::new(Some(sender))),
     });
     client.listed.note_caller(&waiter.caller);

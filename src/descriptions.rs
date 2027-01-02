@@ -404,6 +404,12 @@ pub fn find_subcommand(name: &str) -> Option<&'static Subcommand> {
     known.find(|(known, ..)| known == name)
 }
 
+pub fn is_read(name: &str) -> bool {
+    let subcommand = find_subcommand(name).map(|(.., group)| group);
+    let group = subcommand.or_else(|| KNOWN_GROUPS.get(name));
+    group.is_some_and(|[flags, ..]| flags.split(' ').any(|flag| flag == "readonly"))
+}
+
 pub fn list_names() -> impl Iterator<Item = (&'static str, Group)> {
     let commands = KNOWN_GROUPS.iter().map(|(name, group)| (*name, *group));
     let subcommands = KNOWN_SUBCOMMANDS.values().flatten();
