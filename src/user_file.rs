@@ -116,10 +116,7 @@ fn read(path: &str, text: &[u8]) -> Result<Known, String> {
         }
     }
     let errors = reader.errors;
-    errors
-        .is_empty()
-        .then_some(known)
-        .ok_or(errors + UNCHANGED)
+    errors.is_empty().then_some(known).ok_or(errors + UNCHANGED)
 }
 
 /// Takes the users of the file in place of all others. Returns the names of those that are gone.

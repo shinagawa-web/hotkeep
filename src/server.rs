@@ -122,7 +122,10 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
         (b"ACL", b"GETROLE" | b"GETUSER") => 3..=3,
         (b"ACL", b"DELROLE" | b"DELUSER" | b"SETROLE" | b"SETUSER") => 3..=MANY,
         (b"ACL", b"DRYRUN") => 4..=MANY,
-        (b"ACL", b"DIGEST" | b"HELP" | b"LIST" | b"LOAD" | b"ROLES" | b"SAVE" | b"USERS" | b"WHOAMI")
+        (
+            b"ACL",
+            b"DIGEST" | b"HELP" | b"LIST" | b"LOAD" | b"ROLES" | b"SAVE" | b"USERS" | b"WHOAMI",
+        )
         | (b"COMMAND", b"COUNT")
         | (b"COMMAND" | b"CONFIG" | b"MEMORY" | b"OBJECT" | b"PUBSUB", b"HELP")
         | (b"FUNCTION" | b"SCRIPT" | b"XGROUP" | b"XINFO", b"HELP")

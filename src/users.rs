@@ -503,7 +503,12 @@ fn describe_open(kind: &str, word: &Key) -> Vec<u8> {
 fn describe_error(command: &str, rule: &[u8], error: &str) -> Vec<u8> {
     let start = format!("Error in ACL {command} modifier '");
     let end = format!("': {error}");
-    [start.as_bytes(), &*shorten(rule, rule.len()), end.as_bytes()].concat()
+    [
+        start.as_bytes(),
+        &*shorten(rule, rule.len()),
+        end.as_bytes(),
+    ]
+    .concat()
 }
 
 fn reply_error(error: &[u8]) -> Vec<u8> {
