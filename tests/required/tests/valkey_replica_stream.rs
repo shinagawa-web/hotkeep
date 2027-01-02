@@ -623,6 +623,35 @@ fn a_change_of_all_keys_during_the_copy_ends_the_link() {
 }
 
 #[test]
+fn a_message_during_the_copy_comes_after_it() {
+    let server = start_server();
+    let mut connection = server.connect("");
+    if is_valkey(&mut connection) {
+        return;
+    }
+    let text = vec![b'x'; LARGE];
+    for number in 0..40 {
+        let key = format!("large:{number}");
+        connection.send(&request(&[b"SET", key.as_bytes(), &text]));
+        connection.expect_reply(OK);
+    }
+    let mut replica = Replica::connect(&server, "capa eof capa psync2");
+    replica.start_copy();
+    let head = replica.read_line();
+    let mark = head.strip_prefix("$EOF:").unwrap().as_bytes();
+    let mut start = vec![0; 2 * LARGE];
+    replica.stream.read_exact(&mut start).unwrap();
+    run_all(&mut connection, &["PUBLISH news one"]);
+    let mut rest = Vec::new();
+    while !rest.ends_with(mark) {
+        let count = replica.stream.read_until(mark[39], &mut rest).unwrap();
+        assert!(count > 0, "closed");
+    }
+    replica.confirm();
+    while replica.read_change() != "PUBLISH news one" {}
+}
+
+#[test]
 fn a_replica_of_valkey_cannot_take_over_by_failover() {
     let server = start_server();
     let mut connection = server.connect("");
