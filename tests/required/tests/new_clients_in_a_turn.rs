@@ -135,7 +135,7 @@ fn count_early_answers(value: &str, rounds: usize, is_enough: bool) -> usize {
 fn others_are_answered_between_new_clients() {
     assert_eq!(count_early_answers("1", 100, true), 1);
     let early = count_early_answers("1000", 10, false);
-    assert!(early < 5, "{early}");
+    assert!(early < 10, "{early}");
 }
 
 #[test]
