@@ -35,8 +35,8 @@ const CONTAINERS: [&[u8]; 17] = [
     b"XINFO",
 ];
 const MANY: usize = usize::MAX;
-pub const WITHOUT_KEY: [&[u8]; 5] = [b"DOCTOR", b"HELP", b"MALLOC-STATS", b"PURGE", b"STATS"];
-const TAKE_NO_KEYS: [&[u8]; 4] = [b"CLUSTERSCAN", b"SPUBLISH", b"SSUBSCRIBE", b"SUNSUBSCRIBE"];
+const WITHOUT_KEY: [&[u8]; 5] = [b"DOCTOR", b"HELP", b"MALLOC-STATS", b"PURGE", b"STATS"];
+pub const TAKE_NO_KEYS: [&[u8]; 4] = [b"CLUSTERSCAN", b"SPUBLISH", b"SSUBSCRIBE", b"SUNSUBSCRIBE"];
 const NO_KEYS: &str = "-ERR numkeys should be greater than 0\r\n";
 const BAD_COUNT: &str = "-ERR invalid numkeys value or out of range\r\n";
 const UNKNOWN: &str = "-ERR Invalid command specified\r\n";
