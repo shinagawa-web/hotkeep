@@ -1253,12 +1253,6 @@ pub fn end_hold(slots: &[usize], target: Option<Id>) -> Option<()> {
 }
 
 pub fn take_slots(slots: &[usize], staged: slot_moves::Staged, held: &mut Locks) -> Option<()> {
-    let mut state = hold(STATE.get()?);
-    slots.iter().for_each(|slot| {
-        state.lost.remove(slot);
-        state.unowned.remove(slot);
-    });
-    drop(state);
     for slot in slots {
         keys::remove_from(*slot, usize::MAX, held)?;
     }
@@ -1266,11 +1260,19 @@ pub fn take_slots(slots: &[usize], staged: slot_moves::Staged, held: &mut Locks)
         let hash = hash_key(&key);
         lock_shard(hash, held)?.insert_unless_past(hash, key, value, expiry);
     }
-    change(held, |cluster| {
+    let mut state = hold(STATE.get()?);
+    slots.iter().for_each(|slot| {
+        state.lost.remove(slot);
+        state.unowned.remove(slot);
+    });
+    state.note(|cluster| {
         let (me, now) = (cluster.me, now() as u64);
         slots.iter().for_each(|slot| cluster.give(*slot, me, now));
         Some(cluster.tell_all())
-    })
+    })?;
+    let version = state.next.version;
+    drop(state);
+    apply(version, held)
 }
 
 pub fn is_on() -> bool {
