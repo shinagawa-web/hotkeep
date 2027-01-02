@@ -12,7 +12,7 @@ use crate::replicas::Arrived;
 use crate::valkey_file::Entry;
 use crate::{
     BESIDE, DATA, DATABASES, Key, Locks, blocking, cluster, database_count, hash_key, hold, keys,
-    lock_shard, migrate, open, parse_number, replicas, run,
+    lock_shard, migrate, open, parse_number, replicas, room, run, saving,
 };
 
 static TURNS: Turns<()> = Turns::const_new(());
@@ -125,6 +125,8 @@ impl Copy {
             run(b"FUNCTION", &mut request, client, &mut held, &mut reply)?;
             replicas::note_reply(b"FUNCTION", &reply)?;
         }
+        let loaded = databases.iter();
+        saving::note_loaded(loaded.map(|database| room::keys(BESIDE + database)).sum());
         for database in databases {
             keys::exchange(database, BESIDE + database, &mut held)?;
         }
