@@ -1,7 +1,7 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use libc::{RLIMIT_NOFILE, getrlimit, rlimit, setrlimit};
@@ -13,7 +13,7 @@ use tokio::time::timeout;
 use crate::clients::Client;
 use crate::counts::{self, REJECTED, REJECTED_PREFERRED, TOO_LONG};
 use crate::measures::{
-    CLIENT_MEMORY, MOST_CLIENTS, MOST_UNREAD, RESERVED, SETTINGS, Setting, hold,
+    BACKLOG_SIZE, CLIENT_MEMORY, MOST_CLIENTS, MOST_UNREAD, RESERVED, SETTINGS, Setting, hold,
 };
 use crate::{
     MEMORY_LIMIT, Outcome, cluster, is_same, listening, mode, parse_number, read_memory_limit,
@@ -31,6 +31,34 @@ const WRONG_SUBNET: &str = "Invalid IP address or CIDR subnet in priority-subnet
 const LEAST_CLIENT_MEMORY: usize = 128 << 10;
 const WRONG_MEMORY: &str = "argument must be a memory or percent value";
 const TOO_MANY_PERCENT: &str = "percentage argument must be less or equal to 100";
+
+pub const OUTPUT: &str = "client-output-buffer-limit";
+pub const NORMAL: usize = 0;
+pub const OF_REPLICA: usize = 1;
+pub const LISTENING: usize = 2;
+const CLASSES: [&str; 3] = ["normal", "slave", "pubsub"];
+const GUARD: u64 = 32 << 20;
+const WRONG_COUNT: &str = "Wrong number of arguments in buffer limit configuration.";
+const WRONG_CLASS: &str = "Invalid client class specified in buffer limit configuration.";
+const WRONG_SIZE: &str =
+    "Error in hard, soft or soft_seconds setting in buffer limit configuration.";
+
+static OUTPUTS: [[AtomicU64; 3]; 3] = [
+    [const { AtomicU64::new(0) }; 3],
+    [
+        AtomicU64::new(256 << 20),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ],
+    [
+        AtomicU64::new(32 << 20),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ],
+];
+static IS_CHOSEN: AtomicBool = AtomicBool::new(false);
+
+type Output = [Option<[u64; 3]>; 3];
 
 static LOOKS: Semaphore = Semaphore::const_new(16);
 static PREFERRED: Mutex<Preferred> = Mutex::new(Preferred {
@@ -110,6 +138,81 @@ pub fn most_clients() -> usize {
 pub fn most_unread(queued: Option<usize>) -> usize {
     let most = SETTINGS[MOST_UNREAD].get() as usize;
     queued.map_or(usize::MAX - 1, |queued| most.saturating_sub(queued))
+}
+
+fn read_output_limit(words: &[&str; 4]) -> Option<[u64; 3]> {
+    let [_, hard, soft, seconds] = words;
+    let seconds = parse_number(seconds.as_bytes(), 0..=i32::MAX.into())?;
+    let [hard, soft] = [hard, soft].map(|size| read_memory_limit(size));
+    Some([hard? as u64, soft? as u64, seconds as u64])
+}
+
+pub fn read_output(text: &[u8]) -> Outcome<Output> {
+    let text = String::from_utf8_lossy(text).to_lowercase();
+    let words: Vec<_> = text.split(' ').collect();
+    let words = [&words[..], &[]][usize::from(text.is_empty())];
+    let is_whole = words.len().is_multiple_of(4);
+    is_whole.then_some(()).ok_or(WRONG_COUNT)?;
+    let mut read = Output::default();
+    for words in words.as_chunks().0 {
+        let name = [words[0], "slave"][usize::from(words[0] == "replica")];
+        let class = CLASSES.iter().position(|class| *class == name);
+        read[class.ok_or(WRONG_CLASS)?] = Some(read_output_limit(words).ok_or(WRONG_SIZE)?);
+    }
+    Ok(read)
+}
+
+pub fn follow_output(read: Output) {
+    for (limits, read) in OUTPUTS.iter().zip(read) {
+        for (limit, read) in limits.iter().zip(read.into_iter().flatten()) {
+            limit.store(read, Relaxed);
+            IS_CHOSEN.store(true, Relaxed);
+        }
+    }
+}
+
+pub fn is_output_chosen() -> bool {
+    IS_CHOSEN.load(Relaxed)
+}
+
+pub fn outputs() -> [[u64; 3]; 3] {
+    OUTPUTS
+        .each_ref()
+        .map(|limits| limits.each_ref().map(|limit| limit.load(Relaxed)))
+}
+
+pub fn show_output() -> String {
+    let shown = CLASSES.iter().zip(outputs());
+    let shown =
+        shown.map(|(class, [hard, soft, seconds])| format!("{class} {hard} {soft} {seconds}"));
+    shown.collect::<Vec<_>>().join(" ")
+}
+
+fn raise(limit: u64, class: usize) -> usize {
+    let least = match class {
+        OF_REPLICA => SETTINGS[BACKLOG_SIZE].get() as u64,
+        _ => 0,
+    };
+    match limit {
+        0 => usize::MAX,
+        _ => limit.max(least) as usize,
+    }
+}
+
+pub fn most_unsent(class: usize) -> usize {
+    raise(OUTPUTS[class][0].load(Relaxed), class)
+}
+
+pub fn most_waiting(class: usize) -> usize {
+    match class {
+        NORMAL => most_unsent(class).min(GUARD as usize),
+        _ => most_unsent(class),
+    }
+}
+
+pub fn soft_unsent(class: usize) -> (usize, u64) {
+    let [_, soft, seconds] = &OUTPUTS[class];
+    (raise(soft.load(Relaxed), class), seconds.load(Relaxed))
 }
 
 pub fn read_client_memory(text: &[u8]) -> Result<i64, &'static str> {

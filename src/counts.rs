@@ -39,7 +39,8 @@ pub const WRITES: usize = 16;
 pub const WHOLE_SYNCS: usize = 17;
 pub const SHORT_SYNCS: usize = 18;
 pub const REFUSED_SYNCS: usize = 19;
-const TOTALS: usize = 20;
+pub const TOO_SLOW: usize = 20;
+const TOTALS: usize = 21;
 
 pub const KEYS: usize = 0;
 const ENDING: usize = 1;

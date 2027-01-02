@@ -4,9 +4,7 @@ use std::io::{self, ErrorKind, Write};
 use std::ops::Range;
 use std::os::fd::AsFd;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{
-    AtomicBool, AtomicI64, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering::Relaxed,
-};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU16, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -23,9 +21,9 @@ use tokio::task::{AbortHandle, yield_now};
 use tokio::time::{sleep, timeout};
 
 use crate::blocking::Caller;
-use crate::clients::{Client, PRIMARY as FROM_PRIMARY, REPLICA};
+use crate::clients::{Client, PRIMARY as FROM_PRIMARY, Queued, REPLICA, is_first_end};
 use crate::copies::Copy;
-use crate::counts::{self, Input, WHOLE_SYNCS};
+use crate::counts::{self, Input, TOO_SLOW, WHOLE_SYNCS};
 use crate::measures::{FEWEST_REPLICAS, MOST_LAG, SETTINGS};
 use crate::parts::PART_OF_GROUP;
 use crate::reader::Reader;
@@ -33,9 +31,9 @@ use crate::writer::Writer;
 use crate::{
     BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, View, backlog, blocking, bulk, bulks, cluster, commands, database_count, failover,
-    find_shard, functions, hash_key, hold, importing, keys, measures, now, operating, parse_number,
-    pause, random, read_buffered, read_line, read_request, room, saving, send, shard_count,
-    slot_stats, valkey_copy, valkey_feed, valkey_words, values, write_integer,
+    find_shard, functions, hash_key, hold, importing, keys, limits, measures, now, operating,
+    parse_number, pause, random, read_buffered, read_line, read_request, room, saving, send,
+    shard_count, slot_stats, valkey_copy, valkey_feed, valkey_words, values, write_integer,
 };
 
 const REPLICAS_THERE: u8 = 1;
@@ -58,7 +56,6 @@ pub const NOT_APPLIED: &str = "not applied";
 pub const LOGIN_SETTINGS: [&str; 4] = ["masteruser", "primaryuser", "masterauth", "primaryauth"];
 const WITH_WHOLE_VALUES: [&[u8]; 4] = [b"SET", b"MSET", b"RESTORE", b"FUNCTION"];
 const APPLIED_TOGETHER: u64 = 4 * PIECE as u64;
-const QUEUE_LIMIT: usize = 256 * 1024 * 1024;
 pub const POSITION_PAUSE: Duration = Duration::from_secs(1);
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 const COPY_AGAIN_PAUSE: Duration = Duration::from_secs(1);
@@ -102,7 +99,7 @@ pub struct Replica {
     host: String,
     port: String,
     queue: UnboundedSender<Arc<Message>>,
-    waiting: Arc<AtomicUsize>,
+    waiting: Arc<Queued>,
     confirmed: Arc<AtomicU64>,
     heard: Arc<AtomicI64>,
     is_copied: Arc<AtomicBool>,
@@ -112,7 +109,7 @@ pub struct Replica {
 struct Feed {
     id: u64,
     queue: UnboundedReceiver<Arc<Message>>,
-    waiting: Arc<AtomicUsize>,
+    waiting: Arc<Queued>,
     confirmed: Arc<AtomicU64>,
     heard: Arc<AtomicI64>,
     is_copied: Arc<AtomicBool>,
@@ -483,7 +480,8 @@ impl Feed {
     }
 
     fn add_message(&mut self, message: &Message, bytes: &mut Vec<u8>) {
-        self.waiting.fetch_sub(message.bytes.len(), Relaxed);
+        self.waiting[0].fetch_sub(1, Relaxed);
+        self.waiting[1].fetch_sub(message.bytes.len(), Relaxed);
         self.position = message.position;
         self.add(message.databases, &message.bytes, bytes);
     }
@@ -605,10 +603,16 @@ fn send_to_all(
             databases,
             bytes,
         });
+        let most = limits::most_waiting(limits::OF_REPLICA);
         replicas.retain(|_, replica| {
-            let waiting = replica.waiting.fetch_add(length, Relaxed);
+            replica.waiting[0].fetch_add(1, Relaxed);
+            let waiting = replica.waiting[1].fetch_add(length, Relaxed);
             let _ = replica.queue.send(message.clone());
-            waiting <= QUEUE_LIMIT
+            if waiting > most {
+                counts::add(TOO_SLOW, is_first_end(&replica.waiting).into());
+                replica.task.get().inspect(|task| task.abort());
+            }
+            waiting <= most
         });
         sent + length * replicas.len()
     });
@@ -836,6 +840,7 @@ pub async fn feed(
     client.listed.set(REPLICA, true);
     let feed = Feed::new(client.id, host, port, client.task.clone());
     counts::add(WHOLE_SYNCS, 1);
+    client.listed.note_messages(&feed.waiting);
     let (confirmed, heard) = (feed.confirmed.clone(), feed.heard.clone());
     let reading = async {
         loop {

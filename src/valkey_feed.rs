@@ -3,15 +3,15 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem;
 use std::ops::Range;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 use tokio::task::yield_now;
 
 use crate::backlog::{self, State};
-use crate::clients::{Client, REPLICA};
+use crate::clients::{Client, Queued, REPLICA, is_first_end};
 use crate::commands::{self, Shards};
 use crate::counts::{self, REFUSED_SYNCS, SHORT_SYNCS, WHOLE_SYNCS};
 use crate::reader::Reader;
@@ -20,8 +20,8 @@ use crate::valkey_format::add_up;
 use crate::valkey_writer::{find_kind, write_content, write_length, write_text};
 use crate::{
     DATABASES, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
-    database_count, find_shard, find_table, functions, hash_key, hold, keys, now, parse_number,
-    read_buffered, read_request, send, shard_count, writer, wrong_number,
+    database_count, find_shard, find_table, functions, hash_key, hold, keys, limits, now,
+    parse_number, read_buffered, read_request, send, shard_count, writer, wrong_number,
 };
 
 const START: &[u8] = b"VALKEY081";
@@ -30,7 +30,6 @@ const LIBRARY: u8 = 0xf5;
 const END_IN_MILLISECONDS: u8 = 0xfc;
 const DATABASE: u8 = 0xfe;
 const LAST: u8 = 0xff;
-const WAITING_LIMIT: usize = 256 * 1024 * 1024;
 const READ_TOGETHER: usize = 4 * 1024 * 1024;
 const LEAST_FILLER: usize = 20;
 const FILLERS: [&[u8]; 2] = [b"PING", b"TOUCH"];
@@ -83,6 +82,7 @@ struct Merge {
     next: u64,
     raw: Vec<u8>,
     ready: Vec<u8>,
+    waiting: Arc<Queued>,
     debt: usize,
     copied: Vec<Option<u64>>,
     last: Option<u64>,
@@ -264,6 +264,7 @@ pub async fn feed(
     counts::add(REFUSED_SYNCS, u64::from(is_known && next.is_none()));
     counts::add([WHOLE_SYNCS, SHORT_SYNCS][usize::from(next.is_some())], 1);
     let feed = Feed::new(client.id, &state);
+    client.listed.note_messages(&hold(&feed.merge).waiting);
     let writing = async {
         let Some(next) = next else {
             return feed
@@ -424,7 +425,7 @@ impl Feed {
     async fn write_waiting(&self, output: &mut writer::Writer<'_>) -> io::Result<()> {
         self.update(|follower| follower.is_copied = true);
         loop {
-            let mut bytes = mem::take(&mut hold(&self.merge).ready);
+            let mut bytes = hold(&self.merge).take_ready();
             if bytes.is_empty() {
                 self.added.notified().await;
             } else {
@@ -469,6 +470,7 @@ impl Merge {
             next: state.last + 1,
             raw: Vec::new(),
             ready: Vec::new(),
+            waiting: Arc::default(),
             debt: 0,
             copied: vec![None; shard_count()],
             last: None,
@@ -494,6 +496,17 @@ impl Merge {
         self.is_plain = true;
     }
 
+    fn take_ready(&mut self) -> Vec<u8> {
+        let ready = mem::take(&mut self.ready);
+        self.note_ready();
+        ready
+    }
+
+    fn note_ready(&self) {
+        self.waiting[0].store(usize::from(!self.ready.is_empty()), Relaxed);
+        self.waiting[1].store(self.ready.len(), Relaxed);
+    }
+
     fn take(&mut self, bytes: &[u8]) -> Outcome<()> {
         if self.is_plain {
             self.ready.extend(bytes);
@@ -502,7 +515,10 @@ impl Merge {
             self.raw.extend(bytes);
             self.sift()?;
         }
-        let is_short = self.ready.len() <= WAITING_LIMIT;
+        self.note_ready();
+        let is_short = self.ready.len() <= limits::most_waiting(limits::OF_REPLICA);
+        let is_counted = !is_short && is_first_end(&self.waiting);
+        counts::add(counts::TOO_SLOW, is_counted.into());
         is_short.then_some(()).ok_or(TOO_SLOW)
     }
 

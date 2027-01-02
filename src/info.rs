@@ -208,6 +208,7 @@ fn describe_stats() -> Option<String> {
         whole_syncs,
         short_syncs,
         refused_syncs,
+        too_slow,
     ] = counts::totals().map(|total| total.to_string());
     let [channels, patterns, sharded] = channels::count().map(|count| count.to_string());
     let [_, read_keys, read_pairs, prefixes] = tracking::count().map(|count| count.to_string());
@@ -234,6 +235,7 @@ fn describe_stats() -> Option<String> {
         ("evicted_keys", evicted),
         ("evicted_clients", evicted_clients),
         ("client_query_buffer_limit_disconnections", too_long),
+        ("client_output_buffer_limit_disconnections", too_slow),
         ("keyspace_hits", hits),
         ("keyspace_misses", misses),
         ("pubsub_channels", channels),

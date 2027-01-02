@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::io;
 use std::mem::size_of;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
@@ -18,7 +19,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::blocking::{Caller, UNBLOCKED, Waiting};
 use crate::channels::{Inbox, Subscriptions};
-use crate::counts::{self, EVICTED_CLIENTS};
+use crate::counts::{self, EVICTED_CLIENTS, TOO_SLOW};
 use crate::ending::Ending;
 use crate::forwarding::Forwarding;
 use crate::measures::{IDLE_TIME, SETTINGS, hold};
@@ -97,6 +98,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static CLIENTS: Mutex<BTreeMap<u64, Arc<Listed>>> = Mutex::new(BTreeMap::new());
 static PREFERRED: AtomicUsize = AtomicUsize::new(0);
 
+pub type Queued = [AtomicUsize; 3];
+
 pub struct Listed {
     id: u64,
     address: SocketAddr,
@@ -119,12 +122,13 @@ pub struct Listed {
     is_protected: AtomicBool,
     can_redirect: AtomicBool,
     sizes: [AtomicUsize; 13],
-    messages: Mutex<Weak<[AtomicUsize; 2]>>,
+    messages: Mutex<Weak<Queued>>,
     redirection: AtomicI64,
     pub inbox: Mutex<Inbox>,
     is_offered: AtomicBool,
     moved: AtomicUsize,
     last_move: AtomicU32,
+    slow_since: AtomicU64,
     waker: OnceLock<Waker>,
     user: Mutex<Key>,
 }
@@ -388,6 +392,7 @@ impl Listed {
             is_offered: AtomicBool::new(false),
             moved: AtomicUsize::new(0),
             last_move: AtomicU32::new(0),
+            slow_since: AtomicU64::new(u64::MAX),
             waker: OnceLock::new(),
             user: Mutex::new(Key::from(*b"default")),
         }
@@ -464,7 +469,7 @@ impl Listed {
         self.note(WORDS, request.iter().map(|word| word.len()).sum());
     }
 
-    pub fn note_messages(&self, waiting: &Arc<[AtomicUsize; 2]>) {
+    pub fn note_messages(&self, waiting: &Arc<Queued>) {
         *hold(&self.messages) = Arc::downgrade(waiting);
     }
 
@@ -591,12 +596,45 @@ impl Listed {
         kind.map_or("normal", |(_, kind)| kind)
     }
 
+    fn class(&self) -> usize {
+        match self.kind() {
+            "replica" => limits::OF_REPLICA,
+            "pubsub" => limits::LISTENING,
+            _ => limits::NORMAL,
+        }
+    }
+
+    pub fn check_unsent(&self, length: usize) -> io::Result<()> {
+        if length > limits::most_unsent(self.class()) {
+            counts::add(TOO_SLOW, 1);
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(())
+    }
+
+    fn is_too_slow(&self) -> bool {
+        let class = self.class();
+        let messages = hold(&self.messages).upgrade();
+        let queued = messages
+            .as_ref()
+            .map_or(0, |queued| queued[1].load(Relaxed));
+        let (most, seconds) = limits::soft_unsent(class);
+        let unsent = self.size(UNSENT) + queued;
+        let now = self.age();
+        let since = [u64::MAX, self.slow_since.load(Relaxed).min(now)];
+        let since = since[usize::from(unsent > most)];
+        self.slow_since.store(since, Relaxed);
+        let is_slow =
+            unsent > limits::most_unsent(class) || since < u64::MAX && now - since >= seconds;
+        is_slow && messages.is_none_or(|queued| is_first_end(&queued))
+    }
+
     fn find_sizes(&self) -> [usize; 9] {
         let sizes = [UNREAD, FREE, WORDS, QUEUED_MEMORY, UNSENT, ROOM];
         let [unread, free, words, queued, unsent, room] = sizes.map(|size| self.size(size));
         let room = room.max(unsent);
         let messages = hold(&self.messages).upgrade();
-        let [count, messages] = messages.map_or([0; 2], |waiting| {
+        let [count, messages, _] = messages.map_or([0; 3], |waiting| {
             waiting.each_ref().map(|part| part.load(Relaxed))
         });
         let more = unsent.saturating_sub(REPLY_BUFFER);
@@ -898,6 +936,22 @@ pub fn evict() {
         total -= size;
         one.kill();
         counts::add(EVICTED_CLIENTS, 1);
+    }
+}
+
+pub fn is_first_end(queued: &Queued) -> bool {
+    queued[2].swap(1, Relaxed) == 0
+}
+
+pub fn end_slow() {
+    if limits::is_output_chosen() {
+        let clients = hold(&CLIENTS);
+        let others = clients.values();
+        let others = others.filter(|one| !one.is_killed() && !one.has(PRIMARY));
+        for one in others.filter(|one| one.is_too_slow()) {
+            one.kill();
+            counts::add(TOO_SLOW, 1);
+        }
     }
 }
 

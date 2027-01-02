@@ -40,6 +40,9 @@ impl AsyncWrite for Writer<'_> {
         }
         let unsent = bytes.len() * usize::from(written.is_pending());
         self.listed.note(UNSENT, unsent);
+        if unsent > 0 {
+            self.listed.check_unsent(unsent)?;
+        }
         written
     }
 
