@@ -19,7 +19,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::cluster_state::{Cluster, HOLD, Id, Letter, Message, Open, Place};
 use crate::commands::TAKE_NO_KEYS;
-use crate::measures::hold;
+use crate::measures::{NODE_TIMEOUT, SETTINGS, hold};
 use crate::slots::{SLOTS, find_slot};
 use crate::{
     Key, Locks, NOT_A_NUMBER, Outcome, PASSWORD, SHARDS, SYNTAX_ERROR, blocking, bulk, bulks,
@@ -70,7 +70,14 @@ const BAD_ACTION: &str = "-ERR Invalid CLUSTER SETSLOT action or number of argum
 static IS_ON: AtomicBool = AtomicBool::new(false);
 static IS_HOLDING: AtomicBool = AtomicBool::new(false);
 static CONTACT_UNTIL: AtomicU64 = AtomicU64::new(0);
-static TIMEOUT: AtomicU64 = AtomicU64::new(0);
+pub static NEEDS_ALL_SLOTS: Switch = Switch {
+    name: "cluster-require-full-coverage",
+    is_on: AtomicBool::new(true),
+};
+pub static JOINS_TAKERS: Switch = Switch {
+    name: "cluster-allow-replica-migration",
+    is_on: AtomicBool::new(true),
+};
 static OWNERS: [AtomicU8; SLOTS] = [const { AtomicU8::new(NOBODY) }; SLOTS];
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static WRITING: Mutex<()> = Mutex::new(());
@@ -91,6 +98,7 @@ const LINK_REST: Duration = Duration::from_secs(60);
 const LINK_REST_WHEN_DOWN: Duration = Duration::from_secs(1);
 const LINK_BYTES: usize = 32 << 20;
 const WAITING_BYTES: usize = 64 << 20;
+const LONGEST_TIMEOUT: u64 = u32::MAX as u64;
 const LETTER_COST: usize = 100;
 const SLOTS_AT_ONCE: usize = 64;
 const REMOVED_TOGETHER: usize = 256;
@@ -99,9 +107,11 @@ const REMOVE_PAUSE: Duration = Duration::from_micros(50);
 pub struct Settings {
     pub bus_port: Option<u16>,
     pub file: String,
-    pub timeout: u64,
-    pub needs_all_slots: bool,
-    pub joins_takers: bool,
+}
+
+pub struct Switch {
+    name: &'static str,
+    is_on: AtomicBool,
 }
 
 #[derive(Clone, Default)]
@@ -160,6 +170,42 @@ struct ShownLink {
     events: &'static str,
     allocated: usize,
     used: usize,
+}
+
+impl Switch {
+    pub fn set(&self, is_on: bool) {
+        self.is_on.store(is_on, Relaxed);
+    }
+
+    fn is_on(&self) -> bool {
+        self.is_on.load(Relaxed)
+    }
+
+    pub fn show(&self) -> String {
+        ["no", "yes"][usize::from(self.is_on())].into()
+    }
+}
+
+pub fn find_switch(name: &str) -> Option<&'static Switch> {
+    let mut switches = [&NEEDS_ALL_SLOTS, &JOINS_TAKERS].into_iter();
+    switches.find(|switch| switch.name == name)
+}
+
+pub fn read_switch(text: &[u8]) -> Result<bool, &'static str> {
+    let is_on = text.eq_ignore_ascii_case(b"yes");
+    let is_known = is_on || text.eq_ignore_ascii_case(b"no");
+    is_known
+        .then_some(is_on)
+        .ok_or("argument must be 'yes' or 'no'")
+}
+
+fn find_timeout() -> u64 {
+    let timeout = SETTINGS[NODE_TIMEOUT].get() as u64;
+    timeout.min(LONGEST_TIMEOUT)
+}
+
+pub fn follow_settings(held: &mut Locks) -> Option<()> {
+    is_on().then(|| change(held, |_| Some(Vec::new())))?
 }
 
 impl Queue {
@@ -225,6 +271,9 @@ impl Incoming {
 
 impl State {
     fn note(&mut self, work: impl FnOnce(&mut Cluster) -> Option<Vec<Letter>>) -> Option<()> {
+        self.cluster.timeout = find_timeout();
+        self.cluster.needs_all_slots = NEEDS_ALL_SLOTS.is_on();
+        self.cluster.joins_takers = JOINS_TAKERS.is_on();
         let letters = work(&mut self.cluster)?;
         self.renew();
         IS_HOLDING.fetch_or(self.cluster.is_holding(), Relaxed);
@@ -470,9 +519,9 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
     let time = now() as u64;
     let cluster = Cluster::load(
         &saved,
-        settings.timeout,
-        settings.needs_all_slots,
-        settings.joins_takers,
+        find_timeout(),
+        NEEDS_ALL_SLOTS.is_on(),
+        JOINS_TAKERS.is_on(),
         time,
     );
     let mut cluster = cluster.ok_or("the file of the cluster cannot be read")?;
@@ -510,23 +559,22 @@ pub fn start(port: u16, settings: Settings) -> crate::Result<Runtime> {
     state.mine = state.saved.mine.clone();
     state.settle(1);
     CONTACT_UNTIL.store(state.cluster.contact_until(), Relaxed);
-    TIMEOUT.store(settings.timeout, Relaxed);
     drop(state);
     IS_ON.store(true, Relaxed);
     drop(entered);
-    let pause = Duration::from_millis((settings.timeout / 10).clamp(1, LONGEST_BEAT));
-    runtime.spawn(beat(pause));
+    runtime.spawn(beat());
     Ok(runtime)
 }
 
-async fn beat(pause: Duration) {
+async fn beat() {
     loop {
         let offset = replicas::find_offset();
         step(|cluster| {
             cluster.offset = offset;
             Some(cluster.tick(now() as u64))
         });
-        sleep(pause).await;
+        let pause = (find_timeout() / 10).clamp(1, LONGEST_BEAT);
+        sleep(Duration::from_millis(pause)).await;
     }
 }
 
@@ -870,7 +918,7 @@ pub fn check_keys(
     let is_readable = !changes_data && (is_followed || state == HELD);
     let delay = *held.delay.get_or_insert_with(find_delay);
     let is_late = delay > 0 && (changes_data || scripts::may_write(name));
-    let is_late = is_late || delay > TIMEOUT.load(Relaxed);
+    let is_late = is_late || delay > find_timeout();
     if is_late && state != NOBODY && !is_for_shard {
         return Some(Err(DOWN.into()));
     }

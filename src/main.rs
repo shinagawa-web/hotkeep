@@ -2476,9 +2476,6 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
     let mut settings = cluster::Settings {
         bus_port: None,
         file: "nodes.conf".into(),
-        timeout: 15_000,
-        needs_all_slots: true,
-        joins_takers: true,
     };
     let mut addresses = vec![IpAddr::from(Ipv4Addr::LOCALHOST)];
     for words in arguments.chunk_by(|_, word| !word.starts_with("--")) {
@@ -2496,7 +2493,10 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
         match name.as_str() {
             "--port" => port = Some(value.parse().ok()?),
             "--cluster-port" => settings.bus_port = Some(value.parse().ok()?),
-            "--cluster-node-timeout" => settings.timeout = value.parse::<u32>().ok()?.into(),
+            "--cluster-node-timeout" => {
+                let timeout = value.parse::<u32>().ok()?.into();
+                measures::SETTINGS[measures::NODE_TIMEOUT].set(timeout);
+            }
             "--maxmemory-policy" => {
                 POLICY.store(read_memory_policy(value.as_bytes()).ok()?, Relaxed);
             }
@@ -2518,8 +2518,9 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
                     operating::DEBUG_ALLOWED.get_or_init(|| ());
                 }
                 is_cluster |= words == ["--cluster-enabled", "yes"];
-                settings.needs_all_slots &= words != ["--cluster-require-full-coverage", "no"];
-                settings.joins_takers &= words != ["--cluster-allow-replica-migration", "no"];
+                if let Some(switch) = cluster::find_switch(&name[2..]) {
+                    switch.set(value == "yes");
+                }
             }
         }
     }

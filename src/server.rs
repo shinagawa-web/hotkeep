@@ -17,9 +17,11 @@ use crate::{
 
 const MANY: usize = usize::MAX;
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 16] = [
+const OTHER_SETTINGS: [&str; 18] = [
     "appendonly",
+    "cluster-allow-replica-migration",
     "cluster-databases",
+    "cluster-require-full-coverage",
     "databases",
     "dir",
     "import-mode",
@@ -224,7 +226,9 @@ fn memory(
 fn read_setting(name: &str) -> String {
     match name {
         "appendonly" => "no".into(),
+        "cluster-allow-replica-migration" => cluster::JOINS_TAKERS.show(),
         "cluster-databases" => "1".into(),
+        "cluster-require-full-coverage" => cluster::NEEDS_ALL_SLOTS.show(),
         "databases" => database_count().to_string(),
         "dir" => {
             let directory = env::current_dir().unwrap_or_default();
