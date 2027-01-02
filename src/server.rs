@@ -388,6 +388,9 @@ pub fn run(
         (b"CLUSTER", b"FLUSHSLOT", [_, word, words @ ..]) if cluster::is_on() => {
             slot_commands::flush(word, words, held, replies)?
         }
+        (b"CLUSTER", b"SLOT-STATS", [_, word, words @ ..]) if cluster::is_on() => {
+            slot_commands::show_stats(word, words, protocol, held, replies)?
+        }
         (b"CLUSTER", subcommand, [_, _, words @ ..]) => {
             cluster::run(subcommand, words, protocol, held, replies)?
         }

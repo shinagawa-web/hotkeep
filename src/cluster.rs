@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::mem;
 use std::net::{IpAddr, Ipv6Addr};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -718,6 +718,11 @@ fn find_server(slot: usize) -> Option<u8> {
     let is_open = state.cluster.open.contains_key(&(slot as u16));
     let other = [ELSEWHERE, TAKING][usize::from(is_open)];
     Some([HERE, other][usize::from(state.ends_channels(slot))])
+}
+
+pub fn list_served(slots: RangeInclusive<usize>) -> Option<Vec<usize>> {
+    let state = STATE.get()?.lock().ok()?;
+    Some(slots.filter(|slot| !state.ends_channels(*slot)).collect())
 }
 
 fn is_giving(slot: usize) -> Option<bool> {
