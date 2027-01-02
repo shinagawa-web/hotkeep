@@ -58,6 +58,7 @@ static IS_SAVED: AtomicBool = AtomicBool::new(true);
 static WAS_EMPTIED: AtomicBool = AtomicBool::new(false);
 static SAVED_CHANGES: AtomicU64 = AtomicU64::new(0);
 static HELD_FOR: AtomicU64 = AtomicU64::new(0);
+static SAVES: AtomicU64 = AtomicU64::new(0);
 static COPIED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static NAME: Mutex<Option<String>> = Mutex::new(None);
 static POINTS: Mutex<Points> = Mutex::new(Vec::new());
@@ -194,6 +195,7 @@ impl Saving {
         File::open(".")?.sync_all()?;
         SAVED_AT.store(now() / 1000, Relaxed);
         SAVED_CHANGES.store(self.changes, Relaxed);
+        SAVES.fetch_add(1, Relaxed);
         Ok(())
     }
 }
@@ -362,6 +364,10 @@ pub fn last_time() -> i64 {
     SAVED_AT.load(Relaxed)
 }
 
+pub fn forget_count() {
+    SAVES.store(0, Relaxed);
+}
+
 pub fn last_hold() -> u64 {
     HELD_FOR.load(Relaxed)
 }
@@ -373,6 +379,7 @@ pub fn describe() -> String {
     [
         "# Persistence".into(),
         "loading:0".into(),
+        "async_loading:0".into(),
         format!("rdb_changes_since_last_save:{changes}"),
         format!("rdb_bgsave_in_progress:{}", i32::from(is_running)),
         format!("rdb_last_save_time:{}", last_time()),
@@ -385,8 +392,12 @@ pub fn describe() -> String {
             "rdb_current_bgsave_time_sec:{}",
             [-1, seconds][usize::from(is_running)]
         ),
+        format!("rdb_saves:{}", SAVES.load(Relaxed)),
         "aof_enabled:0".into(),
         "aof_rewrite_in_progress:0".into(),
+        "aof_rewrite_scheduled:0".into(),
+        "aof_last_rewrite_time_sec:-1".into(),
+        "aof_current_rewrite_time_sec:-1".into(),
         "aof_last_bgrewrite_status:ok".into(),
         "aof_last_write_status:ok\r\n".into(),
     ]

@@ -1,10 +1,13 @@
 use std::ffi::CStr;
+use std::fs;
 use std::ptr::null_mut;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use tikv_jemalloc_ctl::{stats, stats_print};
+use tikv_jemalloc_ctl::{stats, stats_print, version};
 
 use self::Figure::{Bytes, Database, Part};
+use crate::counts::{Memory, shorten_size};
 use crate::{
     DATA, ENTRY_MEMORY, EXPIRY_MEMORY, backlog, bulk, clients, counts, database_count, functions,
     scripts, show_text, write_integer,
@@ -28,6 +31,8 @@ const ISSUES: &str = "Sam, I detected a few issues in this hotkeep instance memo
 const ADVICE: &str = "I'm here to keep you safe, Sam. I want to help you.\n";
 
 static AT_START: AtomicUsize = AtomicUsize::new(0);
+static OF_MACHINE: LazyLock<usize> = LazyLock::new(|| read_machine().unwrap_or_default());
+static ALLOCATOR: LazyLock<String> = LazyLock::new(name_allocator);
 
 enum Figure {
     Bytes(&'static str, isize),
@@ -53,6 +58,20 @@ pub fn note_start() {
     AT_START.store(used.unwrap_or_default(), Relaxed);
 }
 
+fn name_allocator() -> String {
+    let whole = version::read().unwrap_or_default();
+    let number = whole.split('-').next().unwrap_or_default();
+    format!("jemalloc-{number}")
+}
+
+fn read_machine() -> Option<usize> {
+    let text = fs::read_to_string("/proc/meminfo").ok()?;
+    let mut words = text
+        .split_whitespace()
+        .skip_while(|word| *word != "MemTotal:");
+    Some(words.nth(1)?.parse::<usize>().ok()? * 1024)
+}
+
 fn divide(one: usize, other: usize) -> f64 {
     one as f64 / other.max(1) as f64
 }
@@ -62,8 +81,7 @@ fn subtract(one: usize, other: usize) -> isize {
 }
 
 impl Figures {
-    fn measure() -> Option<Figures> {
-        let memory = counts::measure_memory()?;
+    fn measure(memory: &Memory) -> Option<Figures> {
         let opened = (0..database_count()).filter(|database| DATA[*database].get().is_some());
         let counted = opened.map(|database| (database, counts::count_keys(database)));
         let [_, _, functions] = functions::count_known()?;
@@ -81,18 +99,63 @@ impl Figures {
         })
     }
 
+    fn for_databases(&self) -> impl Iterator<Item = (usize, [usize; 2])> {
+        self.databases.iter().map(|(database, [keys, ending])| {
+            let sizes = [keys * ENTRY_MEMORY, ending * EXPIRY_MEMORY];
+            (*database, sizes)
+        })
+    }
+
+    fn overhead(&self) -> usize {
+        let [clients, replicas] = self.clients;
+        let [_, scripts] = self.scripts;
+        let for_keys = self.for_databases().flat_map(|(_, sizes)| sizes);
+        let start = AT_START.load(Relaxed);
+        let other = start + self.backlog + replicas + clients + scripts + self.functions;
+        other + for_keys.sum::<usize>()
+    }
+
+    fn describe(&self) -> Vec<(&'static str, String)> {
+        let start = AT_START.load(Relaxed);
+        let [clients, replicas] = self.clients;
+        let overhead = self.overhead();
+        let held = self.used.saturating_sub(overhead);
+        let grown = self.used.saturating_sub(start);
+        let percent = |one, other| format!("{:.2}%", 100.0 * divide(one, other));
+        let ratio = |one, other| format!("{:.2}", divide(one, other));
+        let more = |one, other| subtract(one, other).to_string();
+        vec![
+            ("used_memory_peak_perc", percent(self.used, self.peak)),
+            ("used_memory_overhead", overhead.to_string()),
+            ("used_memory_startup", start.to_string()),
+            ("used_memory_dataset", held.to_string()),
+            ("used_memory_dataset_perc", percent(held, grown)),
+            ("allocator_allocated", self.used.to_string()),
+            ("allocator_active", self.active.to_string()),
+            ("allocator_resident", self.mapped.to_string()),
+            ("total_system_memory", OF_MACHINE.to_string()),
+            ("total_system_memory_human", shorten_size(*OF_MACHINE)),
+            ("allocator_frag_ratio", ratio(self.active, self.used)),
+            ("allocator_frag_bytes", more(self.active, self.used)),
+            ("allocator_rss_ratio", ratio(self.mapped, self.active)),
+            ("allocator_rss_bytes", more(self.mapped, self.active)),
+            ("rss_overhead_ratio", ratio(self.resident, self.mapped)),
+            ("rss_overhead_bytes", more(self.resident, self.mapped)),
+            ("mem_fragmentation_bytes", more(self.resident, self.used)),
+            ("mem_replication_backlog", self.backlog.to_string()),
+            ("mem_clients_slaves", replicas.to_string()),
+            ("mem_clients_normal", clients.to_string()),
+            ("mem_aof_buffer", "0".into()),
+            ("mem_allocator", ALLOCATOR.clone()),
+        ]
+    }
+
     fn list(&self) -> Vec<Figure> {
         let start = AT_START.load(Relaxed);
         let [clients, replicas] = self.clients;
         let [_, scripts] = self.scripts;
         let keys = self.databases.iter().map(|(_, [keys, _])| keys).sum();
-        let of_databases = self.databases.iter().map(|(database, [keys, ending])| {
-            let sizes = [keys * ENTRY_MEMORY, ending * EXPIRY_MEMORY];
-            (*database, sizes)
-        });
-        let for_keys = of_databases.clone().flat_map(|(_, sizes)| sizes);
-        let other = start + self.backlog + replicas + clients + scripts + self.functions;
-        let overhead = other + for_keys.sum::<usize>();
+        let overhead = self.overhead();
         let held = self.used.saturating_sub(overhead);
         let grown = self.used.saturating_sub(start);
         let bytes = |name, size: usize| Bytes(name, size as isize);
@@ -111,7 +174,10 @@ impl Figures {
             bytes("lua.caches", scripts),
             bytes("functions.caches", self.functions),
         ];
-        figures.extend(of_databases.map(|(database, sizes)| Database(database, sizes)));
+        figures.extend(
+            self.for_databases()
+                .map(|(database, sizes)| Database(database, sizes)),
+        );
         figures.extend([
             bytes("overhead.db.hashtable.lut", 0),
             bytes("overhead.db.hashtable.rehashing", 0),
@@ -207,6 +273,10 @@ impl Figures {
     }
 }
 
+pub fn describe(memory: &Memory) -> Option<Vec<(&'static str, String)>> {
+    Some(Figures::measure(memory)?.describe())
+}
+
 fn show_part(part: f64, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     if protocol == 3 {
         replies.extend(format!(",{part}\r\n").into_bytes());
@@ -241,6 +311,10 @@ fn show_figures(figures: &[Figure], protocol: i64, replies: &mut Vec<u8>) -> Opt
     Some(())
 }
 
+fn measure() -> Option<Figures> {
+    Figures::measure(&counts::measure_memory()?)
+}
+
 fn purge() -> &'static [u8] {
     // The number stands for all arenas. The call takes no value and gives none.
     let code = unsafe {
@@ -251,8 +325,8 @@ fn purge() -> &'static [u8] {
 
 pub fn run(subcommand: &[u8], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     match subcommand {
-        b"STATS" => show_figures(&Figures::measure()?.list(), protocol, replies),
-        b"DOCTOR" => show_text(&Figures::measure()?.find_issues(), protocol, replies),
+        b"STATS" => show_figures(&measure()?.list(), protocol, replies),
+        b"DOCTOR" => show_text(&measure()?.find_issues(), protocol, replies),
         b"PURGE" => {
             replies.extend(purge());
             Some(())

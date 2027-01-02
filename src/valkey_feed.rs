@@ -13,6 +13,7 @@ use tokio::task::yield_now;
 use crate::backlog::{self, State};
 use crate::clients::{Client, REPLICA};
 use crate::commands::{self, Shards};
+use crate::counts::{self, REFUSED_SYNCS, SHORT_SYNCS, WHOLE_SYNCS};
 use crate::reader::Reader;
 use crate::replicas::{CONFIRMED, first_of, new_name, show_once, write_request};
 use crate::valkey_format::add_up;
@@ -259,6 +260,9 @@ pub async fn feed(
     wait_for_earlier().ok_or("a lock is lost")?;
     let state = backlog::state().ok_or("no list of changes")?;
     let next = asked.find_next(&state);
+    let is_known = !asked.id.is_empty() && *asked.id != *b"?";
+    counts::add(REFUSED_SYNCS, u64::from(is_known && next.is_none()));
+    counts::add([WHOLE_SYNCS, SHORT_SYNCS][usize::from(next.is_some())], 1);
     let feed = Feed::new(client.id, &state);
     let writing = async {
         let Some(next) = next else {
