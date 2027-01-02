@@ -106,7 +106,7 @@ const USED: &str = "\
     cluster-slot-migration-log-max-len cluster-slot-stats-enabled commandlog-execution-slower-than \
     commandlog-large-reply-max-len commandlog-large-request-max-len commandlog-reply-larger-than \
     commandlog-request-larger-than commandlog-slow-execution-max-len dbfilename dir \
-    enable-debug-command hotkeys-sampling-percentage hotkeys-top-k import-mode \
+    enable-debug-command hll-sparse-max-bytes hotkeys-sampling-percentage hotkeys-top-k import-mode \
     latency-monitor-threshold latency-tracking latency-tracking-info-percentiles \
     lazyfree-lazy-expire lazyfree-lazy-server-del lazyfree-lazy-user-flush lfu-decay-time \
     lfu-log-factor logfile lua-time-limit masterauth masteruser maxclients maxclients-reserved \
@@ -134,7 +134,7 @@ const UNUSED: &str = "\
     crash-memcheck-enabled disable-thp dual-channel-replication-enabled \
     forkless-infrastructure-enabled forkless-policy hash-max-listpack-entries \
     hash-max-listpack-value hash-max-ziplist-entries hash-max-ziplist-value hash-seed \
-    hide-user-data-from-log hll-sparse-max-bytes hotkeys-window-seconds hz ignore-warnings \
+    hide-user-data-from-log hotkeys-window-seconds hz ignore-warnings \
     io-threads jemalloc-bg-thread lazyfree-lazy-eviction lazyfree-lazy-user-del \
     list-compress-depth list-max-listpack-size list-max-ziplist-size log-format \
     log-timestamp-format loglevel max-new-connections-per-cycle max-new-tls-connections-per-cycle \
