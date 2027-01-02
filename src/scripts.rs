@@ -327,6 +327,7 @@ struct Run<'a> {
     in_one_slot: bool,
     first_slot: Option<usize>,
     slot: Option<usize>,
+    is_bound: bool,
     strays: bool,
     may_stray: bool,
     has_changed: bool,
@@ -1105,6 +1106,7 @@ pub fn run(
             in_one_slot: script.in_one_slot && cluster::is_on(),
             first_slot: slot,
             slot,
+            is_bound: true,
             strays: false,
             may_stray: !script.names_all_keys,
             has_changed: false,
@@ -1426,6 +1428,8 @@ impl Run<'_> {
             && let Some(keys) = commands::find_valid_keys(name, request)
         {
             let keys: Vec<_> = keys.collect();
+            let binds = self.in_one_slot && !keys.is_empty();
+            let is_bound = mem::replace(&mut self.is_bound, binds);
             let changes_data = commands::is_write(name);
             let is_reading = self.client.is_reading;
             let checked = cluster::check_keys(
@@ -1441,10 +1445,13 @@ impl Run<'_> {
             let error = checked.err();
             let error = error.filter(|error| (error != cluster::HELD_BACK) | !is_early);
             error.map_or(Ok(()), |error| Err(explain(&error, name)))?;
+            let slot = keys.first().map(|key| find_slot(key)).or(self.slot);
+            let is_other = self.slot.is_some() && slot != self.slot;
+            let is_strange = is_bound && is_other && slot.is_some_and(cluster::is_leaving);
+            (!is_strange).then_some(()).ok_or(NOT_LOCAL)?;
             let is_held = migrate::holds(name, request, self.held);
             (!is_held).then_some(()).ok_or(TRY_LATER)?;
-            let slot = keys.first().map(|key| find_slot(key)).or(self.slot);
-            let is_other = self.in_one_slot && self.slot.is_some() && slot != self.slot;
+            let is_other = self.in_one_slot && is_other;
             let changes_data = named.is_write || SPREADING_COMMANDS.contains(&name);
             let is_refused = self.reads_only && changes_data;
             let refused = [OTHER_SLOT, ONLY_READS][usize::from(is_refused)];

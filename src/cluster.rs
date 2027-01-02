@@ -686,6 +686,10 @@ pub fn is_here(slot: usize) -> bool {
     [HERE, GIVING, HELD].contains(&OWNERS[slot].load(Relaxed))
 }
 
+pub fn is_leaving(slot: usize) -> bool {
+    OWNERS[slot].load(Relaxed) == GIVING
+}
+
 pub fn is_unheld(slot: Option<usize>) -> bool {
     slot.is_some_and(|slot| OWNERS[slot].load(Relaxed) == HERE)
 }
