@@ -1,3 +1,6 @@
+mod dumps;
+mod values;
+
 use std::env;
 use std::io::{ErrorKind, Read, Result, Write};
 use std::net::Shutdown;
@@ -7,12 +10,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{scope, sleep};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use support::{request, server_reserved_memory, shared};
+use values::restore_and_use;
 
 const WORKERS: usize = 32;
 const INPUT_LIMIT: usize = 256 * 1024;
 const MEMORY_PER_BYTE: usize = 12;
 const MEMORY_LIMIT: usize = WORKERS * INPUT_LIMIT * MEMORY_PER_BYTE;
 const LINE_LIMIT: usize = 65536;
+const MOST_VALUES: usize = 64;
 const PAUSE: Duration = Duration::from_millis(1);
 const CHECK_PAUSE: Duration = Duration::from_millis(100);
 const BYTES: &[u8] = b"0123456789-+ \r\n*$x\0'\"\\\xff";
@@ -69,6 +74,7 @@ struct Random(u64);
 
 struct Run {
     seed: u64,
+    values: AtomicUsize,
     inputs: Mutex<Vec<Vec<u8>>>,
     count: AtomicUsize,
     sent: AtomicUsize,
@@ -195,6 +201,12 @@ fn any_input(random: &mut Random) -> Vec<u8> {
     input
 }
 
+fn many_values(run: &Run, random: &mut Random) -> Vec<u8> {
+    let count = 1 + random.below(MOST_VALUES);
+    run.values.fetch_add(count, Ordering::Relaxed);
+    (0..count).flat_map(|_| restore_and_use(random)).collect()
+}
+
 fn send(run: &Run, random: &mut Random, input: &[u8]) -> Result<()> {
     let mut stream = shared().connect()?;
     let mut rest = input;
@@ -222,7 +234,10 @@ fn send(run: &Run, random: &mut Random, input: &[u8]) -> Result<()> {
 fn work(run: &Run, worker: usize, end: Instant) {
     let mut random = Random::new(run.seed, worker);
     while Instant::now() < end {
-        let input = any_input(&mut random);
+        let input = match random.below(2) {
+            0 => any_input(&mut random),
+            _ => many_values(run, &mut random),
+        };
         let mut sending = Random(1 + random.below(usize::MAX) as u64);
         run.inputs.lock().unwrap()[worker] = input.clone();
         if let Err(error) = send(run, &mut sending, &input) {
@@ -251,6 +266,7 @@ fn main() {
     shared();
     let run = Run {
         seed,
+        values: AtomicUsize::new(0),
         inputs: Mutex::new(vec![Vec::new(); WORKERS]),
         count: AtomicUsize::new(0),
         sent: AtomicUsize::new(0),
@@ -273,8 +289,10 @@ fn main() {
     });
     run.check_log();
     println!(
-        "{} inputs and {} bytes in {seconds} seconds, memory grew by at most {} of {MEMORY_LIMIT} bytes",
+        "{} inputs with {} values and {} bytes in {seconds} seconds, \
+         memory grew by at most {} of {MEMORY_LIMIT} bytes",
         run.count.into_inner(),
+        run.values.into_inner(),
         run.sent.into_inner(),
         run.most_memory.into_inner()
     );
