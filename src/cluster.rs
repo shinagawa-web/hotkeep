@@ -318,7 +318,9 @@ fn read_address(text: &[u8]) -> Result<Text, &'static str> {
 
 fn read_title(text: &[u8]) -> Result<Text, &'static str> {
     let is_wrong = |byte: &u8| *byte <= LAST_NOT_IN_TITLES || NOT_IN_TITLES.contains(byte);
-    (!text.iter().any(is_wrong)).then_some(()).ok_or(BAD_TITLE)?;
+    (!text.iter().any(is_wrong))
+        .then_some(())
+        .ok_or(BAD_TITLE)?;
     Ok(Text::Title(String::from_utf8_lossy(text).into()))
 }
 
