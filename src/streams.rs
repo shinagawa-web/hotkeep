@@ -27,6 +27,8 @@ const UNBALANCED_GROUP: &str = "-ERR Unbalanced 'xreadgroup' list of streams: \
     for each stream key an ID or '>' must be specified.\r\n";
 const GROUP_IN_XREAD: &str =
     "-ERR The GROUP option is only supported by XREADGROUP. You called XREAD instead.\r\n";
+const NOACK_IN_XREAD: &str =
+    "-ERR The NOACK option is only supported by XREADGROUP. You called XREAD instead.\r\n";
 const NEW_IN_XREAD: &str = "-ERR The > ID can be specified only when calling XREADGROUP \
     using the GROUP <group> <consumer> option.\r\n";
 pub const NO_KEY: &str = "-ERR no such key\r\n";
@@ -225,7 +227,8 @@ pub fn read_streams<'a>(name: &[u8], request: &'a [Key]) -> Outcome<Read<'a>> {
                 read.group = Some([group, consumer]);
                 after
             }
-            (b"NOACK", _) if has_group => {
+            (b"NOACK", _) => {
+                has_group.then_some(()).ok_or(NOACK_IN_XREAD)?;
                 read.acknowledges = false;
                 after
             }
