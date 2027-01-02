@@ -109,8 +109,9 @@ const USED: &str = "\
     enable-debug-command hll-sparse-max-bytes hotkeys-sampling-percentage hotkeys-top-k \
     import-mode latency-monitor-threshold latency-tracking latency-tracking-info-percentiles \
     lazyfree-lazy-expire lazyfree-lazy-server-del lazyfree-lazy-user-del lazyfree-lazy-user-flush \
-    lfu-decay-time lfu-log-factor logfile loglevel lua-time-limit masterauth masteruser maxclients \
-    maxclients-reserved maxmemory maxmemory-clients maxmemory-policy maxmemory-samples \
+    lfu-decay-time lfu-log-factor locale-collate logfile loglevel lua-time-limit masterauth \
+    masteruser max-new-connections-per-cycle maxclients maxclients-reserved maxmemory \
+    maxmemory-clients maxmemory-eviction-tenacity maxmemory-policy maxmemory-samples \
     min-replicas-max-lag min-replicas-to-write min-slaves-max-lag min-slaves-to-write \
     notify-keyspace-events pidfile port primaryauth primaryuser priority-subnets protected-mode \
     proto-max-bulk-len rdb-version-check rdbchecksum repl-backlog-size repl-backlog-ttl \
@@ -136,22 +137,21 @@ const UNUSED: &str = "\
     hash-max-listpack-value hash-max-ziplist-entries hash-max-ziplist-value hash-seed \
     hide-user-data-from-log hotkeys-window-seconds hz ignore-warnings io-threads \
     jemalloc-bg-thread lazyfree-lazy-eviction list-compress-depth list-max-listpack-size \
-    list-max-ziplist-size log-format log-timestamp-format max-new-connections-per-cycle \
-    max-new-tls-connections-per-cycle maxmemory-eviction-tenacity maxmemory-scripts mptcp \
-    no-appendfsync-on-rewrite oom-score-adj oom-score-adj-values prefetch-batch-max-size \
-    priority-preemptive-poll-interval-us proc-title-template propagation-error-behavior \
-    rdb-del-sync-files rdb-save-incremental-fsync rdbcompression rdma-bind rdma-completion-vector \
-    rdma-rx-size repl-compression repl-diskless-load repl-diskless-sync repl-diskless-sync-delay \
-    repl-diskless-sync-max-replicas repl-mptcp repl-throttling-enabled \
-    replica-ignore-disk-write-errors replica-lazy-flush server-cpulist server_cpulist \
-    set-max-intset-entries set-max-listpack-entries set-max-listpack-value set-proc-title \
-    slave-lazy-flush slot-migration-max-failover-repl-bytes stream-node-max-bytes syslog-enabled \
-    syslog-facility syslog-ident tls-alt-cert-file tls-alt-key-file tls-alt-key-file-pass \
-    tls-auth-clients tls-auth-clients-user tls-auto-reload-interval tls-ca-cert-dir \
-    tls-ca-cert-file tls-cert-file tls-ciphers tls-ciphersuites tls-client-cert-file \
-    tls-client-key-file tls-client-key-file-pass tls-dh-params-file tls-groups tls-key-file \
-    tls-key-file-pass tls-prefer-server-ciphers tls-protocols tls-session-cache-size \
-    tls-session-cache-timeout tls-session-caching zset-max-listpack-entries \
+    list-max-ziplist-size log-format log-timestamp-format max-new-tls-connections-per-cycle \
+    maxmemory-scripts mptcp no-appendfsync-on-rewrite oom-score-adj oom-score-adj-values \
+    prefetch-batch-max-size priority-preemptive-poll-interval-us proc-title-template \
+    propagation-error-behavior rdb-del-sync-files rdb-save-incremental-fsync rdbcompression \
+    rdma-bind rdma-completion-vector rdma-rx-size repl-compression repl-diskless-load \
+    repl-diskless-sync repl-diskless-sync-delay repl-diskless-sync-max-replicas repl-mptcp \
+    repl-throttling-enabled replica-ignore-disk-write-errors replica-lazy-flush server-cpulist \
+    server_cpulist set-max-intset-entries set-max-listpack-entries set-max-listpack-value \
+    set-proc-title slave-lazy-flush slot-migration-max-failover-repl-bytes stream-node-max-bytes \
+    syslog-enabled syslog-facility syslog-ident tls-alt-cert-file tls-alt-key-file \
+    tls-alt-key-file-pass tls-auth-clients tls-auth-clients-user tls-auto-reload-interval \
+    tls-ca-cert-dir tls-ca-cert-file tls-cert-file tls-ciphers tls-ciphersuites \
+    tls-client-cert-file tls-client-key-file tls-client-key-file-pass tls-dh-params-file \
+    tls-groups tls-key-file tls-key-file-pass tls-prefer-server-ciphers tls-protocols \
+    tls-session-cache-size tls-session-cache-timeout tls-session-caching zset-max-listpack-entries \
     zset-max-listpack-value zset-max-ziplist-entries zset-max-ziplist-value";
 const OLD: &str = "\
     dynamic-hz io-threads-do-reads list-max-ziplist-entries list-max-ziplist-value \
@@ -160,7 +160,6 @@ const ONLY: &[(&str, &str, &str)] = &[
     ("enable-module-command", "no", "yes"),
     ("enable-protected-configs", "no", "yes"),
     ("extended-redis-compatibility", "no", "yes"),
-    ("locale-collate", "", "x"),
     ("rdma-port", "0", "7"),
     ("socket-mark-id", "0", "7"),
     ("supervised", "no", "yes"),
