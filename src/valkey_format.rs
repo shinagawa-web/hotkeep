@@ -1,5 +1,6 @@
 use crate::sorted_set::SortedSet;
 use crate::valkey_small::read_group;
+use crate::valkey_streams::read_stream;
 use crate::{Group, Hash, Key, LENGTH_LIMIT, List, NEVER, Outcome, Set, Value};
 
 const DAMAGED: &str = "-ERR DUMP payload version or checksum are wrong\r\n";
@@ -13,6 +14,7 @@ const LIST: u8 = 1;
 const SET: u8 = 2;
 const HASH: u8 = 4;
 const SORTED_SET: u8 = 5;
+const STREAM: u8 = 21;
 const EXPIRING_HASH: u8 = 22;
 const WITHOUT_EXPIRY: i64 = -1;
 const LIBRARY: u8 = 0xf5;
@@ -73,6 +75,7 @@ fn read_value(rest: &mut &[u8]) -> Option<Value> {
     }
     let group = match kind {
         LIST | SET | HASH | SORTED_SET | EXPIRING_HASH => read_plain(kind, rest)?,
+        STREAM => read_stream(rest)?,
         _ => read_group(kind, rest)?,
     };
     Some(Value::Group(Box::new(group)))

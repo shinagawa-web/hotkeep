@@ -96,7 +96,7 @@ fn write_number(number: i64) -> Key {
     number.to_string().into_bytes().into()
 }
 
-fn read_listpack(bytes: &[u8]) -> Option<Vec<Key>> {
+pub fn read_listpack(bytes: &[u8]) -> Option<Vec<Key>> {
     let mut rest = bytes;
     let total = u32::from_le_bytes(read_array(&mut rest)?);
     let count = u16::from_le_bytes(read_array(&mut rest)?);

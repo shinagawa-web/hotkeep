@@ -133,6 +133,7 @@ mod unused;
 mod uses;
 mod valkey_format;
 mod valkey_small;
+mod valkey_streams;
 mod values;
 mod watch;
 mod whole;
