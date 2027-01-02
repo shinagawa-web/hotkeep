@@ -2622,6 +2622,11 @@ impl Arguments {
             self.change(name, &text);
             return Some(true);
         }
+        if name == measures::SETTINGS[measures::QUEUE].name {
+            let setting = &measures::SETTINGS[measures::QUEUE];
+            setting.set(setting.read(value?).ok()?);
+            return Some(true);
+        }
         if ending::SIGNALS.contains(&name) {
             self.change(name, &values.join(&b' '));
             return Some(true);

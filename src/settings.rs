@@ -97,6 +97,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     (ending::SIGNALS[0], "enum", &["multi-arg"]),
     (ending::SIGNALS[1], "enum", &["multi-arg"]),
     ("stop-writes-on-bgsave-error", "bool", &[]),
+    ("tcp-backlog", "numeric", &["immutable"]),
     ("unixsocket", "string", &["immutable"]),
     ("unixsocketgroup", "string", &["immutable"]),
     ("unixsocketperm", "numeric", &["immutable"]),
