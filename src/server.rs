@@ -12,16 +12,17 @@ use crate::{
     POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, channels, cluster, counts,
     database_count, descriptions, documents, events, functions, hash_key, help, importing, limits,
     lock_shard, measures, missing, operating, parse_number, replicas, saving, scan, scripts,
-    settings, shorten, slot_commands, uses, wrong_number,
+    settings, shorten, slot_commands, slot_stats, uses, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 18] = [
+const OTHER_SETTINGS: [&str; 19] = [
     "appendonly",
     "cluster-allow-replica-migration",
     "cluster-databases",
     "cluster-require-full-coverage",
+    "cluster-slot-stats-enabled",
     "databases",
     "dir",
     "import-mode",
@@ -238,6 +239,7 @@ fn read_setting(name: &str) -> String {
         "masteruser" | "primaryuser" => replicas::show_user(),
         "maxmemory" => MEMORY_LIMIT.load(Relaxed).to_string(),
         "maxmemory-policy" => POLICY_NAMES[usize::from(POLICY.load(Relaxed))].into(),
+        slot_stats::SETTING => ["no", "yes"][usize::from(slot_stats::is_on())].into(),
         "import-mode" => ["no", "yes"][usize::from(importing::is_on())].into(),
         "notify-keyspace-events" => events::show(),
         "priority-subnets" => limits::show_preferred(),
