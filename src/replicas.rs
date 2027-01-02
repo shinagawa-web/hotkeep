@@ -149,6 +149,7 @@ pub struct Changes {
 
 struct Part {
     place: Range<usize>,
+    replaced: usize,
     bytes: Vec<u8>,
     count: usize,
 }
@@ -200,15 +201,23 @@ impl Changes {
 
     pub fn add_both(&mut self, mut for_valkey: Changes, add: impl FnOnce(&mut Changes)) {
         self.write_texts();
-        let start = self.bytes.len();
+        let (start, count) = (self.bytes.len(), self.count);
         add(self);
         self.write_texts();
         for_valkey.write_texts();
         self.for_valkey.push(Part {
             place: start..self.bytes.len(),
+            replaced: self.count - count,
             bytes: for_valkey.bytes,
             count: for_valkey.count,
         });
+    }
+
+    pub fn append(&mut self, mut other: Changes) {
+        self.write_texts();
+        other.write_texts();
+        self.count += other.count;
+        self.bytes.append(&mut other.bytes);
     }
 
     fn add_text(&mut self, key: &[u8], text: &[u8]) {
@@ -300,8 +309,9 @@ impl Changes {
 
     fn take_for_valkey(&mut self) -> Vec<u8> {
         let parts = mem::take(&mut self.for_valkey);
+        let replaced: usize = parts.iter().map(|part| part.replaced).sum();
         let mut changes = Changes {
-            count: self.count - parts.len(),
+            count: self.count - replaced,
             ..Changes::default()
         };
         let mut start = 0;
@@ -578,6 +588,10 @@ pub fn are_connected() -> bool {
 
 pub fn are_there() -> bool {
     ARE_THERE.load(Relaxed)
+}
+
+pub fn are_all_of_valkey() -> bool {
+    backlog::is_on() && hold(&REPLICAS).is_empty()
 }
 
 pub fn are_copied() -> bool {

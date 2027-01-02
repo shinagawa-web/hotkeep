@@ -55,6 +55,7 @@ use slots::{SLOTS, find_slot};
 use sorted_set::SortedSet;
 use stream::Stream;
 use unused::{Candidate, SAMPLES};
+use valkey_texts::Texts;
 use valkey_words::Deleted;
 use watch::{Mark, Watching};
 use whole::{Whole, read_whole};
@@ -149,6 +150,7 @@ mod valkey_format;
 mod valkey_link;
 mod valkey_small;
 mod valkey_streams;
+mod valkey_texts;
 mod valkey_words;
 mod valkey_writer;
 mod values;
@@ -3821,12 +3823,14 @@ fn run_noted(
     let command = parts::Command::read(name, request, held);
     let repeated = Repeated::read(name, request, held);
     let deleted = Deleted::read(name, request, held);
+    let texts = Texts::read(name, request, held);
     let watch = events::Watch::start(name, request, held);
     let done = run_command(name, request, client, held, replies);
     watch.into_iter().for_each(events::Watch::end);
     command.and_then(|command| command.note(name, held, &replies[start..]));
     repeated.and_then(|repeated| repeated.note(held));
     deleted.and_then(|deleted| deleted.note(held));
+    texts.and_then(|texts| texts.note(held));
     done
 }
 
