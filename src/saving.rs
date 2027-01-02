@@ -18,7 +18,7 @@ use crate::measures::{LOAD_DELAY, SETTINGS};
 use crate::{
     CHANGES, Key, LOCK_PAUSE, Locks, Outcome, Result, SHARDS, SYNTAX_ERROR, TURN, Table, create,
     database_count, find_shard, find_table, functions, hash_key, hold, keys, lock_table, now, open,
-    replicas, scripts, shard_count, values, wait_for,
+    removes_at_once, replicas, scripts, shard_count, values, wait_for,
 };
 
 const FILE: &str = "hotkeep.data";
@@ -59,6 +59,7 @@ static WAS_EMPTIED: AtomicBool = AtomicBool::new(false);
 static SAVED_CHANGES: AtomicU64 = AtomicU64::new(0);
 static HELD_FOR: AtomicU64 = AtomicU64::new(0);
 static SAVES: AtomicU64 = AtomicU64::new(0);
+static LOADED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static COPIED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static NAME: Mutex<Option<String>> = Mutex::new(None);
 static POINTS: Mutex<Points> = Mutex::new(Vec::new());
@@ -375,6 +376,7 @@ pub fn last_hold() -> u64 {
 pub fn describe() -> String {
     let is_running = PHASE.load(Acquire) != IDLE;
     let seconds = (now() - STARTED_AT.load(Relaxed)) / 1000;
+    let [loaded, expired] = LOADED.each_ref().map(|count| count.load(Relaxed));
     let changes = unsaved_changes();
     let mut lines = vec!["# Persistence".into()];
     lines.extend(replicas::describe_loading());
@@ -392,6 +394,8 @@ pub fn describe() -> String {
             [-1, seconds][usize::from(is_running)]
         ),
         format!("rdb_saves:{}", SAVES.load(Relaxed)),
+        format!("rdb_last_load_keys_expired:{expired}"),
+        format!("rdb_last_load_keys_loaded:{loaded}"),
         "aof_enabled:0".into(),
         "aof_rewrite_in_progress:0".into(),
         "aof_rewrite_scheduled:0".into(),
@@ -420,6 +424,7 @@ fn load_file(policy: &[u8], held: &mut Locks) -> io::Result<()> {
     if policy == b"FLUSH" {
         keys::empty_all(held);
     }
+    LOADED.iter().for_each(|count| count.store(0, Relaxed));
     let loaded = read(BufReader::new(file), length, policy, held);
     SAVED_CHANGES.store(count_changes(), Relaxed);
     Ok(loaded.ok_or(ErrorKind::InvalidData)?)
@@ -489,6 +494,7 @@ fn load_key(rest: &mut &[u8], policy: &[u8], held: &mut Locks) -> Option<()> {
     let mut table = lock_table(database * SHARDS + find_shard(hash), held)?;
     (policy != b"APPEND" || table.get(hash, key).is_none()).then_some(())?;
     if !value.view().has_ended() {
+        LOADED[usize::from(removes_at_once(expiry, now))].fetch_add(1, Relaxed);
         table.insert_unless_past(hash, key.into(), value, expiry);
     }
     Some(())
