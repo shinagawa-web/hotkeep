@@ -318,7 +318,7 @@ struct Run<'a> {
     may_stray: bool,
     has_changed: bool,
     stage: Arc<AtomicU8>,
-    function: Option<&'a [Key]>,
+    function: Option<(&'a str, &'a [Key])>,
     tally: Tally,
     named: Named,
     answer: thread::Result<Reply>,
@@ -1120,6 +1120,7 @@ pub fn run(
     declared.sort_unstable();
     declared.dedup();
     let (database, in_multi, protocol) = (held.database, held.in_multi, client.protocol);
+    let function = script.hash.split_once(':').map(|(_, function)| function);
     let mut result = None;
     let mut expected = script.expected_habit();
     let mut is_again = false;
@@ -1156,7 +1157,7 @@ pub fn run(
             may_stray: !script.names_all_keys,
             has_changed: false,
             stage,
-            function: is_function.then_some(&*request),
+            function: function.map(|function| (function, &*request)),
             tally: Tally::new(),
             named: NAMED.take(),
             answer: Ok(Ok(Vec::new())),
@@ -1262,13 +1263,6 @@ fn check_or_stop(lua: &Lua) -> mlua::Result<VmState> {
     Err(mlua::Error::runtime(error))
 }
 
-fn read_call(request: &[Key]) -> Call {
-    (
-        String::from_utf8_lossy(&request[1]).into(),
-        request.to_vec(),
-    )
-}
-
 fn check_run() -> Outcome<()> {
     WATCH.with_borrow_mut(|watch| {
         let watch = watch.as_mut().ok_or(KILLED_REPLY)?;
@@ -1286,7 +1280,9 @@ fn check_run() -> Outcome<()> {
                 runs.push(Long {
                     start: watch.start,
                     stage: watch.stage.clone(),
-                    function: running().and_then(|run| run.function).map(read_call),
+                    function: running()
+                        .and_then(|run| run.function)
+                        .map(|(name, request)| (name.into(), request.to_vec())),
                 });
                 note_long(&runs);
             }
