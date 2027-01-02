@@ -53,6 +53,7 @@ for language in "$@"; do
       in_client libraries/node "$node" npm install --no-audit --no-fund --ignore-scripts
       try bullmq node "$node" timeout 90 node bullmq.mjs
       try node-others node "$node" timeout 60 node others.mjs
+      try node-cache node "$node" timeout 60 node cache.mjs
       ;;
     python)
       in_client libraries/python "$python" pip install --quiet --no-cache-dir --target packages \
@@ -71,6 +72,9 @@ for language in "$@"; do
       in_client libraries/go "$go" sh -c \
         'go mod init client && go get github.com/hibiken/asynq@v0.26.0 && go build -o client .'
       try asynq go "$go" timeout 60 ./client
+      in_client libraries/go-cache "$go" sh -c \
+        'go mod init client && go get github.com/redis/rueidis@v1.0.60 && go build -o client .'
+      try go-cache go-cache "$go" timeout 60 ./client
       ;;
   esac
 done
