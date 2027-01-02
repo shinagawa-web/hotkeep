@@ -6,7 +6,7 @@ use std::task::{Context, Poll, ready};
 use tokio::io::AsyncWrite;
 use tokio::net::tcp::WriteHalf;
 
-use crate::clients::{Listed, SENT, UNSENT};
+use crate::clients::{Listed, REPLICA, SENT, UNSENT};
 use crate::counts::{self, TO_REPLICAS, WRITES};
 
 pub struct Writer<'a> {
@@ -34,6 +34,7 @@ impl AsyncWrite for Writer<'_> {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.listed.note_replies(bytes.len());
+        self.listed.check_reply(bytes.len())?;
         let written = Pin::new(&mut self.output).poll_write(context, bytes);
         if let Poll::Ready(Ok(length)) = written {
             self.sent += length;
@@ -45,7 +46,7 @@ impl AsyncWrite for Writer<'_> {
         }
         let unsent = bytes.len() * usize::from(written.is_pending());
         self.listed.note(UNSENT, unsent);
-        if unsent > 0 {
+        if unsent > 0 && self.listed.has(REPLICA) {
             self.listed.check_unsent(unsent)?;
         }
         written

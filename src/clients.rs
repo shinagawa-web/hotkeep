@@ -620,6 +620,13 @@ impl Listed {
         }
     }
 
+    pub fn check_reply(&self, length: usize) -> io::Result<()> {
+        if length > REPLY_BUFFER && !self.has(REPLICA) {
+            self.check_unsent(length - REPLY_BUFFER)?;
+        }
+        Ok(())
+    }
+
     pub fn check_unsent(&self, length: usize) -> io::Result<()> {
         if length > limits::most_unsent(self.class()) {
             counts::add(TOO_SLOW, 1);
