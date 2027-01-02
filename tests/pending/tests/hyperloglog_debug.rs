@@ -37,7 +37,11 @@ fn the_runs_of_a_key_are_listed() {
         run(connection, "PFADD debug-runs", ONE);
         debug(connection, "DECODE debug-runs", &bulk(b"Z:16384"));
         run(connection, "PFADD debug-runs a", ONE);
-        debug(connection, "DECODE debug-runs", &bulk(b"Z:12711 v:2,1 Z:3672"));
+        debug(
+            connection,
+            "DECODE debug-runs",
+            &bulk(b"Z:12711 v:2,1 Z:3672"),
+        );
         let runs = [START, b"\x3f\x00\xff\x7f\xba"].concat();
         set(connection, b"debug-short", &runs);
         debug(
