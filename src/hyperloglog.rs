@@ -201,18 +201,29 @@ fn mix(words: Words) -> u32 {
     })
 }
 
+#[inline(never)]
+fn add_blocks(sums: &mut Words, totals: &mut Words, blocks: &[Block]) {
+    let (mut next, mut all) = (*sums, *totals);
+    for block in blocks {
+        let words = block.as_chunks().0;
+        for (sum, word) in next.iter_mut().zip(words) {
+            *sum = sum.wrapping_add(u32::from_le_bytes(*word));
+        }
+        for (total, sum) in all.iter_mut().zip(next) {
+            *total = total.wrapping_add(sum);
+        }
+    }
+    (*sums, *totals) = (next, all);
+}
+
 fn check_content(text: &[u8]) -> Check {
     let (blocks, rest) = text[MARK.len()..].as_chunks();
     let mut last = [0; PACKED_TOGETHER];
     last[..rest.len()].copy_from_slice(rest);
     let mut sums = [text.len() as u32; PACKED_TOGETHER / 4];
-    let mut totals = [0_u32; PACKED_TOGETHER / 4];
-    blocks.iter().chain([&last]).for_each(|block| {
-        for ((sum, total), word) in sums.iter_mut().zip(&mut totals).zip(to_words(block)) {
-            *sum = sum.wrapping_add(word);
-            *total = total.wrapping_add(*sum);
-        }
-    });
+    let mut totals = [0; PACKED_TOGETHER / 4];
+    add_blocks(&mut sums, &mut totals, blocks);
+    add_blocks(&mut sums, &mut totals, &[last]);
     [mix(sums), mix(totals)]
 }
 
@@ -378,12 +389,10 @@ fn raise_each(text: &mut Vec<u8>, elements: &[Key], kept: &mut Option<Kept>) -> 
 
 fn raise_all(large: &mut [u8], texts: &[&[u8]]) {
     let raised = large[MARK.len()..].as_chunks_mut().0;
-    for (register, rank) in texts
-        .iter()
-        .flat_map(|text| entries(text))
-        .map(|entry| split(*entry))
-    {
-        raise_large(raised, register, rank);
+    for text in texts {
+        for (register, rank) in entries(text).iter().map(|entry| split(*entry)) {
+            raise_large(raised, register, rank);
+        }
     }
 }
 
@@ -520,6 +529,10 @@ fn merge_into(target: &mut [u8], texts: &[&[u8]]) {
     target[..MARK.len()].copy_from_slice(MARK);
     let is_large = |text: &&[u8]| text.len() == LARGE_LENGTH;
     let (large, small): (Vec<_>, Vec<_>) = texts.iter().copied().partition(is_large);
+    raise_all(target, &small);
+    if large.is_empty() {
+        return;
+    }
     let mut sources: Vec<_> = large.into_iter().map(blocks).collect();
     let mut before = [0; PACKED_TOGETHER];
     for block in target[MARK.len()..].as_chunks_mut::<PACKED_TOGETHER>().0 {
@@ -528,7 +541,6 @@ fn merge_into(target: &mut [u8], texts: &[&[u8]]) {
         raise_block(&mut outer, &mut inner, &before, block);
         *block = merge_block(outer, inner, &mut sources);
     }
-    raise_all(target, &small);
 }
 
 fn merge_large(texts: &[&[u8]]) -> Vec<u8> {
