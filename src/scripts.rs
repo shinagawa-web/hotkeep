@@ -153,8 +153,7 @@ const REFUSED_COMMANDS: &[&[u8]] = &[
     b"UNWATCH",
     b"WATCH",
 ];
-const MISSING_SUBCOMMANDS: [(&[u8], &[&[u8]]); 5] = [
-    (b"ACL", &[b"LOAD", b"SAVE"]),
+const MISSING_SUBCOMMANDS: [(&[u8], &[&[u8]]); 4] = [
     (b"CONFIG", &[b"REWRITE"]),
     (b"LATENCY", &[b"GRAPH"]),
     (b"MODULE", &[b"LOAD", b"LOADEX", b"UNLOAD"]),

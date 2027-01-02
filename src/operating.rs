@@ -49,9 +49,10 @@ const WITH_PUSH: &str = "$40\r\nSome real reply following the push reply\r\n\
     >2\r\n$16\r\nserver-cpu-usage\r\n:42\r\n";
 const BIG_NUMBER: &str = "1234567999999999999999999999999999999";
 const WRONG_CHANNELS: &str = "argument(s) must be one of the following: allchannels, resetchannels";
-const OTHER_SETTINGS: [&str; 19] = [
+const OTHER_SETTINGS: [&str; 20] = [
     "acl-pubsub-default",
     "cluster-allow-replica-migration",
+    "cluster-forward-requests",
     "cluster-require-full-coverage",
     "cluster-slot-stats-enabled",
     "import-mode",
@@ -73,7 +74,8 @@ const OTHER_SETTINGS: [&str; 19] = [
 
 const IMMUTABLE: &str = "can't set immutable config";
 const PROTECTED: &str = "can't set protected config";
-const REFUSED_SETTINGS: [(&str, &str); 3] = [
+const REFUSED_SETTINGS: [(&str, &str); 4] = [
+    ("aclfile", IMMUTABLE),
     ("cluster-databases", IMMUTABLE),
     ("databases", IMMUTABLE),
     ("dir", PROTECTED),
