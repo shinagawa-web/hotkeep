@@ -9,7 +9,7 @@ use crate::counts::{self, shorten_size};
 use crate::{
     DATA, Key, MEMORY_LIMIT, POLICY, POLICY_NAMES, REDIS_VERSION, VALKEY_VERSION, blocking, calls,
     channels, clients, cluster, database_count, functions, limits, mode, pause, replicas, saving,
-    scripts, show_text,
+    scripts, show_text, tracking,
 };
 
 const DAY: u64 = 24 * 60 * 60;
@@ -99,6 +99,7 @@ fn describe_certificates() -> Option<String> {
 fn describe_clients() -> Option<String> {
     let blocked = blocking::count() + pause::waiting();
     let [keys, for_groups] = blocking::awaited_keys();
+    let [trackers, ..] = tracking::count();
     let fields = [
         ("connected_clients", clients::count().to_string()),
         (
@@ -109,6 +110,7 @@ fn describe_clients() -> Option<String> {
         ("blocked_clients", blocked.to_string()),
         ("total_blocking_keys", keys.to_string()),
         ("total_blocking_keys_on_nokey", for_groups.to_string()),
+        ("tracking_clients", trackers.to_string()),
     ];
     write_section("Clients", &[&fields[..], &pause::describe()].concat())
 }
@@ -175,6 +177,7 @@ fn describe_stats() -> Option<String> {
         rejected_preferred,
     ] = counts::totals().map(|total| total.to_string());
     let [channels, patterns] = channels::count().map(|count| count.to_string());
+    let [_, read_keys, read_pairs, prefixes] = tracking::count().map(|count| count.to_string());
     let fields = [
         ("total_connections_received", connections),
         ("total_commands_processed", commands),
@@ -190,6 +193,9 @@ fn describe_stats() -> Option<String> {
         ("keyspace_misses", misses),
         ("pubsub_channels", channels),
         ("pubsub_patterns", patterns),
+        ("tracking_total_keys", read_keys),
+        ("tracking_total_items", read_pairs),
+        ("tracking_total_prefixes", prefixes),
         ("latest_fork_usec", saving::last_hold().to_string()),
         ("migrate_cached_sockets", "0".into()),
         ("total_error_replies", errors),

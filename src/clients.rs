@@ -5,9 +5,11 @@ use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::slice;
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed,
+    AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::Relaxed,
 };
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpStream;
@@ -15,21 +17,24 @@ use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
 
 use crate::blocking::{Caller, UNBLOCKED, Waiting};
-use crate::channels::Subscriptions;
+use crate::channels::{Inbox, Subscriptions};
 use crate::ending::Ending;
 use crate::measures::hold;
 use crate::migrate::Migration;
 use crate::replicas::Wait;
 use crate::saving::Saving;
+use crate::tracking::{self, Tracker};
 use crate::valkey_feed::{Announced, Asked};
 use crate::{
     CLOSE_LIMIT, ERROR_LIMIT, Key, SYNTAX_ERROR, Transaction, bulk, check_client_name,
     database_count, help, importing, limits, missing, parse_number, pause, shorten, show_text,
 };
 
-const SUBCOMMANDS: [(&str, usize); 17] = [
+const SUBCOMMANDS: [(&str, usize); 20] = [
+    ("caching", 3),
     ("capa", 3),
     ("getname", 2),
+    ("getredir", 2),
     ("help", 2),
     ("id", 2),
     ("import-source", 3),
@@ -43,19 +48,24 @@ const SUBCOMMANDS: [(&str, usize); 17] = [
     ("setinfo", 4),
     ("setname", 3),
     ("tracking", 3),
+    ("trackinginfo", 2),
     ("unblock", 3),
     ("unpause", 2),
 ];
 
-const FLAGS: [char; 8] = ['O', 'S', 'M', 'P', 'x', 'b', 'r', 'I'];
+const FLAGS: [char; 11] = ['O', 'S', 'M', 'P', 'x', 'b', 't', 'R', 'B', 'r', 'I'];
 pub const MONITOR: usize = 0;
 pub const REPLICA: usize = 1;
 pub const PRIMARY: usize = 2;
 const SUBSCRIBED: usize = 3;
 const OPEN: usize = 4;
 pub const BLOCKED: usize = 5;
-pub const READING: usize = 6;
-pub const IMPORTING: usize = 7;
+pub const TRACKING: usize = 6;
+pub const BROKEN: usize = 7;
+pub const BROADCASTING: usize = 8;
+pub const READING: usize = 9;
+pub const IMPORTING: usize = 10;
+pub const NO_REDIRECTION: i64 = -1;
 pub const UNREAD: usize = 0;
 pub const FREE: usize = 1;
 const WORDS: usize = 2;
@@ -86,14 +96,14 @@ pub struct Listed {
     local_address: SocketAddr,
     file: i32,
     start: Instant,
-    task: Arc<OnceLock<AbortHandle>>,
+    pub task: Arc<OnceLock<AbortHandle>>,
     names: Mutex<[Key; 3]>,
     caller: Mutex<Weak<Caller>>,
     protocol: AtomicU8,
     database: AtomicU8,
     last_use: AtomicU32,
     command: [AtomicU64; 4],
-    flags: [AtomicBool; 8],
+    flags: [AtomicBool; 11],
     subscriptions: [AtomicU32; 3],
     queued: AtomicI32,
     watched: AtomicU32,
@@ -101,6 +111,10 @@ pub struct Listed {
     can_redirect: AtomicBool,
     sizes: [AtomicUsize; 11],
     messages: Mutex<Weak<AtomicUsize>>,
+    redirection: AtomicI64,
+    pub inbox: Mutex<Inbox>,
+    is_offered: AtomicBool,
+    waker: OnceLock<Waker>,
 }
 
 enum Wanted {
@@ -144,6 +158,9 @@ pub struct Client {
     pub task: Arc<OnceLock<AbortHandle>>,
     pub subscriptions: Option<Box<Subscriptions>>,
     pub address: SocketAddr,
+    pub tracker: Option<Arc<Tracker>>,
+    pub is_chosen: bool,
+    pub has_tracked: bool,
     pub is_monitor: bool,
     pub line: String,
     pub listed: Arc<Listed>,
@@ -189,6 +206,9 @@ impl Client {
             task: listed.task.clone(),
             subscriptions: None,
             address,
+            tracker: None,
+            is_chosen: false,
+            has_tracked: false,
             is_monitor: false,
             line: String::new(),
             listed,
@@ -274,7 +294,8 @@ impl Client {
         Ok(())
     }
 
-    pub fn leave(&self) {
+    pub fn leave(&mut self) {
+        tracking::leave(self);
         let mut clients = hold(&CLIENTS);
         if let Some(listed) = clients.remove(&self.id) {
             PREFERRED.fetch_sub(listed.is_preferred.into(), Relaxed);
@@ -312,7 +333,40 @@ impl Listed {
             can_redirect: AtomicBool::new(false),
             sizes: Default::default(),
             messages: Mutex::default(),
+            redirection: AtomicI64::new(NO_REDIRECTION),
+            inbox: Mutex::default(),
+            is_offered: AtomicBool::new(false),
+            waker: OnceLock::new(),
         }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn note_redirection(&self, redirection: i64) {
+        self.redirection.store(redirection, Relaxed);
+    }
+
+    pub fn redirection(&self) -> i64 {
+        self.redirection.load(Relaxed)
+    }
+
+    /// Notes if messages wait that the client does not expect.
+    pub fn offer(&self, is_offered: bool) {
+        self.is_offered.store(is_offered, Relaxed);
+    }
+
+    pub fn is_offered(&self) -> bool {
+        self.is_offered.load(Relaxed)
+    }
+
+    pub fn keep_waker(&self, waker: &Waker) {
+        self.waker.get_or_init(|| waker.clone());
+    }
+
+    pub fn wake(&self) {
+        self.waker.get().inspect(|waker| waker.wake_by_ref());
     }
 
     pub fn note_use(&self, now: Instant) {
@@ -471,7 +525,7 @@ impl Listed {
         format!(
             "id={} addr={} laddr={} fd={} name={name} age={} idle={} flags={} capa={} db={} \
              sub={sub} psub={psub} ssub={ssub} multi={} watch={} {} cmd={} user=default \
-             redir=-1 resp={} lib-name={library} lib-ver={version} tot-net-in={} \
+             redir={} resp={} lib-name={library} lib-ver={version} tot-net-in={} \
              tot-net-out={} tot-cmds={}",
             self.id,
             self.address,
@@ -486,6 +540,7 @@ impl Listed {
             self.watched.load(Relaxed),
             self.describe_sizes(),
             self.command(),
+            self.redirection(),
             self.protocol.load(Relaxed),
             self.size(RECEIVED),
             self.size(SENT),
@@ -671,6 +726,14 @@ pub fn count_preferred() -> usize {
     PREFERRED.load(Relaxed)
 }
 
+pub fn find(id: u64) -> Option<Arc<Listed>> {
+    hold(&CLIENTS).get(&id).cloned()
+}
+
+pub fn list_ids() -> BTreeSet<u64> {
+    hold(&CLIENTS).keys().copied().collect()
+}
+
 pub fn check(subcommand: &[u8], count: usize) -> Result<&'static str, Vec<u8>> {
     let mut known = SUBCOMMANDS.iter();
     match known.find(|(name, _)| subcommand.eq_ignore_ascii_case(name.as_bytes())) {
@@ -734,10 +797,13 @@ pub fn run(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Optio
         },
         Ok("setinfo") => check_information(&request[2], &request[3])
             .map(|place| hold(&client.listed.names)[place].clone_from(&request[3])),
-        Ok("tracking") => match &request[2..] {
-            [option] if option.eq_ignore_ascii_case(b"OFF") => Ok(()),
-            _ => Err(SYNTAX_ERROR.into()),
-        },
+        Ok("tracking") => tracking::change(&request[2..], client),
+        Ok("caching") => tracking::choose(&request[2], client),
+        Ok("getredir") => {
+            tracking::show_redirection(client, replies);
+            return Some(());
+        }
+        Ok("trackinginfo") => return tracking::describe(client, replies),
         Ok("capa") => {
             let mut options = request[2..].iter();
             if options.any(|option| option.eq_ignore_ascii_case(b"REDIRECT")) {

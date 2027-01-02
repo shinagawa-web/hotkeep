@@ -10,6 +10,7 @@ use std::io::{self, ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::num::NonZeroU16;
 use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
+use std::pin::pin;
 use std::sync::atomic::{
     AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
@@ -137,6 +138,7 @@ mod stream_groups;
 mod streams;
 mod strings;
 mod strings_with_options;
+mod tracking;
 mod unused;
 mod uses;
 mod valkey_copy;
@@ -2281,7 +2283,7 @@ impl Table {
         found.filter(|found| *found == uses::without_tie(rank, policy))?;
         let is_unexpired = self.rows.items[position].is_unexpired();
         counts::add(EVICTED, u64::from(is_unexpired));
-        let removed = self.remove_known(position, is_unexpired);
+        let removed = tracking::without_client(|| self.remove_known(position, is_unexpired));
         if is_unexpired {
             events::tell_ended((b'e', "evicted"), self.number, removed.key());
         }
@@ -2614,6 +2616,7 @@ fn remove_expired() -> ! {
         let time = start.elapsed().as_millis() / REMOVE_PAUSE.as_millis();
         CLOCK.store(CLOCK_START.wrapping_add(time as u32), Relaxed);
         copies::free_left();
+        tracking::sweep();
         if !remove_due(operating::removal_time()) {
             counts::sample_rate();
             counts::note_peak(&mut seen);
@@ -2891,8 +2894,11 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 client.listed.note(ROOM, replies.capacity());
             }
             if client.subscriptions.is_none() {
-                input.fill_buf().await?;
-                meter.begin(Instant::now(), client);
+                if wait_for_input(&mut input, client).await? {
+                    meter.begin(Instant::now(), client);
+                } else {
+                    client.take_offer();
+                }
             }
         }
         let read = if logged_in && let Some(length) = read_buffered(input.buffer(), &mut request) {
@@ -2972,6 +2978,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 if reads_ahead && fetched == 0 && !input.buffer().is_empty() {
                     fetched = fetch_ahead(input.buffer(), client.database).unwrap_or(0);
                 }
+                let ends_choice = client.is_chosen && !request[0].eq_ignore_ascii_case(b"CLIENT");
                 scripts::REFUSED.set(false);
                 let plain = is_plain.then(|| answer_plain(&mut request, client, &mut replies));
                 let plain = plain.flatten();
@@ -2999,6 +3006,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 replies.extend(&busy[..busy.len() * usize::from(is_refused)]);
                 let answered = answered.or(is_refused.then_some(()));
                 client.is_refused |= is_refused;
+                client.is_chosen &= !ends_choice || transaction.is_some();
                 let is_counted = is_quick && transaction.is_none();
                 if !is_counted || replies.get(before) == Some(&b'-') {
                     let is_sent = mem::take(&mut client.is_sent);
@@ -3127,6 +3135,18 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
         client.end_skip();
         client.listed.note_words(&[]);
     }
+}
+
+/// Returns false if messages came before any input.
+async fn wait_for_input(input: &mut Reader<'_>, client: &Client) -> Result<bool> {
+    let mut filled = pin!(input.fill_buf());
+    poll_fn(|context| {
+        if client.listed.is_offered() {
+            return Poll::Ready(Ok(false));
+        }
+        filled.as_mut().poll(context).map_ok(|_| true)
+    })
+    .await
 }
 
 async fn close(
@@ -3633,6 +3653,7 @@ async fn answer(
         client.is_reading = false;
         client.listed.set(READING, false);
         client.leaves_idle_time = false;
+        tracking::stop(client);
         importing::set_source(client, false);
         client.reset_replying();
         client.change(2, Some(&Key::default()));
@@ -3661,6 +3682,7 @@ async fn answer(
         && !cluster::is_on()
         && !client.leaves_idle_time
         && !client.is_silent()
+        && client.tracker.is_none()
         && !events::is_on()
     {
         counts::add(COMMANDS, 1);
@@ -3779,6 +3801,7 @@ fn run(
     held: &mut Locks,
     replies: &mut Vec<u8>,
 ) -> Option<()> {
+    tracking::note_read(name, request, client);
     if client.leaves_idle_time && name != b"TOUCH" && !commands::is_script(name) {
         return keys::run_unnoticed(name, request, client, held, replies);
     }
