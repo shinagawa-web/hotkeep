@@ -498,9 +498,6 @@ impl Listed {
 
     fn kill(&self) -> Option<AbortHandle> {
         self.is_killed.store(true, Relaxed);
-        if self.is_protected.load(Relaxed) {
-            return None;
-        }
         let task = self.task.get().cloned();
         task.as_ref().inspect(|task| task.abort());
         let caller = hold(&self.caller).upgrade();
@@ -928,10 +925,12 @@ pub fn end_of_user(name: &[u8], is_ended: impl Fn(u64) -> bool, client: &mut Cli
 }
 
 fn end(found: &[Arc<Listed>], client: &mut Client) {
-    for one in found {
+    let found = found.iter().filter(|one| !one.is_protected.load(Relaxed));
+    let found: Vec<_> = found.collect();
+    for one in &found {
         hold(&CLIENTS).remove(&one.id);
     }
-    let (own, others): (Vec<_>, Vec<_>) = found.iter().partition(|one| one.id == client.id);
+    let (own, others): (Vec<_>, Vec<_>) = found.into_iter().partition(|one| one.id == client.id);
     own.iter()
         .for_each(|own| own.is_killed.store(true, Relaxed));
     let tasks = others.iter().filter_map(|other| other.kill());
