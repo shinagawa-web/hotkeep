@@ -189,6 +189,8 @@ INFO <pattern>
     Describe the settings with names that fit the pattern: type, flags and limits.
 RESETSTAT
     Start the counts of INFO again.
+REWRITE
+    Write the settings to the file that the server was started with.
 SET <directive> <value>
     Change a setting.",
     ),
