@@ -3080,7 +3080,8 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                     && cluster::is_on()
                     && *request[0] == *cluster::MESSAGE =>
             {
-                cluster::receive(&request[1..], input.socket().as_ref(), &mut link)
+                let stream = input.socket().as_ref();
+                cluster::receive(&request[1..], stream, &mut link, &client.task)
             }
             Ok(()) => {
                 let is_usual =
