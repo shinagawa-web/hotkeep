@@ -66,8 +66,12 @@ fn expect_length(connection: &mut Connection, length: i64) {
 
 fn count_changes(connection: &mut Connection) -> i64 {
     connection.send(&request(&[b"INFO", b"persistence"]));
-    let (reply, _) = connection.receive_for(Duration::from_millis(20));
-    let reply = String::from_utf8(reply).unwrap();
+    let mut start = String::new();
+    while !start.ends_with("\r\n") {
+        start.push(connection.receive_exactly(1)[0].into());
+    }
+    let length: usize = start[1..].trim_end().parse().unwrap();
+    let reply = String::from_utf8(connection.receive_exactly(length + 2)).unwrap();
     let mut lines = reply.lines();
     let count = lines.find_map(|line| line.strip_prefix("rdb_changes_since_last_save:"));
     count.unwrap().parse().unwrap()
