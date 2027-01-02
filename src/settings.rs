@@ -40,6 +40,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("cluster-forward-requests", "bool", &[]),
     ("cluster-require-full-coverage", "bool", &[]),
     ("cluster-slot-stats-enabled", "bool", &[]),
+    ("daemonize", "bool", &["immutable"]),
     ("databases", "numeric", &["immutable"]),
     ("dir", "special", &["protected", "deny-loading"]),
     ("import-mode", "bool", &["debug"]),

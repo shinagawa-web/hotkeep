@@ -3,9 +3,10 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 chmod 755 "$work"
-mkdir "$work/cargo" "$work/build" "$work/tests"
-mkdir -p "${SERVER_DIR:-$work/build}"
+mkdir "$work/build" "$work/tests"
+mkdir -p "${SERVER_DIR:-$work/build}/cargo"
 ln -s "${SERVER_DIR:-$work/build}" "$work/server"
+ln -s "${SERVER_DIR:-$work/build}/cargo" "$work/cargo"
 shopt -s nullglob
 
 fetch_crates() {
