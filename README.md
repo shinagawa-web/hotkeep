@@ -7,6 +7,7 @@ With any address that is not loopback it starts only if the environment variable
 
 `SAVE`, `BGSAVE` and `SHUTDOWN SAVE` write the data to the file `hotkeep.data` in the directory where hotkeep was started, and it is loaded at the next start; without one of these commands nothing is saved, unless the setting `save` has save points.
 With `--save "3600 1 300 100"` or `CONFIG SET save "3600 1 300 100"` hotkeep saves by itself when more than 3600 seconds have passed since the last save and there is 1 change, or 300 seconds and 100 changes, and `SHUTDOWN` without words and the signal TERM save as well; `""`, the usual value, turns this off.
+With save points writes are refused after such a save or `BGSAVE` has failed, until a save works again, unless `stop-writes-on-bgsave-error` is `no`; `FLUSHALL` saves at once, and `SHUTDOWN FORCE` ends hotkeep even when the save fails.
 The shards are copied to memory one after the other while other clients go on, so that a saved file is not one moment for all keys, and keys changed together by one `EXEC` may be saved apart.
 
 ## Use a cluster through one address

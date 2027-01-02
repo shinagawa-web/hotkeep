@@ -60,6 +60,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("replicaof", "special", &["immutable", "multi-arg"]),
     ("requirepass", "string", &["sensitive"]),
     ("save", "special", &["multi-arg"]),
+    ("stop-writes-on-bgsave-error", "bool", &[]),
 ];
 
 /// The newer name of a setting that has two.

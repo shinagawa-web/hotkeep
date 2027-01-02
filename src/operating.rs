@@ -78,6 +78,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "save",
     "slowlog-log-slower-than",
     "slowlog-max-len",
+    "stop-writes-on-bgsave-error",
 ];
 
 pub const FIXED_SETTINGS: [&str; 4] = ["appendonly", "cluster-databases", "daemonize", "databases"];
