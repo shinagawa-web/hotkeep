@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use mlua::Table;
 
+use crate::backlog;
 use crate::cluster::map;
 use crate::replicas::{self, Changes};
 use crate::scan::matches;
@@ -128,6 +129,15 @@ impl Libraries {
         self.all.values().map(|library| library.memory()).sum()
     }
 
+    fn for_valkey(&self) -> Changes {
+        let mut changes = Changes::default();
+        changes.add(&[b"FUNCTION", b"FLUSH"]);
+        for library in self.all.values() {
+            changes.add(&[b"FUNCTION", b"LOAD", &library.text]);
+        }
+        changes
+    }
+
     fn check_name(&self, name: &str, replaces: bool, quote: &str) -> Loaded<()> {
         (replaces || !self.all.contains_key(name))
             .then_some(())
@@ -197,7 +207,17 @@ fn change(is_limited: bool, update: impl FnOnce(&mut Libraries) -> Loaded<()>) -
     count_changes(0, 1);
     if replicas::are_there() {
         let mut changes = Changes::default();
-        changes.add(&[b"FUNCTION", b"RESTORE", &to_bytes(&libraries), b"FLUSH"]);
+        let words = [
+            &b"FUNCTION"[..],
+            b"RESTORE",
+            &to_bytes(&libraries),
+            b"FLUSH",
+        ];
+        if backlog::is_on() {
+            changes.add_both(libraries.for_valkey(), |changes| changes.add(&words));
+        } else {
+            changes.add(&words);
+        }
         changes.send();
     }
     drop(libraries);

@@ -1,7 +1,7 @@
 use crate::parts::{join, lock, write};
 use crate::{
-    Group, Key, Locks, NEVER, SHARDS, View, commands, find_shard, hash_key, keys, now, replicas,
-    sort,
+    Group, Item, Key, Locks, NEVER, SHARDS, View, backlog, commands, find_shard, hash_key, keys,
+    now, replicas, sort, valkey_words,
 };
 
 const FROM_OTHER_KEYS: [&[u8]; 12] = [
@@ -21,6 +21,7 @@ const FROM_OTHER_KEYS: [&[u8]; 12] = [
 
 pub struct Repeated {
     written: Vec<u8>,
+    is_unknown: bool,
     keys: Vec<(usize, Key)>,
     first_end: i64,
 }
@@ -67,6 +68,13 @@ fn has_order(value: View) -> bool {
     matches!(value.group(), Ok(Group::List(_)))
 }
 
+fn find_items<'a>(keys: &[(usize, Key)], held: &'a Locks) -> impl Iterator<Item = &'a Item> {
+    keys.iter().filter_map(|(number, key)| {
+        let table = held.tables.get(*number)?;
+        Some(&table.rows.items[table.find(hash_key(key), key)?])
+    })
+}
+
 impl Repeated {
     pub fn read(name: &[u8], request: &[Key], held: &mut Locks) -> Option<Repeated> {
         if !replicas::are_there() || !can_repeat(name, request) {
@@ -75,11 +83,7 @@ impl Repeated {
         let keys = place_keys(name, request, held.database)?;
         let target = keys.last()?.0 / SHARDS;
         lock(keys.iter().map(|(number, _)| *number), held)?;
-        let items = keys.iter().filter_map(|(number, key)| {
-            let table = held.tables.get(*number)?;
-            Some(&table.rows.items[table.find(hash_key(key), key)?])
-        });
-        let items: Vec<_> = items.collect();
+        let items: Vec<_> = find_items(&keys, held).collect();
         let is_same = name != b"SORT" || items.first().is_some_and(|item| has_order(item.value()));
         let first_end = items.iter().map(|item| item.expiry());
         let first_end = first_end.filter(|expiry| *expiry != NEVER).min();
@@ -88,14 +92,25 @@ impl Repeated {
         held.is_noted_later = true;
         Some(Repeated {
             written: rewrite(name, request, target)?,
+            is_unknown: name == b"PFMERGE",
             keys,
             first_end: first_end.unwrap_or(i64::MAX),
         })
     }
 
+    fn is_known(&self, held: &Locks) -> bool {
+        !self.is_unknown && !find_items(&self.keys, held).any(valkey_words::has_paths)
+    }
+
+    fn can_be_sent(&self, held: &Locks) -> bool {
+        now() < self.first_end
+            && replicas::are_copied()
+            && (!backlog::is_on() || self.is_known(held))
+    }
+
     pub fn note(self, held: &mut Locks) -> Option<()> {
         held.is_noted_later = false;
-        (now() < self.first_end && replicas::are_copied()).then_some(())?;
+        self.can_be_sent(held).then_some(())?;
         let mut is_changed = false;
         for (number, key) in &self.keys {
             let place = held.tables.find(*number).ok()?;
