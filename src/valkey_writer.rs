@@ -3,7 +3,7 @@ use crate::stream::{Block, Entry, Id, Stream};
 use crate::stream_groups::{Pending, Readers};
 use crate::valkey_format::add_up;
 use crate::whole::read_whole;
-use crate::{Group, Hash, NEVER, Outcome, Set, View};
+use crate::{Group, Hash, List, NEVER, Outcome, Set, View};
 
 const PATHS_MISSING: &str = "-ERR Valkey has no hashes with paths\r\n";
 const TOO_LARGE: &str = "-ERR a part of the stream is too large for Valkey\r\n";
@@ -72,7 +72,7 @@ pub fn write_content(value: View, bytes: &mut Vec<u8>) -> Outcome<()> {
     }
     write_length(group.len() as u64, bytes);
     match group {
-        Group::List(list) => list.values().for_each(|value| write_text(&value, bytes)),
+        Group::List(list) => write_list(list, bytes),
         Group::Set(set) => write_set(set, bytes),
         Group::Hash(hash) => write_hash(hash, kind == EXPIRING_HASH, bytes),
         _ => write_scores(group, bytes),
@@ -85,6 +85,20 @@ fn write_scores(group: &Group, bytes: &mut Vec<u8>) {
         for (name, score) in set.in_order() {
             write_text(name, bytes);
             bytes.extend(score.to_le_bytes());
+        }
+    }
+}
+
+fn write_list(list: &List, bytes: &mut Vec<u8>) {
+    match list {
+        List::Small(packed) => packed.entries(0).for_each(|value| write_text(value, bytes)),
+        List::Whole(numbers) => {
+            let values = numbers.digits(0..numbers.len());
+            values.for_each(|value| write_text(&value, bytes));
+        }
+        List::Large(large) => {
+            let values = large.values(0..large.len());
+            values.for_each(|value| write_text(&value, bytes));
         }
     }
 }

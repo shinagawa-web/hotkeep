@@ -94,9 +94,12 @@ jemalloc-bg-thread yes
 "#;
 const USED: &str = "\
     acl-pubsub-default aclfile acllog-max-len availability-zone bind busy-reply-threshold \
-    client-query-buffer-limit cluster-allow-replica-migration cluster-announce-hostname \
+    client-query-buffer-limit cluster-allow-replica-migration cluster-announce-bus-port \
+    cluster-announce-hostname cluster-announce-human-nodename cluster-announce-ip \
+    cluster-announce-port \
     cluster-config-file cluster-enabled cluster-node-timeout cluster-port \
-    cluster-preferred-endpoint-type cluster-require-full-coverage \
+    cluster-preferred-endpoint-type cluster-replica-no-failover cluster-require-full-coverage \
+    cluster-slave-no-failover \
     cluster-slot-migration-log-max-len cluster-slot-stats-enabled \
     commandlog-execution-slower-than commandlog-large-reply-max-len \
     commandlog-large-request-max-len commandlog-reply-larger-than commandlog-request-larger-than \
@@ -120,7 +123,7 @@ const UNUSED: &str = "\
     appendfsync auto-aof-rewrite-min-size auto-aof-rewrite-percentage bgsave-cpulist \
     bgsave_cpulist bio-cpulist bio_cpulist client-output-buffer-limit \
     cluster-allow-pubsubshard-when-down cluster-announce-client-tls-port \
-    cluster-announce-human-nodename cluster-announce-tls-port cluster-blacklist-ttl \
+    cluster-announce-tls-port cluster-blacklist-ttl \
     cluster-config-save-behavior cluster-link-sendbuf-limit cluster-manual-failover-timeout \
     cluster-migration-barrier cluster-replica-priority cluster-replica-validity-factor \
     cluster-slave-validity-factor crash-log-enabled crash-memcheck-enabled disable-thp \
@@ -156,14 +159,9 @@ const OLD: &str = "\
 const ONLY: &[(&str, &str, &str)] = &[
     ("bind-source-addr", "", "x"),
     ("cluster-allow-reads-when-down", "no", "yes"),
-    ("cluster-announce-bus-port", "0", "7"),
     ("cluster-announce-client-ipv4", "", "x"),
     ("cluster-announce-client-ipv6", "", "x"),
     ("cluster-announce-client-port", "0", "7"),
-    ("cluster-announce-ip", "", "x"),
-    ("cluster-announce-port", "0", "7"),
-    ("cluster-replica-no-failover", "no", "yes"),
-    ("cluster-slave-no-failover", "no", "yes"),
     ("enable-module-command", "no", "yes"),
     ("enable-protected-configs", "no", "yes"),
     ("extended-redis-compatibility", "no", "yes"),
