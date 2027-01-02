@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::mem::size_of;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::slice;
@@ -55,6 +56,17 @@ const OPEN: usize = 4;
 pub const BLOCKED: usize = 5;
 pub const READING: usize = 6;
 pub const IMPORTING: usize = 7;
+pub const UNREAD: usize = 0;
+pub const FREE: usize = 1;
+const WORDS: usize = 2;
+const QUEUED_MEMORY: usize = 3;
+const WATCHED_MEMORY: usize = 4;
+pub const NAMES_MEMORY: usize = 5;
+pub const ROOM: usize = 6;
+pub const UNSENT: usize = 7;
+pub const RECEIVED: usize = 8;
+pub const SENT: usize = 9;
+const CALLS: usize = 10;
 const KNOWN_FLAGS: &[u8] = b"bcdehirtuxABEHIMNOPRSTU";
 const END_PAUSE: Duration = Duration::from_millis(1);
 const NO_CLIENT: &str = "-ERR No such client\r\n";
@@ -87,6 +99,8 @@ pub struct Listed {
     watched: AtomicU32,
     is_killed: AtomicBool,
     can_redirect: AtomicBool,
+    sizes: [AtomicUsize; 11],
+    messages: Mutex<Weak<AtomicUsize>>,
 }
 
 enum Wanted {
@@ -296,6 +310,8 @@ impl Listed {
             watched: AtomicU32::new(0),
             is_killed: AtomicBool::new(false),
             can_redirect: AtomicBool::new(false),
+            sizes: Default::default(),
+            messages: Mutex::default(),
         }
     }
 
@@ -308,6 +324,34 @@ impl Listed {
         for (part, new) in self.command.iter().zip(name) {
             part.store(new, Relaxed);
         }
+    }
+
+    #[inline(always)]
+    pub fn note(&self, size: usize, value: usize) {
+        if self.sizes[size].load(Relaxed) != value {
+            self.sizes[size].store(value, Relaxed);
+        }
+    }
+
+    pub fn add_calls(&self, count: usize) {
+        self.note(CALLS, self.size(CALLS) + count);
+    }
+
+    pub fn note_words(&self, request: &[Key]) {
+        self.note(WORDS, request.iter().map(|word| word.len()).sum());
+    }
+
+    pub fn note_messages(&self, waiting: &Arc<AtomicUsize>) {
+        *hold(&self.messages) = Arc::downgrade(waiting);
+    }
+
+    fn size(&self, size: usize) -> usize {
+        self.sizes[size].load(Relaxed)
+    }
+
+    pub fn note_kept(&self, queued: u64, watched: u64) {
+        self.note(QUEUED_MEMORY, queued as usize);
+        self.note(WATCHED_MEMORY, watched as usize);
     }
 
     pub fn note_open(&self, queued: Option<usize>, watched: usize) {
@@ -398,6 +442,22 @@ impl Listed {
         kind.map_or("normal", |(_, kind)| kind)
     }
 
+    fn describe_sizes(&self) -> String {
+        let sizes = [UNREAD, FREE, WORDS, QUEUED_MEMORY, UNSENT, ROOM];
+        let [unread, free, words, queued, unsent, room] = sizes.map(|size| self.size(size));
+        let room = room.max(unsent);
+        let messages = hold(&self.messages).upgrade();
+        let messages = messages.map_or(0, |waiting| waiting.load(Relaxed));
+        let kept = self.size(WATCHED_MEMORY) + self.size(NAMES_MEMORY);
+        let own = size_of::<Client>() + size_of::<Listed>();
+        let total = own + unread + free + words + queued + kept + room + messages;
+        let events = ["r", "rw"][usize::from(unsent > 0)];
+        format!(
+            "qbuf={unread} qbuf-free={free} argv-mem={words} multi-mem={queued} rbs={room} rbp=0 \
+             obl={unsent} oll=0 omem={messages} tot-mem={total} events={events}"
+        )
+    }
+
     fn describe(&self) -> String {
         let names = hold(&self.names).clone();
         let [name, library, version] = names.each_ref().map(|name| String::from_utf8_lossy(name));
@@ -407,8 +467,9 @@ impl Listed {
             .map(|count| count.load(Relaxed));
         format!(
             "id={} addr={} laddr={} fd={} name={name} age={} idle={} flags={} capa={} db={} \
-             sub={sub} psub={psub} ssub={ssub} multi={} watch={} cmd={} user=default resp={} \
-             lib-name={library} lib-ver={version}",
+             sub={sub} psub={psub} ssub={ssub} multi={} watch={} {} cmd={} user=default \
+             redir=-1 resp={} lib-name={library} lib-ver={version} tot-net-in={} \
+             tot-net-out={} tot-cmds={}",
             self.id,
             self.address,
             self.local_address,
@@ -420,8 +481,12 @@ impl Listed {
             self.database.load(Relaxed),
             self.queued.load(Relaxed),
             self.watched.load(Relaxed),
+            self.describe_sizes(),
             self.command(),
             self.protocol.load(Relaxed),
+            self.size(RECEIVED),
+            self.size(SENT),
+            self.size(CALLS),
         )
     }
 
@@ -645,10 +710,10 @@ pub fn run(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Optio
             return Some(());
         }
         Ok("info") => {
-            return show(slice::from_ref(&client.listed), client.protocol, replies);
+            return show_with_own(slice::from_ref(&client.listed), client, replies);
         }
         Ok("list") => match Filters::read(&request[2..], client.id, false) {
-            Ok(filters) => return show(&filters.find(), client.protocol, replies),
+            Ok(filters) => return show_with_own(&filters.find(), client, replies),
             Err(error) => Err(error),
         },
         Ok("kill") => {
@@ -738,6 +803,11 @@ fn kill(words: &[Key], client: &mut Client) -> Result<Vec<u8>, Vec<u8>> {
         return Ok(reply.into());
     }
     Ok(format!(":{}\r\n", found.len()).into())
+}
+
+fn show_with_own(clients: &[Arc<Listed>], client: &Client, replies: &mut Vec<u8>) -> Option<()> {
+    client.listed.note(ROOM, replies.capacity());
+    show(clients, client.protocol, replies)
 }
 
 fn show(clients: &[Arc<Listed>], protocol: i64, replies: &mut Vec<u8>) -> Option<()> {

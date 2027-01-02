@@ -734,7 +734,7 @@ impl Meter {
             self.kept.keep(request);
         }
         if uses_times(name) {
-            self.note_counted();
+            self.note_counted(client);
         }
         self.limit = 0;
         self.last = 0;
@@ -793,7 +793,7 @@ impl Meter {
         let now = Instant::now();
         let spent = now - self.started.unwrap_or(now);
         self.begin(now, client);
-        self.note_times(watched.as_ref(), spent);
+        self.note_times(watched.as_ref(), spent, client);
         note_spike(spent);
         let size = watched.as_ref().map_or(0, |watched| watched.size);
         let values = [spent.as_micros() as u64, size as u64, reply as u64];
@@ -808,25 +808,27 @@ impl Meter {
         }
     }
 
-    fn note_counted(&mut self) {
+    fn note_counted(&mut self, client: &Client) {
         let now = Instant::now();
         let spent = now - self.started.replace(now).unwrap_or(now);
-        self.note_times(None, spent);
+        self.note_times(None, spent, client);
     }
 
-    fn note_times(&mut self, watched: Option<&Watched>, spent: Duration) {
+    fn note_times(&mut self, watched: Option<&Watched>, spent: Duration, client: &Client) {
         let quick = self.known.iter().map(|counted| counted.count).sum::<u32>();
         let count = quick + u32::from(watched.is_some());
         let each = split_time(spent.as_nanos() as u64, count.into());
         let bucket = find_bucket(each);
         for counted in self.known.iter_mut().filter(|counted| counted.count > 0) {
             let count = mem::take(&mut counted.count) - mem::take(&mut counted.left_out);
+            client.listed.add_calls(count as usize);
             counted.times[bucket].fetch_add(count.into(), Relaxed);
             calls::add_time(counted.command, each, count.into());
         }
         if let Some(Watched { name, known, .. }) = watched
             && !mem::take(&mut self.is_left_out)
         {
+            client.listed.add_calls(1);
             if let Some(place) = *known {
                 self.known[place].times[bucket].fetch_add(1, Relaxed);
             } else if commands::find(&name.0[..name.1]).is_some() {
@@ -840,7 +842,7 @@ impl Meter {
 }
 
 pub fn uses_times(name: &[u8]) -> bool {
-    matches!(name, b"CONFIG" | b"INFO" | b"LATENCY")
+    matches!(name, b"CLIENT" | b"CONFIG" | b"INFO" | b"LATENCY")
 }
 
 fn split_time(nanos: u64, count: u64) -> u64 {

@@ -24,13 +24,12 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, Take, copy, sink,
 };
 use tokio::net::TcpStream;
-use tokio::net::tcp::WriteHalf;
 use tokio::runtime::{Builder, Handle, RuntimeFlavor};
 use tokio::task::block_in_place;
 use tokio::time::{sleep, timeout};
 
 use blocking::{ROLE_CHANGED, Waiter};
-use clients::{BLOCKED, Client, MONITOR, READING};
+use clients::{BLOCKED, Client, MONITOR, READING, ROOM};
 use commands::Kind::{
     Blocking, Hashes, Lists, Nearby, Operating, Places, Scripts, Server, Sets, SortedSets, Streams,
     Strings,
@@ -57,6 +56,7 @@ use stream::Stream;
 use unused::{Candidate, SAMPLES};
 use watch::{Mark, Watching};
 use whole::{Whole, read_whole};
+use writer::Writer;
 
 mod backlog;
 mod bit_fields;
@@ -150,6 +150,7 @@ mod valkey_writer;
 mod values;
 mod watch;
 mod whole;
+mod writer;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Key = Box<[u8]>;
@@ -763,6 +764,10 @@ impl Transaction {
         requests.any(|(name, request)| is_refused(name, request))
     }
 
+    fn memory(&self) -> u64 {
+        REQUEST_LIMIT - self.memory_left
+    }
+
     fn queue(&mut self, name: &[u8], request: Vec<Key>) -> Option<()> {
         let memory = request
             .iter()
@@ -940,6 +945,7 @@ impl Transaction {
                 replicas::note_reply(&name, &replies[before..])?;
             }
             called.push((command, 1));
+            client.listed.add_calls(1);
             if let Some(inner) = inner {
                 measures::show_line(client, client.database, client.address);
                 inner.note(&name, &request, client, replies.len() - before);
@@ -2839,8 +2845,9 @@ fn start(mut stream: TcpStream, mut client: Client) {
 
 async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
     stream.set_nodelay(true)?;
-    let (input, mut output) = stream.split();
-    let mut input = Reader::new(input);
+    let (input, output) = stream.split();
+    let mut input = Reader::new(input, client.listed.clone());
+    let mut output = Writer::new(output, client.listed.clone());
     let mut logged_in = !has_password();
     let mut transaction = None::<Transaction>;
     let mut watching = Watching::default();
@@ -2850,9 +2857,12 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
     let mut fetched = 0;
     loop {
         if input.buffer().is_empty() {
+            input.start_request();
             if !replies.is_empty() {
                 let_others_read().await;
+                client.listed.note(ROOM, replies.capacity());
                 send(&mut output, &mut replies).await?;
+                client.listed.note(ROOM, replies.capacity());
             }
             if client.subscriptions.is_none() {
                 input.fill_buf().await?;
@@ -2865,6 +2875,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
         } else {
             request.clear();
             meter.expect_long();
+            input.start_request();
             let limit = transaction
                 .as_ref()
                 .map_or(REQUEST_LIMIT, |open| open.memory_left);
@@ -2922,6 +2933,10 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 let before = replies.len();
                 let is_quick = meter.is_quick(&request, client);
                 is_plain = is_quick && is_usual && !is_refused_now(&request);
+                if !is_plain {
+                    input.start_request();
+                    client.listed.note_words(&request);
+                }
                 let is_refused =
                     !is_quick && meter.watch(&request, transaction.is_some(), client, &mut replies);
                 fetched = usize::saturating_sub(fetched, 1);
@@ -2976,6 +2991,8 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 if !is_plain {
                     let queued = transaction.as_ref().map(|open| open.requests.len());
                     client.listed.note_open(queued, watching.count());
+                    let memory = transaction.as_ref().map_or(0, Transaction::memory);
+                    client.listed.note_kept(memory, watching.memory());
                     if writing.is_some() && replicas::position() > position {
                         client.written = replicas::position();
                     }
@@ -3080,13 +3097,14 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             }
         }
         client.end_skip();
+        client.listed.note_words(&[]);
     }
 }
 
 async fn close(
     client: &mut Client,
     input: &mut Reader<'_>,
-    output: &mut WriteHalf<'_>,
+    output: &mut Writer<'_>,
     replies: &mut Vec<u8>,
 ) -> Result<()> {
     client.leave();
