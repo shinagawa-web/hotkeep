@@ -329,13 +329,13 @@ fn messages_arrive_with_resp3() {
         run(listener, "PUBLISH reply-3 own", &own);
         run(
             listener,
-            "PSUBSCRIBE reply*",
-            &push('>', &["psubscribe", "reply*", ":2"]),
+            "PSUBSCRIBE reply-3*",
+            &push('>', &["psubscribe", "reply-3*", ":2"]),
         );
         run(
             listener,
-            "PUNSUBSCRIBE reply*",
-            &push('>', &["punsubscribe", "reply*", ":1"]),
+            "PUNSUBSCRIBE reply-3*",
+            &push('>', &["punsubscribe", "reply-3*", ":1"]),
         );
         run(listener, "CLIENT REPLY ON", OK);
         run(listener, "PING", PONG);
