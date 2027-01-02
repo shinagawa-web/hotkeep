@@ -26,7 +26,8 @@ pub const ERRORS: usize = 7;
 pub const RECEIVED: usize = 8;
 pub const SENT: usize = 9;
 pub const EXPIRED_FIELDS: usize = 10;
-const TOTALS: usize = 11;
+pub const FREED_LARGE: usize = 11;
+const TOTALS: usize = 12;
 
 pub const KEYS: usize = 0;
 const ENDING: usize = 1;

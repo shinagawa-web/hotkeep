@@ -111,6 +111,7 @@ fn describe_clients() -> Option<String> {
 fn describe_memory() -> Option<String> {
     let memory = counts::measure_memory()?;
     let limit = MEMORY_LIMIT.load(Relaxed);
+    let freed = counts::totals()[counts::FREED_LARGE];
     let policy = POLICY_NAMES[usize::from(POLICY.load(Relaxed))];
     let ratio = memory.resident as f64 / memory.used as f64;
     let fields = [
@@ -124,6 +125,8 @@ fn describe_memory() -> Option<String> {
         ("maxmemory_human", shorten_size(limit)),
         ("maxmemory_policy", policy.into()),
         ("mem_fragmentation_ratio", format!("{ratio:.2}")),
+        ("lazyfree_pending_objects", "0".into()),
+        ("lazyfreed_objects", freed.to_string()),
     ];
     write_section("Memory", &fields)
 }
@@ -141,6 +144,7 @@ fn describe_stats() -> Option<String> {
         received,
         sent,
         expired_fields,
+        _,
     ] = counts::totals().map(|total| total.to_string());
     let [channels, patterns] = channels::count().map(|count| count.to_string());
     let fields = [
