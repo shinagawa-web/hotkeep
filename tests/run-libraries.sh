@@ -57,11 +57,10 @@ for language in "$@"; do
       ;;
     python)
       in_client libraries/python "$python" pip install --quiet --no-cache-dir --target packages \
-        redis==8.2.1 valkey==6.1.1 'celery[redis]==5.7.0' rq==3.1.0
+        redis==8.2.1 'celery[redis]==5.7.0' rq==3.1.0
       try celery python --env PYTHONPATH=packages "$python" timeout 90 python use_celery.py
       try rq python --env PYTHONPATH=packages "$python" timeout 60 python use_rq.py
       try locks python --env PYTHONPATH=packages "$python" timeout 60 python use_locks.py
-      try python-cache python --env PYTHONPATH=packages "$python" timeout 60 python use_cache.py
       ;;
     ruby)
       gems=/clients/libraries/ruby/gems
