@@ -37,10 +37,8 @@ fn read_memory(connection: &mut Connection) -> usize {
 fn the_list_for_valkey_ends_some_time_after_the_last_replica_left() {
     let server = start_server();
     let mut client = server.connect("client: ");
-    let is_valkey = read_section(&mut client, "server").contains("server_name:valkey");
-    if is_valkey {
-        run(&mut client, "CONFIG SET repl-backlog-ttl 1", OK);
-    }
+    client.send(&request(&[b"CONFIG", b"SET", b"repl-backlog-ttl", b"1"]));
+    while client.receive_exactly(1) != b"\n" {}
     let before = read_memory(&mut client);
     let mut replica = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
     replica.set_read_timeout(Some(PATIENCE)).unwrap();
