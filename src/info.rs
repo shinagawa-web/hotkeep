@@ -120,6 +120,7 @@ fn describe_clients() -> Option<String> {
     let blocked = blocking::count() + pause::waiting();
     let [keys, for_groups] = blocking::awaited_keys();
     let [trackers, ..] = tracking::count();
+    let [input, output] = clients::recent_largest();
     let [subscribers, watchers, watched] = clients::count_waiting();
     let fields = [
         ("connected_clients", clients::count().to_string()),
@@ -128,6 +129,8 @@ fn describe_clients() -> Option<String> {
             clients::count_preferred().to_string(),
         ),
         ("maxclients", limits::most_clients().to_string()),
+        ("client_recent_max_input_buffer", input.to_string()),
+        ("client_recent_max_output_buffer", output.to_string()),
         ("blocked_clients", blocked.to_string()),
         ("total_blocking_keys", keys.to_string()),
         ("total_blocking_keys_on_nokey", for_groups.to_string()),
