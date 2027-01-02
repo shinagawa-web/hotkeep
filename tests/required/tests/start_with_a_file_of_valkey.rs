@@ -95,27 +95,30 @@ jemalloc-bg-thread yes
 const USED: &str = "\
     acl-pubsub-default aclfile acllog-max-len availability-zone bind bind-source-addr \
     busy-reply-threshold client-output-buffer-limit client-query-buffer-limit \
+    cluster-allow-pubsubshard-when-down cluster-allow-reads-when-down \
     cluster-allow-replica-migration cluster-announce-bus-port cluster-announce-hostname \
     cluster-announce-human-nodename cluster-announce-ip cluster-announce-port cluster-config-file \
-    cluster-enabled cluster-node-timeout cluster-port cluster-preferred-endpoint-type \
-    cluster-replica-no-failover cluster-require-full-coverage cluster-slave-no-failover \
+    cluster-enabled cluster-manual-failover-timeout cluster-node-timeout cluster-port \
+    cluster-preferred-endpoint-type cluster-replica-no-failover cluster-replica-validity-factor \
+    cluster-require-full-coverage cluster-slave-no-failover cluster-slave-validity-factor \
     cluster-slot-migration-log-max-len cluster-slot-stats-enabled commandlog-execution-slower-than \
     commandlog-large-reply-max-len commandlog-large-request-max-len commandlog-reply-larger-than \
     commandlog-request-larger-than commandlog-slow-execution-max-len dbfilename dir \
     enable-debug-command hotkeys-sampling-percentage hotkeys-top-k import-mode \
     latency-monitor-threshold latency-tracking latency-tracking-info-percentiles \
-    lazyfree-lazy-expire lazyfree-lazy-server-del lfu-decay-time lfu-log-factor lua-time-limit \
-    masterauth masteruser maxclients maxclients-reserved maxmemory maxmemory-clients \
-    maxmemory-policy maxmemory-samples min-replicas-max-lag min-replicas-to-write \
-    min-slaves-max-lag min-slaves-to-write notify-keyspace-events port primaryauth primaryuser \
-    priority-subnets protected-mode rdb-version-check repl-backlog-size repl-backlog-ttl \
-    repl-ping-replica-period repl-ping-slave-period repl-timeout replica-announce-ip \
-    replica-announce-port replica-announced replica-ignore-maxmemory replica-priority \
-    replica-read-only replica-serve-stale-data replicaof requirepass save shutdown-on-sigint \
-    shutdown-on-sigterm shutdown-timeout slave-announce-ip slave-announce-port \
-    slave-ignore-maxmemory slave-priority slave-read-only slave-serve-stale-data slaveof \
-    slowlog-log-slower-than slowlog-max-len stop-writes-on-bgsave-error stream-node-max-entries \
-    tcp-keepalive timeout tracking-table-max-keys unixsocket unixsocketgroup unixsocketperm";
+    lazyfree-lazy-expire lazyfree-lazy-server-del lfu-decay-time lfu-log-factor logfile \
+    lua-time-limit masterauth masteruser maxclients maxclients-reserved maxmemory \
+    maxmemory-clients maxmemory-policy maxmemory-samples min-replicas-max-lag \
+    min-replicas-to-write min-slaves-max-lag min-slaves-to-write notify-keyspace-events pidfile \
+    port primaryauth primaryuser priority-subnets protected-mode proto-max-bulk-len \
+    rdb-version-check repl-backlog-size repl-backlog-ttl repl-ping-replica-period \
+    repl-ping-slave-period repl-timeout replica-announce-ip replica-announce-port \
+    replica-announced replica-ignore-maxmemory replica-priority replica-read-only \
+    replica-serve-stale-data replicaof requirepass save shutdown-on-sigint shutdown-on-sigterm \
+    shutdown-timeout slave-announce-ip slave-announce-port slave-ignore-maxmemory slave-priority \
+    slave-read-only slave-serve-stale-data slaveof slowlog-log-slower-than slowlog-max-len \
+    stop-writes-on-bgsave-error stream-node-max-entries tcp-keepalive timeout \
+    tracking-table-max-keys unixsocket unixsocketgroup unixsocketperm";
 const UNUSED: &str = "\
     active-defrag-cycle-max active-defrag-cycle-min active-defrag-cycle-us \
     active-defrag-ignore-bytes active-defrag-max-scan-fields active-defrag-threshold-lower \
@@ -123,39 +126,37 @@ const UNUSED: &str = "\
     always-show-logo aof-load-truncated aof-rewrite-cpulist aof-rewrite-incremental-fsync \
     aof-timestamp-enabled aof-use-rdb-preamble aof_rewrite_cpulist appenddirname appendfilename \
     appendfsync auto-aof-rewrite-min-size auto-aof-rewrite-percentage bgsave-cpulist \
-    bgsave_cpulist bio-cpulist bio_cpulist cluster-allow-pubsubshard-when-down \
-    cluster-announce-client-tls-port cluster-announce-tls-port cluster-blacklist-ttl \
-    cluster-config-save-behavior cluster-link-sendbuf-limit cluster-manual-failover-timeout \
-    cluster-migration-barrier cluster-replica-priority cluster-replica-validity-factor \
-    cluster-slave-validity-factor crash-log-enabled crash-memcheck-enabled disable-thp \
-    dual-channel-replication-enabled forkless-infrastructure-enabled forkless-policy \
-    hash-max-listpack-entries hash-max-listpack-value hash-max-ziplist-entries \
-    hash-max-ziplist-value hash-seed hide-user-data-from-log hll-sparse-max-bytes \
-    hotkeys-window-seconds hz ignore-warnings io-threads jemalloc-bg-thread lazyfree-lazy-eviction \
-    lazyfree-lazy-user-del lazyfree-lazy-user-flush list-compress-depth list-max-listpack-size \
-    list-max-ziplist-size log-format log-timestamp-format logfile loglevel \
-    max-new-connections-per-cycle max-new-tls-connections-per-cycle maxmemory-eviction-tenacity \
-    maxmemory-scripts mptcp no-appendfsync-on-rewrite oom-score-adj oom-score-adj-values pidfile \
-    prefetch-batch-max-size priority-preemptive-poll-interval-us proc-title-template \
-    propagation-error-behavior rdb-del-sync-files rdb-save-incremental-fsync rdbchecksum \
-    rdbcompression rdma-bind rdma-completion-vector rdma-rx-size repl-compression \
-    repl-disable-tcp-nodelay repl-diskless-load repl-diskless-sync repl-diskless-sync-delay \
-    repl-diskless-sync-max-replicas repl-mptcp repl-throttling-enabled \
-    replica-ignore-disk-write-errors replica-lazy-flush server-cpulist server_cpulist \
-    set-max-intset-entries set-max-listpack-entries set-max-listpack-value set-proc-title \
-    slave-lazy-flush slot-migration-max-failover-repl-bytes stream-node-max-bytes syslog-enabled \
-    syslog-facility syslog-ident tcp-backlog tls-alt-cert-file tls-alt-key-file \
-    tls-alt-key-file-pass tls-auth-clients tls-auth-clients-user tls-auto-reload-interval \
-    tls-ca-cert-dir tls-ca-cert-file tls-cert-file tls-ciphers tls-ciphersuites \
-    tls-client-cert-file tls-client-key-file tls-client-key-file-pass tls-dh-params-file \
-    tls-groups tls-key-file tls-key-file-pass tls-prefer-server-ciphers tls-protocols \
-    tls-session-cache-size tls-session-cache-timeout tls-session-caching zset-max-listpack-entries \
-    zset-max-listpack-value zset-max-ziplist-entries zset-max-ziplist-value";
+    bgsave_cpulist bio-cpulist bio_cpulist cluster-announce-client-tls-port \
+    cluster-announce-tls-port cluster-blacklist-ttl cluster-config-save-behavior \
+    cluster-link-sendbuf-limit cluster-migration-barrier cluster-replica-priority \
+    crash-log-enabled crash-memcheck-enabled disable-thp dual-channel-replication-enabled \
+    forkless-infrastructure-enabled forkless-policy hash-max-listpack-entries \
+    hash-max-listpack-value hash-max-ziplist-entries hash-max-ziplist-value hash-seed \
+    hide-user-data-from-log hll-sparse-max-bytes hotkeys-window-seconds hz ignore-warnings \
+    io-threads jemalloc-bg-thread lazyfree-lazy-eviction lazyfree-lazy-user-del \
+    lazyfree-lazy-user-flush list-compress-depth list-max-listpack-size list-max-ziplist-size \
+    log-format log-timestamp-format loglevel max-new-connections-per-cycle \
+    max-new-tls-connections-per-cycle maxmemory-eviction-tenacity maxmemory-scripts mptcp \
+    no-appendfsync-on-rewrite oom-score-adj oom-score-adj-values prefetch-batch-max-size \
+    priority-preemptive-poll-interval-us proc-title-template propagation-error-behavior \
+    rdb-del-sync-files rdb-save-incremental-fsync rdbchecksum rdbcompression rdma-bind \
+    rdma-completion-vector rdma-rx-size repl-compression repl-disable-tcp-nodelay \
+    repl-diskless-load repl-diskless-sync repl-diskless-sync-delay repl-diskless-sync-max-replicas \
+    repl-mptcp repl-throttling-enabled replica-ignore-disk-write-errors replica-lazy-flush \
+    server-cpulist server_cpulist set-max-intset-entries set-max-listpack-entries \
+    set-max-listpack-value set-proc-title slave-lazy-flush slot-migration-max-failover-repl-bytes \
+    stream-node-max-bytes syslog-enabled syslog-facility syslog-ident tcp-backlog \
+    tls-alt-cert-file tls-alt-key-file tls-alt-key-file-pass tls-auth-clients \
+    tls-auth-clients-user tls-auto-reload-interval tls-ca-cert-dir tls-ca-cert-file tls-cert-file \
+    tls-ciphers tls-ciphersuites tls-client-cert-file tls-client-key-file tls-client-key-file-pass \
+    tls-dh-params-file tls-groups tls-key-file tls-key-file-pass tls-prefer-server-ciphers \
+    tls-protocols tls-session-cache-size tls-session-cache-timeout tls-session-caching \
+    zset-max-listpack-entries zset-max-listpack-value zset-max-ziplist-entries \
+    zset-max-ziplist-value";
 const OLD: &str = "\
     dynamic-hz io-threads-do-reads list-max-ziplist-entries list-max-ziplist-value \
     lua-replicate-commands";
 const ONLY: &[(&str, &str, &str)] = &[
-    ("cluster-allow-reads-when-down", "no", "yes"),
     ("cluster-announce-client-ipv4", "", "x"),
     ("cluster-announce-client-ipv6", "", "x"),
     ("cluster-announce-client-port", "0", "7"),
@@ -163,7 +164,6 @@ const ONLY: &[(&str, &str, &str)] = &[
     ("enable-protected-configs", "no", "yes"),
     ("extended-redis-compatibility", "no", "yes"),
     ("locale-collate", "", "x"),
-    ("proto-max-bulk-len", "512mb", "1gb"),
     ("rdma-port", "0", "7"),
     ("socket-mark-id", "0", "7"),
     ("supervised", "no", "yes"),
