@@ -123,6 +123,7 @@ mod scripts;
 mod server;
 mod sets;
 mod shared_hyperloglog;
+mod slot_commands;
 mod slots;
 mod sort;
 mod sorted_set;
@@ -731,7 +732,9 @@ impl Transaction {
 
     fn changes_data(&self) -> bool {
         let mut requests = self.requests.iter();
-        requests.any(|(name, words)| commands::is_write(name) || scripts::is_write(name, words))
+        requests.any(|(name, words)| {
+            commands::changes_keys(name, words) || scripts::is_write(name, words)
+        })
     }
 
     fn only_names_channels(&self) -> bool {
@@ -744,7 +747,9 @@ impl Transaction {
 
     fn may_change(&self) -> bool {
         let mut requests = self.requests.iter();
-        requests.any(|(name, words)| commands::is_write(name) || scripts::may_change(name, words))
+        requests.any(|(name, words)| {
+            commands::changes_keys(name, words) || scripts::may_change(name, words)
+        })
     }
 
     fn is_refused(&self) -> bool {
