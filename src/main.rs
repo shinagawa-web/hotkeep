@@ -220,7 +220,7 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--replica-read-only yes|no] \
     [--replica-ignore-maxmemory yes|no] \
     [--shutdown-timeout <seconds>] [--stop-writes-on-bgsave-error yes|no] \
-    [--client-query-buffer-limit <bytes>] \
+    [--client-query-buffer-limit <bytes>] [--hll-sparse-max-bytes <bytes>] \
     [--maxmemory-clients <bytes>|<percent>%] \
     [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
     volatile-random|volatile-ttl|noeviction] [--notify-keyspace-events <letters>]";
@@ -535,9 +535,10 @@ impl Shard {
         wait_for(&self.0, false)?.map(Locked::new)
     }
 
-    fn remove_ended(&'static self, now: i64, held: &mut Duration) -> bool {
+    fn remove_ended(&'static self, held: &mut Duration) -> bool {
         let removed = self.lock().map(|mut table| {
             let start = Instant::now();
+            let now = operating::removal_time();
             let replaced = mem::take(&mut table.replaced);
             let mut items = table.remove_expired(now);
             let mut fields = table.remove_expired_fields(now);
@@ -2889,7 +2890,7 @@ fn remove_due(now: i64) -> bool {
 fn remove_in_rounds(now: i64, held: &mut Duration) -> bool {
     let mut due = find_due(now);
     for _ in 0..REMOVE_ROUNDS {
-        due.retain(|shard| (0..REMOVED_IN_TURN).all(|_| shard.remove_ended(now, held)));
+        due.retain(|shard| (0..REMOVED_IN_TURN).all(|_| shard.remove_ended(held)));
         if due.is_empty() {
             return false;
         }

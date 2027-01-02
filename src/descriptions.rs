@@ -107,6 +107,8 @@ const GROUPS: &str = "\
     write denyoom|write string slow|OW+insert@1/-1:2:0|msetnx\n\
     write denyoom fast|write hyperloglog fast|RW+insert@1|pfadd\n\
     readonly|read hyperloglog slow|RW+access@1/-1:1:0!5|pfcount\n\
+    write denyoom admin|write hyperloglog admin slow dangerous|RW+access@2|pfdebug\n\
+    admin|hyperloglog admin slow dangerous||pfselftest\n\
     write denyoom|write hyperloglog slow|RW+access+insert@1 RO+access@2/-1:1:0|pfmerge\n\
     write denyoom|write string slow|OW+update@1|psetex setex\n\
     write denyoom|write string slow|RW+access+update+variable_flags@1!6|set\n\

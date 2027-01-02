@@ -129,8 +129,9 @@ const REFUSED_SETTINGS: &[(&str, &str)] = &[
 ];
 
 pub fn removal_time() -> i64 {
+    let now = now();
     let removes = REMOVES_EXPIRED.load(Relaxed) && !replicas::leaves_ended();
-    [NEVER, now()][usize::from(removes)]
+    [NEVER, now][usize::from(removes)]
 }
 
 fn loads_again(word: &Key) -> bool {

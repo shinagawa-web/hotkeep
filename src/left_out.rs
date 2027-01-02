@@ -44,7 +44,6 @@ const UNUSED: &[&str] = &[
     "hash-max-ziplist-value",
     "hash-seed",
     "hide-user-data-from-log",
-    "hll-sparse-max-bytes",
     "hotkeys-window-seconds",
     "hz",
     "ignore-warnings",

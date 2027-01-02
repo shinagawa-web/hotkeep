@@ -255,7 +255,9 @@ pub const SUMMARIES: &str = "\
     pexpiretime 7.0.0 Gives the time in milliseconds at which a key ends.\n\
     pfadd 2.8.9 Adds elements to a HyperLogLog, which is created if it is missing.\n\
     pfcount 2.8.9 Estimates how many different elements HyperLogLogs have seen.\n\
+    pfdebug 2.8.9 Shows and changes how a HyperLogLog is kept, for tests of the server.\n\
     pfmerge 2.8.9 Joins HyperLogLogs into one.\n\
+    pfselftest 2.8.9 Tests how HyperLogLogs are kept and counted.\n\
     phdel 9.2.0 Deletes fields of a path hash at one path.\n\
     phget 9.2.0 Gives the values of fields of a path hash at one path.\n\
     phgetall 9.2.0 Gives all fields and values of a path hash at one path.\n\

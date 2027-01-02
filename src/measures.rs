@@ -114,6 +114,7 @@ settings! {
     "cluster-replica-priority" => 0, 0..=0x7fff_ffff;
     "cluster-migration-barrier" => 1, 0..=0x7fff_ffff;
     "tcp-backlog" => 511, 0..=0x7fff_ffff;
+    "hll-sparse-max-bytes" => 3000, 0..=i64::MAX;
 }
 const LATENCY: usize = 6;
 const TOP: usize = 7;
@@ -152,6 +153,7 @@ pub const SEEN_PORT: usize = 39;
 pub const REPLICA_ORDER: usize = 40;
 pub const BARRIER: usize = 41;
 pub const QUEUE: usize = 42;
+pub const SPARSE_BYTES: usize = 43;
 
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];
@@ -282,7 +284,7 @@ impl Setting {
     }
 
     fn read_number(&self, text: &[u8]) -> Result<i128, &'static str> {
-        if [BACKLOG_SIZE, MOST_UNREAD, LONGEST_TEXT]
+        if [BACKLOG_SIZE, MOST_UNREAD, LONGEST_TEXT, SPARSE_BYTES]
             .map(|size| SETTINGS[size].name)
             .contains(&self.name)
         {

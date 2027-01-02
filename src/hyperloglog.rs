@@ -853,6 +853,82 @@ fn count(key: &[u8], held: &mut Locks) -> Option<Outcome<i64>> {
     Some(Ok(count))
 }
 
+const MISSING_KEY: &str = "-ERR The specified key does not exist\r\n";
+
+fn show_registers(text: &[u8]) -> String {
+    let ranks = shared::unpack(&[text]);
+    let shown = ranks.iter().map(|rank| format!(":{rank}\r\n"));
+    format!("*{REGISTERS}\r\n{}", shown.collect::<String>())
+}
+
+/// Answers PFDEBUG. Values in the form of older versions have none of the forms it knows.
+pub fn debug(word: &[u8], key: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
+    let name = word.to_ascii_uppercase();
+    if name == b"SIMD" {
+        // What is fast here does not depend on a switch, so it is never on.
+        if ![&b"ON"[..], b"OFF"].contains(&&*key.to_ascii_uppercase()) {
+            replies.extend(b"-ERR Argument must be ON or OFF\r\n");
+        }
+        replies.extend(b"+disabled\r\n");
+        return Some(());
+    }
+    let hash = hash_key(key);
+    let mut shard = lock_shard(hash, held)?;
+    if shard.get(hash, key).is_none() {
+        replies.extend(MISSING_KEY.as_bytes());
+        return Some(());
+    }
+    let found = shard.find(hash, key)?;
+    let item = &mut shard.rows.items[found];
+    let memory = item.memory();
+    let Some(text) = item.text_mut() else {
+        replies.extend(WRONG_TYPE.as_bytes());
+        return Some(());
+    };
+    let form = if shared::is_shared(text) {
+        shared::name_form(text)
+    } else {
+        Err(NOT_VALID)
+    };
+    let mut is_changed = false;
+    let reply = match (form, &*name) {
+        (Err(error), _) => Err(error),
+        (Ok(form), b"ENCODING") => Ok(format!("+{form}\r\n")),
+        (_, b"DECODE") => {
+            shared::list_runs(text).map(|runs| format!("${}\r\n{runs}\r\n", runs.len()))
+        }
+        (_, b"GETREG" | b"TODENSE") => {
+            let mut changed = Ok(false);
+            item.change_text(|text| changed = shared::become_dense(text));
+            is_changed = changed == Ok(true);
+            let text = item.text_mut()?;
+            changed.map(|changed| match &*name {
+                b"GETREG" => show_registers(text),
+                _ => format!(":{}\r\n", i32::from(changed)),
+            })
+        }
+        _ => {
+            replies.extend(b"-ERR Unknown PFDEBUG subcommand '");
+            replies.extend(word);
+            replies.extend(b"'\r\n");
+            return Some(());
+        }
+    };
+    change_stored(memory, item.memory());
+    if is_changed {
+        shard.mark_changed(key);
+    }
+    match reply {
+        Ok(reply) => replies.extend(reply.as_bytes()),
+        Err(error) => replies.extend(error.as_bytes()),
+    }
+    Some(())
+}
+
+pub fn test(replies: &mut Vec<u8>) {
+    replies.extend(shared::test().err().unwrap_or("+OK\r\n").as_bytes());
+}
+
 pub fn run(name: &[u8], keys: &mut [Key], held: &mut Locks, replies: &mut Vec<u8>) -> Option<()> {
     let result = if let (b"PFADD", [key, elements @ ..]) = (name, &mut *keys) {
         add(key, elements, held)?.map(|is_changed| format!(":{}\r\n", i32::from(is_changed)))
