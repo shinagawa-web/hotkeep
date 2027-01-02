@@ -9,6 +9,8 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
 use crate::counts;
+use crate::hyperloglog;
+use crate::valkey_writer::write_dump;
 use crate::watch::Watching;
 use crate::{
     CLOCK, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PIECE, REMOVE_PAUSE, SYNTAX_ERROR, Table,
@@ -65,6 +67,7 @@ pub struct Migration {
     replaces: bool,
     greeting: Vec<Vec<Key>>,
     is_holding: bool,
+    is_for_valkey: bool,
 }
 
 struct Sent {
@@ -92,10 +95,23 @@ pub fn dump(key: &[u8], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) 
     let hash = hash_key(key);
     let shard = lock_shard(hash, held)?;
     match counts::found(shard.get(hash, key)) {
-        Some(item) => bulk(&values::to_bytes(item.value()), replies)?,
+        Some(item) => bulk(&to_dump(item.value()), replies)?,
         None => missing(protocol, replies),
     }
     Some(())
+}
+
+fn to_dump(value: View) -> Vec<u8> {
+    match value {
+        View::Text(text) if hyperloglog::for_valkey(text).is_some() => values::to_bytes(value),
+        _ => to_valkey(value),
+    }
+}
+
+fn to_valkey(value: View) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let written = write_dump(value, &mut bytes);
+    written.map_or_else(|_| values::to_bytes(value), |()| bytes)
 }
 
 pub fn find_used(idle: Option<i64>, frequency: Option<i64>) -> Option<u32> {
@@ -278,6 +294,7 @@ impl MigrateOptions<'_> {
             replaces: self.replaces,
             greeting,
             is_holding: false,
+            is_for_valkey: false,
         }
     }
 }
@@ -321,14 +338,17 @@ impl Migration {
         requests: &[u8],
         batch: &mut Batch,
     ) -> Outcome<Result<(), Vec<u8>>> {
-        let mut refused = Ok(());
+        let (mut refused, is_own_form) = (Ok(()), !self.is_for_valkey);
         target.write(requests).await?;
         for sent in &mut batch.sent {
             if cluster::is_on() {
                 let _ = target.read_reply().await?;
             }
             let reply = target.read_reply().await?;
-            if reply.is_err() {
+            if is_own_form && reply.as_ref().is_err_and(|error| is_unread(error)) {
+                self.is_for_valkey = true;
+                self.keys.push_back((sent.key.clone(), sent.tries));
+            } else if reply.is_err() {
                 refused = refused.and(reply);
             } else if !self.copies {
                 sent.is_removed = until_free(|| remove(self.from, sent)).await;
@@ -341,6 +361,10 @@ impl Migration {
 
     async fn next_requests(&mut self) -> Outcome<(Vec<u8>, Batch)> {
         let (from, sent) = (self.from, Vec::new());
+        let to_bytes = match self.is_for_valkey {
+            true => to_valkey,
+            false => values::to_bytes,
+        };
         let (mut requests, mut batch) = (Vec::new(), Batch { from, sent });
         while requests.len() < PIECE
             && let Some((key, tries)) = self.keys.pop_front()
@@ -349,8 +373,8 @@ impl Migration {
             HOLDING.fetch_add(usize::from(tries > 0 && !self.is_holding), Relaxed);
             self.is_holding |= tries > 0;
             let mut watching = Watching::default();
-            let gone = (values::to_bytes(View::Text(b"")), 1);
-            let found = until_free(|| read_key(from, &key, &mut watching)).await;
+            let gone = (to_bytes(View::Text(b"")), 1);
+            let found = until_free(|| read_key(from, &key, to_bytes, &mut watching)).await;
             if found.is_none() && cluster::is_on() {
                 continue;
             }
@@ -441,6 +465,11 @@ async fn within<T>(
     done.ok().and_then(Result::ok).ok_or(error)
 }
 
+fn is_unread(error: &[u8]) -> bool {
+    let error = error.strip_prefix(TARGET_ERROR);
+    error == Some(&valkey_format::DAMAGED.as_bytes()[1..])
+}
+
 fn is_present(database: usize, key: &[u8]) -> bool {
     let hash = hash_key(key);
     let mut held = Locks::new(database);
@@ -458,13 +487,18 @@ pub async fn until_free<T>(mut work: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-fn read_key(database: usize, key: &Key, watching: &mut Watching) -> Option<Option<(Vec<u8>, i64)>> {
+fn read_key(
+    database: usize,
+    key: &Key,
+    to_bytes: fn(View) -> Vec<u8>,
+    watching: &mut Watching,
+) -> Option<Option<(Vec<u8>, i64)>> {
     watching.add(database, &mut [key.clone()])?;
     let hash = hash_key(key);
     let mut held = Locks::new(database);
     let mut shard = lock_shard(hash, &mut held)?;
     let found = shard.get(hash, key);
-    let found = found.map(|item| (values::to_bytes(item.value()), item.expiry()));
+    let found = found.map(|item| (to_bytes(item.value()), item.expiry()));
     let is_first = found.is_some() && cluster::is_on() && shard.leaving.insert(key.clone());
     Some(found.filter(|_| is_first || !cluster::is_on()))
 }
