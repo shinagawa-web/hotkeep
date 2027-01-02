@@ -34,7 +34,7 @@ use crate::{
     ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, NOT_AWAITED, OUT_OF_MEMORY, Outcome,
     POLICY, REDIS_VERSION, SHARDS, SPINS, TURN, bulk, change_texts, cluster, counted,
     database_count, find_shard, functions, hash_key, is_full, keys, migrate, missing, operating,
-    parse_number, read_buffered, replicas, rights, script_keys, script_libraries, select, shorten,
+    parse_number, read_buffered, renamed, replicas, rights, script_keys, script_libraries, select, shorten,
     split_words, takes_all, wait_for,
 };
 
@@ -1400,6 +1400,7 @@ fn explain(error: &str, name: &[u8]) -> String {
 
 impl Run<'_> {
     fn call_counted(&mut self, mut request: Vec<Key>) -> Reply {
+        renamed::restore(&mut request);
         let mut named = mem::take(&mut self.named);
         let word = request.first().map_or(&b""[..], |word| word);
         if *word != *named.word {

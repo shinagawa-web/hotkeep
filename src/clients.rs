@@ -110,6 +110,7 @@ pub struct Listed {
     queued: AtomicI32,
     watched: AtomicU32,
     is_killed: AtomicBool,
+    is_protected: AtomicBool,
     can_redirect: AtomicBool,
     sizes: [AtomicUsize; 11],
     messages: Mutex<Weak<AtomicUsize>>,
@@ -370,6 +371,7 @@ impl Listed {
             queued: AtomicI32::new(-1),
             watched: AtomicU32::new(0),
             is_killed: AtomicBool::new(false),
+            is_protected: AtomicBool::new(false),
             can_redirect: AtomicBool::new(false),
             sizes: Default::default(),
             messages: Mutex::default(),
@@ -489,8 +491,16 @@ impl Listed {
         self.is_killed.load(Relaxed)
     }
 
+    /// Keeps the connection when others want to end it.
+    pub fn protect(&self) {
+        self.is_protected.store(true, Relaxed);
+    }
+
     fn kill(&self) -> Option<AbortHandle> {
         self.is_killed.store(true, Relaxed);
+        if self.is_protected.load(Relaxed) {
+            return None;
+        }
         let task = self.task.get().cloned();
         task.as_ref().inspect(|task| task.abort());
         let caller = hold(&self.caller).upgrade();

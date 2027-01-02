@@ -120,6 +120,7 @@ mod places;
 mod reader;
 mod refusals;
 mod repeated;
+mod renamed;
 mod replicas;
 mod rights;
 mod room;
@@ -181,6 +182,7 @@ const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \
     [--aclfile <name>] [--acl-pubsub-default allchannels|resetchannels] \
     [--user <name> <rule> ...] [--role <name> <rule> ...] \
+    [--rename-command <name> <new name>] \
     [--repl-ping-replica-period <seconds>] [--repl-backlog-ttl <seconds>] \
     [--repl-backlog-size <bytes>] \
     [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
@@ -2442,6 +2444,7 @@ fn main() -> Result<()> {
         *hold(&PASSWORD) = password;
     }
     user_file::load_first()?;
+    renamed::start();
     let is_safe = users::needs_login() || addresses.iter().all(IpAddr::is_loopback);
     is_safe.then_some(()).ok_or(PASSWORD_NEEDED)?;
     replicas::PORT.store(port.get(), Relaxed);
@@ -2524,6 +2527,13 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
         if ["--user", "--role"].contains(&name.as_str()) {
             let values = values.iter().map(String::as_str);
             user_file::give([&name[2..]].into_iter().chain(values));
+            continue;
+        }
+        if name == "--rename-command" {
+            let [from, to] = values else {
+                return None;
+            };
+            renamed::rename(from, to)?;
             continue;
         }
         let value = values.first().filter(|_| values.len() == 1)?;
@@ -2981,6 +2991,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             };
             read.map(|read| request = meter.expect_length(read))
         };
+        renamed::restore(&mut request);
         client.follow_users();
         let mut writing = None;
         let mut is_plain = false;

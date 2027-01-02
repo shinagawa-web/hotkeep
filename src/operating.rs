@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use crate::blocking::TOO_LONG;
-use crate::clients::Client;
+use crate::clients::{self, Client};
 use crate::ending::Ending;
 use crate::measures::{self, SETTINGS, SPIKED, Spike, hold};
 use crate::saving::{self, After, Saving};
@@ -576,6 +576,13 @@ fn debug(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) 
     let subcommand = words[0].to_ascii_uppercase();
     match (&*subcommand, &words[1..]) {
         (b"DIGEST", []) => return digests::show_all(held, replies),
+        (b"PROTECT-CLIENT", [id]) => {
+            let id = str::from_utf8(id).ok().and_then(|id| id.parse().ok());
+            let client = clients::find(id.ok_or("-ERR Invalid client id\r\n")?);
+            client.ok_or("-ERR No such client\r\n")?.protect();
+            replies.extend(b"+OK\r\n");
+            return Ok(());
+        }
         (b"DIGEST-VALUE", keys) => return digests::show(keys, held, replies),
         (b"REPLICATE", request @ [_, ..]) => {
             replicate(request, held)?;
