@@ -25,7 +25,9 @@ const ALIASES: [(&str, &str); 6] = [
     ),
     ("slowlog-max-len", "commandlog-slow-execution-max-len"),
 ];
-const OTHERS: [(&str, &str, &[&str]); 17] = [
+const CHANNELS: [&str; 2] = ["allchannels", "resetchannels"];
+const OTHERS: [(&str, &str, &[&str]); 18] = [
+    ("acl-pubsub-default", "enum", &[]),
     ("appendonly", "bool", &["deny-loading"]),
     ("cluster-allow-replica-migration", "bool", &[]),
     ("cluster-databases", "numeric", &["immutable"]),
@@ -83,8 +85,10 @@ fn describe(shown: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
         _ if shown == *newer => Some(*alias),
         _ => None,
     });
+    let is_about_channels = name == "acl-pubsub-default";
+    let choices = [&POLICIES[..], &CHANNELS][usize::from(is_about_channels)];
     let values: Option<(&str, Vec<Cow<str>>)> = match kind {
-        "enum" => Some(("values", POLICIES.map(Cow::from).into())),
+        "enum" => Some(("values", choices.iter().copied().map(Cow::from).collect())),
         "numeric" => Some(("range", find_range(name).map(Cow::from).into())),
         _ => None,
     };
