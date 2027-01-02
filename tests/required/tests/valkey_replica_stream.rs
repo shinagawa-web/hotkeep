@@ -591,7 +591,7 @@ fn a_replica_without_a_copy_gives_no_copy() {
 }
 
 #[test]
-fn a_change_of_all_keys_during_the_copy_comes_after_it() {
+fn a_change_of_all_keys_during_the_copy_ends_the_link() {
     let server = start_server();
     let mut connection = server.connect("");
     if is_valkey(&mut connection) {
