@@ -4,11 +4,17 @@ use crate::{Group, Hash, Key, LENGTH_LIMIT, List, NEVER, Outcome, Set, Value};
 
 const DAMAGED: &str = "-ERR DUMP payload version or checksum are wrong\r\n";
 const BAD_DATA: &str = "-ERR Bad data format\r\n";
+const CUT_LIBRARY: &str = "Failed loading library payload";
+const NO_LIBRARY: &str = "given type is not a function";
+const OLD_LIBRARY: &str = "Pre-GA function format not supported";
+const END_LENGTH: usize = 10;
 const TEXT: u8 = 0;
 const LIST: u8 = 1;
 const SET: u8 = 2;
 const HASH: u8 = 4;
 const SORTED_SET: u8 = 5;
+const LIBRARY: u8 = 0xf5;
+const LIBRARY_BEFORE_RELEASE: u8 = 0xf6;
 const POLYNOMIAL: u64 = 0xad93d23594c935a9_u64.reverse_bits();
 
 static SUMS: [u64; 256] = {
@@ -36,6 +42,20 @@ fn find_content(bytes: &[u8]) -> Option<&[u8]> {
     let is_known = matches!(u16::from_le_bytes(*version), 1..=11 | 80 | 81);
     let is_whole = is_known && add_up(summed) == u64::from_le_bytes(*sum);
     is_whole.then_some(content)
+}
+
+pub fn check_libraries(bytes: &[u8]) -> Option<&[u8]> {
+    find_content(bytes).map(|_| bytes)
+}
+
+pub fn next_library(rest: &mut &[u8]) -> Option<Result<Key, &'static str>> {
+    let (mark, text) = rest.split_first().filter(|_| rest.len() > END_LENGTH)?;
+    *rest = text;
+    Some(match *mark {
+        LIBRARY => read_text(rest).ok_or(CUT_LIBRARY),
+        LIBRARY_BEFORE_RELEASE => Err(OLD_LIBRARY),
+        _ => Err(NO_LIBRARY),
+    })
 }
 
 fn add_up(bytes: &[u8]) -> u64 {
