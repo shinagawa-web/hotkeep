@@ -3774,7 +3774,9 @@ async fn answer(
         replies.extend(error);
         return Some(());
     }
-    if let Some(redirect) = redirect_request(name, request, client) {
+    if replicas::is_following()
+        && let Some(redirect) = redirect_request(name, request, client)
+    {
         if let Some(open) = transaction {
             open.failed = true;
         }
@@ -3941,7 +3943,8 @@ async fn answer(
     }
     let is_write = || commands::is_valid_write(name, request) || scripts::is_write(name, request);
     let is_ping = |refusal| refusal == saving::NOT_KEPT && name == b"PING";
-    let refusal = replicas::find_refusal();
+    let may_refuse = replicas::is_following() || replicas::are_noted();
+    let refusal = may_refuse.then(replicas::find_refusal).flatten();
     let refusal = refusal.filter(|refusal| is_write() || is_ping(*refusal));
     if let Some(refusal) = refusal.or_else(|| replicas::find_stale_refusal(name, request)) {
         if let Some(open) = transaction {
@@ -4015,6 +4018,20 @@ fn run(
 }
 
 fn run_noted(
+    name: &[u8],
+    request: &mut [Key],
+    client: &mut Client,
+    held: &mut Locks,
+    replies: &mut Vec<u8>,
+) -> Option<()> {
+    if replicas::are_there() || backlog::is_on() || events::is_on() {
+        return run_told(name, request, client, held, replies);
+    }
+    run_command(name, request, client, held, replies)
+}
+
+#[inline(never)]
+fn run_told(
     name: &[u8],
     request: &mut [Key],
     client: &mut Client,
