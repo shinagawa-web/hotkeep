@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::blocking::TOO_LONG;
 use crate::clients::{self, Client};
-use crate::ending::Ending;
+use crate::ending::{self, Ending};
 use crate::measures::{self, SETTINGS, SPIKED, Spike, hold};
 use crate::saving::{self, After, Saving};
 use crate::valkey_format::SKIPS_SUMS;
@@ -90,6 +90,8 @@ const OTHER_SETTINGS: &[&str] = &[
     "slave-announce-port",
     "slave-ignore-maxmemory",
     "slave-read-only",
+    ending::SIGNALS[0],
+    ending::SIGNALS[1],
     "slave-serve-stale-data",
     "slowlog-log-slower-than",
     "slowlog-max-len",
@@ -259,6 +261,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     let (mut counts_slots, mut is_relaxed, mut named) = (None, None, None);
     let (mut is_timed, mut percentiles) = (None, None);
     let mut listeners = listening::Change::default();
+    let mut endings = Vec::new();
     for pair in pairs.chunks(2) {
         let name = String::from_utf8_lossy(&pair[0]).to_lowercase();
         let value = pair.get(1);
@@ -358,6 +361,17 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
         {
             let read = listeners.read(&name, value);
             read.map_err(|error| format!("{start}{error}\r\n"))?;
+            continue;
+        }
+        let mut signals = ending::SIGNALS.iter();
+        if let Some(setting) = signals.position(|known| *known == name)
+            && let Some(value) = value
+        {
+            let read = ending::read_choice(value);
+            endings.push((
+                setting,
+                read.map_err(|error| format!("{start}{error}\r\n"))?,
+            ));
             continue;
         }
         if name == zone::SETTING {
@@ -475,6 +489,9 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
         .for_each(|(setting, value)| setting.set(*value));
     for (switch, is_on) in switches {
         switch.set(is_on);
+    }
+    for (setting, chosen) in endings {
+        ending::choose(setting, chosen);
     }
     texts.into_iter().for_each(cluster::set_text);
     cluster::follow_settings(held);

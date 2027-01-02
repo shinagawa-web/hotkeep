@@ -1,6 +1,6 @@
 use std::io;
 use std::process;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{self, RecvTimeoutError::Disconnected, Sender};
 use std::sync::{Mutex, PoisonError, RwLock};
 use std::thread;
@@ -20,7 +20,19 @@ const ABORTED_REPLY: &[u8] = b"-ERR Errors trying to SHUTDOWN. Check logs.\r\n";
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
 const PAUSE: Duration = Duration::from_millis(5);
 const TURNS: usize = 8;
+pub const SIGNALS: [&str; 2] = ["shutdown-on-sigint", "shutdown-on-sigterm"];
+pub const CHOICES: [&str; 5] = ["default", "save", "nosave", "now", "force"];
+const SAVES: u8 = 1 << 1;
+const LEAVES: u8 = 1 << 2;
+const HURRIES: u8 = 1 << 3;
+const FORCES: u8 = 1 << 4;
+const INTERRUPT: usize = 0;
+const WRONG_CHOICE: &str =
+    "argument(s) must be one of the following: default, save, nosave, now, force";
+const BOTH_CHOICES: &str = "shutdown options SAVE and NOSAVE can't be used simultaneously";
 
+static CHOSEN: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
+static PENDING: AtomicUsize = AtomicUsize::new(0);
 static WAITING: AtomicUsize = AtomicUsize::new(0);
 static LAST_MOMENT: AtomicI64 = AtomicI64::new(0);
 static ABORTED: Notify = Notify::const_new();
@@ -119,20 +131,61 @@ async fn stop(running: Sender<()>) {
     drop(STOP.read());
 }
 
+pub fn read_choice(value: &[u8]) -> Outcome<u8> {
+    let bit_of = |word: &[u8]| {
+        let is_one = |choice: &&str| word.eq_ignore_ascii_case(choice.as_bytes());
+        let place = CHOICES.iter().position(is_one)?;
+        Some((1 << place) & !1)
+    };
+    let mut words = value.split(|byte| *byte == b' ');
+    let chosen = words.try_fold(0, |chosen, word| Some(chosen | bit_of(word)?));
+    let chosen = chosen.ok_or(WRONG_CHOICE)?;
+    let is_mixed = chosen & SAVES > 0 && chosen & LEAVES > 0;
+    (!is_mixed).then_some(chosen).ok_or(BOTH_CHOICES)
+}
+
+pub fn choose(setting: usize, chosen: u8) {
+    CHOSEN[setting].store(chosen, Relaxed);
+}
+
+pub fn show_choice(name: &str) -> String {
+    let setting = usize::from(name != SIGNALS[INTERRUPT]);
+    let chosen = CHOSEN[setting].load(Relaxed).max(1);
+    let words = CHOICES.iter().enumerate();
+    let words = words.filter(|(place, _)| (chosen >> place) & 1 > 0);
+    words.map(|(_, word)| *word).collect::<Vec<_>>().join(" ")
+}
+
+async fn end_as_chosen(setting: usize) {
+    let chosen = CHOSEN[setting].load(Relaxed);
+    let ending = Ending {
+        gives_way: false,
+        saves: chosen & SAVES > 0 || chosen & LEAVES == 0 && saving::has_points(),
+        forces: chosen & FORCES > 0,
+        waits: chosen & HURRIES == 0,
+    };
+    ending.run(&mut Vec::new()).await;
+    PENDING.fetch_sub(1, Relaxed);
+}
+
 pub fn end_on_signal() -> io::Result<()> {
-    let mut asked = signal(SignalKind::terminate())?;
-    tokio::spawn(async move {
-        loop {
-            asked.recv().await;
-            let ending = Ending {
-                gives_way: false,
-                saves: saving::has_points(),
-                forces: false,
-                waits: true,
-            };
-            ending.run(&mut Vec::new()).await;
-        }
-    });
+    let kinds = [SignalKind::interrupt(), SignalKind::terminate()];
+    for (setting, kind) in kinds.into_iter().enumerate() {
+        let mut asked = signal(kind)?;
+        tokio::spawn(async move {
+            loop {
+                asked.recv().await;
+                let is_second = PENDING.fetch_add(1, Relaxed) > 0;
+                if setting == INTERRUPT && is_second {
+                    process::exit(1);
+                }
+                let ending = tokio::spawn(end_as_chosen(setting));
+                if setting != INTERRUPT {
+                    let _ = ending.await;
+                }
+            }
+        });
+    }
     Ok(())
 }
 

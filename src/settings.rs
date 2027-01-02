@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use crate::measures::SETTINGS;
 use crate::server::is_wanted;
-use crate::{Key, bulk, bulks, calls, cluster, limits, valkey_format, write_integer, zone};
+use crate::{Key, bulk, bulks, calls, cluster, ending, limits, valkey_format, write_integer, zone};
 
 const POLICIES: [&str; 8] = [
     "volatile-lru",
@@ -81,6 +81,8 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("replicaof", "special", &["immutable", "multi-arg"]),
     ("requirepass", "string", &["sensitive"]),
     ("save", "special", &["multi-arg"]),
+    (ending::SIGNALS[0], "enum", &["multi-arg"]),
+    (ending::SIGNALS[1], "enum", &["multi-arg"]),
     ("stop-writes-on-bgsave-error", "bool", &[]),
 ];
 
@@ -131,6 +133,7 @@ fn describe(shown: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
         "cluster-preferred-endpoint-type" => &cluster::ENDPOINTS,
         "cluster-replica-no-failover" => &cluster::FAILOVERS,
         valkey_format::SETTING => &valkey_format::CHECKS,
+        "shutdown-on-sigint" | "shutdown-on-sigterm" => &ending::CHOICES,
         _ => &POLICIES,
     };
     let values: Option<(&str, Vec<Cow<str>>)> = match kind {

@@ -10,10 +10,10 @@ use crate::slots::find_slot;
 use crate::{
     CLOCK, ERROR_LIMIT, Item, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome, POLICY,
     POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, calls, channels, cluster,
-    config_file, counts, database_count, descriptions, documents, events, functions, hash_key,
-    help, importing, limits, listening, lock_shard, measures, memory_reports, missing, operating,
-    parse_number, replicas, saving, scan, scripts, settings, shorten, slot_commands, slot_stats,
-    user_file, users, uses, valkey_format, wrong_number, zone,
+    config_file, counts, database_count, descriptions, documents, ending, events, functions,
+    hash_key, help, importing, limits, listening, lock_shard, measures, memory_reports, missing,
+    operating, parse_number, replicas, saving, scan, scripts, settings, shorten, slot_commands,
+    slot_stats, user_file, users, uses, valkey_format, wrong_number, zone,
 };
 
 const MANY: usize = usize::MAX;
@@ -71,6 +71,8 @@ const OTHER_SETTINGS: &[&str] = &[
     "slave-announce-port",
     "slave-ignore-maxmemory",
     "slave-read-only",
+    ending::SIGNALS[0],
+    ending::SIGNALS[1],
     "slave-serve-stale-data",
     "slaveof",
     "slowlog-log-slower-than",
@@ -323,6 +325,7 @@ pub fn read_setting(name: &str) -> String {
         "replica-read-only" | "slave-read-only" => cluster::READS_ONLY.show(),
         "replica-serve-stale-data" | "slave-serve-stale-data" => cluster::SERVES_STALE.show(),
         "save" => saving::show_points(),
+        "shutdown-on-sigint" | "shutdown-on-sigterm" => ending::show_choice(name),
         "stop-writes-on-bgsave-error" => cluster::STOPS_WRITES.show(),
         zone::SETTING => zone::show(),
         valkey_format::SETTING => valkey_format::show_check(),

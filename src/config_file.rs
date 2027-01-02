@@ -10,8 +10,8 @@ use std::{fs, process};
 
 use crate::measures::{SETTINGS, hold};
 use crate::{
-    MEMORY_LIMIT, PASSWORD, calls, limits, operating, random, replicas, saving, scan, server,
-    settings, slot_stats, valkey_format, zone,
+    MEMORY_LIMIT, PASSWORD, calls, ending, limits, operating, random, replicas, saving, scan,
+    server, settings, slot_stats, valkey_format, zone,
 };
 
 const NO_FILE: &str = "-ERR The server is running without a config file\r\n";
@@ -34,6 +34,8 @@ const PLAIN: &[&str] = &[
     "replica-ignore-maxmemory",
     "replica-read-only",
     "replica-serve-stale-data",
+    ending::SIGNALS[0],
+    ending::SIGNALS[1],
     "stop-writes-on-bgsave-error",
     valkey_format::SETTING,
 ];
