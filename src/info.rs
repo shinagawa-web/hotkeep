@@ -8,7 +8,8 @@ use libc::{RUSAGE_SELF, getrusage, timeval, uname};
 use crate::counts::{self, shorten_size};
 use crate::{
     DATA, Key, MEMORY_LIMIT, POLICY, POLICY_NAMES, REDIS_VERSION, VALKEY_VERSION, blocking, calls,
-    channels, clients, cluster, database_count, limits, mode, pause, replicas, saving, show_text,
+    channels, clients, cluster, database_count, functions, limits, mode, pause, replicas, saving,
+    scripts, show_text,
 };
 
 const DAY: u64 = 24 * 60 * 60;
@@ -132,7 +133,29 @@ fn describe_memory() -> Option<String> {
         ("lazyfree_pending_objects", "0".into()),
         ("lazyfreed_objects", freed.to_string()),
     ];
-    write_section("Memory", &fields)
+    write_section("Memory", &[&fields[..], &describe_scripts()?].concat())
+}
+
+fn describe_scripts() -> Option<[(&'static str, String); 13]> {
+    let lua = scripts::lua_memory();
+    let [cached, for_scripts] = scripts::count_known()?;
+    let [libraries, functions, for_functions] = functions::count_known()?;
+    let both = for_scripts + for_functions;
+    Some([
+        ("used_memory_lua", lua.to_string()),
+        ("used_memory_vm_eval", lua.to_string()),
+        ("used_memory_lua_human", shorten_size(lua)),
+        ("used_memory_scripts_eval", for_scripts.to_string()),
+        ("number_of_cached_scripts", cached.to_string()),
+        ("number_of_functions", functions.to_string()),
+        ("number_of_libraries", libraries.to_string()),
+        ("used_memory_vm_functions", lua.to_string()),
+        ("used_memory_vm_total", lua.to_string()),
+        ("used_memory_vm_total_human", shorten_size(lua)),
+        ("used_memory_functions", for_functions.to_string()),
+        ("used_memory_scripts", both.to_string()),
+        ("used_memory_scripts_human", shorten_size(both)),
+    ])
 }
 
 fn describe_stats() -> Option<String> {
