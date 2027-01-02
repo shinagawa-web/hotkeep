@@ -22,8 +22,8 @@ use crate::valkey_link::{
     write_psync,
 };
 use crate::{
-    Key, REQUEST_LIMIT, Result, database_count, functions, hold, open, parse_number, read_buffered,
-    read_request, send,
+    Key, REQUEST_LIMIT, Result, database_count, functions, hold, make_room, open, parse_number,
+    read_buffered, read_request, send,
 };
 
 const CUT: &str = "the file ends too early";
@@ -267,6 +267,7 @@ impl Following<'_> {
         let mut next = pin!(read_request((&mut self.input).take(REQUEST_LIMIT), true));
         let start = Instant::now();
         while start.elapsed() < link_limit() {
+            make_room().await;
             let (arrived, client) = (&mut self.arrived, &mut self.client);
             let telling = tell_when_empty(&self.socket, arrived, self.round, client);
             let pause = POSITION_PAUSE.saturating_sub(self.confirmed.elapsed());

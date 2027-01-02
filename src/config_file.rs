@@ -31,6 +31,7 @@ const PLAIN: &[&str] = &[
     "lazyfree-lazy-server-del",
     "protected-mode",
     "replica-announced",
+    "replica-ignore-maxmemory",
     "replica-read-only",
     "replica-serve-stale-data",
     "stop-writes-on-bgsave-error",

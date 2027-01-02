@@ -61,6 +61,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "repl-ping-slave-period",
     "replica-announce-ip",
     "replica-announced",
+    "replica-ignore-maxmemory",
     "replica-read-only",
     "replica-serve-stale-data",
     "replicaof",
@@ -68,6 +69,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "slave-priority",
     "slave-announce-ip",
     "slave-announce-port",
+    "slave-ignore-maxmemory",
     "slave-read-only",
     "slave-serve-stale-data",
     "slaveof",
@@ -317,6 +319,7 @@ pub fn read_setting(name: &str) -> String {
             String::from_utf8_lossy(&replicas::announced_host()).into()
         }
         "replica-announced" => cluster::IS_ANNOUNCED.show(),
+        "replica-ignore-maxmemory" | "slave-ignore-maxmemory" => cluster::IGNORES_LIMIT.show(),
         "replica-read-only" | "slave-read-only" => cluster::READS_ONLY.show(),
         "replica-serve-stale-data" | "slave-serve-stale-data" => cluster::SERVES_STALE.show(),
         "save" => saving::show_points(),
