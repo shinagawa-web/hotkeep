@@ -158,9 +158,6 @@ introspection: CLIENT KILL maxAGE will kill old clients
 # Needs an address of IPv6 in start-as-valkey.sh
 introspection: CLIENT KILL with IPv6 filter
 
-# Needs CLIENT TRACKING and CLIENT CACHING
-introspection: CLIENT command unhappy path coverage
-
 # Needs an address of IPv6 in start-as-valkey.sh, or the sizes of buffers in CLIENT LIST and CLIENT INFO
 introspection: CLIENT LIST with IPv6 filter
 introspection: CLIENT LIST with IPv6 negative filter
@@ -209,81 +206,6 @@ protocol: HELLO and availability-zone
 slowlog: SLOWLOG - Certain commands are omitted that contain sensitive information
 socket-prioritization: Verify replication connection upgrade (io-threads=1)
 socket-prioritization: Verify replication connection upgrade (io-threads=4)
-
-# Needs CLIENT TRACKING
-other: RESET clears client state
-tracking: Client tracking prefixes memory overhead
-tracking: Clients are able to enable tracking and redirect it
-tracking: The other connection is able to get invalidations
-tracking: Clients can enable the BCAST mode with the empty prefix
-tracking: The connection gets invalidation messages about all the keys
-tracking: Clients can enable the BCAST mode with prefixes
-tracking: Adding prefixes to BCAST mode works
-tracking: Tracking NOLOOP mode in standard mode works
-tracking: Tracking NOLOOP mode in BCAST mode works
-tracking: Tracking gets notification of expired keys
-tracking: Tracking gets notification of lazy expired keys
-tracking: RESP3 based basic invalidation
-tracking: RESP3 tracking redirection
-tracking: Invalidations of previous keys can be redirected after switching to RESP3
-tracking: Invalidations of new keys can be redirected after switching to RESP3
-tracking: Invalid keys should not be tracked for scripts in NOLOOP mode
-tracking: Tracking only occurs for scripts when a command calls a read-only command
-tracking: RESP3 Client gets tracking-redir-broken push message after cached key changed when redirection client is terminated
-tracking: Different clients can redirect to the same connection
-tracking: Different clients using different protocols can track the same key
-tracking: No invalidation message when using OPTIN option
-tracking: Invalidation message sent when using OPTIN option with CLIENT CACHING yes
-tracking: Invalidation message sent when using OPTOUT option
-tracking: No invalidation message when using OPTOUT option with CLIENT CACHING no
-tracking: Able to redirect to a RESP3 client
-tracking: After switching from normal tracking to BCAST mode, no invalidation message is produced for pre-BCAST keys
-tracking: BCAST with prefix collisions throw errors
-tracking: BCAST self-collision at later index is rejected
-tracking: BCAST identical prefix at later index is rejected
-tracking: BCAST empty prefix collides with any prefix
-tracking: BCAST prefix removed after a matching write in the same event loop cycle
-tracking: hdel deliver invalidate message after response in the same connection
-tracking: Tracking invalidation message is not interleaved with multiple keys response
-tracking: Tracking invalidation message is not interleaved with transaction response
-tracking: Tracking invalidation message of eviction keys should be before response
-tracking: Unblocked BLMOVE gets notification after response
-tracking: Tracking gets notification on tracking table key eviction
-tracking: Invalidation message received for flushall
-tracking: Invalidation message received for flushdb
-tracking: Invalidation message received for swapdb
-tracking: Test ASYNC flushall
-tracking: flushdb tracking invalidation message is not interleaved with transaction response
-tracking: Server is able to evacuate enough keys when num of keys surpasses limit by more than defined initial effort
-tracking: Tracking info is correct
-tracking: Live tracking IDs are never reclaimed by the sweeper (resp 2, noloop 0, 1 clients)
-tracking: Live tracking IDs are never reclaimed by the sweeper (resp 2, noloop 0, 8 clients)
-tracking: Live tracking IDs are never reclaimed by the sweeper (resp 2, noloop 1, 1 clients)
-tracking: Live tracking IDs are never reclaimed by the sweeper (resp 2, noloop 1, 8 clients)
-tracking: Live tracking IDs are never reclaimed by the sweeper (resp 3, noloop 0, 1 clients)
-tracking: Live tracking IDs are never reclaimed by the sweeper (resp 3, noloop 0, 8 clients)
-tracking: Live tracking IDs are never reclaimed by the sweeper (resp 3, noloop 1, 1 clients)
-tracking: Live tracking IDs are never reclaimed by the sweeper (resp 3, noloop 1, 8 clients)
-tracking: Sweeper reclaims the whole table after all tracking clients disconnect
-tracking: Modify/delete frees inner IDs and decrements tracking_total_items
-tracking: BCAST tracking does not populate inner table and delivery is unchanged
-tracking: CLIENT GETREDIR provides correct client id
-tracking: CLIENT TRACKINGINFO provides reasonable results when tracking off
-tracking: CLIENT TRACKINGINFO provides reasonable results when tracking on
-tracking: CLIENT TRACKINGINFO provides reasonable results when tracking on with options
-tracking: CLIENT TRACKINGINFO provides reasonable results when tracking optin
-tracking: CLIENT TRACKINGINFO provides reasonable results when tracking optout
-tracking: CLIENT TRACKINGINFO provides reasonable results when tracking bcast mode
-tracking: CLIENT TRACKINGINFO provides reasonable results when tracking redir broken
-tracking: Regression test for #11715
-tracking: RESP3 based basic invalidation with client reply off
-tracking: RESP2 based basic invalidation with client reply off
-tracking: RESP3 based basic redirect invalidation with client reply off
-tracking: RESP3 based basic tracking-redir-broken with client reply off
-tracking: CLIENT TRACKINGINFO when start
-tracking: Coverage: Basic CLIENT CACHING
-tracking: Coverage: Basic CLIENT TRACKINGINFO
-tracking: Coverage: Basic CLIENT GETREDIR
 
 # Needs the fields qbuf and obl of CLIENT LIST
 protocol: Stale argc with DONT_PARSE should not crash
