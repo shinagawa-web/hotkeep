@@ -2672,6 +2672,10 @@ fn remove_expired() -> ! {
     loop {
         let time = start.elapsed().as_millis() / REMOVE_PAUSE.as_millis();
         CLOCK.store(CLOCK_START.wrapping_add(time as u32), Relaxed);
+        if operating::IS_PAUSED.load(Relaxed) {
+            thread::sleep(REMOVE_PAUSE);
+            continue;
+        }
         copies::free_left();
         tracking::sweep();
         if !remove_due(operating::removal_time()) {
