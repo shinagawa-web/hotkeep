@@ -25,6 +25,7 @@ const ALIASES: [(&str, &str); 14] = [
     ("slave-priority", "replica-priority"),
     ("slave-announce-ip", "replica-announce-ip"),
     ("slave-announce-port", "replica-announce-port"),
+    ("slave-read-only", "replica-read-only"),
     ("slave-serve-stale-data", "replica-serve-stale-data"),
     ("slaveof", "replicaof"),
     (
@@ -73,6 +74,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     (valkey_format::SETTING, "enum", &[]),
     ("replica-announce-ip", "string", &[]),
     ("replica-announced", "bool", &[]),
+    ("replica-read-only", "bool", &["debug"]),
     ("replica-serve-stale-data", "bool", &[]),
     ("replicaof", "special", &["immutable", "multi-arg"]),
     ("requirepass", "string", &["sensitive"]),

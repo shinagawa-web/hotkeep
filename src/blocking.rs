@@ -21,7 +21,7 @@ use crate::commands::find_shards;
 use crate::measures::hold;
 use crate::parts::Command;
 use crate::repeated::Repeated;
-use crate::replicas::{find_redirect, first_of, is_following};
+use crate::replicas::{find_redirect, first_of, takes_writes};
 use crate::sorted_set::read_float;
 use crate::users::{self, User};
 use crate::{
@@ -131,7 +131,7 @@ impl Waiter {
     }
 
     fn is_allowed(&self) -> bool {
-        self.kind == "stream" || !is_following()
+        self.kind == "stream" || takes_writes()
     }
 
     fn leave(self: &Arc<Waiter>, held: &mut Locks) -> Option<Sender<Vec<u8>>> {

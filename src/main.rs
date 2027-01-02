@@ -207,6 +207,7 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--replica-announce-ip <host>] \
     [--replica-announce-port <number>] \
     [--replica-announced yes|no] \
+    [--replica-read-only yes|no] \
     [--shutdown-timeout <seconds>] [--stop-writes-on-bgsave-error yes|no] \
     [--client-query-buffer-limit <bytes>] \
     [--maxmemory-clients <bytes>|<percent>%] \
@@ -2451,7 +2452,7 @@ impl Table {
         let Some(position) = self.find(hash, key) else {
             return false;
         };
-        if self.unexpired_at(position).is_none() && !replicas::is_following() {
+        if self.unexpired_at(position).is_none() {
             return false;
         }
         let item = &self.rows.items[position];
