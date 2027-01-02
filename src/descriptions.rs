@@ -211,7 +211,7 @@ const GROUPS: &str = "\
 const SUBCOMMANDS: &str = "\
     noscript loading stale|slow||acl cat:-2 genpass:-2 whoami:2\n\
     admin noscript loading stale|admin slow dangerous||acl delrole:-3 deluser:-3 digest:2 dryrun:-4 \
-        getrole:3 getuser:3 list:2 log:-2 roles:2 setrole:-3 setuser:-3 users:2\n\
+        getrole:3 getuser:3 list:2 load:2 log:-2 roles:2 save:2 setrole:-3 setuser:-3 users:2\n\
     loading stale|slow||acl help:2\n\
     noscript loading stale allow_busy|slow connection||client getname:2 id:2 no-touch:3 setinfo:4 \
         setname:3\n\
@@ -290,7 +290,7 @@ const TIPS: &str = "\
     request_policy:multi_shard|mget\n\
     request_policy:multi_shard response_policy:agg_sum|del exists touch unlink\n\
     request_policy:multi_shard response_policy:all_succeeded|mset msetex\n\
-    request_policy:all_nodes response_policy:all_succeeded|acl|delrole acl|deluser acl|setrole acl|setuser client|setinfo client|setname \
+    request_policy:all_nodes response_policy:all_succeeded|acl|delrole acl|deluser acl|save acl|setrole acl|setuser client|setinfo client|setname \
         commandlog|reset config|resetstat config|set script|flush script|load slowlog|reset\n\
     nondeterministic_output request_policy:all_shards|cluster|slot-stats\n\
     request_policy:all_nodes nondeterministic_output|commandlog|get slowlog|get\n\

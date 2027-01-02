@@ -144,6 +144,7 @@ mod strings;
 mod strings_with_options;
 mod tracking;
 mod unused;
+mod user_file;
 mod users;
 mod uses;
 mod valkey_copy;
@@ -2423,7 +2424,10 @@ fn main() -> Result<()> {
         users::set_password(&password);
         *hold(&PASSWORD) = password;
     }
-    let is_safe = has_password() || addresses.iter().all(IpAddr::is_loopback);
+    if let Some(path) = user_file::PATH.get() {
+        user_file::load(path)?;
+    }
+    let is_safe = users::needs_login() || addresses.iter().all(IpAddr::is_loopback);
     is_safe.then_some(()).ok_or(PASSWORD_NEEDED)?;
     replicas::PORT.store(port.get(), Relaxed);
     let links = settings.map(|settings| cluster::start(port.get(), settings));
@@ -2512,6 +2516,8 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
             "--maxmemory-policy" => {
                 POLICY.store(read_memory_policy(value.as_bytes()).ok()?, Relaxed);
             }
+            "--aclfile" if value.is_empty() => {}
+            "--aclfile" => user_file::PATH.set(value.clone()).ok()?,
             "--cluster-config-file" => settings.file = value.clone(),
             "--masteruser" | "--primaryuser" | "--masterauth" | "--primaryauth" => {
                 replicas::set_login(&name[2..], value.as_bytes());
