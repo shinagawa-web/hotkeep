@@ -6,6 +6,7 @@ const PONG: &[u8] = b"+PONG\r\n";
 const SLEEPS: [&str; 5] = ["0.03", "0.3", "0.12", "0.2", "0.03"];
 const NOTHING: &[u8] = b"-ERR No samples available for event 'command'\r\n";
 const WIDTH: usize = 80;
+const PAUSE: Duration = Duration::from_millis(10);
 
 fn answer(connection: &mut Connection, line: &str) -> String {
     let words: Vec<_> = line.split(' ').map(str::as_bytes).collect();
@@ -60,6 +61,14 @@ fn seconds() -> u64 {
     time.unwrap().as_secs()
 }
 
+/// Each second has one place in the history.
+fn wait_for_another_second(connection: &mut Connection) {
+    let (last, _) = *read_history(connection).last().unwrap();
+    while seconds() <= last {
+        sleep(PAUSE);
+    }
+}
+
 fn expect_graph(connection: &mut Connection) {
     let history = read_history(connection);
     let before = seconds();
@@ -77,7 +86,7 @@ fn the_graph_shows_the_history() {
     run(connection, "LATENCY GRAPH command", NOTHING);
     for time in SLEEPS {
         run(connection, &format!("DEBUG SLEEP {time}"), OK);
-        sleep(Duration::from_millis(1100));
+        wait_for_another_second(connection);
         expect_graph(connection);
     }
     let help = answer(connection, "LATENCY HELP");
