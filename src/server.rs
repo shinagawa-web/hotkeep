@@ -18,7 +18,7 @@ use crate::{
 
 const MANY: usize = usize::MAX;
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 27] = [
+const OTHER_SETTINGS: [&str; 1] = [
     "acl-pubsub-default",
     "aclfile",
     "appendonly",
