@@ -4,7 +4,7 @@ use crate::hyperloglog::{for_valkey, is_own};
 use crate::parts::{PART_OF_GROUP, lock, write};
 use crate::replicas::{Changes, are_all_of_valkey, are_copied, end};
 use crate::stream::Stream;
-use crate::stream_groups::Readers;
+use crate::stream_groups::{Readers, Removed};
 use crate::valkey_writer::write_dump;
 use crate::{
     Group, Item, Key, Locks, SHARDS, View, backlog, commands, find_shard, hash_key, operating,
@@ -22,7 +22,7 @@ const UNKNOWN: [&[u8]; 6] = [
 
 const CLAIMING: [&[u8]; 2] = [b"XAUTOCLAIM", b"XCLAIM"];
 
-const DELETING: [&[u8]; 3] = [b"DEL", b"DELIFEQ", b"GETDEL"];
+const DELETING: [&[u8]; 4] = [b"DEL", b"DELEX", b"DELIFEQ", b"GETDEL"];
 
 fn is_deleting(name: &[u8]) -> bool {
     let is_lazy = operating::DELETES_LATER.load(Relaxed);
@@ -99,8 +99,17 @@ pub fn hold_ended(name: &[u8], request: &[Key], held: &mut Locks) -> Option<()> 
 }
 
 #[inline(never)]
-pub fn add_written(changes: &mut Changes, name: &[u8], item: &Item, request: Vec<u8>) {
-    if UNKNOWN.contains(&name) || is_hyperloglog(item) {
+pub fn add_written(
+    changes: &mut Changes,
+    name: &[u8],
+    item: &Item,
+    request: Vec<u8>,
+    removed: Option<&Removed>,
+) {
+    if let (Some(removed), View::Group(Group::Stream(stream))) = (removed, item.value()) {
+        let for_valkey = remove(item.key(), stream, removed);
+        changes.add_both(for_valkey, |changes| changes.add_written(request));
+    } else if UNKNOWN.contains(&name) || is_hyperloglog(item) {
         let for_valkey = change(item, name, &request);
         changes.add_both(for_valkey, |changes| changes.add_written(request));
     } else {
@@ -119,6 +128,18 @@ pub fn add_new(changes: &mut Changes, name: &[u8], item: &Item, request: Vec<u8>
 
 pub fn add_emptying(changes: &mut Changes, key: &[u8], request: Vec<u8>) {
     changes.add_both(take(request), |changes| changes.add(&[b"DEL", key]));
+}
+
+fn remove(key: &[u8], stream: &Stream, removed: &Removed) -> Changes {
+    let mut changes = Changes::default();
+    for (group, ids) in removed.list(stream) {
+        let name = [&b"XDEL"[..], b"XACK"][usize::from(group.is_some())];
+        let ids: Vec<_> = ids.into_iter().map(|id| id.text()).collect();
+        let start = [name, key].into_iter().chain(group.map(|group| &**group));
+        let words: Vec<_> = start.chain(ids.iter().map(|id| &**id)).collect();
+        changes.add(&words);
+    }
+    changes
 }
 
 fn take(request: Vec<u8>) -> Changes {

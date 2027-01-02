@@ -851,6 +851,50 @@ fn read_deleted(words: &[Key]) -> Outcome<(References, &[Key])> {
     Ok((references, ids))
 }
 
+pub struct Removed {
+    found: Vec<Id>,
+    pending: Vec<(Key, Vec<Id>)>,
+}
+
+impl Removed {
+    pub fn read(stream: &Stream, name: &[u8], request: &[Key]) -> Option<Removed> {
+        let first = match name {
+            b"XACKDEL" => 3,
+            b"XDELEX" => 2,
+            _ => return None,
+        };
+        let mut ids = Vec::new();
+        for id in read_ids(read_deleted(request.get(first..)?).ok()?.1).ok()? {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let pending = stream.groups.iter().map(|(name, group)| {
+            let own = ids.iter().copied().filter(|id| group.is_pending(id));
+            (name.clone(), own.collect())
+        });
+        let pending = pending.collect();
+        ids.retain(|id| stream.find(*id).is_some());
+        Some(Removed {
+            found: ids,
+            pending,
+        })
+    }
+
+    pub fn list(&self, stream: &Stream) -> Vec<(Option<&Key>, Vec<Id>)> {
+        let taken = self.pending.iter().map(|(name, ids)| {
+            let group = stream.groups.get(name);
+            let is_taken = |id: &Id| group.is_none_or(|group| !group.is_pending(id));
+            let taken = ids.iter().copied().filter(is_taken);
+            (Some(name), taken.collect::<Vec<_>>())
+        });
+        let gone = self.found.iter().copied();
+        let gone = gone.filter(|id| stream.find(*id).is_none()).collect();
+        let parts = taken.chain([(None, gone)]);
+        parts.filter(|(_, ids)| !ids.is_empty()).collect()
+    }
+}
+
 fn delete(
     key: &[u8],
     name: Option<&Key>,

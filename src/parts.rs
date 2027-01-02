@@ -1,6 +1,7 @@
 use crate::field_expiry::is_past;
 use crate::stream::{Id, Stream};
-use crate::streams::{find_new_id, read_id, read_streams};
+use crate::stream_groups::Removed;
+use crate::streams::{find_new_id, read_id, read_streams, settle_trim};
 use crate::{
     Group, Hash, Item, Key, Locks, NEVER, SHARDS, Table, View, backlog, commands, find_shard, geo,
     hash_key, keys, lists, now, parse_number, read_buffered, repeated,
@@ -124,6 +125,8 @@ struct Before {
     length: usize,
     first_end: i64,
     last: Id,
+    fields: Vec<Key>,
+    removed: Option<Removed>,
 }
 
 fn is_short(name: &[u8], request: &[Key]) -> bool {
@@ -139,6 +142,20 @@ fn is_short(name: &[u8], request: &[Key]) -> bool {
 fn find_fields(words: &[Key]) -> Option<usize> {
     let is_start = |word: &Key| word.eq_ignore_ascii_case(b"FIELDS");
     Some(words.iter().skip(2).position(is_start)? + 4)
+}
+
+fn find_removable(value: View, name: &[u8], request: &[Key]) -> Option<Vec<Key>> {
+    let step = match name {
+        b"HSETEX" => 2,
+        _ => (name == b"HGETEX" || FIELD_EXPIRING.contains(&name)).then_some(1)?,
+    };
+    let (hash, mut found) = (value.hash()?, Vec::new());
+    for field in request.get(find_fields(request)?..)?.iter().step_by(step) {
+        if hash.find(field).is_some() && !found.contains(field) {
+            found.push(field.clone());
+        }
+    }
+    Some(found)
 }
 
 fn can_be_short(item: &Item, name: &[u8]) -> bool {
@@ -220,6 +237,8 @@ impl Before {
             length: length(item.value()),
             first_end: item.value().first_expiry(),
             last: last.flatten().unwrap_or_default(),
+            fields: find_removable(item.value(), name, request).unwrap_or_default(),
+            removed: stream(item.value()).and_then(|stream| Removed::read(stream, name, request)),
         })
     }
 
@@ -231,11 +250,15 @@ impl Before {
             length: 0,
             first_end: NEVER,
             last: Id::default(),
+            fields: Vec::new(),
+            removed: None,
         })
     }
 
     fn was_emptied(&self, name: &[u8]) -> bool {
-        let is_known = !self.is_new && EMPTYING.contains(&name);
+        let has_ended = || is_past(self.first_end, now());
+        let is_removed = !self.fields.is_empty() && !has_ended();
+        let is_known = !self.is_new && (is_removed || EMPTYING.contains(&name));
         let is_kept = self.expiry == NEVER || now() < self.expiry;
         is_known && is_kept && replicas::are_all_of_valkey()
     }
@@ -365,7 +388,13 @@ impl Command {
                 if before.is_new {
                     valkey_words::add_new(&mut held.changes, name, item, request);
                 } else if backlog::is_on() {
-                    valkey_words::add_written(&mut held.changes, name, item, request);
+                    valkey_words::add_written(
+                        &mut held.changes,
+                        name,
+                        item,
+                        request,
+                        before.removed.as_ref(),
+                    );
                 } else {
                     held.changes.add_written(request);
                 }
@@ -381,6 +410,9 @@ impl Command {
         written: &mut Option<Vec<u8>>,
     ) -> Option<Vec<u8>> {
         let pop = || match &*self.words[0] {
+            _ if !before.fields.is_empty() => {
+                write_fields(&[b"HDEL", &before.key], before.fields.iter())
+            }
             b"SPOP" if self.words.len() > 2 => None,
             b"SPOP" => remove_members(&before.key, reply),
             b"BLPOP" | b"BRPOP" | b"BZPOPMAX" | b"BZPOPMIN" => {
@@ -426,8 +458,8 @@ impl Command {
             b"HSETNX" => join(b"HSET", &[key, &words[2], &words[3]]),
             b"XADD" => self.add_entry(stream(value)?),
             b"XTRIM" => {
-                let length = stream(value)?.length.to_string();
-                join(b"XTRIM", &[key, b"MAXLEN", b"=", length.as_bytes()])
+                let trim = settle_trim(&words[2..], stream(value)?);
+                write_fields(&[b"XTRIM", key], trim.iter())
             }
             b"XREADGROUP" => self.read_group(before, stream(value)?),
             b"XCLAIM" => write_part(
@@ -450,10 +482,12 @@ impl Command {
             b"HINCRBY" | b"HINCRBYFLOAT" => {
                 let new = find_new(value, words, false)?;
                 let hash = value.hash()?;
-                if hash.expiry(hash.find(&words[2])?) == NEVER {
+                let expiry = hash.expiry(hash.find(&words[2])?);
+                if expiry == NEVER {
                     return join(b"HSET", &[key, &words[2], &new]);
                 }
-                let start: [&[u8]; 4] = [key, b"KEEPTTL", b"FIELDS", b"1"];
+                let expiry = expiry.to_string();
+                let start: [&[u8]; 5] = [key, b"PXAT", expiry.as_bytes(), b"FIELDS", b"1"];
                 join(b"HSETEX", &[&start[..], &[&words[2], &new]].concat())
             }
             b"ZINCRBY" => join(b"ZADD", &[key, &find_new(value, words, false)?, &words[3]]),
@@ -466,11 +500,10 @@ impl Command {
     fn add_entry(&self, stream: &Stream) -> Option<Vec<u8>> {
         let (start, words) = self.words.split_at(2);
         let new = find_new_id(words)?;
-        let (id, length) = (stream.last.text(), stream.length.to_string());
-        let trim = [&b"MAXLEN"[..], b"=", length.as_bytes()];
-        let trim = &trim[..trim.len() * usize::from(new.len() < words.len())];
-        let pairs: Vec<_> = new[1..].iter().map(|word| &**word).collect();
-        join(&start[0], &[&[&*start[1]], trim, &[&*id], &pairs].concat())
+        let id = stream.last.text().into();
+        let trim = settle_trim(words, stream);
+        let words = trim.iter().chain([&id]).chain(&new[1..]);
+        write_fields(&[&start[0], &start[1]], words)
     }
 
     fn change_fields(&self, key: &[u8], hash: &Hash, reply: &[u8]) -> Option<Vec<u8>> {
@@ -491,11 +524,11 @@ impl Command {
         let keeps = |word: &Key| word.eq_ignore_ascii_case(b"KEEPTTL");
         let expiry = hash.expiry(place).to_string();
         let mut fields = pairs.iter().step_by(2);
-        let time: &[&[u8]] = if fields.all(|field| expires_never(hash, field)) {
-            &[]
-        } else if options.iter().skip(2).any(keeps) {
+        let time: &[&[u8]] = if options.iter().skip(2).any(keeps) {
             (!is_past(before.first_end, now())).then_some(())?;
             &[b"KEEPTTL"]
+        } else if fields.all(|field| expires_never(hash, field)) {
+            &[]
         } else {
             &[b"PXAT", expiry.as_bytes()]
         };
