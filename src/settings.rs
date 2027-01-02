@@ -93,7 +93,7 @@ fn describe(shown: &str, protocol: i64, replies: &mut Vec<u8>) -> Option<()> {
     for text in second.iter().flat_map(|second| ["alias", second]) {
         bulk(text.as_bytes(), replies)?;
     }
-    for (name, values) in values {
+    if let Some((name, values)) = values {
         bulk(name.as_bytes(), replies)?;
         let texts = values.iter().map(|value| value.as_bytes());
         bulks('*', values.len(), texts, replies)?;
