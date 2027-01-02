@@ -1,3 +1,5 @@
+use crate::measures::Spikes;
+
 const WIDTH: usize = 80;
 const HEIGHT: usize = 4;
 const TOPS: [char; 3] = ['_', 'o', '#'];
@@ -29,18 +31,19 @@ fn draw_columns(columns: &[Vec<char>]) -> String {
     (0..height).map(show).collect()
 }
 
-pub fn draw(event: &str, spikes: &[(u64, u64)], now: u64) -> String {
-    let times = spikes.iter().map(|(_, millis)| *millis);
+pub fn draw(event: &str, spikes: &Spikes, now: u64) -> String {
+    let times = spikes.places.iter().map(|(_, millis)| *millis);
     let high = times.clone().max().unwrap_or_default();
     let low = times.min().unwrap_or_default();
     let steps = (HEIGHT * TOPS.len()) as u64;
-    let columns = spikes.iter().map(|(time, millis)| {
+    let columns = spikes.places.iter().map(|(time, millis)| {
         let level = (millis - low) * steps / (high - low).max(1);
         draw_column(level.min(steps - 1) as usize, now.saturating_sub(*time))
     });
     let columns: Vec<_> = columns.collect();
     let graph: Vec<_> = columns.chunks(WIDTH).map(draw_columns).collect();
     let graph = graph.join("\n");
-    let title = format!("{event} - high {high} ms, low {low} ms (all time high {high} ms)");
+    let most = spikes.most;
+    let title = format!("{event} - high {high} ms, low {low} ms (all time high {most} ms)");
     format!("{title}\n{}\n{graph}", "-".repeat(WIDTH))
 }

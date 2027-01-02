@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::iter;
 use std::sync::OnceLock;
@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::blocking::TOO_LONG;
 use crate::clients::{self, Client};
 use crate::ending::{self, Ending};
-use crate::measures::{self, SETTINGS, SPIKED, Spike, hold};
+use crate::measures::{self, SETTINGS, SPIKED, Spikes, hold};
 use crate::saving::{self, After, Saving};
 use crate::valkey_format::SKIPS_SUMS;
 use crate::{
@@ -644,12 +644,12 @@ fn latency(words: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()> {
     match &*subcommand {
         b"DOCTOR" => show_text(&count_spikes(&spiked), protocol, replies).ok_or(""),
         b"GRAPH" => {
-            let Some((event, spikes)) = spiked.iter_mut().find(|(event, _)| is_named(event)) else {
+            let Some((event, spikes)) = spiked.iter().find(|(event, _)| is_named(event)) else {
                 replies.extend(b"-ERR No samples available for event '");
                 replies.extend([&shorten(&names[0], ERROR_LIMIT)[..], b"'\r\n"].concat());
                 return Ok(());
             };
-            let graph = latency_graph::draw(event, spikes.make_contiguous(), now() as u64 / 1000);
+            let graph = latency_graph::draw(event, spikes, now() as u64 / 1000);
             show_text(&graph, protocol, replies).ok_or("")
         }
         b"RESET" => {
@@ -659,7 +659,7 @@ fn latency(words: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()> {
         }
         b"HISTORY" => {
             let named = spiked.iter().filter(|(event, _)| is_named(event));
-            let shown: Vec<_> = named.flat_map(|(_, spikes)| spikes).collect();
+            let shown: Vec<_> = named.flat_map(|(_, spikes)| &spikes.places).collect();
             write!(replies, "*{}\r\n", shown.len()).map_err(|_| "")?;
             for (time, millis) in shown {
                 write!(replies, "*2\r\n:{time}\r\n:{millis}\r\n").map_err(|_| "")?;
@@ -674,19 +674,19 @@ fn latency(words: &[Key], protocol: i64, replies: &mut Vec<u8>) -> Outcome<()> {
     }
 }
 
-fn count_spikes(spiked: &BTreeMap<&str, VecDeque<Spike>>) -> String {
-    let commands = spiked.get("command").map_or(0, VecDeque::len);
+fn count_spikes(spiked: &BTreeMap<&str, Spikes>) -> String {
+    let commands = spiked.get("command").map_or(0, |spikes| spikes.count);
     let others = spiked.iter().filter(|(event, _)| **event != "command");
-    let others = others.map(|(event, spikes)| format!("{} of {event}.\n", spikes.len()));
+    let others = others.map(|(event, spikes)| format!("{} of {event}.\n", spikes.count));
     let others = others.collect::<String>();
     format!("{commands} slow commands were noted.\n{others}")
 }
 
-fn show_latest(event: &str, spikes: &VecDeque<Spike>, replies: &mut Vec<u8>) -> Outcome<()> {
-    let (time, last) = spikes.back().ok_or("")?;
-    let times = spikes.iter().map(|(_, millis)| *millis);
-    let (most, count) = (times.clone().fold(0, u64::max), spikes.len());
-    let sum = times.sum::<u64>();
+fn show_latest(event: &str, spikes: &Spikes, replies: &mut Vec<u8>) -> Outcome<()> {
+    let (time, last) = spikes.places.back().ok_or("")?;
+    let Spikes {
+        most, sum, count, ..
+    } = spikes;
     replies.extend(b"*6\r\n");
     bulk(event.as_bytes(), replies).ok_or("")?;
     let numbers = format!(":{time}\r\n:{last}\r\n:{most}\r\n:{sum}\r\n:{count}\r\n");
