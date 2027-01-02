@@ -12,7 +12,8 @@ use crate::clients::{self, Client};
 use crate::commands::{self, Shards};
 use crate::counts::add_to_command;
 use crate::{
-    Key, NAME_LIMIT, PASSWORD, QUEUED, REPLIES_LIMIT, channels, parse_number, random, slot_stats,
+    Key, NAME_LIMIT, PASSWORD, QUEUED, REPLIES_LIMIT, channels, parse_number, random,
+    read_memory_limit, settings, slot_stats,
 };
 
 pub const MONITORED: u8 = 1;
@@ -68,7 +69,7 @@ macro_rules! settings {
     };
 }
 
-pub static SETTINGS: [Setting; 14] = settings! {
+pub static SETTINGS: [Setting; 17] = settings! {
     "commandlog-execution-slower-than" => 10_000, -1..=i64::MAX;
     "commandlog-request-larger-than" => 1 << 20, -1..=i64::MAX;
     "commandlog-reply-larger-than" => 1 << 20, -1..=i64::MAX;
@@ -83,6 +84,9 @@ pub static SETTINGS: [Setting; 14] = settings! {
     "maxclients-reserved" => 0, 0..=0xffff_ffff;
     "cluster-node-timeout" => 15_000, 0..=i64::MAX;
     "tracking-table-max-keys" => 1_000_000, 0..=i64::MAX;
+    "repl-ping-replica-period" => 10, 1..=0x7fff_ffff;
+    "repl-backlog-ttl" => 3600, 0..=i64::MAX;
+    "repl-backlog-size" => 10 << 20, 1..=i64::MAX;
 };
 const LATENCY: usize = 6;
 const TOP: usize = 7;
@@ -92,6 +96,9 @@ pub const MOST_CLIENTS: usize = 10;
 pub const RESERVED: usize = 11;
 pub const NODE_TIMEOUT: usize = 12;
 pub const TRACKED_KEYS: usize = 13;
+pub const PING_PERIOD: usize = 14;
+pub const BACKLOG_TIME: usize = 15;
+pub const BACKLOG_SIZE: usize = 16;
 
 type Name = ([u8; NAME_LIMIT], usize);
 type Times = [AtomicU64; BUCKETS];
@@ -192,6 +199,11 @@ pub struct Meter {
     before_wait: Option<Duration>,
 }
 
+pub fn find_setting(name: &str) -> Option<&'static Setting> {
+    let name = settings::find_name(name);
+    SETTINGS.iter().find(|setting| setting.name == name)
+}
+
 impl Setting {
     pub fn get(&self) -> i64 {
         self.value.load(Relaxed)
@@ -203,14 +215,25 @@ impl Setting {
 
     pub fn read(&self, text: &[u8]) -> Result<i64, String> {
         let (least, most) = (self.least, self.most);
-        let number = parse_number(text, i64::MIN..=i64::MAX)
-            .ok_or("argument couldn't be parsed into an integer".to_string())?;
-        (least..=most)
-            .contains(&number)
-            .then_some(number)
+        let number = self.read_number(text)?;
+        i64::try_from(number)
+            .ok()
+            .filter(|number| (least..=most).contains(number))
             .ok_or(format!(
                 "argument must be between {least} and {most} inclusive"
             ))
+    }
+
+    fn read_number(&self, text: &[u8]) -> Result<i128, &'static str> {
+        if self.name == SETTINGS[BACKLOG_SIZE].name {
+            let size = str::from_utf8(text).ok().and_then(read_memory_limit);
+            return size
+                .map(|size| size as i128)
+                .ok_or("argument must be a memory value");
+        }
+        parse_number(text, i64::MIN..=i64::MAX)
+            .map(i128::from)
+            .ok_or("argument couldn't be parsed into an integer")
     }
 
     pub fn set(&self, value: i64) {

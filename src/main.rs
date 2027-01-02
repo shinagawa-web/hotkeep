@@ -169,6 +169,8 @@ const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
     [--cluster-allow-replica-migration yes|no] [--cluster-slot-stats-enabled yes|no] \
     [--enable-debug-command yes|no] \
     [--replicaof <host> <port>] [--masteruser <name>] [--masterauth <password>] \
+    [--repl-ping-replica-period <seconds>] [--repl-backlog-ttl <seconds>] \
+    [--repl-backlog-size <bytes>] \
     [--maxmemory-policy allkeys-lru|allkeys-lfu|allkeys-random|volatile-lru|volatile-lfu|\
     volatile-random|volatile-ttl|noeviction]";
 const REDIS_VERSION: &str = "7.2.4";
@@ -2513,6 +2515,13 @@ fn read_arguments(arguments: &[String]) -> Option<Arguments> {
                 POLICY.store(read_memory_policy(value.as_bytes()).ok()?, Relaxed);
             }
             "--cluster-config-file" => settings.file = value.clone(),
+            "--repl-ping-replica-period"
+            | "--repl-ping-slave-period"
+            | "--repl-backlog-ttl"
+            | "--repl-backlog-size" => {
+                let setting = measures::find_setting(&name[2..])?;
+                setting.set(setting.read(value.as_bytes()).ok()?);
+            }
             "--masteruser" | "--primaryuser" | "--masterauth" | "--primaryauth" => {
                 replicas::set_login(&name[2..], value.as_bytes());
             }
