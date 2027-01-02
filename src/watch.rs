@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::{
     CHANGES, Key, Locks, REQUEST_LIMIT, SHARDS, Table, copies, events, find_shard, find_table,
-    hash_key, lock_table, now, replicas, scripts,
+    hash_key, lock_table, now, replicas, scripts, tracking,
 };
 
 const WATCH_MEMORY: u64 = 256;
@@ -122,6 +122,7 @@ impl Table {
         self.count_changes(count as i64);
         self.note_dirty(key);
         events::note_change(self.number, key);
+        tracking::note_change(self.number, key);
         if !self.watched.is_empty() {
             for (mark, _) in self.watched.remove(key).unwrap_or_default() {
                 mark.store(true, Relaxed);
@@ -133,6 +134,7 @@ impl Table {
         self.count_changes(1);
         self.note_dirty(key);
         self.mark_expired(key, expiry);
+        tracking::without_client(|| tracking::note_change(self.number, key));
     }
 
     pub fn mark_expired(&self, key: &[u8], last: i64) {

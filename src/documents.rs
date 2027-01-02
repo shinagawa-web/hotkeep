@@ -244,7 +244,9 @@ const ARGUMENTS: &str = "\
     #timeout ?held[WRITE|ALL] = client|pause\n\
     detail[LIB-NAME:library|LIB-VER:version] = client|setinfo\n\
     name = client|setname\n\
-    OFF = client|tracking\n\
+    mode[YES|NO] = client|caching\n\
+    status[ON|OFF] ?REDIRECT:#client-id ?+PREFIX:prefix ?BCAST ?OPTIN ?OPTOUT ?NOLOOP = \
+        client|tracking\n\
     channel message = publish\n\
     shardchannel message = spublish\n\
     &~pattern = psubscribe\n\

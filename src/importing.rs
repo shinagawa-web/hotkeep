@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll};
 
 use crate::clients::{Client, IMPORTING, Listed};
-use crate::{NEVER, SYNTAX_ERROR, replicas};
+use crate::{NEVER, SYNTAX_ERROR, replicas, tracking};
 
 const NOT_ON: &str = "-ERR Server is not in import mode\r\n";
 
@@ -25,8 +25,10 @@ impl<F: Future> Future for Served<F> {
 
     fn poll(self: Pin<&mut Self>, context: &mut Context) -> Poll<F::Output> {
         IS_SOURCE.set(self.client.has(IMPORTING));
+        self.client.keep_waker(context.waker());
+        let id = self.client.id();
         let served = unsafe { self.map_unchecked_mut(|whole| &mut whole.served) };
-        let polled = served.poll(context);
+        let polled = tracking::serve(id, || served.poll(context));
         IS_SOURCE.set(false);
         polled
     }

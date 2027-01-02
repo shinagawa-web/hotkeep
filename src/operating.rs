@@ -14,7 +14,8 @@ use crate::{
     ERROR_LIMIT, Key, Locks, NEVER, NOT_A_NUMBER, Outcome, PASSWORD, SYNTAX_ERROR, Value, bulk,
     bulks, calls, channels, cluster, commands, digests, events, hash_key, help, importing, keys,
     latency_graph, limits, lock_shard, missing, now, parse_number, read_memory_limit,
-    read_memory_policy, replicas, set_kind, settings, shorten, show_text, uses, wrong_number,
+    read_memory_policy, replicas, set_kind, settings, shorten, show_text, tracking, uses,
+    wrong_number,
 };
 
 pub static DEBUG_ALLOWED: OnceLock<()> = OnceLock::new();
@@ -318,6 +319,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
         switch.set(is_on);
     }
     cluster::follow_settings(held);
+    tracking::forget_some();
     Ok(())
 }
 
