@@ -144,7 +144,9 @@ impl Tally {
         let called: Vec<_> = called.map(|((place, _), count)| (*place, *count)).collect();
         let count = called.iter().map(|(_, count)| *count as usize).sum();
         client.listed.add_calls(count);
-        measures::share_time(self.started, &called);
+        if !called.is_empty() {
+            measures::share_time(self.started, &called);
+        }
         for ((place, kind), count) in self.calls {
             add_to_command(place, kind, count);
         }

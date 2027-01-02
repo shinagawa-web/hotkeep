@@ -298,6 +298,7 @@ xpcall = function(run, ...)
 end
 
 local find_place, registered = findplace, nil
+local given_keys, given_values, has_lists, is_loading
 local known_flags = {
     ['no-writes'] = true, ['allow-oom'] = true, ['allow-stale'] = true,
     ['no-cluster'] = true, ['allow-cross-slot-keys'] = true,
@@ -356,8 +357,8 @@ local register = native(function(...)
         description = description,
         flags = flags,
         callback = function()
-            local keys, values = inner.KEYS, inner.ARGV
-            inner.KEYS, inner.ARGV = nil, nil
+            local keys, values = given_keys, given_values
+            given_keys, given_values = nil, nil
             return callback(keys, values)
         end,
     }
@@ -458,20 +459,26 @@ local function explain(problem)
     return { err = place and text .. ' script: on ' .. place .. '.' or text }
 end
 
-local function start(script, words)
-    registered, searched.__index = nil, inner
+local function start(script, words, is_function)
+    if is_loading then registered, searched.__index, is_loading = nil, inner, false end
     if is_json_changed then
         reset_json()
         is_json_changed = false
     end
-    inner.KEYS, inner.ARGV = push_lists(words)
+    if is_function then
+        if has_lists then inner.KEYS, inner.ARGV, has_lists = nil, nil, false end
+        given_keys, given_values = push_lists(words)
+    else
+        inner.KEYS, inner.ARGV = push_lists(words)
+        has_lists = true
+    end
     local succeeded, result = run_guarded(script, explain)
     if succeeded or type(result) == 'table' then return result end
     return { err = 'ERR ' .. tostring(result) }
 end
 
 local function load(library)
-    registered, searched.__index = {}, loading
+    registered, searched.__index, is_loading = {}, loading, true
     local succeeded, problem = pcall(library)
     local found = registered
     registered = nil

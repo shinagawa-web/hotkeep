@@ -84,13 +84,17 @@ fn read_function(table: &Table, hash: &str, text: &[u8]) -> Loaded<(String, Func
     let name = table.raw_get::<String>("name")?;
     let flags = table.raw_get::<Vec<String>>("flags")?;
     let description = table.raw_get::<Option<mlua::LuaString>>("description")?;
-    let script = Script::new(text, Some(name.as_bytes()), true, |wanted| {
-        flags.iter().any(|flag| flag == wanted)
-    });
+    let script = Script::new(
+        format!("{hash}:{name}"),
+        text,
+        Some(name.as_bytes()),
+        true,
+        |wanted| flags.iter().any(|flag| flag == wanted),
+    );
     let function = Function {
         description: description.map(|text| (*text.as_bytes()).into()),
         flags,
-        script: (format!("{hash}:{name}"), Arc::new(script)),
+        script: Arc::new(script),
         name: name.clone(),
     };
     Ok((name.to_lowercase(), function))
@@ -484,10 +488,13 @@ pub fn manage(name: &[u8], request: &[Key], protocol: i64, replies: &mut Vec<u8>
 }
 
 pub fn find(name: &[u8], only_reads: bool) -> Option<Result<Found, Vec<u8>>> {
-    let name = String::from_utf8_lossy(name).to_lowercase();
     let libraries = LIBRARIES.lock().ok()?;
-    let found = libraries.find(&name).ok_or(NOT_FOUND).and_then(|function| {
-        let is_allowed = !only_reads || function.script.1.reads_only;
+    let found = str::from_utf8(name)
+        .ok()
+        .and_then(|name| libraries.find(name));
+    let found = found.or_else(|| libraries.find(&String::from_utf8_lossy(name).to_lowercase()));
+    let found = found.ok_or(NOT_FOUND).and_then(|function| {
+        let is_allowed = !only_reads || function.script.reads_only;
         is_allowed.then_some(&function.script).ok_or(NOT_READ_ONLY)
     });
     Some(found.cloned().map_err(Into::into))
