@@ -33,9 +33,9 @@ use crate::sorted_set::{reply_score, with_text};
 use crate::{
     ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, NOT_AWAITED, OUT_OF_MEMORY, Outcome,
     POLICY, REDIS_VERSION, SHARDS, SPINS, TURN, bulk, change_texts, cluster, counted,
-    database_count, find_shard, functions, hash_key, is_full, keys, migrate, missing, operating,
-    parse_number, read_buffered, renamed, replicas, rights, script_keys, script_libraries, select,
-    shorten, split_words, takes_all, wait_for,
+    database_count, find_shard, functions, hash_key, is_full, keys, listening, migrate, missing,
+    operating, parse_number, read_buffered, renamed, replicas, rights, script_keys,
+    script_libraries, select, shorten, split_words, takes_all, wait_for,
 };
 
 const BUSY: &str =
@@ -1518,7 +1518,8 @@ impl Run<'_> {
         }
         self.note_shards(named, request).ok_or(LOCK_MISSED)?;
         let mut reply = Vec::with_capacity(REPLY_ROOM);
-        measures::show_line(self.client, self.client.database, self.client.address);
+        let address = listening::Watched(self.client.address);
+        measures::show_line(self.client, self.client.database, address);
         let inner = measures::watch_inner(name, request, 0, self.client);
         self.client.protocol = self.protocol.load(Relaxed).into();
         let answered = if name == b"SELECT" {

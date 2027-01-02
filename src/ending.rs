@@ -13,7 +13,9 @@ use tokio::time::{sleep, timeout};
 
 use crate::measures::{ENDING_TIME, SETTINGS};
 use crate::saving::{self, NOT_SAVED, Saving};
-use crate::{Key, LOCK_PAUSE, Outcome, SYNTAX_ERROR, failover, hold, now, replicas, scripts};
+use crate::{
+    Key, LOCK_PAUSE, Outcome, SYNTAX_ERROR, failover, hold, listening, now, replicas, scripts,
+};
 
 const NO_SHUTDOWN: &str = "-ERR No shutdown in progress.\r\n";
 const ABORTED_REPLY: &[u8] = b"-ERR Errors trying to SHUTDOWN. Check logs.\r\n";
@@ -95,6 +97,7 @@ impl Ending {
         let is_refused = self.gives_way && scripts::is_busy();
         let save = || Saving::start_instead().is_some_and(Saving::save);
         if !is_refused && (!self.saves || save() || self.forces) {
+            listening::remove_unix_socket();
             process::exit(0);
         }
         IS_STOPPING.store(false, Relaxed);

@@ -1,12 +1,16 @@
+use std::fmt::{self, Display, Formatter};
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
-use std::sync::Mutex;
+use std::os::unix::fs::{PermissionsExt, chown};
+use std::os::unix::net::UnixListener;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-use std::{io, mem};
+use std::{fs, io, mem};
 
 use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
+use tokio::net::TcpStream as TokioStream;
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 
@@ -16,6 +20,10 @@ use crate::scripts::WORKERS;
 use crate::{accept, cluster, parse_number, users};
 
 pub const SETTINGS: [&str; 2] = ["bind", "port"];
+const MOST_RIGHTS: u32 = 0o777;
+const NO_LISTENER: &str = "configured to not listen anywhere";
+const GROUPS: &str = "/etc/group";
+const UNIX: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 const SPECIAL: [(&str, IpAddr); 2] = [
     ("*", IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
     ("::*", IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
@@ -46,6 +54,22 @@ pub const DENIED: &str = "-DENIED Running in protected mode because protected mo
 static OPEN: Mutex<Vec<Listener>> = Mutex::new(Vec::new());
 static SHOWN: Mutex<Vec<Address>> = Mutex::new(Vec::new());
 static TURN: Mutex<()> = Mutex::new(());
+static UNIX_SOCKET: OnceLock<UnixSocket> = OnceLock::new();
+static UNIX_DOORS: Mutex<Vec<(Handle, Door)>> = Mutex::new(Vec::new());
+
+#[derive(Clone, Default)]
+pub struct UnixSocket {
+    pub path: String,
+    pub rights: u32,
+    pub group: String,
+}
+
+pub struct Watched(pub SocketAddr);
+
+pub enum Door {
+    Port(tokio::net::TcpListener),
+    Unix(tokio::net::UnixListener),
+}
 
 #[derive(Clone)]
 pub struct Address {
@@ -57,7 +81,7 @@ pub struct Address {
 struct Listener {
     place: SocketAddr,
     own: TcpListener,
-    waiting: Vec<(Handle, tokio::net::TcpListener)>,
+    waiting: Vec<(Handle, Door)>,
     tasks: Vec<AbortHandle>,
 }
 
@@ -116,7 +140,7 @@ impl Listener {
         for worker in WORKERS.get().into_iter().flatten() {
             let _entered = worker.enter();
             let listener = tokio::net::TcpListener::from_std(own.try_clone()?)?;
-            waiting.push((worker.clone(), listener));
+            waiting.push((worker.clone(), Door::Port(listener)));
         }
         Ok(Listener {
             place,
@@ -138,6 +162,101 @@ impl Listener {
     }
 }
 
+impl Door {
+    pub async fn accept(&self) -> io::Result<(TokioStream, SocketAddr)> {
+        let listener = match self {
+            Door::Port(listener) => return listener.accept().await,
+            Door::Unix(listener) => listener,
+        };
+        let stream = listener.accept().await?.0.into_std()?;
+        let stream = TcpStream::from(OwnedFd::from(stream));
+        Ok((TokioStream::from_std(stream)?, UNIX))
+    }
+}
+
+impl UnixSocket {
+    fn open(&self) -> crate::Result<()> {
+        let _ = fs::remove_file(&self.path);
+        let own = UnixListener::bind(&self.path)?;
+        own.set_nonblocking(true)?;
+        if self.rights > 0 {
+            fs::set_permissions(&self.path, fs::Permissions::from_mode(self.rights))?;
+        }
+        if !self.group.is_empty() {
+            let error = || format!("there is no group {}", self.group);
+            let group = find_group(&self.group).ok_or_else(error)?;
+            chown(&self.path, None, Some(group))?;
+        }
+        for worker in WORKERS.get().into_iter().flatten() {
+            let _entered = worker.enter();
+            let listener = tokio::net::UnixListener::from_std(own.try_clone()?)?;
+            hold(&UNIX_DOORS).push((worker.clone(), Door::Unix(listener)));
+        }
+        Ok(())
+    }
+}
+
+fn find_group(name: &str) -> Option<u32> {
+    let groups = fs::read_to_string(GROUPS).ok()?;
+    let mut groups = groups.lines().map(|line| line.split(':'));
+    let mut found = groups.find(|words| words.clone().next() == Some(name))?;
+    found.nth(2)?.parse().ok()
+}
+
+pub fn read_rights(text: &str) -> Option<u32> {
+    let rights = u32::from_str_radix(text, 8);
+    let rights = rights.ok().or(text.is_empty().then_some(0));
+    rights.filter(|rights| *rights <= MOST_RIGHTS)
+}
+
+pub fn show_unix_socket(name: &str) -> String {
+    let socket = UNIX_SOCKET.get().cloned().unwrap_or_default();
+    match name {
+        "unixsocket" => socket.path,
+        "unixsocketgroup" => socket.group,
+        _ => format!("{:o}", socket.rights),
+    }
+}
+
+fn has_unix_socket() -> bool {
+    UNIX_SOCKET
+        .get()
+        .is_some_and(|socket| !socket.path.is_empty())
+}
+
+pub fn open_unix_socket(socket: UnixSocket) -> crate::Result<()> {
+    let is_there = !socket.path.is_empty();
+    let path = socket.path.clone();
+    let opened = is_there.then(|| socket.open()).transpose();
+    opened.map_err(|error| format!("cannot listen on {path}: {error}"))?;
+    UNIX_SOCKET.get_or_init(|| socket);
+    Ok(())
+}
+
+pub fn remove_unix_socket() {
+    let _ = fs::remove_file(show_unix_socket("unixsocket"));
+}
+
+pub fn is_unix(address: SocketAddr) -> bool {
+    address == UNIX
+}
+
+pub fn show_client(address: SocketAddr) -> String {
+    if is_unix(address) {
+        return format!("[{}:0]:0", show_unix_socket("unixsocket"));
+    }
+    address.to_string()
+}
+
+impl Display for Watched {
+    fn fmt(&self, text: &mut Formatter<'_>) -> fmt::Result {
+        if is_unix(self.0) {
+            return write!(text, "unix:{}", show_unix_socket("unixsocket"));
+        }
+        self.0.fmt(text)
+    }
+}
+
 fn is_away(error: &io::Error) -> bool {
     error.kind() == ErrorKind::AddrNotAvailable || error.raw_os_error() == Some(NO_SUCH_FAMILY)
 }
@@ -147,6 +266,11 @@ pub fn read_addresses(text: &str) -> Option<Vec<Address>> {
 }
 
 pub fn open(addresses: Vec<Address>, port: u16) -> crate::Result<()> {
+    if port == 0 {
+        has_unix_socket().then_some(()).ok_or(NO_LISTENER)?;
+        *hold(&SHOWN) = addresses;
+        return Ok(());
+    }
     for address in &addresses {
         let opened = address.open(port);
         let error = |error| format!("cannot listen on {}: {error}", address.text);
@@ -159,6 +283,9 @@ pub fn open(addresses: Vec<Address>, port: u16) -> crate::Result<()> {
 }
 
 pub fn start() {
+    for (worker, door) in mem::take(&mut *hold(&UNIX_DOORS)) {
+        worker.spawn(accept(door));
+    }
     hold(&OPEN).iter_mut().for_each(Listener::start);
 }
 
@@ -209,7 +336,7 @@ fn replace(addresses: &[Address], port: u16) -> io::Result<()> {
         .iter()
         .filter_map(|(new, _)| new.open(port).transpose());
     let opened = opened.collect::<io::Result<Vec<_>>>().and_then(|opened| {
-        let is_open = !kept.is_empty() || !opened.is_empty();
+        let is_open = port == 0 || !kept.is_empty() || !opened.is_empty();
         is_open
             .then_some(opened)
             .ok_or(ErrorKind::AddrNotAvailable.into())
@@ -241,7 +368,7 @@ impl Change {
             let port = u16::try_from(port).or(Err(OUT_OF_RANGE))?;
             let is_fixed = cluster::is_on() && port != PORT.load(Relaxed);
             (!is_fixed).then_some(()).ok_or(PORT_STAYS)?;
-            self.port = Some(port).filter(|port| *port > 0);
+            self.port = Some(port).filter(|port| *port > 0 || has_unix_socket());
             return self.port.map(drop).ok_or(NO_PORT);
         }
         let words = str::from_utf8(value).or(Err(NO_ADDRESS))?;
@@ -267,7 +394,8 @@ impl Change {
         let port = self.port.unwrap_or(PORT.load(Relaxed));
         let addresses = self.addresses.unwrap_or_else(|| hold(&SHOWN).clone());
         let reason = [NO_ADDRESS, NO_PORT][usize::from(self.first == "port")];
-        replace(&addresses, port).or(Err((self.first, reason)))?;
+        let used = [&*addresses, &[]][usize::from(port == 0)];
+        replace(used, port).or(Err((self.first, reason)))?;
         *hold(&SHOWN) = addresses;
         PORT.store(port, Relaxed);
         Ok(())

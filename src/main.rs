@@ -8,7 +8,6 @@ use std::future::{pending, poll_fn};
 use std::hash::{BuildHasher, Hasher};
 use std::hint::{black_box, spin_loop};
 use std::io::{self, ErrorKind, Write};
-use std::num::NonZeroU16;
 use std::ops::{Deref, DerefMut, Index, Range, RangeInclusive};
 use std::pin::pin;
 use std::sync::atomic::{
@@ -45,7 +44,7 @@ use ends::{Due, End, change_due, move_due};
 use field_expiry::ExpiringHash;
 use item::{Item, View};
 use large_list::LargeList;
-use listening::Address;
+use listening::{Address, Door, UnixSocket};
 use measures::{Meter, hold};
 use numbers::{Entry, MOST, Numbers};
 use packed::{Packed, Spot};
@@ -1026,7 +1025,8 @@ impl Transaction {
             called.push((command, 1));
             client.listed.add_calls(1);
             if let Some(inner) = inner {
-                measures::show_line(client, client.database, client.address);
+                let address = listening::Watched(client.address);
+                measures::show_line(client, client.database, address);
                 inner.note(&name, &request, client, replies.len() - before);
                 counted.note(replies.len() - begin);
             }
@@ -2514,9 +2514,9 @@ fn main() -> Result<()> {
     renamed::start();
     let is_safe = users::needs_login() || addresses.iter().all(Address::is_loopback);
     is_safe.then_some(()).ok_or(PASSWORD_NEEDED)?;
-    replicas::PORT.store(port.get(), Relaxed);
+    replicas::PORT.store(port, Relaxed);
     let settings = arguments.is_cluster.then_some(arguments.settings);
-    let links = settings.map(|settings| cluster::start(port.get(), settings));
+    let links = settings.map(|settings| cluster::start(port, settings));
     let links = links.transpose()?;
     slot_stats::switch(slot_stats::is_on());
     open(0);
@@ -2536,7 +2536,8 @@ fn main() -> Result<()> {
     }
     let handles = workers.iter().map(|runtime| runtime.handle().clone());
     scripts::WORKERS.get_or_init(|| handles.collect());
-    listening::open(addresses, port.get())?;
+    listening::open_unix_socket(arguments.unix_socket)?;
+    listening::open(addresses, port)?;
     let entered = workers[0].enter();
     ending::end_on_signal()?;
     if let Some([host, port]) = primary {
@@ -2551,8 +2552,9 @@ fn main() -> Result<()> {
 }
 
 struct Arguments {
-    port: Option<NonZeroU16>,
+    port: Option<u16>,
     addresses: Vec<Address>,
+    unix_socket: UnixSocket,
     is_cluster: bool,
     allows_debug: bool,
     settings: cluster::Settings,
@@ -2569,6 +2571,7 @@ impl Arguments {
         Arguments {
             port: None,
             addresses: vec![Address::loopback()],
+            unix_socket: UnixSocket::default(),
             is_cluster: false,
             allows_debug: false,
             settings: cluster::Settings {
@@ -2638,6 +2641,9 @@ impl Arguments {
         let settings = &mut self.settings;
         match name {
             "port" => self.port = Some(value?.parse().ok()?),
+            "unixsocket" => self.unix_socket.path = value?.clone(),
+            "unixsocketgroup" => self.unix_socket.group = value?.clone(),
+            "unixsocketperm" => self.unix_socket.rights = listening::read_rights(value?)?,
             "dir" => env::set_current_dir(value?).ok()?,
             "dbfilename" => saving::name_file(value?)?,
             "aclfile" => user_file::PATH.set(value?.clone()).ok()?,
@@ -3021,7 +3027,7 @@ fn find_shard(hash: u64) -> usize {
     (hash >> 32) as usize & (shard_count() - 1)
 }
 
-async fn accept(listener: tokio::net::TcpListener) {
+async fn accept(listener: Door) {
     loop {
         if let Ok((stream, address)) = listener.accept().await {
             let client = Client::new(&stream, address, false);
@@ -3046,8 +3052,10 @@ fn start(mut stream: TcpStream, mut client: Client) {
 }
 
 async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
-    stream.set_nodelay(true)?;
-    listening::keep_alive(stream);
+    if !listening::is_unix(client.address) {
+        stream.set_nodelay(true)?;
+        listening::keep_alive(stream);
+    }
     let (input, output) = stream.split();
     let mut input = Reader::new(input, client.listed.clone());
     let mut output = Writer::new(output, client.listed.clone());
