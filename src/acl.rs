@@ -5,7 +5,7 @@ use crate::clients::{self, Client};
 use crate::users::{self, CATEGORIES, Selector, User, has_category};
 use crate::{
     ERROR_LIMIT, Key, NOT_A_NUMBER, bulk, bulks, channels, commands, descriptions, missing,
-    parse_number, server, set_kind, shorten, write_integer,
+    parse_number, set_kind, shorten, write_integer,
 };
 
 const MOST_BITS: i64 = 4096;
@@ -178,7 +178,7 @@ fn answer(
 }
 
 pub fn run(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) -> Option<()> {
-    let checked = server::check(b"ACL", request);
+    let checked = commands::find_mistake(b"ACL", request).map_or(Ok(()), Err);
     match checked.and_then(|()| answer(request, client, replies)) {
         Ok(done) => done,
         Err(error) => {

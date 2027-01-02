@@ -31,8 +31,7 @@ struct Needed<'a> {
 }
 
 fn read_rights(flags: &str) -> u8 {
-    let mut flags = flags.split('+');
-    flags.fold(0, |rights, flag| match flag {
+    flags.split('+').fold(0, |rights, flag| match flag {
         "access" => rights | READ,
         _ if WRITING.contains(&flag) => rights | WRITE,
         _ => rights,
