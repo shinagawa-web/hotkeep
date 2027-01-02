@@ -98,6 +98,11 @@ impl Table {
         (!self.rows.items[position].is_unexpired()).then_some(position)
     }
 
+    pub fn has_only_removed(&self) -> bool {
+        let is_removed = |key: &Key| self.find(hash_key(key), key).is_none();
+        self.dirty.iter().all(is_removed)
+    }
+
     pub fn note_dirty(&mut self, key: &[u8]) {
         slot_moves::note_change(self.number, key);
         if replicas::are_there() && !copies::is_beside(self.number / SHARDS) {

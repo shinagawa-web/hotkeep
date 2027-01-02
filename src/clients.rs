@@ -110,6 +110,7 @@ pub struct Listed {
     queued: AtomicI32,
     watched: AtomicU32,
     is_killed: AtomicBool,
+    is_protected: AtomicBool,
     can_redirect: AtomicBool,
     sizes: [AtomicUsize; 11],
     messages: Mutex<Weak<AtomicUsize>>,
@@ -370,6 +371,7 @@ impl Listed {
             queued: AtomicI32::new(-1),
             watched: AtomicU32::new(0),
             is_killed: AtomicBool::new(false),
+            is_protected: AtomicBool::new(false),
             can_redirect: AtomicBool::new(false),
             sizes: Default::default(),
             messages: Mutex::default(),
@@ -487,6 +489,11 @@ impl Listed {
 
     pub fn is_killed(&self) -> bool {
         self.is_killed.load(Relaxed)
+    }
+
+    /// Keeps the connection when others want to end it.
+    pub fn protect(&self) {
+        self.is_protected.store(true, Relaxed);
     }
 
     fn kill(&self) -> Option<AbortHandle> {
@@ -933,10 +940,12 @@ pub fn end_of_user(name: &[u8], is_ended: impl Fn(u64) -> bool, client: &mut Cli
 }
 
 fn end(found: &[Arc<Listed>], client: &mut Client) {
-    for one in found {
+    let found = found.iter().filter(|one| !one.is_protected.load(Relaxed));
+    let found: Vec<_> = found.collect();
+    for one in &found {
         hold(&CLIENTS).remove(&one.id);
     }
-    let (own, others): (Vec<_>, Vec<_>) = found.iter().partition(|one| one.id == client.id);
+    let (own, others): (Vec<_>, Vec<_>) = found.into_iter().partition(|one| one.id == client.id);
     own.iter()
         .for_each(|own| own.is_killed.store(true, Relaxed));
     let tasks = others.iter().filter_map(|other| other.kill());

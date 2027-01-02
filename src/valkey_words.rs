@@ -1,6 +1,6 @@
 use crate::hyperloglog::{for_valkey, is_own};
 use crate::parts::{PART_OF_GROUP, lock};
-use crate::replicas::{Changes, end};
+use crate::replicas::{Changes, are_all_of_valkey, end};
 use crate::stream::Stream;
 use crate::stream_groups::Readers;
 use crate::valkey_writer::write_dump;
@@ -52,6 +52,23 @@ impl Deleted {
         }
         Some(())
     }
+}
+
+pub fn hold_ended(name: &[u8], request: &[Key], held: &mut Locks) -> Option<()> {
+    if held.is_noted_later || request.len() < 3 || !are_all_of_valkey() {
+        return None;
+    }
+    let first = held.database * SHARDS;
+    let keys: Vec<_> = commands::find_valid_keys(name, request)?.collect();
+    let number = |key: &Key| first + find_shard(hash_key(key));
+    lock(keys.iter().map(|key| number(key)), held)?;
+    let is_ended = |key: &&&Key| {
+        let table = held.tables.get(number(key));
+        table.is_some_and(|table| table.find_expired(hash_key(key), key).is_some())
+    };
+    let count = keys.iter().filter(is_ended).count();
+    held.is_noted_later = count > 1;
+    held.is_noted_later.then_some(())
 }
 
 #[inline(never)]
