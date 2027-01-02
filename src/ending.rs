@@ -137,13 +137,15 @@ pub fn end_on_signal() -> io::Result<()> {
 }
 
 pub fn time_left() -> Option<i64> {
-    (WAITING.load(Relaxed) > 0).then(|| (LAST_MOMENT.load(Relaxed) - now()).max(0))
+    let last = LAST_MOMENT.load(Relaxed);
+    (last > 0 && WAITING.load(Relaxed) > 0).then(|| (last - now()).max(0))
 }
 
 fn abort() -> Outcome<()> {
     (WAITING.load(Relaxed) > 0)
         .then_some(())
         .ok_or(NO_SHUTDOWN)?;
+    LAST_MOMENT.store(0, Relaxed);
     ABORTED.notify_waiters();
     Ok(())
 }
