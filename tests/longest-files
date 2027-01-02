@@ -7,8 +7,6 @@ valkey_replica_stream
 cluster_failover
 cluster_scripts_that_have_begun
 scripts_after_full_lua_memory
-script_replies_before_the_end
-cluster_script_that_waited_when_down
 cluster_scripts_in_failovers
 scripts_between_databases
 latency_graph
