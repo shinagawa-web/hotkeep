@@ -647,12 +647,12 @@ fn adds_data(name: &[u8], request: &[Key]) -> bool {
         | b"GEORADIUS" | b"GEORADIUSBYMEMBER" | b"GEOSEARCHSTORE" | b"GETSET" | b"HINCRBY"
         | b"HINCRBYFLOAT" | b"HMSET" | b"HSET" | b"HSETEX" | b"HSETNX" | b"INCR" | b"INCRBY"
         | b"INCRBYFLOAT" | b"INCREX" | b"LINSERT" | b"LMOVE" | b"LPUSH" | b"LPUSHX" | b"LSET"
-        | b"MSET" | b"MSETEX" | b"MSETNX" | b"PFADD" | b"PFDEBUG" | b"PFMERGE" | b"PHMSET" | b"PHSET"
-        | b"PSETEX" | b"RESTORE" | b"RESTORE-ASKING" | b"RPOPLPUSH" | b"RPUSH" | b"RPUSHX"
-        | b"SADD" | b"SDIFFSTORE" | b"SET" | b"SETBIT" | b"SETEX" | b"SETNX" | b"SETRANGE"
-        | b"SINTERSTORE" | b"SORT" | b"SUNIONSTORE" | b"XADD" | b"XSETID" | b"ZADD"
-        | b"ZDIFFSTORE" | b"ZINCRBY" | b"ZINTERSTORE" | b"ZRANGESTORE" | b"ZUNIONSTORE"
-        | b"BLMOVE" | b"BRPOPLPUSH" => true,
+        | b"MSET" | b"MSETEX" | b"MSETNX" | b"PFADD" | b"PFDEBUG" | b"PFMERGE" | b"PHMSET"
+        | b"PHSET" | b"PSETEX" | b"RESTORE" | b"RESTORE-ASKING" | b"RPOPLPUSH" | b"RPUSH"
+        | b"RPUSHX" | b"SADD" | b"SDIFFSTORE" | b"SET" | b"SETBIT" | b"SETEX" | b"SETNX"
+        | b"SETRANGE" | b"SINTERSTORE" | b"SORT" | b"SUNIONSTORE" | b"XADD" | b"XSETID"
+        | b"ZADD" | b"ZDIFFSTORE" | b"ZINCRBY" | b"ZINTERSTORE" | b"ZRANGESTORE"
+        | b"ZUNIONSTORE" | b"BLMOVE" | b"BRPOPLPUSH" => true,
         b"XGROUP" => is_one(&[b"CREATE", b"CREATECONSUMER"]),
         b"FUNCTION" => is_one(&[b"LOAD", b"RESTORE"]),
         b"SCRIPT" => is_one(&[b"LOAD"]),
