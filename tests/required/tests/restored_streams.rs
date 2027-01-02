@@ -44,3 +44,28 @@ fn a_stream_is_restored() {
         run(connection, "XLEN stream", b":299\r\n");
     });
 }
+
+#[test]
+fn long_values_of_a_stream_are_restored() {
+    on_connection(|connection| {
+        for (id, length) in [("1-1", 63), ("2-1", 64), ("3-1", 4095), ("4-1", 4096)] {
+            let value = "x".repeat(length);
+            run(
+                connection,
+                &format!("XADD long {id} name {value}"),
+                &bulk(id.as_bytes()),
+            );
+        }
+        let copy = copy(connection, "long");
+        for (id, length) in [("1-1", 63), ("2-1", 64), ("3-1", 4095), ("4-1", 4096)] {
+            let value = "x".repeat(length);
+            let entry =
+                format!("*1\r\n*2\r\n$3\r\n{id}\r\n*2\r\n$4\r\nname\r\n${length}\r\n{value}\r\n");
+            run(
+                connection,
+                &format!("XRANGE {copy} {id} {id}"),
+                entry.as_bytes(),
+            );
+        }
+    });
+}
