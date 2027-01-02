@@ -1,14 +1,31 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::io::Write;
 use std::iter::once;
 use std::ptr::null_mut;
+use std::rc::Rc;
 use std::slice;
 
 use mlua::{
     Error, FromLuaMulti, IntoLuaMulti, Lua, MultiValue, Result, Table, Value, ffi, ffi::lua_State,
 };
 
-const JSON_DEPTH: usize = 1000;
+const SETTINGS: Settings = Settings {
+    write_depth: 1000,
+    read_depth: 1000,
+    digits: 14,
+    turns_sparse: OFF,
+    sparse_ratio: 2,
+    sparse_safe: 10,
+    writes_invalid: OFF,
+    reads_invalid: ON,
+    keeps_buffer: ON,
+};
+const DEEPEST: usize = 2000;
+const OPTIONS: &[&str] = &["off", "on", "null"];
+const OFF: usize = 0;
+const ON: usize = 1;
+const NULL: usize = 2;
 const PACKED_DEPTH: usize = 16;
 const READ_DEPTH: usize = 128;
 const SIZE: usize = 64 * 1024 * 1024;
@@ -45,6 +62,19 @@ const TOKENS: &[(&str, &str)] = &[
 
 type Raw<T> = std::result::Result<T, &'static str>;
 type Action = fn(&Lua, &[Value]) -> Result<Vec<Value>>;
+type JsonAction = fn(&Lua, &[Value], &mut Settings) -> Result<Vec<Value>>;
+
+struct Settings {
+    write_depth: usize,
+    read_depth: usize,
+    digits: usize,
+    turns_sparse: usize,
+    sparse_ratio: usize,
+    sparse_safe: usize,
+    writes_invalid: usize,
+    reads_invalid: usize,
+    keeps_buffer: usize,
+}
 
 struct Shape {
     is_list: bool,
@@ -53,6 +83,7 @@ struct Shape {
 }
 
 struct Reader<'a> {
+    settings: &'a Settings,
     text: &'a [u8],
     place: usize,
     found: Vec<u8>,
@@ -137,6 +168,12 @@ impl Shape {
         self.count += 1;
         self.last = self.last.max(place);
     }
+
+    fn is_sparse(&self, settings: &Settings) -> bool {
+        settings.sparse_ratio > 0
+            && self.last > settings.sparse_safe
+            && self.last > self.count.saturating_mul(settings.sparse_ratio)
+    }
 }
 
 unsafe fn find_raw_shape(state: *mut lua_State) -> Shape {
@@ -197,32 +234,48 @@ fn write_json_text(text: &[u8], output: &mut Vec<u8>) {
     output.push(b'"');
 }
 
-fn write_json_number(number: f64, output: &mut Vec<u8>) -> Result<()> {
-    require(
-        number.is_finite(),
-        "Cannot serialise number: must not be NaN or Inf",
-    )?;
+fn write_json_number(number: f64, settings: &Settings, output: &mut Vec<u8>) -> Result<()> {
+    if !number.is_finite() {
+        require(
+            settings.writes_invalid != OFF,
+            "Cannot serialise number: must not be NaN or Inf",
+        )?;
+        if settings.writes_invalid == NULL {
+            output.extend(b"null");
+            return Ok(());
+        }
+    }
     let whole = number as i64;
-    if (whole as f64).to_bits() == number.to_bits() && whole.unsigned_abs() < 100_000_000_000_000 {
+    let limit = 10u64.pow(settings.digits as u32);
+    if (whole as f64).to_bits() == number.to_bits() && whole.unsigned_abs() < limit {
         return Ok(write!(output, "{whole}")?);
     }
+    let number = if number.is_nan() { f64::NAN } else { number };
+    let digits = settings.digits as libc::c_int;
     let mut shown = [0; 32];
     let start = shown.as_mut_ptr().cast();
-    let length = unsafe { libc::snprintf(start, shown.len(), c"%.14g".as_ptr(), number) };
+    let length = unsafe { libc::snprintf(start, shown.len(), c"%.*g".as_ptr(), digits, number) };
     output.extend(&shown[..length as usize]);
     Ok(())
 }
 
-unsafe fn write_json(state: *mut lua_State, depth: usize, output: &mut Vec<u8>) -> Result<()> {
+unsafe fn write_json(
+    state: *mut lua_State,
+    depth: usize,
+    settings: &Settings,
+    output: &mut Vec<u8>,
+) -> Result<()> {
     require(output.len() < SIZE, "the result is too large")?;
     unsafe {
         match ffi::lua_type(state, -1) {
             ffi::LUA_TNIL | ffi::LUA_TLIGHTUSERDATA => output.extend(b"null"),
             ffi::LUA_TBOOLEAN if ffi::lua_toboolean(state, -1) == 0 => output.extend(b"false"),
             ffi::LUA_TBOOLEAN => output.extend(b"true"),
-            ffi::LUA_TNUMBER => write_json_number(ffi::lua_tonumber(state, -1), output)?,
+            ffi::LUA_TNUMBER => {
+                write_json_number(ffi::lua_tonumber(state, -1), settings, output)?;
+            }
             ffi::LUA_TSTRING => write_json_text(read_raw_text(state, -1), output),
-            ffi::LUA_TTABLE => write_json_table(state, depth + 1, output)?,
+            ffi::LUA_TTABLE => write_json_table(state, depth + 1, settings, output)?,
             kind => {
                 let kind = KINDS[kind as usize];
                 let text = format!("Cannot serialise {kind}: type not supported");
@@ -236,19 +289,25 @@ unsafe fn write_json(state: *mut lua_State, depth: usize, output: &mut Vec<u8>) 
 unsafe fn write_json_table(
     state: *mut lua_State,
     depth: usize,
+    settings: &Settings,
     output: &mut Vec<u8>,
 ) -> Result<()> {
-    if depth > JSON_DEPTH {
+    if depth > settings.write_depth.min(DEEPEST) {
         let text = format!("Cannot serialise, excessive nesting ({depth})");
         return Err(error(text));
     }
     unsafe {
         ffi::luaL_checkstack(state, 4, c"".as_ptr());
         let shape = find_raw_shape(state);
-        if shape.is_list && shape.count > 0 {
-            return write_json_list(state, &shape, depth, output);
+        let is_sparse = shape.is_sparse(settings);
+        if shape.is_list && shape.count > 0 && !(is_sparse && settings.turns_sparse == ON) {
+            require(
+                !is_sparse,
+                "Cannot serialise table: excessively sparse array",
+            )?;
+            return write_json_list(state, &shape, depth, settings, output);
         }
-        write_json_fields(state, depth, output)
+        write_json_fields(state, depth, settings, output)
     }
 }
 
@@ -256,17 +315,14 @@ unsafe fn write_json_list(
     state: *mut lua_State,
     shape: &Shape,
     depth: usize,
+    settings: &Settings,
     output: &mut Vec<u8>,
 ) -> Result<()> {
-    require(
-        shape.last <= 10 || shape.last <= shape.count.saturating_mul(2),
-        "Cannot serialise table: excessively sparse array",
-    )?;
     for place in 1..=shape.last {
         output.push(if place == 1 { b'[' } else { b',' });
         unsafe {
             ffi::lua_rawgeti(state, -1, place as _);
-            write_json(state, depth, output)?;
+            write_json(state, depth, settings, output)?;
             ffi::lua_pop(state, 1);
         }
     }
@@ -274,24 +330,31 @@ unsafe fn write_json_list(
     Ok(())
 }
 
-unsafe fn write_json_key(state: *mut lua_State, output: &mut Vec<u8>) -> Result<()> {
+unsafe fn write_json_key(
+    state: *mut lua_State,
+    settings: &Settings,
+    output: &mut Vec<u8>,
+) -> Result<()> {
     let kind = unsafe { ffi::lua_type(state, -2) };
     if kind != ffi::LUA_TNUMBER && kind != ffi::LUA_TSTRING {
         let kind = KINDS[kind as usize];
         let text = format!("Cannot serialise {kind}: table key must be a number or string");
         return Err(error(text));
     }
-    unsafe {
-        ffi::lua_pushvalue(state, -2);
-        write_json_text(read_raw_text(state, -1), output);
-        ffi::lua_pop(state, 1);
+    if kind == ffi::LUA_TSTRING {
+        write_json_text(unsafe { read_raw_text(state, -2) }, output);
+        return Ok(());
     }
+    output.push(b'"');
+    write_json_number(unsafe { ffi::lua_tonumber(state, -2) }, settings, output)?;
+    output.push(b'"');
     Ok(())
 }
 
 unsafe fn write_json_fields(
     state: *mut lua_State,
     depth: usize,
+    settings: &Settings,
     output: &mut Vec<u8>,
 ) -> Result<()> {
     let mut mark = b'{';
@@ -299,9 +362,9 @@ unsafe fn write_json_fields(
         ffi::lua_pushnil(state);
         while ffi::lua_next(state, -2) != 0 {
             output.push(mark);
-            write_json_key(state, output)?;
+            write_json_key(state, settings, output)?;
             output.push(b':');
-            write_json(state, depth, output)?;
+            write_json(state, depth, settings, output)?;
             ffi::lua_pop(state, 1);
             mark = b',';
         }
@@ -350,6 +413,12 @@ fn read_number(text: &[u8]) -> Option<(f64, usize)> {
     Some((sign * number, signs + end))
 }
 
+fn is_usual_number(text: &[u8]) -> bool {
+    let body = text.strip_prefix(b"-").unwrap_or(text);
+    let is_unusual = matches!(body, [b'0', b'0'..=b'9' | b'x' | b'X', ..]);
+    !is_unusual && body.first().is_some_and(u8::is_ascii_digit)
+}
+
 impl<'a> Reader<'a> {
     fn rest(&self) -> &'a [u8] {
         &self.text[self.place..]
@@ -373,15 +442,21 @@ impl<'a> Reader<'a> {
             .ok_or_else(|| self.unexpected(wanted))
     }
 
+    fn read_number(&self) -> Option<(f64, usize)> {
+        let is_read = self.settings.reads_invalid == ON || is_usual_number(self.rest());
+        is_read.then(|| read_number(self.rest())).flatten()
+    }
+
     fn unexpected(&self, wanted: &str) -> Error {
         let rest = self.rest();
         let mut tokens = TOKENS.iter();
         let token = tokens.find(|(word, _)| rest.starts_with(word.as_bytes()));
-        let is_number = read_number(rest).is_some();
+        let is_number = self.read_number().is_some();
         let found = match rest {
             [] => "T_END",
             _ if is_number => "T_NUMBER",
-            [b'-' | b'+', ..] => "invalid number",
+            [b'-' | b'0'..=b'9', ..] => "invalid number",
+            [b'+', ..] if self.settings.reads_invalid == ON => "invalid number",
             _ => token.map_or("invalid token", |(_, name)| name),
         };
         self.fail_here(&format!("Expected {wanted} but found {found}"))
@@ -441,7 +516,7 @@ impl<'a> Reader<'a> {
     }
 
     fn check_depth(&self, depth: usize) -> Result<()> {
-        if depth > JSON_DEPTH {
+        if depth > self.settings.read_depth.min(DEEPEST) {
             let text = format!("Found too many nested data structures ({depth})");
             return Err(error(format!("{text} at character {}", self.place)));
         }
@@ -477,7 +552,7 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        let number = read_number(self.rest());
+        let number = self.read_number();
         let (number, length) = number.ok_or_else(|| self.unexpected("value"))?;
         self.place += length;
         unsafe { ffi::lua_pushnumber(state, number) };
@@ -533,19 +608,20 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn encode(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
+fn encode(lua: &Lua, values: &[Value], settings: &mut Settings) -> Result<Vec<Value>> {
     require(values.len() == 1, ONE_ARGUMENT)?;
     let mut output = Vec::new();
     run_raw::<()>(lua, &values[0], |state| unsafe {
-        write_json(state, 0, &mut output)
+        write_json(state, 0, settings, &mut output)
     })?;
     Ok(vec![string(lua, &output)?])
 }
 
-fn decode(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
+fn decode(lua: &Lua, values: &[Value], settings: &mut Settings) -> Result<Vec<Value>> {
     require(values.len() == 1, ONE_ARGUMENT)?;
     let text = text(lua, values, 0)?;
     let mut reader = Reader {
+        settings,
         text: &text,
         place: 0,
         found: Vec::new(),
@@ -557,6 +633,77 @@ fn decode(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
         .then_some(())
         .ok_or_else(|| reader.unexpected("the end"))?;
     Ok(vec![value])
+}
+
+fn take_at_most(values: &[Value], count: usize) -> Result<()> {
+    let place = count + 1;
+    let text = format!("bad argument #{place} to '?' (found too many arguments)");
+    require(values.len() <= count, &text)
+}
+
+fn set_whole(
+    lua: &Lua,
+    values: &[Value],
+    place: usize,
+    (least, most): (i32, i32),
+    setting: &mut usize,
+) -> Result<Value> {
+    if values.get(place).is_some_and(|value| !value.is_nil()) {
+        let number = read_argument(lua, values, place)? as i64 as i32;
+        let text = format!("bad argument #1 to '?' (expected integer between {least} and {most})");
+        require((least..=most).contains(&number), &text)?;
+        *setting = number as usize;
+    }
+    Ok(Value::Number(*setting as f64))
+}
+
+fn set_option(lua: &Lua, values: &[Value], count: usize, setting: &mut usize) -> Result<Value> {
+    match values.first() {
+        None | Some(Value::Nil) => {}
+        Some(Value::Boolean(is_on)) => *setting = usize::from(*is_on),
+        Some(_) => {
+            let text = text(lua, values, 0)?;
+            let mut options = OPTIONS[..count].iter();
+            let option = options.position(|option| option.as_bytes() == text);
+            let text = String::from_utf8_lossy(&text);
+            let wrong = error(format!("bad argument #1 to '?' (invalid option '{text}')"));
+            *setting = option.ok_or(wrong)?;
+        }
+    }
+    if *setting == NULL {
+        return string(lua, b"null");
+    }
+    Ok(Value::Boolean(*setting == ON))
+}
+
+fn set_one_whole(
+    lua: &Lua,
+    values: &[Value],
+    most: i32,
+    setting: &mut usize,
+) -> Result<Vec<Value>> {
+    take_at_most(values, 1)?;
+    Ok(vec![set_whole(lua, values, 0, (1, most), setting)?])
+}
+
+fn set_one_option(
+    lua: &Lua,
+    values: &[Value],
+    count: usize,
+    setting: &mut usize,
+) -> Result<Vec<Value>> {
+    take_at_most(values, 1)?;
+    Ok(vec![set_option(lua, values, count, setting)?])
+}
+
+fn set_sparse(lua: &Lua, values: &[Value], settings: &mut Settings) -> Result<Vec<Value>> {
+    take_at_most(values, 3)?;
+    let range = (0, i32::MAX);
+    Ok(vec![
+        set_option(lua, values, 2, &mut settings.turns_sparse)?,
+        set_whole(lua, values, 1, range, &mut settings.sparse_ratio)?,
+        set_whole(lua, values, 2, range, &mut settings.sparse_safe)?,
+    ])
 }
 
 fn write_length(count: usize, few: (usize, u8), marks: [u8; 3], output: &mut Vec<u8>) {
@@ -1005,8 +1152,35 @@ fn hexadecimal(lua: &Lua, values: &[Value]) -> Result<Vec<Value>> {
     Ok(vec![string(lua, &shown.as_bytes()[start..])?])
 }
 
+const JSON: &[(&str, JsonAction)] = &[
+    ("encode", encode),
+    ("decode", decode),
+    ("encode_max_depth", |lua, values, settings| {
+        set_one_whole(lua, values, i32::MAX, &mut settings.write_depth)
+    }),
+    ("decode_max_depth", |lua, values, settings| {
+        set_one_whole(lua, values, i32::MAX, &mut settings.read_depth)
+    }),
+    ("encode_number_precision", |lua, values, settings| {
+        set_one_whole(lua, values, 14, &mut settings.digits)
+    }),
+    ("encode_sparse_array", set_sparse),
+    ("encode_invalid_numbers", |lua, values, settings| {
+        set_one_option(lua, values, 3, &mut settings.writes_invalid)
+    }),
+    ("decode_invalid_numbers", |lua, values, settings| {
+        set_one_option(lua, values, 2, &mut settings.reads_invalid)
+    }),
+    ("encode_keep_buffer", |lua, values, settings| {
+        set_one_option(lua, values, 2, &mut settings.keeps_buffer)
+    }),
+    ("reset", |_, _, settings| {
+        *settings = SETTINGS;
+        Ok(Vec::new())
+    }),
+];
+
 const LIBRARIES: &[(&str, &[(&str, Action)])] = &[
-    ("cjson", &[("encode", encode), ("decode", decode)]),
     (
         "cmsgpack",
         &[
@@ -1047,25 +1221,45 @@ const LIBRARIES: &[(&str, &[(&str, Action)])] = &[
     ),
 ];
 
+fn answer(lua: &Lua, name: &str, result: Result<Vec<Value>>) -> Result<MultiValue> {
+    match result {
+        Err(Error::RuntimeError(error)) => {
+            let shown = error.replacen("'?'", &format!("'{name}'"), 1);
+            let error = string(lua, shown.as_bytes())?;
+            Ok(MultiValue::from_iter([Value::Boolean(false), error]))
+        }
+        result => Ok(once(Value::Boolean(true)).chain(result?).collect()),
+    }
+}
+
+fn make_json(lua: &Lua) -> Result<Table> {
+    let settings = Rc::new(RefCell::new(SETTINGS));
+    let table = lua.create_table()?;
+    for (name, action) in JSON {
+        let settings = settings.clone();
+        let run = lua.create_function(move |lua, values: MultiValue| {
+            let values: Vec<_> = values.into_iter().collect();
+            let result = action(lua, &values, &mut settings.borrow_mut());
+            answer(lua, name, result)
+        })?;
+        table.set(*name, run)?;
+    }
+    table.set("null", Value::NULL)?;
+    Ok(table)
+}
+
 pub fn add(lua: &Lua) -> Result<()> {
     for (library, actions) in LIBRARIES {
         let table = lua.create_table()?;
         for (name, action) in *actions {
             let run = lua.create_function(move |lua, values: MultiValue| {
                 let values: Vec<_> = values.into_iter().collect();
-                match action(lua, &values) {
-                    Err(Error::RuntimeError(error)) => {
-                        let shown = error.replacen("'?'", &format!("'{name}'"), 1);
-                        let error = string(lua, shown.as_bytes())?;
-                        Ok(MultiValue::from_iter([Value::Boolean(false), error]))
-                    }
-                    result => Ok(once(Value::Boolean(true)).chain(result?).collect()),
-                }
+                answer(lua, name, action(lua, &values))
             })?;
             table.set(*name, run)?;
         }
         lua.globals().set(*library, table)?;
     }
-    let json = lua.globals().get::<Table>("cjson")?;
-    json.set("null", Value::NULL)
+    let make_json = lua.create_function(|lua, ()| make_json(lua))?;
+    lua.globals().set("makejson", make_json)
 }

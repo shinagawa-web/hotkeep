@@ -362,34 +362,39 @@ for _, name in ipairs({ 'assert', 'error', 'ipairs', 'next',
     '_VERSION' }) do
     inner[name] = globals[name]
 end
-local keeps_buffer = true
-cjson.encode_keep_buffer = function(...)
-    local value = ...
-    local start = "bad argument #1 to 'encode_keep_buffer' ("
-    if select('#', ...) > 1 then
-        return false, "bad argument #2 to 'encode_keep_buffer' (found too many arguments)"
-    elseif type(value) == 'boolean' then
-        keeps_buffer = value
-    elseif value == 'on' or value == 'off' then
-        keeps_buffer = value == 'on'
-    elseif type(value) == 'string' or type(value) == 'number' then
-        return false, start .. "invalid option '" .. value .. "')"
-    elseif value ~= nil then
-        return false, start .. 'string expected, got ' .. type(value) .. ')'
-    end
-    return true, keeps_buffer
-end
 local function finish(succeeded, ...)
     if succeeded then return ... end
     error((...), 4)
 end
-for _, name in ipairs({ 'cjson', 'cmsgpack', 'struct', 'bit' }) do
+local function open(actions)
     local library = {}
-    for action, run in pairs(globals[name]) do
+    for action, run in pairs(actions) do
         library[action] = type(run) == 'function' and native(function(...) return finish(run(...)) end) or run
     end
-    inner[name] = locked(library)
+    return library
 end
+for _, name in ipairs({ 'cmsgpack', 'struct', 'bit' }) do
+    inner[name] = locked(open(globals[name]))
+end
+
+local make_json, is_json_changed = makejson, false
+local function open_json(actions)
+    actions.reset = nil
+    local library = open(actions)
+    library.new = native(function() return open_json(make_json()) end)
+    return library
+end
+local json = make_json()
+local reset_json = json.reset
+for action, run in pairs(json) do
+    if find(action, 'code_') then
+        json[action] = function(...)
+            is_json_changed = true
+            return run(...)
+        end
+    end
+end
+inner.cjson = locked(open_json(json))
 for _, name in ipairs({ 'string', 'table', 'math', 'coroutine' }) do
     inner[name] = locked(globals[name])
 end
@@ -426,7 +431,7 @@ local loading = only_known({ redis = while_loading, server = while_loading })
 
 for name in pairs(inner) do globals[name] = nil end
 for _, name in ipairs({ 'collectgarbage', 'dofile', 'gcinfo', 'getfenv', 'loadfile', 'module', 'pairs',
-    'newproxy', 'print', 'require', 'setfenv', 'searchtext', 'isknown', 'runshort', 'readanswer', 'pushlists', 'ownversion', 'redisversion', 'native', 'findplace', 'setmetatable', 'checkrun', 'coroutinesmade', 'sha1hex', 'setresp', 'package', 'io', 'debug' }) do
+    'newproxy', 'print', 'require', 'setfenv', 'searchtext', 'isknown', 'runshort', 'readanswer', 'pushlists', 'ownversion', 'redisversion', 'native', 'findplace', 'setmetatable', 'checkrun', 'coroutinesmade', 'sha1hex', 'setresp', 'makejson', 'package', 'io', 'debug' }) do
     globals[name] = nil
 end
 local searched = {
@@ -445,6 +450,10 @@ end
 
 local function start(script, words)
     registered, searched.__index = nil, inner
+    if is_json_changed then
+        reset_json()
+        is_json_changed = false
+    end
     inner.KEYS, inner.ARGV = push_lists(words)
     local succeeded, result = run_guarded(script, explain)
     if succeeded or type(result) == 'table' then return result end
