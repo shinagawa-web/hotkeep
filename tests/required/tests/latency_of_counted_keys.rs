@@ -46,7 +46,11 @@ fn a_large_key_is_noted_when_it_is_no_longer_counted() {
     let connection = &mut server.connect("large");
     run(connection, "CONFIG SET lazyfree-lazy-expire no", OK);
     run(connection, "CONFIG SET latency-monitor-threshold 1", OK);
-    let script = "for i = 1, ARGV[1] do redis.call('SADD', KEYS[1], 'member:' .. i) end";
+    let script = "for first = 1, ARGV[1], 1000 do
+            local members = {}
+            for i = 1, 1000 do members[i] = 'member:' .. first + i - 1 end
+            redis.call('SADD', KEYS[1], unpack(members))
+        end";
     for _ in 0..ROUNDS {
         fill(connection, script, MEMBERS);
         run(connection, "PEXPIRE large 20", b":1\r\n");

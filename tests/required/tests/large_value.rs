@@ -9,14 +9,21 @@ const PIECE: usize = 64 * 1024;
 const PAUSE: Duration = Duration::from_millis(1);
 const LENGTH_ERROR: &[u8] = b"-ERR Protocol error: invalid bulk length\r\n";
 
+// Each part of 1 KB starts with a number of its own, so a part that is lost, doubled
+// or in another place is found.
 fn content(seed: u64, length: usize) -> Vec<u8> {
     let mut content: Vec<u8> = (0..=255).chain(*b"\r\n").collect();
     let mut state = seed;
-    while content.len() < length {
+    let mut next = || {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        content.extend(state.to_le_bytes());
+        state.to_le_bytes()
+    };
+    let same: Vec<u8> = (0..127).flat_map(|_| next()).collect();
+    while content.len() < length {
+        content.extend_from_slice(&next());
+        content.extend_from_slice(&same);
     }
     content.truncate(length);
     content

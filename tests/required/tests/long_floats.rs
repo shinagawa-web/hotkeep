@@ -234,31 +234,34 @@ fn increx_past_the_largest_number() {
     );
 }
 
+// The digits are kept in groups of 18, the lowest group first.
 fn largest() -> String {
-    let mut digits = vec![1u8];
+    let mut groups = vec![1];
     for _ in 0..64 {
-        double(&mut digits);
+        double(&mut groups);
     }
-    digits[0] -= 1;
+    groups[0] -= 1;
     for _ in 0..16320 {
-        double(&mut digits);
+        double(&mut groups);
     }
-    digits
+    let text: String = groups
         .iter()
         .rev()
-        .map(|digit| char::from(b'0' + digit))
-        .collect()
+        .map(|group| format!("{group:018}"))
+        .collect();
+    text.trim_start_matches('0').into()
 }
 
-fn double(digits: &mut Vec<u8>) {
+fn double(groups: &mut Vec<u64>) {
+    const LIMIT: u64 = 10_u64.pow(18);
     let mut carry = 0;
-    for digit in digits.iter_mut() {
-        let doubled = *digit * 2 + carry;
-        *digit = doubled % 10;
-        carry = doubled / 10;
+    for group in groups.iter_mut() {
+        let doubled = *group * 2 + carry;
+        *group = doubled % LIMIT;
+        carry = doubled / LIMIT;
     }
     if carry > 0 {
-        digits.push(carry);
+        groups.push(carry);
     }
 }
 
