@@ -622,8 +622,9 @@ fn describe(key: &[u8], held: &mut Locks, replies: &mut Vec<u8>) -> Outcome<()> 
     let position = table.find(hash, key).ok_or(NO_KEY)?;
     let item = &table.rows.items[position];
     let (encoding, memory) = (item.encoding(), item.memory());
-    let text = format!("+Value refcount:1 encoding:{encoding} serializedlength:{memory}\r\n");
-    replies.extend(text.into_bytes());
+    let used = item.used.load(Relaxed);
+    let start = format!("+Value refcount:1 encoding:{encoding} serializedlength:{memory}");
+    replies.extend(format!("{start} lru:{used}\r\n").into_bytes());
     Ok(())
 }
 
