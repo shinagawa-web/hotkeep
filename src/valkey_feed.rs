@@ -20,7 +20,7 @@ use crate::valkey_writer::{find_kind, write_content, write_length, write_text};
 use crate::{
     Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table, database_count,
     find_shard, find_table, functions, hash_key, hold, keys, parse_number, read_buffered,
-    read_request, send, shard_count, writer,
+    read_request, send, shard_count, writer, wrong_number,
 };
 
 const START: &[u8] = b"VALKEY081";
@@ -35,6 +35,7 @@ const LEAST_FILLER: usize = 20;
 const FILLERS: [&[u8]; 2] = [b"PING", b"TOUCH"];
 const WRONG_COUNT: &str = "-ERR syntax error\r\n";
 const UNKNOWN: &str = "-ERR Unrecognized REPLCONF option\r\n";
+const PENDING_REPLIES: &str = "-ERR SYNC and PSYNC are invalid with pending output\r\n";
 const BAD_OFFSET: &str = "-ERR value is not an integer or out of range\r\n";
 const TOO_SLOW: &str = "the replica is too slow";
 const CHANGED_ALL: &str = "a change of all keys came during the copy";
@@ -46,14 +47,16 @@ static SIFTED: Mutex<BTreeMap<u64, Sifted>> = Mutex::new(BTreeMap::new());
 #[derive(Default)]
 pub struct Announced {
     host: Option<String>,
-    port: String,
+    port: Option<String>,
     takes_mark: bool,
     takes_id: bool,
 }
 
+#[derive(Default)]
 pub struct Asked {
     id: Key,
     next: Option<u64>,
+    takes_line: bool,
 }
 
 pub struct Follower {
@@ -151,7 +154,7 @@ impl Announced {
     fn note(&mut self, name: &[u8], value: &[u8]) -> Option<()> {
         let text = || String::from_utf8_lossy(value).into_owned();
         match name {
-            b"listening-port" => self.port = text(),
+            b"listening-port" => self.port = Some(text()),
             b"ip-address" => self.host = Some(text()).filter(|host| !host.is_empty()),
             b"capa" => {
                 self.takes_mark |= value.eq_ignore_ascii_case(b"eof");
@@ -181,12 +184,28 @@ pub fn announce(request: &[Key], client: &mut Client, replies: &mut Vec<u8>) {
     replies.extend(b"+OK\r\n");
 }
 
-pub fn ask(id: &Key, offset: &[u8], client: &mut Client, replies: &mut Vec<u8>) {
+pub fn is_asking(name: &[u8]) -> bool {
+    [&b"SYNC"[..], b"PSYNC"].contains(&name)
+}
+
+pub fn ask(name: &[u8], request: &[Key], client: &mut Client, replies: &mut Vec<u8>) {
+    match (name, request) {
+        (b"SYNC", [_]) | (b"PSYNC", [_, _, _, ..]) if !replies.is_empty() => {
+            replies.extend(PENDING_REPLIES.as_bytes());
+        }
+        (b"SYNC", [_]) => client.asked = Some(Asked::default()),
+        (b"PSYNC", [_, id, offset, ..]) => ask_to_go_on(id, offset, client, replies),
+        _ => wrong_number(name, replies),
+    }
+}
+
+fn ask_to_go_on(id: &Key, offset: &[u8], client: &mut Client, replies: &mut Vec<u8>) {
     match parse_number(offset, i64::MIN..=i64::MAX) {
         Some(offset) => {
             client.asked = Some(Asked {
                 id: id.clone(),
                 next: u64::try_from(offset).ok(),
+                takes_line: true,
             });
         }
         None => replies.extend(BAD_OFFSET.as_bytes()),
@@ -218,7 +237,7 @@ pub async fn feed(
     let announced = &client.announced;
     let follower = Follower {
         host: announced.host.clone().unwrap_or(host),
-        port: announced.port.clone(),
+        port: announced.port.clone().unwrap_or_else(|| "0".into()),
         offset: 0,
         is_copied: false,
     };
@@ -232,7 +251,9 @@ pub async fn feed(
     let feed = Feed::new(client.id, &state);
     let writing = async {
         let Some(next) = next else {
-            return feed.write_all(&state, announced, copying, output).await;
+            return feed
+                .write_all(&state, asked.takes_line, client, copying, output)
+                .await;
         };
         drop(copying);
         let id = [String::new(), format!(" {}", state.id)];
@@ -278,18 +299,23 @@ impl Feed {
     async fn write_all(
         &self,
         state: &State,
-        announced: &Announced,
+        takes_line: bool,
+        client: &Client,
         copying: Copying,
         output: &mut writer::Writer<'_>,
     ) -> io::Result<()> {
         hold(&self.merge).note_start();
         backlog::note_place(self.client, state.last + 1);
-        let line = format!("+FULLRESYNC {} {}\r\n", state.id, state.last);
-        send(output, &mut line.into_bytes()).await?;
+        backlog::forget_database();
+        if takes_line {
+            let line = format!("+FULLRESYNC {} {}\r\n", state.id, state.last);
+            send(output, &mut line.into_bytes()).await?;
+        }
+        let takes_mark = client.announced.takes_mark;
         let sending = async {
-            self.write_file(state, announced.takes_mark, output).await?;
+            self.write_file(state, takes_mark, output).await?;
             drop(copying);
-            if announced.takes_mark {
+            if takes_mark {
                 self.confirmed.notified().await;
             }
             self.write_waiting(output).await
