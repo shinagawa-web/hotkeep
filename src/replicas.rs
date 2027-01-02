@@ -23,7 +23,7 @@ use tokio::time::{sleep, timeout};
 use crate::blocking::Caller;
 use crate::clients::{Client, PRIMARY as FROM_PRIMARY, Queued, REPLICA, is_first_end};
 use crate::copies::Copy;
-use crate::counts::{self, Input, TOO_SLOW, WHOLE_SYNCS};
+use crate::counts::{self, Input, TOO_SLOW, UNEXPECTED, WHOLE_SYNCS};
 use crate::measures::{FEWEST_REPLICAS, LINK_TIME, MOST_LAG, PRIORITY, REPLICA_PORT, SETTINGS};
 use crate::parts::PART_OF_GROUP;
 use crate::reader::Reader;
@@ -852,6 +852,7 @@ pub fn note_reply(name: &[u8], reply: &[u8]) -> Option<()> {
         return Some(());
     }
     FAILED.fetch_add(1, Relaxed);
+    counts::add(UNEXPECTED, 1);
     show_failed(name);
     (!WITH_WHOLE_VALUES.contains(&name)).then_some(())
 }
