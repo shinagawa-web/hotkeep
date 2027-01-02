@@ -115,7 +115,7 @@ fn write_time(time: Option<i64>, bytes: &mut Vec<u8>) {
     bytes.extend(time.unwrap_or(WITHOUT_TIME).to_le_bytes());
 }
 
-fn write_text(text: &[u8], bytes: &mut Vec<u8>) {
+pub fn write_text(text: &[u8], bytes: &mut Vec<u8>) {
     if text.len() > LONGEST_NUMBER || !write_whole(text, bytes) {
         write_length(text.len() as u64, bytes);
         bytes.extend(text);
@@ -139,7 +139,7 @@ fn write_whole(text: &[u8], bytes: &mut Vec<u8>) -> bool {
     true
 }
 
-fn write_length(length: u64, bytes: &mut Vec<u8>) {
+pub fn write_length(length: u64, bytes: &mut Vec<u8>) {
     if length < 0x40 {
         bytes.push(length as u8);
     } else if length < 0x4000 {
