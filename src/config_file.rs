@@ -262,5 +262,6 @@ pub fn rewrite() -> Result<(), String> {
 }
 
 pub fn is_fixed(name: &str, value: &[u8]) -> bool {
-    operating::FIXED_SETTINGS.contains(&name) && server::read_setting(name).as_bytes() == value
+    let is_same = || value.eq_ignore_ascii_case(server::read_setting(name).as_bytes());
+    operating::FIXED_SETTINGS.contains(&name) && is_same()
 }

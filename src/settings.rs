@@ -26,7 +26,7 @@ const ALIASES: [(&str, &str); 6] = [
     ("slowlog-max-len", "commandlog-slow-execution-max-len"),
 ];
 const CHANNELS: [&str; 2] = ["allchannels", "resetchannels"];
-const OTHERS: [(&str, &str, &[&str]); 22] = [
+const OTHERS: [(&str, &str, &[&str]); 23] = [
     ("acl-pubsub-default", "enum", &[]),
     ("aclfile", "string", &["immutable"]),
     ("appendonly", "bool", &["deny-loading"]),
@@ -37,6 +37,7 @@ const OTHERS: [(&str, &str, &[&str]); 22] = [
     ("cluster-preferred-endpoint-type", "enum", &[]),
     ("cluster-require-full-coverage", "bool", &[]),
     ("cluster-slot-stats-enabled", "bool", &[]),
+    ("daemonize", "bool", &["immutable"]),
     ("databases", "numeric", &["immutable"]),
     ("dir", "special", &["protected", "deny-loading"]),
     ("import-mode", "bool", &["debug"]),

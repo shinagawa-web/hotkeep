@@ -18,7 +18,7 @@ use crate::{
 
 const MANY: usize = usize::MAX;
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 25] = [
+const OTHER_SETTINGS: [&str; 26] = [
     "acl-pubsub-default",
     "aclfile",
     "appendonly",
@@ -29,6 +29,7 @@ const OTHER_SETTINGS: [&str; 25] = [
     "cluster-preferred-endpoint-type",
     "cluster-require-full-coverage",
     "cluster-slot-stats-enabled",
+    "daemonize",
     "databases",
     "dir",
     "import-mode",
@@ -242,7 +243,7 @@ fn memory(
 
 pub fn read_setting(name: &str) -> String {
     match name {
-        "appendonly" => "no".into(),
+        "appendonly" | "daemonize" => "no".into(),
         "cluster-allow-replica-migration" => cluster::JOINS_TAKERS.show(),
         "cluster-announce-hostname" => cluster::show_name(),
         "cluster-databases" => "1".into(),
