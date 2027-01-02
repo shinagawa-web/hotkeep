@@ -64,6 +64,25 @@ pub fn add_written(changes: &mut Changes, name: &[u8], item: &Item, request: Vec
     }
 }
 
+pub fn add_new(changes: &mut Changes, name: &[u8], item: &Item, request: Vec<u8>) {
+    let for_valkey = if UNKNOWN.contains(&name) || is_hyperloglog(item) {
+        put(item)
+    } else {
+        take(request)
+    };
+    changes.add_both(for_valkey, |changes| changes.put(item));
+}
+
+pub fn add_emptying(changes: &mut Changes, key: &[u8], request: Vec<u8>) {
+    changes.add_both(take(request), |changes| changes.add(&[b"DEL", key]));
+}
+
+fn take(request: Vec<u8>) -> Changes {
+    let mut changes = Changes::default();
+    changes.add_written(request);
+    changes
+}
+
 pub fn has_paths(item: &Item) -> bool {
     matches!(item.value(), View::Group(Group::Paths(_)))
 }
