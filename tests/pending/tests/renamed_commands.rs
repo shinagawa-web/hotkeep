@@ -1,7 +1,7 @@
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use support::{Connection, MISSING, OK, bulk, free_port, launch_server, request, run};
 use support::start_server_with;
+use support::{Connection, MISSING, OK, bulk, free_port, launch_server, request, run};
 
 const LIMIT: Duration = Duration::from_secs(20);
 const PAUSE: Duration = Duration::from_millis(20);
@@ -28,8 +28,18 @@ fn expect_unknown(connection: &mut Connection, words: &[&str]) {
 #[test]
 fn commands_are_known_under_their_new_names_only() {
     let arguments = [
-        "--rename-command", "INCR", "VINCR", "--rename-command", "PING", "between",
-        "--rename-command", "Between", "vping", "--rename-command", "FLUSHALL", "",
+        "--rename-command",
+        "INCR",
+        "VINCR",
+        "--rename-command",
+        "PING",
+        "between",
+        "--rename-command",
+        "Between",
+        "vping",
+        "--rename-command",
+        "FLUSHALL",
+        "",
     ];
     let server = start_server_with(&arguments, &[]);
     let mut connection = server.connect("");
@@ -46,7 +56,12 @@ fn commands_are_known_under_their_new_names_only() {
 #[test]
 fn a_free_name_is_taken_by_another_command() {
     let arguments = [
-        "--rename-command", "GET", "old-get", "--rename-command", "STRLEN", "GET",
+        "--rename-command",
+        "GET",
+        "old-get",
+        "--rename-command",
+        "STRLEN",
+        "GET",
     ];
     let server = start_server_with(&arguments, &[]);
     let mut connection = server.connect("");
@@ -82,7 +97,11 @@ fn rights_keep_the_first_names() {
     let arguments = ["--rename-command", "INCR", "VINCR"];
     let server = start_server_with(&arguments, &[]);
     let mut connection = server.connect("");
-    run(&mut connection, "ACL SETUSER alice on nopass ~* +@all -incr", OK);
+    run(
+        &mut connection,
+        "ACL SETUSER alice on nopass ~* +@all -incr",
+        OK,
+    );
     run(&mut connection, "AUTH alice any", OK);
     let error = b"-NOPERM User alice has no permissions to run the 'incr' command\r\n";
     run(&mut connection, "VINCR count", error);
