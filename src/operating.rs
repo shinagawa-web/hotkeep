@@ -56,6 +56,7 @@ const OTHER_SETTINGS: &[&str] = &[
     zone::SETTING,
     "cluster-allow-replica-migration",
     "cluster-forward-requests",
+    limits::OUTPUT,
     "cluster-require-full-coverage",
     "cluster-slave-no-failover",
     "cluster-slot-stats-enabled",
@@ -241,7 +242,7 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     refuse_repeats(pairs)?;
     let mut changes = Vec::new();
     let (mut password, mut memory_limit, mut memory_policy) = (None, None, None);
-    let mut starts_with_channels = None;
+    let (mut starts_with_channels, mut output) = (None, None);
     let (mut chosen, mut imports, mut preferred, mut logins) = (None, None, None, Vec::new());
     let (mut frees_later, mut points, mut deletes_later) = (None, None, None);
     let (mut switches, mut texts) = (Vec::new(), Vec::new());
@@ -269,6 +270,13 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
         {
             let read = events::read(value);
             chosen = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
+            continue;
+        }
+        if name == limits::OUTPUT
+            && let Some(value) = value
+        {
+            let read = limits::read_output(value);
+            output = Some(read.map_err(|error| format!("{start}{error}\r\n"))?);
             continue;
         }
         if name == "priority-subnets"
@@ -393,6 +401,9 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
     }
     if let Some(chosen) = chosen {
         events::choose(chosen);
+    }
+    if let Some(output) = output {
+        limits::follow_output(output);
     }
     if let Some(preferred) = preferred {
         limits::prefer(preferred);

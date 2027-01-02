@@ -2583,6 +2583,11 @@ impl Arguments {
         if name == "save" {
             return saving::add_points(values).map(|()| true);
         }
+        if name == limits::OUTPUT {
+            (!values.is_empty()).then_some(())?;
+            let read = limits::read_output(&values.join(&b' '));
+            return read.ok().map(limits::follow_output).map(|()| true);
+        }
         if operating::is_changeable(settings::find_name(name)) {
             self.change(settings::find_name(name), value?);
             return Some(true);
@@ -2762,6 +2767,7 @@ fn remove_expired() -> ! {
         copies::free_left();
         tracking::sweep();
         clients::evict();
+        clients::end_slow();
         if looked != start.elapsed().as_secs() {
             looked = start.elapsed().as_secs();
             clients::end_idle();

@@ -10,7 +10,7 @@ use std::{fs, process};
 
 use crate::measures::{SETTINGS, hold};
 use crate::{
-    MEMORY_LIMIT, PASSWORD, operating, random, replicas, saving, scan, server, settings,
+    MEMORY_LIMIT, PASSWORD, limits, operating, random, replicas, saving, scan, server, settings,
     slot_stats, valkey_format, zone,
 };
 
@@ -52,7 +52,7 @@ const ESCAPES: [(u8, u8); 5] = [
 ];
 const MOST_INCLUDED: usize = 16;
 const WILD: &[u8] = b"*?[";
-const REPEATED: [&str; 4] = ["rename-command", "role", "save", "user"];
+const REPEATED: [&str; 5] = ["rename-command", "role", "save", "user", limits::OUTPUT];
 
 static FILE: OnceLock<File> = OnceLock::new();
 static TURN: Mutex<()> = Mutex::new(());
@@ -238,8 +238,7 @@ fn quote(text: &[u8]) -> Vec<u8> {
     quoted
 }
 
-fn show_memory() -> String {
-    let limit = MEMORY_LIMIT.load(Relaxed);
+fn show_memory(limit: u64) -> String {
     let mut units = [("gb", 30), ("mb", 20), ("kb", 10)].into_iter();
     let whole = units.find(|(_, bits)| limit > 0 && limit.trailing_zeros() >= *bits);
     whole.map_or(limit.to_string(), |(unit, bits)| {
@@ -263,7 +262,15 @@ fn list_settings() -> Vec<Written> {
         let port = format!(" {port}").into_bytes();
         [quote(host.as_bytes()), port].concat()
     });
-    let memory = show_memory().into_bytes();
+    let memory = show_memory(MEMORY_LIMIT.load(Relaxed) as u64).into_bytes();
+    let outputs = ["normal", "replica", "pubsub"].into_iter();
+    let outputs = outputs.zip(limits::outputs());
+    let outputs = outputs.map(|(class, [hard, soft, seconds])| {
+        let [hard, soft] = [hard, soft].map(show_memory);
+        format!("{class} {hard} {soft} {seconds}")
+    });
+    let outputs: Vec<_> = outputs.collect();
+    let outputs = outputs.join(&format!("\n{} ", limits::OUTPUT));
     let points = saving::show_points();
     let points = [&*points, "\"\""][usize::from(points.is_empty())].into();
     let first = [
@@ -272,6 +279,7 @@ fn list_settings() -> Vec<Written> {
         ("replicaof", primary),
         ("maxmemory", Some(memory)),
         ("save", Some(points)),
+        (limits::OUTPUT, Some(outputs.into_bytes())),
     ];
     first
         .into_iter()

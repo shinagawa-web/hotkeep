@@ -2,19 +2,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::poll_fn;
 use std::io::Write;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
 
-use crate::clients::{Client, Listed, MONITOR, NAMES_MEMORY, TRACKING};
+use crate::clients::{Client, Listed, MONITOR, NAMES_MEMORY, Queued, TRACKING, is_first_end};
+use crate::counts::{self, TOO_SLOW};
 use crate::measures::{self, MONITORED, change_flag, hold};
 use crate::slots::find_slot;
-use crate::{ERROR_LIMIT, Key, REPLIES_LIMIT, bulk, bulks, missing, scan, shorten, slot_stats};
+use crate::{
+    ERROR_LIMIT, Key, REPLIES_LIMIT, bulk, bulks, limits, missing, scan, shorten, slot_stats,
+};
 
-const WAITING_LIMIT: usize = 32 * 1024 * 1024;
 const MESSAGE_MEMORY: usize = 64;
 const SHARDED: usize = 2;
 const ENDED: u8 = b'-';
@@ -40,7 +42,8 @@ pub struct Inbox {
 
 struct Subscriber {
     queue: UnboundedSender<Message>,
-    waiting: Arc<[AtomicUsize; 2]>,
+    waiting: Arc<Queued>,
+    is_named: AtomicBool,
     task: Arc<OnceLock<AbortHandle>>,
 }
 
@@ -56,9 +59,12 @@ pub struct Subscriptions {
 impl Subscriber {
     fn send(&self, message: &Message) {
         let length = message.len() + MESSAGE_MEMORY;
-        let [count, memory] = &*self.waiting;
+        let [count, memory, _] = &*self.waiting;
         count.fetch_add(1, Relaxed);
-        if memory.fetch_add(length, Relaxed) > WAITING_LIMIT {
+        let classes = [limits::NORMAL, limits::LISTENING];
+        let class = classes[usize::from(self.is_named.load(Relaxed))];
+        if memory.fetch_add(length, Relaxed) > limits::most_waiting(class) {
+            counts::add(TOO_SLOW, is_first_end(&self.waiting).into());
             self.task.get().inspect(|task| task.abort());
         } else {
             let _ = self.queue.send(message.clone());
@@ -75,6 +81,7 @@ impl Inbox {
         let subscriber = Arc::new(Subscriber {
             queue: sender,
             waiting: Arc::default(),
+            is_named: AtomicBool::new(false),
             task: client.task.clone(),
         });
         client.note_messages(&subscriber.waiting);
@@ -129,6 +136,7 @@ impl Subscriptions {
     fn join(&mut self, group: usize, name: &Key) -> Option<()> {
         if self.names[group].insert(name.clone()) {
             self.memory += find_memory(name);
+            self.subscriber.is_named.store(true, Relaxed);
             let mut channels = CHANNELS.lock().ok()?;
             let subscribers = channels[group].entry(name.clone()).or_default();
             subscribers.insert(self.id, self.subscriber.clone());
@@ -139,6 +147,7 @@ impl Subscriptions {
     fn leave(&mut self, group: usize, name: &Key) -> Option<()> {
         if self.names[group].remove(name) {
             self.memory -= find_memory(name);
+            self.subscriber.is_named.store(self.has_names(), Relaxed);
             let mut channels = CHANNELS.lock().ok()?;
             let subscribers = channels[group].get_mut(name)?;
             subscribers.remove(&self.id);
@@ -164,7 +173,7 @@ impl Subscriptions {
         replies: &mut Vec<u8>,
     ) {
         let length = message.len() + MESSAGE_MEMORY;
-        let [count, memory] = &*self.subscriber.waiting;
+        let [count, memory, _] = &*self.subscriber.waiting;
         count.fetch_sub(1, Relaxed);
         memory.fetch_sub(length, Relaxed);
         if let [ENDED, name @ ..] = &message[..] {

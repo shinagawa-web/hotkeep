@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use crate::measures::SETTINGS;
 use crate::server::is_wanted;
-use crate::{Key, bulk, bulks, cluster, valkey_format, write_integer, zone};
+use crate::{Key, bulk, bulks, cluster, limits, valkey_format, write_integer, zone};
 
 const POLICIES: [&str; 8] = [
     "volatile-lru",
@@ -37,6 +37,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("appendonly", "bool", &["deny-loading"]),
     (zone::SETTING, "string", &[]),
     ("client-query-buffer-limit", "numeric", &["debug"]),
+    (limits::OUTPUT, "special", &["multi-arg"]),
     ("bind", "special", &["multi-arg"]),
     ("cluster-allow-replica-migration", "bool", &[]),
     ("cluster-announce-hostname", "string", &[]),
