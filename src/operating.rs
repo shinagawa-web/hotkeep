@@ -72,6 +72,7 @@ const OTHER_SETTINGS: [&str; 20] = [
     "slowlog-max-len",
 ];
 
+pub const FIXED_SETTINGS: [&str; 4] = ["appendonly", "cluster-databases", "databases", "save"];
 const IMMUTABLE: &str = "can't set immutable config";
 const PROTECTED: &str = "can't set protected config";
 const REFUSED_SETTINGS: [(&str, &str); 4] = [
@@ -164,6 +165,12 @@ pub fn run(
     Some(())
 }
 
+pub fn is_changeable(name: &str) -> bool {
+    SETTINGS.iter().any(|setting| setting.name == name)
+        || cluster::TEXT_SETTINGS.contains(&name)
+        || OTHER_SETTINGS.contains(&name)
+}
+
 fn unknown_setting(name: &[u8]) -> String {
     format!(
         "-ERR Unknown option or number of arguments for CONFIG SET - '{}'\r\n",
@@ -187,9 +194,7 @@ fn refuse_repeats(pairs: &[Key]) -> Result<(), String> {
         if let Some((_, reason)) = refused.find(|(known, _)| *known == name) {
             return Err(refuse_setting(&shown, reason));
         }
-        let is_measured = SETTINGS.iter().any(|setting| setting.name == name);
-        let is_text = cluster::TEXT_SETTINGS.contains(&&*name);
-        if !is_measured && !is_text && !OTHER_SETTINGS.contains(&&*name) {
+        if !is_changeable(&name) {
             return Err(unknown_setting(&pair[0]));
         }
         let error = refuse_setting(&shown, "duplicate parameter");

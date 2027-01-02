@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
+use std::ffi::OsString;
 use std::fmt::NumBuffer;
 use std::future::{pending, poll_fn};
 use std::hash::{BuildHasher, Hasher};
@@ -75,6 +76,7 @@ mod cluster;
 mod cluster_state;
 mod commands;
 mod conditions;
+mod config_file;
 mod copies;
 mod counts;
 mod descriptions;
@@ -172,7 +174,7 @@ type Key = Box<[u8]>;
 type Filled = [AtomicU64; SHARDS / 64];
 type Outcome<T> = std::result::Result<T, &'static str>;
 
-const USAGE: &str = "usage: hotkeep --port <port> [--bind <address> ...] \
+const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <address> ...] \
     [--cluster-enabled yes|no] [--cluster-port <port>] [--cluster-config-file <name>] \
     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
     [--cluster-announce-hostname <name>] \
@@ -2428,10 +2430,16 @@ impl Table {
 }
 
 fn main() -> Result<()> {
-    let arguments = env::args().skip(1).collect::<Vec<_>>();
-    let (port, addresses, settings, primary) = read_arguments(&arguments).ok_or(USAGE)?;
+    let words = env::args_os().skip(1).map(OsString::into_encoded_bytes);
+    let arguments = read_arguments(&words.collect::<Vec<_>>())?;
+    let port = arguments.port.ok_or(USAGE)?;
+    let (addresses, primary) = (arguments.addresses, arguments.primary);
     LazyLock::force(&counts::STARTED);
     limits::fit_to_open_files();
+    apply(&arguments.changes)?;
+    if arguments.allows_debug {
+        operating::DEBUG_ALLOWED.get_or_init(|| ());
+    }
     if let Some(limit) = env::var_os("MAX_MEMORY") {
         let limit = limit.to_str().and_then(read_memory_limit);
         let limit = limit.filter(|limit| *limit > 0);
@@ -2447,6 +2455,7 @@ fn main() -> Result<()> {
     let is_safe = users::needs_login() || addresses.iter().all(IpAddr::is_loopback);
     is_safe.then_some(()).ok_or(PASSWORD_NEEDED)?;
     replicas::PORT.store(port.get(), Relaxed);
+    let settings = arguments.is_cluster.then_some(arguments.settings);
     let links = settings.map(|settings| cluster::start(port.get(), settings));
     let links = links.transpose()?;
     slot_stats::switch(slot_stats::is_on());
@@ -2496,95 +2505,116 @@ fn main() -> Result<()> {
     remove_expired()
 }
 
-type Arguments = (
-    NonZeroU16,
-    Vec<IpAddr>,
-    Option<cluster::Settings>,
-    Option<[String; 2]>,
-);
+struct Arguments {
+    port: Option<NonZeroU16>,
+    addresses: Vec<IpAddr>,
+    is_cluster: bool,
+    allows_debug: bool,
+    settings: cluster::Settings,
+    primary: Option<[String; 2]>,
+    changes: Vec<Key>,
+}
 
-fn read_arguments(arguments: &[String]) -> Option<Arguments> {
-    let mut port = None;
-    let mut primary = None;
-    let mut is_cluster = false;
-    let mut settings = cluster::Settings {
-        bus_port: None,
-        file: "nodes.conf".into(),
-    };
-    let mut addresses = vec![IpAddr::from(Ipv4Addr::LOCALHOST)];
-    for words in arguments.chunk_by(|_, word| !word.starts_with("--")) {
-        let (name, values) = words.split_first()?;
-        if name == "--bind" {
-            let values = values.iter().map(|value| value.parse().ok());
-            addresses = values.collect::<Option<_>>()?;
-            continue;
-        }
-        if name == "--replicaof" {
-            primary = Some(values.to_vec().try_into().ok()?);
-            continue;
-        }
-        if ["--user", "--role"].contains(&name.as_str()) {
-            let values = values.iter().map(String::as_str);
-            user_file::give([&name[2..]].into_iter().chain(values));
-            continue;
-        }
-        let value = values.first().filter(|_| values.len() == 1)?;
-        match name.as_str() {
-            "--port" => port = Some(value.parse().ok()?),
-            "--cluster-port" => settings.bus_port = Some(value.parse().ok()?),
-            "--cluster-node-timeout" => {
-                let timeout = value.parse::<u32>().ok()?.into();
-                measures::SETTINGS[measures::NODE_TIMEOUT].set(timeout);
-            }
-            "--maxmemory-policy" => {
-                POLICY.store(read_memory_policy(value.as_bytes()).ok()?, Relaxed);
-            }
-            "--cluster-announce-hostname" | "--cluster-preferred-endpoint-type" => {
-                cluster::set_text(cluster::read_text(&name[2..], value.as_bytes()).ok()?);
-            }
-            "--acl-pubsub-default" => {
-                let place = settings::CHANNELS.iter().position(|known| known == value)?;
-                users::STARTS_WITH_CHANNELS.store(place == 0, Relaxed);
-            }
-            "--aclfile" => user_file::PATH.set(value.clone()).ok()?,
-            "--cluster-config-file" => settings.file = value.clone(),
-            "--repl-ping-replica-period"
-            | "--repl-ping-slave-period"
-            | "--repl-backlog-ttl"
-            | "--repl-backlog-size" => {
-                let setting = measures::find_setting(&name[2..])?;
-                setting.set(setting.read(value.as_bytes()).ok()?);
-            }
-            "--masteruser" | "--primaryuser" | "--masterauth" | "--primaryauth" => {
-                replicas::set_login(&name[2..], value.as_bytes());
-            }
-            name => {
-                let switches = [
-                    "--cluster-enabled",
-                    "--cluster-forward-requests",
-                    "--cluster-require-full-coverage",
-                    "--cluster-allow-replica-migration",
-                    "--cluster-slot-stats-enabled",
-                    "--enable-debug-command",
-                ];
-                let is_known = switches.contains(&name) && ["yes", "no"].contains(&value.as_str());
-                is_known.then_some(())?;
-                let words = [name, value.as_str()];
-                if words == ["--enable-debug-command", "yes"] {
-                    operating::DEBUG_ALLOWED.get_or_init(|| ());
-                }
-                if name == "--cluster-slot-stats-enabled" {
-                    slot_stats::switch(value == "yes");
-                }
-                is_cluster |= words == ["--cluster-enabled", "yes"];
-                if let Some(switch) = cluster::find_switch(&name[2..]) {
-                    switch.set(value == "yes");
-                }
-            }
+fn is_yes(value: &str) -> Option<bool> {
+    ["yes", "no"].contains(&value).then_some(value == "yes")
+}
+
+impl Arguments {
+    fn new() -> Arguments {
+        Arguments {
+            port: None,
+            addresses: vec![IpAddr::from(Ipv4Addr::LOCALHOST)],
+            is_cluster: false,
+            allows_debug: false,
+            settings: cluster::Settings {
+                bus_port: None,
+                file: "nodes.conf".into(),
+            },
+            primary: None,
+            changes: Vec::new(),
         }
     }
-    port.filter(|_| !addresses.is_empty())
-        .map(|port| (port, addresses, is_cluster.then_some(settings), primary))
+
+    fn change(&mut self, name: &str, value: &[u8]) {
+        let known = |pair: &[Key]| settings::find_name(&String::from_utf8_lossy(&pair[0])) == name;
+        if let Some(place) = self.changes.chunks(2).position(known) {
+            self.changes.drain(place * 2..place * 2 + 2);
+        }
+        self.changes.extend([name.as_bytes().into(), value.into()]);
+    }
+
+    fn read(&mut self, words: &[Vec<u8>]) -> Option<()> {
+        let (name, values) = words.split_first()?;
+        let name = str::from_utf8(name).ok()?.to_lowercase();
+        let value = values.first().filter(|_| values.len() == 1);
+        if operating::is_changeable(&name) {
+            self.change(settings::find_name(&name), value?);
+            return Some(());
+        }
+        if value.is_some_and(|value| config_file::is_fixed(&name, value)) {
+            return Some(());
+        }
+        let values = values
+            .iter()
+            .map(|value| String::from_utf8(value.clone()).ok());
+        let values: Vec<_> = values.collect::<Option<_>>()?;
+        match name.as_str() {
+            "bind" => {
+                let addresses = values.iter().map(|value| value.parse().ok());
+                self.addresses = addresses.collect::<Option<_>>()?;
+                return Some(());
+            }
+            "user" | "role" => {
+                let values = values.iter().map(String::as_str);
+                user_file::give([name.as_str()].into_iter().chain(values));
+                return Some(());
+            }
+            "replicaof" => {
+                self.primary = Some(values.try_into().ok()?);
+                return Some(());
+            }
+            _ => {}
+        }
+        let value = values.first().filter(|_| values.len() == 1)?;
+        let settings = &mut self.settings;
+        match name.as_str() {
+            "port" => self.port = Some(value.parse().ok()?),
+            "dir" => env::set_current_dir(value).ok()?,
+            "aclfile" => user_file::PATH.set(value.clone()).ok()?,
+            "cluster-port" => settings.bus_port = Some(value.parse().ok()?),
+            "cluster-config-file" => settings.file = value.clone(),
+            "cluster-enabled" => self.is_cluster = is_yes(value)?,
+            "enable-debug-command" => self.allows_debug = is_yes(value)?,
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+fn read_arguments(words: &[Vec<u8>]) -> Result<Arguments> {
+    let mut arguments = Arguments::new();
+    let is_name = |word: &Vec<u8>| word.starts_with(b"--");
+    let file = words.first().filter(|word| !is_name(word));
+    if let Some(path) = file {
+        for line in config_file::read(&String::from_utf8_lossy(path))? {
+            let error = || format!("wrong setting in {}", line.place);
+            arguments.read(&line.words).ok_or_else(error)?;
+        }
+    }
+    for words in words[usize::from(file.is_some())..].chunk_by(|_, word| !is_name(word)) {
+        let mut words = words.to_vec();
+        words[0] = words[0].strip_prefix(b"--").ok_or(USAGE)?.to_vec();
+        arguments.read(&words).ok_or(USAGE)?;
+    }
+    (!arguments.addresses.is_empty())
+        .then_some(())
+        .ok_or(USAGE)?;
+    Ok(arguments)
+}
+
+fn apply(changes: &[Key]) -> Result<()> {
+    let changed = operating::change_settings(changes, &mut Locks::new(0));
+    changed.map_err(|error| error.trim_start_matches("-ERR ").trim_end().into())
 }
 
 fn read_memory_limit(text: &str) -> Option<usize> {
