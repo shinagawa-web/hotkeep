@@ -33,9 +33,9 @@ use crate::sorted_set::with_text;
 use crate::{
     ENTRY_MEMORY, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, NOT_AWAITED, OUT_OF_MEMORY, Outcome,
     POLICY, REDIS_VERSION, SHARDS, SPINS, TURN, bulk, change_texts, cluster, counted,
-    database_count, find_shard, functions, hash_key, is_full, keys, migrate, missing, parse_number,
-    read_buffered, replicas, script_keys, script_libraries, select, shorten, split_words,
-    takes_all, wait_for,
+    database_count, find_shard, functions, hash_key, is_full, keys, migrate, missing, operating,
+    parse_number, read_buffered, replicas, script_keys, script_libraries, select, shorten,
+    split_words, takes_all, wait_for,
 };
 
 const BUSY: &str =
@@ -1415,7 +1415,8 @@ impl Run<'_> {
         let is_empty = request.is_empty();
         let error = "ERR Please specify at least one argument for this call";
         (!is_empty).then_some(()).ok_or(error)?;
-        if named.is_refused && !commands::is_help(name, request) {
+        let is_open = commands::is_help(name, request) || operating::is_open_to_scripts(name);
+        if named.is_refused && !is_open {
             return refuse(named, request);
         }
         let command = named.command.as_ref();
@@ -1673,6 +1674,16 @@ unsafe fn push_reply(state: *mut lua_State, rest: &mut &[u8]) {
             b'$' => push_text(state, take_text(rest, count as usize)),
             b'=' => push_verbatim(state, rest, count as usize),
             b'*' => push_list(state, rest, count as usize),
+            b'#' => ffi::lua_pushboolean(state, i32::from(text == b"t")),
+            b'(' => {
+                push_text(state, text);
+                wrap_last(state, c"big_number");
+            }
+            b'|' => {
+                push_fields(state, rest, count as usize, true);
+                ffi::lua_pop(state, 1);
+                push_reply(state, rest);
+            }
             b'%' | b'~' => {
                 push_fields(state, rest, count as usize, kind == b'%');
                 wrap_last(state, [c"set", c"map"][usize::from(kind == b'%')]);
