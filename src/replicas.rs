@@ -371,7 +371,7 @@ impl Changes {
 
 impl Replica {
     fn has_all(&self, position: u64) -> bool {
-        self.is_copied.load(Relaxed) && self.confirmed.load(Relaxed) >= position.max(1)
+        self.is_copied.load(Relaxed) && self.confirmed.load(Relaxed) >= position
     }
 
     fn address(&self) -> Address {
@@ -820,7 +820,7 @@ fn count_confirmed(position: u64, offset: u64) -> Option<usize> {
     let replicas = REPLICAS.lock().ok()?;
     let same = replicas
         .values()
-        .filter(|replica| replica.has_all(position));
+        .filter(|replica| replica.has_all(position.max(1)));
     Some(same.count() + valkey_feed::count_confirmed(offset))
 }
 
