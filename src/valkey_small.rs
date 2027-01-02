@@ -1,3 +1,4 @@
+use crate::counts::{self, CHECKED_PARTS};
 use crate::large_list::ListBuilder;
 use crate::sorted_set::{SortedSet, read_float};
 use crate::valkey_format::{read_array, read_length, read_slice, read_text};
@@ -32,6 +33,7 @@ enum Entry<'a> {
 
 impl<'a> Entries<'a> {
     pub fn new(bytes: &'a [u8]) -> Option<Self> {
+        counts::add(CHECKED_PARTS, 1);
         let mut rest = bytes;
         let total = u32::from_le_bytes(read_array(&mut rest)?);
         let count = u16::from_le_bytes(read_array(&mut rest)?);
@@ -154,6 +156,7 @@ fn count_pairs(entries: &impl ExactSizeIterator) -> Option<usize> {
 }
 
 fn read_whole_numbers(bytes: &[u8]) -> Option<Set> {
+    counts::add(CHECKED_PARTS, 1);
     let mut rest = bytes;
     let width = u32::from_le_bytes(read_array(&mut rest)?);
     let count = u32::from_le_bytes(read_array(&mut rest)?);
