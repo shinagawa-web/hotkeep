@@ -31,3 +31,31 @@ A HyperLogLog that came from Valkey cannot be merged or counted together with on
 This was tried with Valkey 9.2.2 and, without expiries of hash fields, with Redis 7.2.17.
 From Redis the groups of streams may arrive with other `entries-read` and `lag`, as on a replica of Redis itself.
 `tests/move-from-valkey.sh` does such a move from Valkey while clients write, and compares all data.
+
+## Move back to Valkey
+
+A Valkey can be a replica of a running hotkeep in the same way, so that clients go on writing there while the data is copied.
+Start Valkey with the address and the password of hotkeep, here both on one machine; `--requirepass` is the password of Valkey itself:
+
+```sh
+valkey-server --port 6379 --requirepass secret --replicaof 127.0.0.1 6380 --primaryauth secret
+```
+
+A Valkey that runs already does the same after `CONFIG SET primaryauth secret` and `REPLICAOF 127.0.0.1 6380`, and loses the data it had.
+
+1. Wait until `INFO replication` on Valkey shows `master_link_status:up`.
+2. Stop the clients that write to hotkeep.
+3. The copy is complete when `slave_repl_offset` on Valkey is the same as `master_repl_offset` on hotkeep.
+4. Send `REPLICAOF NO ONE` to Valkey, and start the clients again with its address.
+
+Hashes with paths (`PHSET`) are not copied, because Valkey has no such type.
+A HyperLogLog arrives in the form of Valkey, so that `GET` shows other bytes.
+Valkey logs a command that it cannot run as `This replica is sending an error to its primary`; look for this line before the last step.
+
+To go from Valkey to hotkeep again, follow the steps of the part before this one.
+
+If a command that changes many keys at once, such as `FLUSHDB` or `COPY`, comes during the copy, the copy starts again.
+With many such commands the link may come up only when they pause.
+
+This was tried with Valkey 9.2.2 as the replica while 50 clients wrote, and all data was the same after the writes.
+With simple commands the link was cut six times and Valkey was stopped for a moment, and it went on without a new copy.
