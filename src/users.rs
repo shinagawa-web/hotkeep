@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::iter::once;
+use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -16,7 +17,7 @@ const BOTH: u8 = READ | WRITE;
 const HASH_LENGTH: usize = 64;
 const DEFAULT: &[u8] = b"default";
 const WRONG_RULE: &str = "Syntax error";
-const UNKNOWN: &str = "Unknown command or category name in ACL";
+pub const UNKNOWN: &str = "Unknown command or category name in ACL";
 const NO_WORD: &str = "Allowing first-arg of a subcommand is not supported";
 const NO_KEYS_LEFT: &str = "Adding a pattern after the * pattern (or the 'allkeys' flag) is not \
     valid and does not have any effect. Try 'resetkeys' to start with an empty list of patterns";
@@ -59,15 +60,18 @@ type Done = Result<(), &'static str>;
 pub static STARTS_WITH_CHANNELS: AtomicBool = AtomicBool::new(false);
 static ROLES: Mutex<BTreeMap<Key, Arc<User>>> = Mutex::new(BTreeMap::new());
 static USERS: LazyLock<Mutex<BTreeMap<Key, Arc<User>>>> = LazyLock::new(|| {
-    let mut user = User::new(DEFAULT);
-    for rule in ["on", "nopass", "allkeys", "allchannels", "allcommands"] {
-        let _ = user.change(rule.as_bytes(), &BTreeMap::new());
-    }
-    Mutex::new([(DEFAULT.into(), Arc::new(user))].into())
+    let user = Arc::new(User::make_default());
+    Mutex::new([(DEFAULT.into(), user)].into())
 });
 static VERSION: AtomicU64 = AtomicU64::new(0);
 
-type Roles = BTreeMap<Key, Arc<User>>;
+pub type Roles = BTreeMap<Key, Arc<User>>;
+
+#[derive(Default)]
+pub struct Known {
+    pub users: BTreeMap<Key, Arc<User>>,
+    pub roles: Roles,
+}
 
 /// Rights to commands, keys, channels and databases. A command needs all of its rights from one selector.
 #[derive(Clone, Default)]
@@ -100,7 +104,7 @@ pub fn has_category(categories: &str, wanted: &str) -> bool {
     categories.split(' ').any(|category| category == wanted)
 }
 
-fn is_free(pattern: &[u8]) -> bool {
+pub fn is_free(pattern: &[u8]) -> bool {
     let mut bytes = pattern.iter();
     !bytes.any(|byte| byte.is_ascii_whitespace() || matches!(byte, 0 | 0x0b))
 }
@@ -131,16 +135,16 @@ fn read_databases(numbers: &[u8]) -> Outcome<BTreeSet<usize>> {
     numbers.split(|byte| *byte == b',').map(read).collect()
 }
 
-fn check_role_name(name: &[u8]) -> Outcome<()> {
+pub fn check_role_name(name: &[u8]) -> Outcome<()> {
     let is_wrong = |byte: &u8| !byte.is_ascii_graphic();
     if name.is_empty() {
-        Err("-ERR Role names can't be empty\r\n")
+        Err("Role names can't be empty")
     } else if name.iter().any(is_wrong) {
-        Err("-ERR Role names can only contain printable ASCII characters\r\n")
+        Err("Role names can only contain printable ASCII characters")
     } else if name.contains(&b',') {
-        Err("-ERR Role names can't contain commas\r\n")
+        Err("Role names can't contain commas")
     } else if name.iter().any(|byte| b"\"'\\".contains(byte)) {
-        Err("-ERR Role names can't contain quotes or backslashes\r\n")
+        Err("Role names can't contain quotes or backslashes")
     } else {
         Ok(())
     }
@@ -196,13 +200,13 @@ impl Selector {
 
     fn add_keys(&mut self, rule: &[u8]) -> Done {
         (!self.takes_all_keys).then_some(()).ok_or(NO_KEYS_LEFT)?;
-        let start = rule.iter().position(|byte| *byte == b'~');
-        let start = start.ok_or(WRONG_RULE)?;
-        let rights = match start {
-            0 => Some(BOTH),
-            _ => read_rights(&rule[1..start]),
+        let mut parts = rule.splitn(2, |byte| *byte == b'~');
+        let rights = match parts.next() {
+            Some([b'%', rights @ ..]) => read_rights(rights),
+            _ => Some(BOTH),
         };
-        let pattern = &rule[start + 1..];
+        // Without a sign ~ the pattern is empty, as in Valkey.
+        let pattern = parts.next().unwrap_or_default();
         let rights = rights.filter(|_| is_free(pattern)).ok_or(WRONG_RULE)?;
         let mut known = self.keys.iter_mut();
         match known.find(|(known, _)| **known == *pattern) {
@@ -337,7 +341,15 @@ impl Selector {
 }
 
 impl User {
-    fn new(name: &[u8]) -> User {
+    fn make_default() -> User {
+        let mut user = User::new(DEFAULT);
+        for rule in ["on", "nopass", "allkeys", "allchannels", "allcommands"] {
+            let _ = user.change(rule.as_bytes(), &BTreeMap::new());
+        }
+        user
+    }
+
+    pub fn new(name: &[u8]) -> User {
         User {
             name: name.into(),
             is_on: false,
@@ -349,7 +361,7 @@ impl User {
         }
     }
 
-    fn change(&mut self, rule: &[u8], roles: &Roles) -> Done {
+    pub fn change(&mut self, rule: &[u8], roles: &Roles) -> Done {
         match (&*rule.to_ascii_lowercase(), rule) {
             (b"" | b"sanitize-payload" | b"skip-sanitize-payload", _) => {}
             (b"resetroles", _) => self.take_roles(Vec::new(), roles),
@@ -468,28 +480,29 @@ fn read_roles(names: &[u8], roles: &Roles) -> Outcome<Vec<Key>> {
     Ok(read)
 }
 
-/// A selector may come in several words, which are joined here.
-fn join_selectors(words: &[Key], kind: &str) -> Result<Vec<Vec<u8>>, Vec<u8>> {
+/// A selector may come in several words, which are joined here. The error is its first word.
+pub fn join_selectors(words: &[Key]) -> Result<Vec<Vec<u8>>, &Key> {
     let mut rules = Vec::new();
     let mut rest = words.iter();
     while let Some(word) = rest.next() {
         let mut rule = word.to_vec();
         while rule.starts_with(b"(") && !rule.ends_with(b")") {
-            let Some(next) = rest.next() else {
-                let start = format!("-ERR Unmatched parenthesis in {kind} starting at '");
-                return Err([start.as_bytes(), &*shorten(word, word.len()), b"'.\r\n"].concat());
-            };
             rule.push(b' ');
-            rule.extend(&**next);
+            rule.extend(&**rest.next().ok_or(word)?);
         }
         rules.push(rule);
     }
     Ok(rules)
 }
 
+fn describe_open(kind: &str, word: &Key) -> Vec<u8> {
+    let start = format!("Unmatched parenthesis in {kind} starting at '");
+    [start.as_bytes(), &*shorten(word, word.len()), b"'."].concat()
+}
+
 fn describe_error(command: &str, rule: &[u8], error: &str) -> Vec<u8> {
-    let start = format!("-ERR Error in ACL {command} modifier '");
-    let end = format!("': {error}\r\n");
+    let start = format!("Error in ACL {command} modifier '");
+    let end = format!("': {error}");
     [
         start.as_bytes(),
         &*shorten(rule, rule.len()),
@@ -498,18 +511,32 @@ fn describe_error(command: &str, rule: &[u8], error: &str) -> Vec<u8> {
     .concat()
 }
 
-/// Returns the users that have the role, with their new rights.
-pub fn change_role(name: &[u8], words: &[Key]) -> Result<Vec<Arc<User>>, Vec<u8>> {
-    check_role_name(name)?;
-    let rules = join_selectors(words, "selector definition")?;
-    let mut roles = hold(&ROLES);
-    let mut role = roles
-        .get(name)
-        .map_or_else(|| User::new(name), |role| (**role).clone());
+fn reply_error(error: &[u8]) -> Vec<u8> {
+    [b"-ERR ", error, b"\r\n"].concat()
+}
+
+pub fn make_role(
+    name: &[u8],
+    before: Option<&User>,
+    words: &[Key],
+    roles: &Roles,
+) -> Result<User, Vec<u8>> {
+    let rules = join_selectors(words);
+    let rules = rules.map_err(|word| describe_open("selector definition", word))?;
+    let mut role = before.cloned().unwrap_or_else(|| User::new(name));
     for rule in rules {
-        let changed = role.change_role(&rule, &roles);
+        let changed = role.change_role(&rule, roles);
         changed.map_err(|error| describe_error("SETROLE", &rule, error))?;
     }
+    Ok(role)
+}
+
+/// Returns the users that have the role, with their new rights.
+pub fn change_role(name: &[u8], words: &[Key]) -> Result<Vec<Arc<User>>, Vec<u8>> {
+    check_role_name(name).map_err(|error| reply_error(error.as_bytes()))?;
+    let mut roles = hold(&ROLES);
+    let before = roles.get(name).map(|role| &**role);
+    let role = make_role(name, before, words, &roles).map_err(|error| reply_error(&error))?;
     roles.insert(name.into(), Arc::new(role));
     let mut users = hold(&USERS);
     let mut changed = Vec::new();
@@ -520,6 +547,19 @@ pub fn change_role(name: &[u8], words: &[Key]) -> Result<Vec<Arc<User>>, Vec<u8>
     }
     VERSION.fetch_add(1, Relaxed);
     Ok(changed)
+}
+
+/// Returns the names that are gone. The user default is always there.
+pub fn replace(mut known: Known) -> BTreeSet<Key> {
+    let default = || Arc::new(User::make_default());
+    known.users.entry(DEFAULT.into()).or_insert_with(default);
+    let mut roles = hold(&ROLES);
+    let mut users = hold(&USERS);
+    let before = mem::replace(&mut *users, known.users);
+    *roles = known.roles;
+    VERSION.fetch_add(1, Relaxed);
+    let names = before.into_keys();
+    names.filter(|name| !users.contains_key(name)).collect()
 }
 
 /// Removes none of the roles if one of them is in use.
@@ -569,14 +609,15 @@ pub fn change(name: &[u8], words: &[Key]) -> Result<Arc<User>, Vec<u8>> {
     if !is_free(name) {
         return Err("-ERR Usernames can't contain spaces or null characters\r\n".into());
     }
-    let rules = join_selectors(words, "acl selector")?;
+    let rules = join_selectors(words);
+    let rules = rules.map_err(|word| reply_error(&describe_open("acl selector", word)))?;
     let roles = hold(&ROLES);
     let mut users = hold(&USERS);
     let before = users.get(name).map(|user| (**user).clone());
     let mut user = before.unwrap_or_else(|| User::new(name));
     for rule in rules {
         let changed = user.change(&rule, &roles);
-        changed.map_err(|error| describe_error("SETUSER", &rule, error))?;
+        changed.map_err(|error| reply_error(&describe_error("SETUSER", &rule, error)))?;
     }
     let user = Arc::new(user);
     users.insert(name.into(), user.clone());

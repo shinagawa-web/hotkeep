@@ -138,12 +138,13 @@ fn describe_memory() -> Option<String> {
     write_section("Memory", &[&fields[..], &describe_scripts()?].concat())
 }
 
-fn describe_scripts() -> Option<[(&'static str, String); 13]> {
+fn describe_scripts() -> Option<[(&'static str, String); 14]> {
     let lua = scripts::lua_memory();
     let [cached, for_scripts] = scripts::count_known()?;
     let [libraries, functions, for_functions] = functions::count_known()?;
     let both = for_scripts + for_functions;
     Some([
+        ("mem_not_counted_for_evict", "0".into()),
         ("used_memory_lua", lua.to_string()),
         ("used_memory_vm_eval", lua.to_string()),
         ("used_memory_lua_human", shorten_size(lua)),
