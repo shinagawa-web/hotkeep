@@ -744,6 +744,7 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Shards> {
     let places = find_valid(name, request)?;
     Some(match places {
         NotInMulti | AllNotInMulti => return None,
+        _ if clients::is_reply(name, request) => return None,
         AllShards => Shards::All,
         First if name == b"CLUSTERSCAN" => Shards::All,
         TimeoutAndCounted if is_script(name) => Shards::All,

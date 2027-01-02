@@ -28,6 +28,8 @@ NO-EVICT (ON|OFF)
     Accept the setting, which changes nothing here.
 NO-TOUCH (ON|OFF)
     Choose if reads of this connection leave the idle time of keys as it is.
+REPLY (ON|OFF|SKIP)
+    Send replies to this connection, send none or leave out the next one.
 SETINFO <option> <value>
     Note the library of this client. Options are LIB-NAME and LIB-VER.
 SETNAME <name>

@@ -168,7 +168,6 @@ const MISSING_SUBCOMMANDS: [(&[u8], &[&[u8]]); 6] = [
             b"CAPA",
             b"GETREDIR",
             b"IMPORT-SOURCE",
-            b"REPLY",
             b"TRACKINGINFO",
             b"UNBLOCK",
         ],

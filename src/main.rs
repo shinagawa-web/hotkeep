@@ -2850,7 +2850,10 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
         let mut writing = None;
         let mut is_plain = false;
         let mut answered = match read {
-            Ok(()) if request.is_empty() => continue,
+            Ok(()) if request.is_empty() => {
+                client.end_skip();
+                continue;
+            }
             Ok(()) if logged_in && cluster::is_on() && *request[0] == *cluster::MESSAGE => {
                 cluster::receive(&request[1..], input.socket().as_ref())
             }
@@ -2938,9 +2941,14 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                         client.written = replicas::position();
                     }
                 }
+                if client.is_silent() {
+                    client.drop_replies(before, &mut replies);
+                    send(&mut output, &mut replies).await?;
+                }
                 answered
             }
             Err(error) => {
+                send(&mut output, &mut replies).await?;
                 if error.kind() == ErrorKind::InvalidData {
                     replies.extend(format!("-ERR Protocol error: {error}\r\n").into_bytes());
                 }
@@ -2990,6 +2998,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
                 send(&mut output, &mut replies).await?;
                 Box::pin(saving.run(&mut replies)).await;
             }
+            client.drop_replies(0, &mut replies);
         }
         if input.buffer().is_empty() {
             meter.end(&request, client);
@@ -3020,10 +3029,13 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
             client.listed.set(BLOCKED, false);
             calls::note_late(meter.command(), &replies);
             meter.note(&request, client, replies.len(), false);
-            if replies == ROLE_CHANGED.as_bytes() {
+            let has_new_role = replies == ROLE_CHANGED.as_bytes();
+            client.drop_replies(0, &mut replies);
+            if has_new_role {
                 return close(client, &mut input, &mut output, &mut replies).await;
             }
         }
+        client.end_skip();
     }
 }
 
@@ -3490,6 +3502,7 @@ async fn answer(
         client.is_reading = false;
         client.listed.set(READING, false);
         client.leaves_idle_time = false;
+        client.reset_replying();
         client.change(2, Some(&Key::default()));
         client.select(0);
         replies.extend(b"+RESET\r\n");
@@ -3505,6 +3518,7 @@ async fn answer(
         && transaction.is_none()
         && !cluster::is_on()
         && !client.leaves_idle_time
+        && !client.is_silent()
         && !events::is_on()
     {
         counts::add(COMMANDS, 1);
@@ -3572,9 +3586,9 @@ async fn answer(
         }
         open.failed = true;
         client.is_refused = true;
-        if [&b"SAVE"[..], b"SHUTDOWN"].contains(&name) {
+        if [&b"SAVE"[..], b"SHUTDOWN"].contains(&name) || clients::is_reply(name, request) {
             replies.extend(b"-ERR Command '");
-            replies.extend(name.to_ascii_lowercase());
+            replies.extend(commands::show_name(name, request));
             replies.extend(b"' not allowed inside a transaction\r\n");
             return Some(());
         }
