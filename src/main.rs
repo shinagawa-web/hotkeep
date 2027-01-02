@@ -134,6 +134,8 @@ mod valkey_format;
 mod valkey_link;
 mod valkey_small;
 mod valkey_streams;
+#[allow(dead_code)]
+mod valkey_writer;
 mod values;
 mod watch;
 mod whole;
