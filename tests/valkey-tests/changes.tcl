@@ -14,6 +14,10 @@ set ::older_names {
 rename r original_r
 proc r {args} {
     set args [lmap word $args {without_debug_in_scripts $word}]
+    if {[string match "*eviction is skipped during client pause*" $::cur_test]} {
+        # hotkeep does not have allkeys-random. Without a policy the tests after this one cannot write.
+        set args [string map {allkeys-random allkeys-lru} $args]
+    }
     if {[string equal -nocase $args "debug set-disable-deny-scripts 1"]} {
         # A test before leaves 10 ms, after which Valkey lets the time in a script go on.
         set args {config set lua-time-limit 5000}
