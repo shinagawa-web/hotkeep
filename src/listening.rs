@@ -321,6 +321,25 @@ pub fn show_addresses() -> String {
     shown.collect::<Vec<_>>().join(" ")
 }
 
+pub fn describe() -> String {
+    let places: Vec<_> = hold(&OPEN).iter().map(|one| one.place.ip()).collect();
+    let shown = hold(&SHOWN);
+    let open = shown.iter().filter(|address| places.contains(&address.own));
+    let open: String = open
+        .map(|address| format!("bind={},", address.text))
+        .collect();
+    let port = PORT.load(Relaxed);
+    let mut text = String::new();
+    if !open.is_empty() {
+        text += &format!("listener0:name=tcp,{open}port={port}\r\n");
+    }
+    if has_unix_socket() {
+        let path = show_unix_socket("unixsocket");
+        text += &format!("listener1:name=unix,bind={path}\r\n");
+    }
+    text
+}
+
 fn replace(addresses: &[Address], port: u16) -> io::Result<()> {
     let place_of = |address: &Address| SocketAddr::from((address.own, port));
     let wanted = &*addresses.iter().map(place_of).collect::<Vec<_>>();

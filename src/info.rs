@@ -10,7 +10,8 @@ use crate::counts::{self, shorten_size};
 use crate::{
     DATA, Key, MEMORY_LIMIT, POLICY, POLICY_NAMES, REDIS_VERSION, VALKEY_VERSION, blocking, calls,
     channels, clients, cluster, config_file, counted, database_count, ending, functions, limits,
-    memory_reports, mode, pause, refusals, replicas, saving, scripts, show_text, tracking, zone,
+    listening, memory_reports, mode, pause, refusals, replicas, saving, scripts, show_text,
+    tracking, zone,
 };
 
 const NO_TIME: &str = "0.000000";
@@ -82,7 +83,7 @@ fn describe_system() -> String {
 fn describe_server() -> Option<String> {
     let time = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     let seconds = counts::STARTED.elapsed().as_secs();
-    let mut fields = vec![
+    let fields = [
         ("redis_version", REDIS_VERSION.into()),
         ("redis_git_sha1", "00000000".into()),
         ("valkey_version", VALKEY_VERSION.into()),
@@ -101,8 +102,10 @@ fn describe_server() -> Option<String> {
         ("uptime_in_seconds", seconds.to_string()),
         ("uptime_in_days", (seconds / DAY).to_string()),
     ];
-    fields.extend(ending::time_left().map(|left| ("shutdown_in_milliseconds", left.to_string())));
-    write_section("Server", &fields)
+    let left = ending::time_left();
+    let left = left.map(|left| format!("shutdown_in_milliseconds:{left}\r\n"));
+    let text = write_section("Server", &fields)?;
+    Some(text + &listening::describe() + &left.unwrap_or_default())
 }
 
 fn describe_certificates() -> Option<String> {
