@@ -1,94 +1,30 @@
-# Sets a limit for the encodings of Valkey with CONFIG SET
-type/list-3: Check compression with recompress
-type/list-3: Crash due to wrongly recompress after lrem
-type/list-3: LINSERT correctly recompress full quicklistNode after inserting a element before it
-type/list-3: LINSERT correctly recompress full quicklistNode after inserting a element after it
-type/zset: ZCOUNT/ZRANGEBYSCORE fuzzy test with dense duplicate scores - listpack
-type/zset: ZREMRANGEBYSCORE fuzzy test with dense duplicate scores - listpack
-type/zset: ZCOUNT/ZRANGEBYSCORE fuzzy test with dense duplicate scores - btree
-type/zset: ZREMRANGEBYSCORE fuzzy test with dense duplicate scores - btree
-type/zset: ZSET btree signed zero score matches numeric zero in range ops
-type/zset: ZSET btree unbounded lex range includes high-byte members
-type/zset: ZSET btree lex range delete does not skip non-empty middle leaves
-type/zset: ZSET btree MEMORY USAGE reflects member sizes
-type/zset: ZSET btree order consistency when elements are moved
-type/zset: ZRANGESTORE with zset-max-listpack-entries 0 #10767 case
-type/zset: ZRANGESTORE with zset-max-listpack-entries 1 dst key should use btree encoding
-type/zset: ZRANDMEMBER with <count> - btree
-type/zset: ZRANDMEMBER with <count> - listpack
-type/zset: zunionInterDiffGenericCommand acts on SET and ZSET
-type/zset: ZADD overflows the maximum allowed elements in a listpack - single
-type/zset: ZADD overflows the maximum allowed elements in a listpack - multiple
-type/zset: ZADD overflows the maximum allowed elements in a listpack - single_multiple
-type/zset: ZUNIONSTORE with btree-encoded inputs
-type/zset: ZUNIONSTORE with btree-encoded inputs and WEIGHTS
-type/zset: ZINTERSTORE with btree-encoded inputs
-type/zset: ZINTERSTORE with btree-encoded inputs and AGGREGATE MIN
-type/zset: ZRANGEBYSCORE with LIMIT on btree-encoded set
-type/zset: ZRANGEBYLEX with LIMIT on btree-encoded set
-type/zset: ZPOPMIN on btree-encoded set
-type/zset: ZPOPMAX on btree-encoded set
-type/zset: ZPOP keeps btree index and hashtable consistent across leaves
-type/zset: ZPOP drains both ends of a three-level btree
-type/zset: ZPOPMIN/ZPOPMAX empty btree-encoded set
-type/zset: ZCOUNT on btree-encoded set
-type/zset: ZCOUNT with a duplicate-score run spanning multiple btree leaves
-type/zset: ZREMRANGEBYSCORE with duplicate-score runs spanning multiple btree leaves
-type/zset: ZREMRANGEBYSCORE exclusive bound keeps members sitting on the bound
-type/zset: btree range delete over a deep tree keeps the full set consistent
-type/zset: ZLEXCOUNT on btree-encoded set
-type/zset: Lex range commands agree across encodings on mixed-score sets
-type/stream: XADD with MAXLEN option and the '~' argument
+# Checks what Valkey does at a limit for its encodings, which hotkeep does not have
 type/stream: XADD with LIMIT consecutive calls
-type/stream: XTRIM with ~ is limited
-type/stream: XTRIM without ~ is not limited
-type/stream: XTRIM without ~ and with LIMIT
 type/stream: XTRIM with LIMIT delete entries no more than limit
-type/stream: XTRIM MINID marking last entry in listpack as deleted
-type/stream: XADD with ~ MAXLEN can propagate correctly
-type/stream: XADD with ~ MINID can propagate correctly
-type/stream: XADD across macro nodes persists every entry (stream-node-max-bytes)
-type/list: Test LSET with packed is split in the middle
-type/list: Test LSET with packed consist only one item
-type/list: Test LSET with packed is split in the middle #2
-type/list: Test LSET with packed consist only one item #2
-type/list: List listpack -> quicklist encoding conversion
-type/list: List listpack -> quicklist encoding conversion #2
-type/list: List quicklist -> listpack encoding conversion
-type/list: List encoding conversion when RDB loading
-type/list: List invalid list-max-listpack-size config
-type/hash: HRANDFIELD with <count> - hashtable
-type/hash: HRANDFIELD with <count> - listpack
-type/hash: Is a ziplist encoded Hash promoted on big payload?
-type/hash: HINCRBYFLOAT over hash-max-listpack-value encoded with a listpack
-type/hash: Stress test the hash ziplist -> hashtable encoding conversion
-type/hash: Hash ziplist of various encodings
-type/hash: HGETALL/HKEYS/HVALS exact-length header - listpack - RESP2
-type/hash: HGETALL/HKEYS/HVALS exact-length header - hashtable - RESP2
-type/hash: HGETALL/HKEYS/HVALS exact-length header - listpack - RESP3
-type/hash: HGETALL/HKEYS/HVALS exact-length header - hashtable - RESP3
-type/hash: HGETALL fused bulk reply boundaries
-type/hash: HGETALL fused bulk reply crosses the static reply buffer boundary
-type/hash: HGETALL/HKEYS/HVALS on a hash with volatile fields (deferred header path)
-type/hash: HGETALL exact-length path after the last field TTL is removed - listpack
-type/hash: HGETALL exact-length path after the last field TTL is removed - hashtable
-type/stream-cgroups: XCLAIM with trimming
-type/stream-cgroups: XCLAIM with trimming #2
 type/path_hash: PHSCAN handles payload promotion between calls
 type/stream: XADD with ~ MAXLEN and LIMIT can propagate correctly
 type/stream: XADD with ~ MINID and LIMIT can propagate correctly
 type/stream: XTRIM with ~ MAXLEN can propagate correctly
-hashexpire: RESTORE rejects a hash payload that repeats an expired field
-hashexpire: Conversion carries an expired-but-unreaped field into the hashtable
-hashexpire: Conversion does not leave field TTLs globally ignored
-hashexpire: Conversion tracks every expired-but-unreaped field (live volatile fields: 0)
-hashexpire: Conversion tracks every expired-but-unreaped field (live volatile fields: 3)
-keyspace: COPY basic usage for skiplist sorted set
-keyspace: COPY basic usage for hashtable hash
-sort: SORT sorted set skiplist BY nosort should retain ordering
-sort: SORT sorted set skiplist BY nosort + LIMIT
-sort: SORT sorted set skiplist with BY pattern
 sort: SORT STORE quicklist with the right options
+
+# Passes without a check: changes.tcl ignores the limit for the encodings that the test is about
+type/list-3: Check compression with recompress
+type/list-3: Crash due to wrongly recompress after lrem
+type/list-3: LINSERT correctly recompress full quicklistNode after inserting a element before it
+type/list-3: LINSERT correctly recompress full quicklistNode after inserting a element after it
+type/list: List listpack -> quicklist encoding conversion
+type/list: List listpack -> quicklist encoding conversion #2
+type/list: List quicklist -> listpack encoding conversion
+type/list: List invalid list-max-listpack-size config
+type/hash: HINCRBYFLOAT over hash-max-listpack-value encoded with a listpack
+type/hash: Stress test the hash ziplist -> hashtable encoding conversion
+type/zset: ZRANGESTORE with zset-max-listpack-entries 0 #10767 case
+type/zset: ZRANGESTORE with zset-max-listpack-entries 1 dst key should use btree encoding
+type/zset: ZADD overflows the maximum allowed elements in a listpack - single
+type/zset: ZADD overflows the maximum allowed elements in a listpack - multiple
+type/zset: ZADD overflows the maximum allowed elements in a listpack - single_multiple
+type/zset: Lex range commands agree across encodings on mixed-score sets
+type/stream: XTRIM with ~ is limited
 
 # Needs DEBUG RELOAD or another DEBUG command that hotkeep does not have
 type/zset: ZSCORE after a DEBUG RELOAD - listpack
@@ -98,23 +34,7 @@ type/stream: XADD with MINID > lastid can propagate correctly
 type/stream: Empty stream can be rewrite into AOF correctly
 type/stream: Stream can be rewrite into AOF correctly after XDEL lastid
 type/list: Test LPUSH and LPOP on plain nodes
-type/list: Test LINDEX and LINSERT on plain nodes
-type/list: Test LTRIM on plain nodes
-type/list: Test LREM on plain nodes
-type/list: Test LPOS on plain nodes
-type/list: Test LMOVE on plain nodes
-type/list: Test LSET with packed / plain combinations
-type/list: Crash due to delete entry from a compress quicklist node
-type/list: Crash due to split quicklist node wrongly
 type/list: Test LPUSH and LPOP on plain nodes #2
-type/list: Test LINDEX and LINSERT on plain nodes #2
-type/list: Test LTRIM on plain nodes #2
-type/list: Test LREM on plain nodes #2
-type/list: Test LPOS on plain nodes #2
-type/list: Test LMOVE on plain nodes #2
-type/list: Test LSET with packed / plain combinations #2
-type/list: Crash due to delete entry from a compress quicklist node #2
-type/list: Crash due to split quicklist node wrongly #2
 type/list: Check if list is still ok after a DEBUG RELOAD - listpack
 type/list: Check if list is still ok after a DEBUG RELOAD - listpack #2
 type/list: Check if list is still ok after a DEBUG RELOAD - quicklist
@@ -163,6 +83,11 @@ cluster/cluster-multiple-meets: Multiple MEETs from Node 1 to Node 0 should work
 cluster/slot-ownership: Primary lost a slot during the manual failover pausing
 cluster/replica-detach: Replica survives CLUSTER REPLICATE sent by its primary
 cluster/replica-detach: Replica full syncs after CLUSTER REPLICATE NO ONE sent by its primary
+type/stream: XADD with ~ MAXLEN can propagate correctly
+type/stream: XADD with ~ MINID can propagate correctly
+type/list: List encoding conversion when RDB loading
+keyspace: COPY basic usage for skiplist sorted set
+keyspace: COPY basic usage for hashtable hash
 
 # Reads what is sent to a replica, with the command SYNC and settings that hotkeep does not have
 type/zset: ZMPOP propagate as pop with count command to replica
@@ -232,6 +157,9 @@ hashexpire: HSETEX HEXPIRE 0/past time works correctly with 1 field
 hashexpire: HSETEX HPEXPIRE 0/past time works correctly with 1 field
 hashexpire: HSETEX HEXPIREAT 0/past time works correctly with 1 field
 hashexpire: HSETEX HPEXPIREAT 0/past time works correctly with 1 field
+hashexpire: Conversion carries an expired-but-unreaped field into the hashtable
+hashexpire: Conversion tracks every expired-but-unreaped field (live volatile fields: 0)
+hashexpire: Conversion tracks every expired-but-unreaped field (live volatile fields: 3)
 
 # Needs CLIENT UNBLOCK
 pause: CLIENT UNBLOCK is not allow to unblock client blocked by CLIENT PAUSE
@@ -254,7 +182,6 @@ type/stream-cgroups: Loading from legacy (Redis <= v6.2.x, rdb_ver < 10) persist
 type/stream-cgroups: Loading from legacy (Redis <= v7.0.x, rdb_ver < 11) persistence
 
 # Uses the value or the setting of a test that is left out
-type/hash: Hash ziplist of various encodings - sanitize dump
 cluster/cluster-shards: Verify information about the shards
 
 # Checks the address of an object in memory
@@ -387,11 +314,11 @@ hyperloglog: PFMERGE results with simd
 hyperloglog: PFDEBUG GETREG returns the HyperLogLog raw registers
 
 # Reads bytes of the format of Valkey for a HyperLogLog or for DUMP
-hyperloglog: PFMERGE into a short sparse HLL does not abort when deltalen is zero
 hyperloglog: PFADD propagates elements applied before a corrupted sparse HLL error
 hyperloglog: PFADD / PFCOUNT cache invalidation works
 dump: RESTORE rejects stream with shared NACK across consumers
 hyperloglog: Corrupted dense HyperLogLogs are detected: Wrong length
+hashexpire: RESTORE rejects a hash payload that repeats an expired field
 
 # Needs the field qbuf of CLIENT LIST
 querybuf: query buffer resized correctly
@@ -403,9 +330,7 @@ multi: exec with read commands and stale replica state change
 scripting: not enough good replicas
 
 # Needs a setting of CONFIG SET that hotkeep does not have
-networking: MGET with 343+ empty RAW strings does not overflow the iov prefix buffer
 protocol: HELLO and availability-zone
-pubsub: RESP3 publish to self keeps push frame contiguous under copy avoidance
 slowlog: SLOWLOG - Certain commands are omitted that contain sensitive information
 socket-prioritization: Verify replication connection upgrade (io-threads=1)
 socket-prioritization: Verify replication connection upgrade (io-threads=4)

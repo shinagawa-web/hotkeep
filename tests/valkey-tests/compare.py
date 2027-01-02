@@ -4,7 +4,7 @@ from collections import Counter
 from pathlib import Path
 
 HERE = Path(__file__).parent
-SOMETIMES = "Passes only sometimes: "
+MAY_PASS = ("Passes only sometimes: ", "Passes without a check: ")
 
 
 def read_left_out():
@@ -55,7 +55,7 @@ def report(directory):
         reason = left_out.get(test)
         if reason is None and status != "ok":
             problems.append(f"{test}: fails, but is not left out")
-        elif reason and status == "ok" and not reason.startswith(SOMETIMES):
+        elif reason and status == "ok" and not reason.startswith(MAY_PASS):
             problems.append(f"{test}: passes, so it must leave left-out.txt")
     problems += [f"{test}: left out, but did not run" for test in left_out if test not in results]
 
