@@ -752,8 +752,12 @@ pub fn find_shards(name: &[u8], request: &[Key]) -> Option<Shards> {
     })
 }
 
-fn has_valid_options(request: &[Key], places: &KeyPlaces) -> bool {
-    !matches!(places, Migrated) || migrate::read(request).is_ok()
+fn has_valid_options(name: &[u8], request: &[Key], places: &KeyPlaces) -> bool {
+    match places {
+        AfterStreams => streams::read_streams(name, request).is_ok(),
+        Migrated => migrate::read(request).is_ok(),
+        _ => true,
+    }
 }
 
 pub fn show_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
@@ -800,7 +804,7 @@ pub fn list_keys(request: &[Key]) -> Outcome<Vec<&Key>> {
         return Err(WRONG_LENGTH);
     }
     let keys = find_keys(&name, request, &places);
-    match keys.filter(|_| has_valid_options(request, &places)) {
+    match keys.filter(|_| has_valid_options(&name, request, &places)) {
         Some(keys) => Ok(keys.collect()),
         None if is_script => Ok(Vec::new()),
         None => Err(WRONG_COUNT),
