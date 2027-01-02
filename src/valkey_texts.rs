@@ -10,7 +10,7 @@ const TIMES: [&[u8]; 4] = [b"EX", b"EXAT", b"PX", b"PXAT"];
 
 pub struct Texts {
     words: Vec<Key>,
-    times: Vec<usize>,
+    time: Option<usize>,
     keys: Vec<(usize, Key)>,
 }
 
@@ -22,6 +22,9 @@ fn leave_out_get(request: &[Key]) -> Option<Vec<Key>> {
     let (start, mut options) = request.split_at_checked(3)?;
     let mut words = start.to_vec();
     while let Some((option, rest)) = options.split_first() {
+        if is_one_of(option, &[b"PXAT"]) {
+            return Some(request.to_vec());
+        }
         let length = 1 + usize::from(is_one_of(option, &[b"IFEQ", b"IFNE"]));
         if !is_one_of(option, &[b"GET"]) {
             words.extend(options.iter().take(length).cloned());
@@ -32,11 +35,23 @@ fn leave_out_get(request: &[Key]) -> Option<Vec<Key>> {
     Some(words)
 }
 
-fn find_times(request: &[Key]) -> Option<Vec<usize>> {
+fn leave_out_times(request: &[Key]) -> Option<(Vec<Key>, Option<usize>)> {
     let count = parse_number(request.get(1)?, 1..=i64::from(i32::MAX))? as usize;
-    let places = 2 + 2 * count..request.len();
-    let is_time = |place: &usize| is_one_of(&request[*place], &TIMES);
-    Some(places.filter(is_time).collect())
+    let (start, mut options) = request.split_at_checked(2 + 2 * count)?;
+    let (mut words, mut time) = (start.to_vec(), None);
+    while let Some((option, rest)) = options.split_first() {
+        let length = 1 + usize::from(is_one_of(option, &TIMES));
+        if length > 1 {
+            let before = time.replace(words.len());
+            if let Some(place) = before {
+                words.drain(place..place + 2);
+                time = Some(words.len());
+            }
+        }
+        words.extend(options.iter().take(length).cloned());
+        options = rest.get(length - 1..)?;
+    }
+    Some((words, time))
 }
 
 impl Texts {
@@ -44,15 +59,12 @@ impl Texts {
         if !replicas::are_all_of_valkey() {
             return None;
         }
-        let mut words = match name {
-            b"SET" => leave_out_get(request)?,
-            b"MSETEX" | b"SETNX" => request.to_vec(),
-            _ if COUNTING.contains(&name) => request.to_vec(),
+        let (mut words, time) = match name {
+            b"SET" => (leave_out_get(request)?, None),
+            b"MSETEX" => leave_out_times(request)?,
+            b"SETNX" => (request.to_vec(), None),
+            _ if COUNTING.contains(&name) => (request.to_vec(), None),
             _ => return None,
-        };
-        let times = match name {
-            b"MSETEX" => find_times(request)?,
-            _ => Vec::new(),
         };
         words[0] = name.into();
         let first = held.database * SHARDS;
@@ -65,7 +77,7 @@ impl Texts {
         let is_known = |(number, key): &(usize, Key)| can_repeat(held, *number, key);
         keys.iter().all(is_known).then_some(())?;
         held.is_noted_later = true;
-        Some(Texts { times, words, keys })
+        Some(Texts { words, time, keys })
     }
 
     pub fn note(mut self, held: &mut Locks) -> Option<()> {
@@ -75,8 +87,10 @@ impl Texts {
         let end = items.first()?.expiry();
         let mut whole = Changes::default();
         items.iter().for_each(|item| whole.put(item));
-        for time in self.times {
-            self.words[time] = b"PXAT"[..].into();
+        if let Some(time) = self.time {
+            if !is_one_of(&self.words[time], &[b"PXAT"]) {
+                self.words[time] = b"PXAT"[..].into();
+            }
             self.words[time + 1] = end.to_string().into_bytes().into();
         }
         let mut for_valkey = Changes::default();
