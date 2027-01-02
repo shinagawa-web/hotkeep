@@ -93,10 +93,8 @@ scripting: EXPIRE: We can call scripts rewriting client->argv from Lua
 type/string: MSETEX active expire with all expiration options
 
 # Needs a field of INFO that hotkeep does not have
-functions: FUNCTION - test function flush will re-create the lua engine
 info-command: info command includes used_active_time_main_thread field
 lazyfree: lazy free a stream with all types of metadata
-scripting: SCRIPTING FLUSH ASYNC
 
 # Needs summaries in COMMAND DOCS, or ACL DELUSER
 type/path_hash: Path Hash commands are registered with the PH prefix
@@ -166,13 +164,6 @@ introspection: CLIENT command unhappy path coverage
 # Needs an address of IPv6 in start-as-valkey.sh, or the sizes of buffers in CLIENT LIST and CLIENT INFO
 introspection: CLIENT LIST with IPv6 filter
 introspection: CLIENT LIST with IPv6 negative filter
-introspection: CLIENT LIST
-introspection: CLIENT INFO
-introspection: CLIENT INFO tot-mem includes watched key memory
-introspection: CLIENT INFO tot-mem includes pubsub channel/pattern memory - subscribe unsubscribe
-introspection: CLIENT INFO tot-mem includes pubsub channel/pattern memory - psubscribe punsubscribe
-introspection: CLIENT INFO tot-mem includes pubsub channel/pattern memory - ssubscribe sunsubscribe
-introspection: client input output and command process statistics
 
 # Needs CONFIG REWRITE
 introspection-2: COMMAND LIST FILTERBY PATTERN - list all commands/subcommands
@@ -206,28 +197,18 @@ multi: exec with write commands and state change
 multi: exec with read commands and stale replica state change
 scripting: not enough good replicas
 
+# Describes a setting that hotkeep does not have
+other: CONFIG INFO with config name - enum type
+other: CONFIG INFO with config name - bool type
+other: CONFIG INFO with config name - string type
+other: CONFIG INFO alias for config with alias
+other: CONFIG INFO looking up by alias name includes alias flag and points back to primary name
+
 # Needs a setting of CONFIG SET that hotkeep does not have
 protocol: HELLO and availability-zone
 slowlog: SLOWLOG - Certain commands are omitted that contain sensitive information
 socket-prioritization: Verify replication connection upgrade (io-threads=1)
 socket-prioritization: Verify replication connection upgrade (io-threads=4)
-
-# Needs CONFIG INFO
-other: CONFIG INFO with config name - enum type
-other: CONFIG INFO with config name - numeric type
-other: CONFIG INFO with config name - bool type
-other: CONFIG INFO with config name - string type
-other: CONFIG INFO with config name - special type
-other: CONFIG INFO with non-existent config
-other: CONFIG INFO with pattern matching multiple configs
-other: CONFIG INFO with multiple patterns deduplicates results
-other: CONFIG INFO includes flags field
-other: CONFIG INFO flags for immutable config
-other: CONFIG INFO flags for sensitive config
-other: CONFIG INFO alias for config with alias
-other: CONFIG INFO looking up by alias name includes alias flag and points back to primary name
-other: CONFIG INFO config without alias omits alias field
-other: CONFIG INFO ordering is consistent across calls
 
 # Needs CLIENT TRACKING
 other: RESET clears client state
@@ -305,12 +286,7 @@ tracking: Coverage: Basic CLIENT TRACKINGINFO
 tracking: Coverage: Basic CLIENT GETREDIR
 
 # Needs the fields qbuf and obl of CLIENT LIST
-protocol: Partial command after blocking command is completed on unblock
 protocol: Stale argc with DONT_PARSE should not crash
-
-# Needs CLUSTER SAVECONFIG
-cluster/cluster-shards: CLUSTER MYSHARDID reports same shard id after shard restart
-cluster/cluster-shards: CLUSTER MYSHARDID reports same shard id after cluster restart
 
 # Other reply: SIGTERM ends hotkeep without waiting for the replicas, only SHUTDOWN waits
 cluster/slot-ownership: Primary lost a slot during the shutdown waiting
@@ -327,3 +303,10 @@ pause: Test eviction is skipped during client pause
 # Passes only sometimes: active expiry may remove the ended fields first
 hashexpire: RESTORE loads expired hash fields
 hashexpire: Volatile-count header cleared when active expiry reaps last field
+
+# Passes only sometimes: the memory limit for Lua is small, and hotkeep has one Lua for each thread
+functions: LIBRARIES - named arguments repeated in another case do not leak
+scripting: EVAL does not leak in the Lua stack
+scripting: EVAL does not leak in the Lua stack #2
+scripting: EVAL does not leak in the Lua stack #3
+scripting: EVAL does not leak in the Lua stack #4

@@ -12,20 +12,10 @@ set ::ignored_settings {
     stream-node-max-entries stream-node-max-bytes hll-sparse-max-bytes
 }
 
-# hotkeep knows these two settings only by the older names, which Valkey takes too.
-set ::older_names {
-    commandlog-execution-slower-than slowlog-log-slower-than
-    commandlog-slow-execution-max-len slowlog-max-len
-}
-
 # A CONFIG SET or DEBUG outside of a test that the server refuses would stop the rest of the file.
 # Inside of a test it still fails the test.
 rename r original_r
 proc r {args} {
-    if {[string match "*eviction is skipped during client pause*" $::cur_test]} {
-        # hotkeep does not have allkeys-random. Without a policy the tests after this one cannot write.
-        set args [string map {allkeys-random allkeys-lru} $args]
-    }
     if {[string equal -nocase $args "debug set-disable-deny-scripts 1"] && $::cur_test ne ""} {
         # In a test this is for CLIENT, which hotkeep never lets a script call. A test before leaves
         # 10 ms, after which Valkey lets the time in a script go on.
@@ -35,7 +25,6 @@ proc r {args} {
     if {[string match -nocase "debug quicklist-packed-threshold *" $args]} {return OK}
     if {[llength $args] == 4 && [regexp -nocase {^config set } $args]} {
         if {[lindex $args 2] in $::ignored_settings} {return OK}
-        lset args 2 [string map $::older_names [lindex $args 2]]
     }
     if {$::cur_test eq "" && [regexp -nocase {^(config set|debug) } $args]} {
         catch {uplevel 1 [list original_r {*}$args]} reply
