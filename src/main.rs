@@ -4213,6 +4213,9 @@ fn run_command(
             migrate::restore(key, [time, bytes], options, held, replies)?
         }
         (b"MIGRATE", words) if words.len() > 5 => match migrate::read(words) {
+            Ok(options) if held.in_script => {
+                options.start(held.database).run_in_script(held, replies)?
+            }
             Ok(options) => client.migration = Some(Box::new(options.start(held.database))),
             Err(error) => replies.extend(error.as_bytes()),
         },

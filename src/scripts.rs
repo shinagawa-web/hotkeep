@@ -130,7 +130,6 @@ const REFUSED_COMMANDS: &[&[u8]] = &[
     b"FUNCTION",
     b"HELLO",
     b"LATENCY",
-    b"MIGRATE",
     b"MODULE",
     b"MONITOR",
     b"MULTI",
