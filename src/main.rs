@@ -3707,7 +3707,7 @@ fn run_command(
             channels::publish_sharded(channel, text, replies)?
         }
         (b"PING" | b"ECHO", [_, message]) => bulk(message, replies)?,
-        (b"INFO", [_, sections @ ..]) => info::show(sections, *protocol, replies)?,
+        (b"INFO", [_, sections @ ..]) => info::show(sections, held.is_free(), *protocol, replies)?,
         (b"REPLICAOF" | b"SLAVEOF", [_, host, port]) => replicas::follow(host, port, replies),
         (b"FAILOVER", [_, words @ ..]) => failover::run(words, replies),
         (b"ROLE", [_]) => replicas::describe_role(replies)?,

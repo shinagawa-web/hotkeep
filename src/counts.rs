@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 use tokio::net::tcp::ReadHalf;
 
 use crate::measures::{self, hold};
-use crate::{DATABASES, Key, Locks, NEVER, calls, commands, hash_key, lock_shard, now};
+use crate::{DATABASES, Key, Locks, NEVER, calls, commands, hash_key, lock_shard, now, room};
 
 pub const HITS: usize = 0;
 pub const MISSES: usize = 1;
@@ -310,8 +310,11 @@ pub fn shorten_size(size: usize) -> String {
     format!("{number:.decimals$}{}", UNITS[unit as usize])
 }
 
-pub fn describe_database(database: usize) -> Option<String> {
+// DBSIZE gives the number that is kept with the room. It changes when the keys are unlocked, so
+// in a transaction or a script it is behind.
+pub fn describe_database(database: usize, is_free: bool) -> Option<String> {
     let [keys, ending, ends, fields] = of_database(database);
+    let keys = [keys, room::keys(database) as i64][usize::from(is_free)];
     let left = ENDS_START.wrapping_add(ends / ending.max(1)) - now();
     let left = left.max(0) * i64::from(ending > 0);
     let shown = format!("db{database}:keys={keys},expires={ending},avg_ttl={left}");
