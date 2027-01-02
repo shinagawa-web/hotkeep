@@ -11,8 +11,8 @@ use crate::{
     CLOCK, ERROR_LIMIT, Item, Key, Locks, MEMORY_LIMIT, NOT_A_NUMBER, Outcome, POLICY,
     POLICY_NAMES, REMOVE_PAUSE, SYNTAX_ERROR, Table, bulk, bulks, channels, cluster, counts,
     database_count, descriptions, documents, events, functions, hash_key, help, importing, limits,
-    lock_shard, measures, missing, operating, parse_number, replicas, saving, scan, scripts,
-    settings, shorten, slot_commands, slot_stats, user_file, users, uses, wrong_number,
+    lock_shard, measures, memory_reports, missing, operating, parse_number, replicas, saving, scan,
+    scripts, settings, shorten, slot_commands, slot_stats, user_file, users, uses, wrong_number,
 };
 
 const MANY: usize = usize::MAX;
@@ -133,6 +133,7 @@ pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
         | (b"COMMAND" | b"CONFIG" | b"MEMORY" | b"OBJECT" | b"PUBSUB", b"HELP")
         | (b"FUNCTION" | b"SCRIPT" | b"XGROUP" | b"XINFO", b"HELP")
         | (b"CONFIG", b"RESETSTAT")
+        | (b"MEMORY", b"DOCTOR" | b"MALLOC-STATS" | b"PURGE" | b"STATS")
         | (b"PUBSUB", b"NUMPAT") => 2..=2,
         (b"COMMAND", b"DOCS" | b"INFO" | b"LIST")
         | (b"FUNCTION", b"LIST")
@@ -434,6 +435,7 @@ pub fn run(
             settings::describe_all(names, protocol, replies)?
         }
         (b"CONFIG", _, [_, _, names @ ..]) => show_settings(names, protocol, replies)?,
+        (b"MEMORY", subcommand, [_, _]) => memory_reports::run(subcommand, protocol, replies)?,
         (b"MEMORY", _, [_, _, key, options @ ..]) => memory(key, options, protocol, held, replies)?,
         (b"OBJECT", subcommand, [_, _, key]) => {
             describe_key(subcommand, key, protocol, held, replies)?
