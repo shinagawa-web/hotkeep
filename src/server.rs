@@ -17,7 +17,7 @@ use crate::{
 
 const MANY: usize = usize::MAX;
 const PATTERN_BYTES: &[u8] = b"*?[";
-const OTHER_SETTINGS: [&str; 12] = [
+const OTHER_SETTINGS: [&str; 13] = [
     "appendonly",
     "cluster-databases",
     "databases",
