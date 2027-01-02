@@ -4,6 +4,7 @@ use support::{Connection, OK, request, run, start_server_with};
 
 const ENDED: Duration = Duration::from_millis(50);
 const LIMIT: Duration = Duration::from_secs(10);
+const PONG: &[u8] = b"+PONG\r\n";
 const SIZES: [usize; 2] = [3, 600];
 const WRITES: [(&str, &str, usize); 19] = [
     ("HSET {} f0 9", ":1\r\n", 0),
@@ -53,8 +54,13 @@ fn fill(connection: &mut Connection, key: &str, ended: usize) {
 
 fn answer(connection: &mut Connection, line: &str) -> Vec<u8> {
     let words: Vec<_> = line.split(' ').map(str::as_bytes).collect();
-    connection.send(&request(&words));
-    connection.receive_for(Duration::from_millis(5)).0
+    connection.send(&[request(&words), request(&[b"PING"])].concat());
+    let mut reply = Vec::new();
+    while !reply.ends_with(PONG) {
+        reply.extend(connection.receive_exactly(1));
+    }
+    reply.truncate(reply.len() - PONG.len());
+    reply
 }
 
 fn wait_for_mark(primary: &mut Connection, replica: &mut Connection, mark: &str) {
