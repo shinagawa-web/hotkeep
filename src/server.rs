@@ -62,6 +62,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "replica-serve-stale-data",
     "replicaof",
     "save",
+    "slave-priority",
     "slave-serve-stale-data",
     "slaveof",
     "slowlog-log-slower-than",
