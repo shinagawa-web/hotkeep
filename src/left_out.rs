@@ -31,7 +31,6 @@ const UNUSED: &[&str] = &[
     "cluster-announce-tls-port",
     "cluster-blacklist-ttl",
     "cluster-config-save-behavior",
-    "cluster-link-sendbuf-limit",
     "crash-log-enabled",
     "crash-memcheck-enabled",
     "disable-thp",
