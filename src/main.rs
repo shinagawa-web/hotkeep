@@ -152,6 +152,7 @@ mod stream_groups;
 mod streams;
 mod strings;
 mod strings_with_options;
+mod summaries;
 mod tracking;
 mod unused;
 mod user_file;
