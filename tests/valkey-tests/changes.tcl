@@ -9,7 +9,7 @@ set ::ignored_settings {
     zset-max-listpack-entries zset-max-ziplist-entries zset-max-ziplist-value
     list-max-listpack-size list-max-ziplist-size list-compress-depth
     set-max-intset-entries set-max-listpack-entries
-    stream-node-max-bytes hll-sparse-max-bytes
+    stream-node-max-bytes
     repl-ping-replica-period
 }
 

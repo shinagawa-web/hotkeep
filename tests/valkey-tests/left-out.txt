@@ -43,7 +43,6 @@ type/list: Command being unblocked cause another command to get unblocked execut
 
 # Needs another setting of Valkey that hotkeep does not have
 other: Same dataset digest if saving/reloading as AOF?
-functions: FUNCTION - lazy free of restored-over functions does not touch a recreated Lua state
 functions: FUNCTION RESTORE applies the load timeout
 expire: SET - use KEEPTTL option, TTL should not be removed after loadaof
 expire: GETEX use of PERSIST option should remove TTL after loadaof
