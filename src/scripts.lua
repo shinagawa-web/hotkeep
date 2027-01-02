@@ -118,7 +118,17 @@ for _, name in ipairs({ 'find', 'match', 'gmatch', 'gsub', 'rep' }) do
     string[name] = native(string[name])
 end
 string.gfind = string.gmatch
-string.dump = nil
+local dump = string.dump
+string.dump = native(function(...)
+    local run = ...
+    if type(run) ~= 'function' then
+        local found = select('#', ...) == 0 and 'no value' or type(run)
+        error("bad argument #1 to 'dump' (function expected, got " .. found .. ')', 3)
+    end
+    local succeeded, text = pcall(dump, run)
+    if not succeeded then error(text, 3) end
+    return text
+end)
 getmetatable('').__metatable = false
 
 inner.unpack = native(function(...)
