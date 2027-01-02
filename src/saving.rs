@@ -13,9 +13,9 @@ use std::time::Instant;
 use tokio::task::spawn_blocking;
 
 use crate::{
-    CHANGES, Key, LOCK_PAUSE, Locks, Outcome, Result, SHARDS, SYNTAX_ERROR, TURN, Table,
-    database_count, find_shard, find_table, functions, hash_key, hold, keys, now, open, scripts,
-    shard_count, values, wait_for,
+    CHANGES, Key, LOCK_PAUSE, Locks, Outcome, Result, SHARDS, SYNTAX_ERROR, TURN, Table, create,
+    database_count, find_shard, find_table, functions, hash_key, hold, keys, lock_table, now, open,
+    scripts, shard_count, values, wait_for,
 };
 
 const FILE: &str = "hotkeep.data";
@@ -30,7 +30,10 @@ const STARTED: &[u8] = b"+Background saving started\r\n";
 const SCHEDULED: &[u8] = b"+Background saving scheduled\r\n";
 const UNSCHEDULED: &[u8] = b"+Scheduled background saving cancelled\r\n";
 const CANCELLED: &[u8] = b"+Background saving cancelled\r\n";
-pub const NOT_SAVED: &[u8] = b"-ERR The data could not be saved\r\n";
+pub const NOT_SAVED: &str = "-ERR The data could not be saved\r\n";
+const NOT_LOADED: &str = "-ERR Error trying to load the RDB dump, check server logs.\r\n";
+const BAD_RELOAD: &str =
+    "-ERR DEBUG RELOAD only supports the MERGE, NOFLUSH and NOSAVE options.\r\n";
 
 const FUNCTIONS: u8 = 255;
 
@@ -105,7 +108,7 @@ impl Saving {
             return STARTED;
         }
         let is_saved = writing.await.is_ok_and(|is_saved| is_saved);
-        [NOT_SAVED, b"+OK\r\n"][usize::from(is_saved)]
+        [NOT_SAVED, "+OK\r\n"].map(str::as_bytes)[usize::from(is_saved)]
     }
 
     pub fn save(self) -> bool {
@@ -118,9 +121,7 @@ impl Saving {
         let mut held = waits.find_map(|held| held)?;
         let held_at = Instant::now();
         self.changes = count_changes();
-        let mut piece = vec![FUNCTIONS];
-        write_bytes(&functions::dump()?, &mut piece);
-        self.pieces.push(piece);
+        self.pieces.push(copy_functions()?);
         for table in held.tables.values_mut() {
             table.is_uncopied = true;
         }
@@ -137,6 +138,13 @@ impl Saving {
         counts.find(|count| *count == numbers.len());
         self.pieces.append(&mut hold(&COPIED));
         Some(self)
+    }
+
+    fn save_held(mut self, held: &Locks) -> Option<()> {
+        self.pieces.push(copy_functions()?);
+        held.tables.values().for_each(copy_table);
+        self.pieces.append(&mut hold(&COPIED));
+        self.finish().then_some(())
     }
 
     fn finish(mut self) -> bool {
@@ -179,6 +187,12 @@ fn hold_data() -> Option<Locks> {
     held.turn = Some(wait_for(&TURN, false)??);
     keys::lock_everything(database_count(), &mut held)?;
     Some(held)
+}
+
+fn copy_functions() -> Option<Vec<u8>> {
+    let mut piece = vec![FUNCTIONS];
+    write_bytes(&functions::dump()?, &mut piece);
+    Some(piece)
 }
 
 pub fn copy_table(table: &Table) {
@@ -273,14 +287,39 @@ pub fn describe() -> String {
 
 pub fn load() -> Result<()> {
     SAVED_AT.store(now() / 1000, Relaxed);
-    let file = match File::open(FILE) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        file => file?,
-    };
+    match load_file(b"REPLACE", &mut Locks::new(0)) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == ErrorKind::InvalidData => Err(DAMAGED.into()),
+        loaded => Ok(loaded?),
+    }
+}
+
+fn load_file(policy: &[u8], held: &mut Locks) -> io::Result<()> {
+    let file = File::open(FILE)?;
     let length = file.metadata()?.len();
-    read(BufReader::new(file), length).ok_or(DAMAGED)?;
+    if policy == b"FLUSH" {
+        keys::empty_all(held);
+    }
+    let loaded = read(BufReader::new(file), length, policy, held);
     SAVED_CHANGES.store(count_changes(), Relaxed);
-    Ok(())
+    Ok(loaded.ok_or(ErrorKind::InvalidData)?)
+}
+
+pub fn reload(words: &[Key], held: &mut Locks) -> Outcome<()> {
+    let has = |name: &&[u8]| words.iter().any(|word| word.eq_ignore_ascii_case(name));
+    let names: [&[u8]; 3] = [b"NOSAVE", b"NOFLUSH", b"MERGE"];
+    let is_known = |word: &Key| names.contains(&&*word.to_ascii_uppercase());
+    words.iter().all(is_known).then_some(()).ok_or(BAD_RELOAD)?;
+    let [loads_only, keeps, merges] = names.each_ref().map(has);
+    keys::lock_everything(database_count(), held).ok_or("")?;
+    if !loads_only {
+        Saving::start(After::Reply)?
+            .save_held(held)
+            .ok_or(NOT_SAVED)?;
+    }
+    let policies: [&[u8]; 3] = [b"FLUSH", b"APPEND", b"REPLACE"];
+    let policy = policies[usize::from(keeps) + usize::from(keeps && merges)];
+    load_file(policy, held).map_err(|_| NOT_LOADED)
 }
 
 fn read_number(input: &mut impl Read) -> Option<u64> {
@@ -289,7 +328,7 @@ fn read_number(input: &mut impl Read) -> Option<u64> {
     Some(u64::from_le_bytes(number))
 }
 
-fn read(mut input: impl Read, length: u64) -> Option<()> {
+fn read(mut input: impl Read, length: u64, policy: &[u8], held: &mut Locks) -> Option<()> {
     (read_number(&mut input)? == u64::from_le_bytes(*VERSION)).then_some(())?;
     let mut sum = 0;
     loop {
@@ -303,18 +342,18 @@ fn read(mut input: impl Read, length: u64) -> Option<()> {
         sum = add_piece(sum, &piece);
         let mut rest = &*piece;
         while !rest.is_empty() {
-            load_key(&mut rest)?;
+            load_key(&mut rest, policy, held)?;
         }
     }
     let is_whole = read_number(&mut input)? == sum && input.read(&mut [0]).ok()? == 0;
     is_whole.then_some(())
 }
 
-fn load_key(rest: &mut &[u8]) -> Option<()> {
+fn load_key(rest: &mut &[u8], policy: &[u8], held: &mut Locks) -> Option<()> {
     let (database, after) = rest.split_first()?;
     if *database == FUNCTIONS {
         *rest = after;
-        return functions::restore(read_bytes(rest)?, None, false).ok();
+        return functions::restore(read_bytes(rest)?, Some(&policy.into()), false).ok();
     }
     let (expiry, after) = after.split_first_chunk()?;
     *rest = after;
@@ -324,8 +363,9 @@ fn load_key(rest: &mut &[u8]) -> Option<()> {
     let key = read_bytes(rest)?;
     let value = values::from_bytes(read_bytes(rest)?)?;
     let hash = hash_key(key);
-    open(database);
-    let mut table = find_table(database * SHARDS + find_shard(hash))?.lock()?;
+    [create, open][usize::from(held.tables.is_empty())](database);
+    let mut table = lock_table(database * SHARDS + find_shard(hash), held)?;
+    (policy != b"APPEND" || table.get(hash, key).is_none()).then_some(())?;
     table.insert_unless_past(hash, key.into(), value, expiry);
     Some(())
 }

@@ -1415,7 +1415,8 @@ impl Run<'_> {
         let is_empty = request.is_empty();
         let error = "ERR Please specify at least one argument for this call";
         (!is_empty).then_some(()).ok_or(error)?;
-        let is_open = commands::is_help(name, request) || operating::is_open_to_scripts(name);
+        let is_open =
+            commands::is_help(name, request) || operating::is_open_to_scripts(name, request);
         if named.is_refused && !is_open {
             return refuse(named, request);
         }

@@ -59,8 +59,9 @@ pub fn removal_time() -> i64 {
     [NEVER, now()][usize::from(removes)]
 }
 
-pub fn is_open_to_scripts(name: &[u8]) -> bool {
-    name == b"DEBUG" && IN_SCRIPTS.load(Relaxed)
+pub fn is_open_to_scripts(name: &[u8], request: &[Key]) -> bool {
+    let is_reload = |word: &Key| word.eq_ignore_ascii_case(b"RELOAD");
+    name == b"DEBUG" && !request.iter().any(is_reload) && IN_SCRIPTS.load(Relaxed)
 }
 
 pub fn check(name: &[u8], request: &[Key]) -> Result<(), Vec<u8>> {
@@ -240,8 +241,8 @@ pub fn change_settings(pairs: &[Key], held: &mut Locks) -> Result<(), String> {
 
 pub fn takes_all(name: &[u8], request: &[Key]) -> bool {
     let is_limit = |pair: &[Key]| pair[0].eq_ignore_ascii_case(b"maxmemory");
-    let is_digest = || request[1].eq_ignore_ascii_case(b"DIGEST");
-    name == b"DEBUG" && is_digest()
+    let is_named = |name: &[u8]| request[1].eq_ignore_ascii_case(name);
+    name == b"DEBUG" && (is_named(b"DIGEST") || is_named(b"RELOAD"))
         || name == b"CONFIG"
             && request[1].eq_ignore_ascii_case(b"SET")
             && request[2..].chunks(2).any(is_limit)
@@ -451,6 +452,11 @@ fn debug(words: &[Key], protocol: i64, held: &mut Locks, replies: &mut Vec<u8>) 
     match (&*subcommand, &words[1..]) {
         (b"DIGEST", []) => return digests::show_all(held, replies),
         (b"DIGEST-VALUE", keys) => return digests::show(keys, held, replies),
+        (b"RELOAD", options) => {
+            saving::reload(options, held)?;
+            replies.extend(b"+OK\r\n");
+            return Ok(());
+        }
         _ => {}
     }
     let word = words.get(1).ok_or(SYNTAX_ERROR)?;

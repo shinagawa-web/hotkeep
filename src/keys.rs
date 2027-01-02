@@ -896,6 +896,19 @@ pub fn remove_all(
         lock_opened(databases, held)?;
         held.note(&[name]);
     }
+    let removed = empty_tables(numbers, held);
+    held.let_go();
+    let_others_run(|| drop(removed));
+    replies.extend(b"+OK\r\n");
+    Some(())
+}
+
+pub fn empty_all(held: &mut Locks) {
+    held.note(&[b"FLUSHALL"]);
+    drop(empty_tables(0..DATABASES * SHARDS, held));
+}
+
+fn empty_tables(numbers: Range<usize>, held: &mut Locks) -> Vec<Contents> {
     let mut removed = Vec::new();
     let tables = held.tables.values_mut();
     let tables = tables.filter(|table| numbers.contains(&table.number));
@@ -909,10 +922,7 @@ pub fn remove_all(
         table.count_changes(contents.0.items.len() as i64);
         removed.push(contents);
     }
-    held.let_go();
-    let_others_run(|| drop(removed));
-    replies.extend(b"+OK\r\n");
-    Some(())
+    removed
 }
 
 fn lock_all_used(databases: Range<usize>, held: &mut Locks) -> Option<bool> {
