@@ -102,6 +102,7 @@ const EMPTYING: [&[u8]; 22] = [
     b"ZREMRANGEBYRANK",
     b"ZREMRANGEBYSCORE",
 ];
+const OVERWRITING: [&[u8]; 3] = [b"BITFIELD", b"SETBIT", b"SETRANGE"];
 const FIELD_EXPIRING: [&[u8]; 4] = [b"HEXPIRE", b"HEXPIREAT", b"HPEXPIRE", b"HPEXPIREAT"];
 const EXPIRING: [&[u8]; 6] = [
     b"EXPIRE",
@@ -159,7 +160,8 @@ fn find_removable(value: View, name: &[u8], request: &[Key]) -> Option<Vec<Key>>
 }
 
 fn can_be_short(item: &Item, name: &[u8]) -> bool {
-    EXPIRING.contains(&name) || item.is_unexpired()
+    let is_broken = OVERWRITING.contains(&name) && valkey_words::is_hyperloglog(item);
+    EXPIRING.contains(&name) || (item.is_unexpired() && !is_broken)
 }
 
 fn length(value: View) -> usize {
