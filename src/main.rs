@@ -3138,7 +3138,7 @@ async fn serve(stream: &mut TcpStream, client: &mut Client) -> Result<()> {
 }
 
 /// Returns false if messages came before any input.
-async fn wait_for_input(input: &mut Reader<'_>, client: &Client) -> Result<bool> {
+async fn wait_for_input(input: &mut Reader<'_>, client: &Client) -> io::Result<bool> {
     let mut filled = pin!(input.fill_buf());
     poll_fn(|context| {
         if client.listed.is_offered() {

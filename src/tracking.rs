@@ -94,7 +94,7 @@ impl Read {
     fn next_key(&mut self) -> Option<Key> {
         let last = self.last.take();
         let after = last.as_ref().map_or(Unbounded, Excluded);
-        let mut rest = self.keys.range((after, Unbounded));
+        let mut rest = self.keys.range::<Key, _>((after, Unbounded));
         let next = rest.next().or_else(|| self.keys.first_key_value());
         self.last = next.map(|(key, _)| key.clone());
         self.last.clone()
