@@ -101,7 +101,9 @@ COUNT
 GETKEYS <full-command>
     Find the keys in a command with its arguments.
 INFO [<command-name> ...]
-    Describe the named commands, or all without a name.",
+    Describe the named commands, or all without a name.
+LIST [FILTERBY (ACLCAT <category>|PATTERN <pattern>|MODULE <module-name>)]
+    List the names of all commands, or of those that a filter finds.",
     ),
     (
         "COMMANDLOG",

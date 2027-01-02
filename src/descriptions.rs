@@ -231,7 +231,7 @@ const SUBCOMMANDS: &str = "\
     admin noscript stale|admin slow dangerous||cluster reset:-2\n\
     loading stale|slow||commandlog help:2\n\
     admin loading stale|admin slow dangerous||commandlog get:4 len:3 reset:3\n\
-    loading stale|slow connection||command count:2 getkeys:-3 help:2 info:-2\n\
+    loading stale|slow connection||command count:2 getkeys:-3 help:2 info:-2 list:-2\n\
     loading stale|slow||config help:2\n\
     admin noscript loading stale|admin slow dangerous||config get:-3 resetstat:2 set:-4\n\
     write noscript|write slow scripting||function delete:3 flush:-2\n\
@@ -275,8 +275,8 @@ const TIPS: &str = "\
         xautoclaim xclaim xinfo|consumers xpending xtrim zrandmember zscan\n\
     nondeterministic_output request_policy:all_shards response_policy:special|function|stats info\n\
     nondeterministic_output request_policy:special response_policy:special|clusterscan scan\n\
-    nondeterministic_output_order|command command|info function|list hgetall hkeys hvals \
-        module|list phgetall sdiff sinter smembers sunion\n\
+    nondeterministic_output_order|command command|info command|list function|list hgetall hkeys \
+        hvals module|list phgetall sdiff sinter smembers sunion\n\
     request_policy:all_shards nondeterministic_output_order|keys\n\
     request_policy:all_shards response_policy:agg_min|wait waitaof\n\
     request_policy:all_shards response_policy:agg_sum|dbsize\n\
@@ -400,6 +400,12 @@ pub fn find_subcommand(name: &str) -> Option<&'static Subcommand> {
     let (command, _) = name.split_once('|')?;
     let mut known = KNOWN_SUBCOMMANDS.get(command)?.iter();
     known.find(|(known, ..)| known == name)
+}
+
+pub fn list_names() -> impl Iterator<Item = (&'static str, Group)> {
+    let commands = KNOWN_GROUPS.iter().map(|(name, group)| (*name, *group));
+    let subcommands = KNOWN_SUBCOMMANDS.values().flatten();
+    commands.chain(subcommands.map(|(name, _, group)| (name.as_str(), *group)))
 }
 
 fn write_entry(
