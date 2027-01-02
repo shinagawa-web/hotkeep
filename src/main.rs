@@ -724,7 +724,7 @@ impl Transaction {
 
     fn changes_data(&self) -> bool {
         let mut requests = self.requests.iter();
-        requests.any(|(name, _)| commands::is_write(name))
+        requests.any(|(name, words)| commands::is_write(name) || scripts::is_write(name, words))
     }
 
     fn only_names_channels(&self) -> bool {
