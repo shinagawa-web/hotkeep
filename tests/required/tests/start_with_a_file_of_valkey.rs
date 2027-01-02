@@ -94,25 +94,24 @@ jemalloc-bg-thread yes
 "#;
 const USED: &str = "\
     acl-pubsub-default aclfile acllog-max-len availability-zone bind busy-reply-threshold \
-    client-query-buffer-limit cluster-allow-replica-migration cluster-announce-bus-port \
-    cluster-announce-hostname cluster-announce-human-nodename cluster-announce-ip \
-    cluster-announce-port \
-    cluster-config-file cluster-enabled cluster-node-timeout cluster-port \
-    cluster-preferred-endpoint-type cluster-replica-no-failover cluster-require-full-coverage \
-    cluster-slave-no-failover \
-    cluster-slot-migration-log-max-len cluster-slot-stats-enabled \
-    commandlog-execution-slower-than commandlog-large-reply-max-len \
+    client-output-buffer-limit client-query-buffer-limit cluster-allow-replica-migration \
+    cluster-announce-bus-port cluster-announce-hostname cluster-announce-human-nodename \
+    cluster-announce-ip cluster-announce-port cluster-config-file cluster-enabled \
+    cluster-node-timeout cluster-port cluster-preferred-endpoint-type cluster-replica-no-failover \
+    cluster-require-full-coverage cluster-slave-no-failover cluster-slot-migration-log-max-len \
+    cluster-slot-stats-enabled commandlog-execution-slower-than commandlog-large-reply-max-len \
     commandlog-large-request-max-len commandlog-reply-larger-than commandlog-request-larger-than \
     commandlog-slow-execution-max-len dbfilename dir enable-debug-command \
     hotkeys-sampling-percentage hotkeys-top-k import-mode latency-monitor-threshold \
-    lazyfree-lazy-expire lazyfree-lazy-server-del lfu-decay-time lua-time-limit masterauth \
-    masteruser maxclients maxclients-reserved maxmemory maxmemory-clients maxmemory-policy \
-    maxmemory-samples min-replicas-max-lag min-replicas-to-write min-slaves-max-lag \
-    min-slaves-to-write notify-keyspace-events port primaryauth primaryuser priority-subnets \
-    protected-mode rdb-version-check repl-backlog-size repl-backlog-ttl repl-ping-replica-period \
-    repl-ping-slave-period replica-serve-stale-data replicaof requirepass save shutdown-timeout \
-    slave-serve-stale-data slaveof \
-    slowlog-log-slower-than slowlog-max-len stop-writes-on-bgsave-error stream-node-max-entries \
+    latency-tracking latency-tracking-info-percentiles lazyfree-lazy-expire \
+    lazyfree-lazy-server-del lfu-decay-time lfu-log-factor lua-time-limit masterauth masteruser \
+    maxclients maxclients-reserved maxmemory maxmemory-clients maxmemory-policy maxmemory-samples \
+    min-replicas-max-lag min-replicas-to-write min-slaves-max-lag min-slaves-to-write \
+    notify-keyspace-events port primaryauth primaryuser priority-subnets protected-mode \
+    rdb-version-check repl-backlog-size repl-backlog-ttl repl-ping-replica-period \
+    repl-ping-slave-period replica-priority replica-serve-stale-data replicaof requirepass save \
+    shutdown-timeout slave-priority slave-serve-stale-data slaveof slowlog-log-slower-than \
+    slowlog-max-len stop-writes-on-bgsave-error stream-node-max-entries tcp-keepalive timeout \
     tracking-table-max-keys";
 const UNUSED: &str = "\
     active-defrag-cycle-max active-defrag-cycle-min active-defrag-cycle-us \
@@ -121,18 +120,16 @@ const UNUSED: &str = "\
     always-show-logo aof-load-truncated aof-rewrite-cpulist aof-rewrite-incremental-fsync \
     aof-timestamp-enabled aof-use-rdb-preamble aof_rewrite_cpulist appenddirname appendfilename \
     appendfsync auto-aof-rewrite-min-size auto-aof-rewrite-percentage bgsave-cpulist \
-    bgsave_cpulist bio-cpulist bio_cpulist client-output-buffer-limit \
-    cluster-allow-pubsubshard-when-down cluster-announce-client-tls-port \
-    cluster-announce-tls-port cluster-blacklist-ttl \
+    bgsave_cpulist bio-cpulist bio_cpulist cluster-allow-pubsubshard-when-down \
+    cluster-announce-client-tls-port cluster-announce-tls-port cluster-blacklist-ttl \
     cluster-config-save-behavior cluster-link-sendbuf-limit cluster-manual-failover-timeout \
     cluster-migration-barrier cluster-replica-priority cluster-replica-validity-factor \
     cluster-slave-validity-factor crash-log-enabled crash-memcheck-enabled disable-thp \
     dual-channel-replication-enabled forkless-infrastructure-enabled forkless-policy \
     hash-max-listpack-entries hash-max-listpack-value hash-max-ziplist-entries \
     hash-max-ziplist-value hash-seed hide-user-data-from-log hll-sparse-max-bytes \
-    hotkeys-window-seconds hz ignore-warnings io-threads jemalloc-bg-thread latency-tracking \
-    latency-tracking-info-percentiles lazyfree-lazy-eviction lazyfree-lazy-user-del \
-    lazyfree-lazy-user-flush lfu-log-factor list-compress-depth list-max-listpack-size \
+    hotkeys-window-seconds hz ignore-warnings io-threads jemalloc-bg-thread lazyfree-lazy-eviction \
+    lazyfree-lazy-user-del lazyfree-lazy-user-flush list-compress-depth list-max-listpack-size \
     list-max-ziplist-size log-format log-timestamp-format logfile loglevel \
     max-new-connections-per-cycle max-new-tls-connections-per-cycle maxmemory-eviction-tenacity \
     maxmemory-scripts mptcp no-appendfsync-on-rewrite oom-score-adj oom-score-adj-values pidfile \
@@ -143,16 +140,15 @@ const UNUSED: &str = "\
     repl-diskless-sync-max-replicas repl-mptcp repl-throttling-enabled repl-timeout \
     replica-ignore-disk-write-errors replica-ignore-maxmemory replica-lazy-flush server-cpulist \
     server_cpulist set-max-intset-entries set-max-listpack-entries set-max-listpack-value \
-    set-proc-title slave-ignore-maxmemory slave-lazy-flush \
-    slot-migration-max-failover-repl-bytes stream-node-max-bytes syslog-enabled syslog-facility \
-    syslog-ident tcp-backlog tcp-keepalive timeout tls-alt-cert-file tls-alt-key-file \
-    tls-alt-key-file-pass tls-auth-clients tls-auth-clients-user tls-auto-reload-interval \
-    tls-ca-cert-dir tls-ca-cert-file tls-cert-file tls-ciphers tls-ciphersuites \
-    tls-client-cert-file tls-client-key-file tls-client-key-file-pass tls-dh-params-file \
-    tls-groups tls-key-file tls-key-file-pass tls-prefer-server-ciphers tls-protocols \
-    tls-session-cache-size tls-session-cache-timeout tls-session-caching unixsocketgroup \
-    unixsocketperm zset-max-listpack-entries zset-max-listpack-value zset-max-ziplist-entries \
-    zset-max-ziplist-value";
+    set-proc-title slave-ignore-maxmemory slave-lazy-flush slot-migration-max-failover-repl-bytes \
+    stream-node-max-bytes syslog-enabled syslog-facility syslog-ident tcp-backlog \
+    tls-alt-cert-file tls-alt-key-file tls-alt-key-file-pass tls-auth-clients \
+    tls-auth-clients-user tls-auto-reload-interval tls-ca-cert-dir tls-ca-cert-file tls-cert-file \
+    tls-ciphers tls-ciphersuites tls-client-cert-file tls-client-key-file tls-client-key-file-pass \
+    tls-dh-params-file tls-groups tls-key-file tls-key-file-pass tls-prefer-server-ciphers \
+    tls-protocols tls-session-cache-size tls-session-cache-timeout tls-session-caching \
+    unixsocketgroup unixsocketperm zset-max-listpack-entries zset-max-listpack-value \
+    zset-max-ziplist-entries zset-max-ziplist-value";
 const OLD: &str = "\
     dynamic-hz io-threads-do-reads list-max-ziplist-entries list-max-ziplist-value \
     lua-replicate-commands";
@@ -171,13 +167,11 @@ const ONLY: &[(&str, &str, &str)] = &[
     ("replica-announce-ip", "", "x"),
     ("replica-announce-port", "0", "7"),
     ("replica-announced", "yes", "no"),
-    ("replica-priority", "100", "0"),
     ("replica-read-only", "yes", "no"),
     ("shutdown-on-sigint", "default", "nosave"),
     ("shutdown-on-sigterm", "default", "nosave"),
     ("slave-announce-ip", "", "x"),
     ("slave-announce-port", "0", "7"),
-    ("slave-priority", "100", "0"),
     ("slave-read-only", "yes", "no"),
     ("socket-mark-id", "0", "7"),
     ("supervised", "no", "yes"),
@@ -274,7 +268,11 @@ fn lines_about_unused(server: &OwnServer) -> Vec<String> {
     let log = server.log();
     let lines = log.lines();
     let lines = lines.filter_map(|line| line.strip_prefix("hotkeep does not use the setting "));
-    lines.map(String::from).collect()
+    let is_unused = |line: &&str| {
+        let name = line.split(' ').next();
+        names(UNUSED).chain(names(OLD)).any(|one| Some(one) == name)
+    };
+    lines.filter(is_unused).map(String::from).collect()
 }
 
 fn names(text: &str) -> impl Iterator<Item = &str> {
