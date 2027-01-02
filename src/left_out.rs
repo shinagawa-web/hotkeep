@@ -75,7 +75,6 @@ const UNUSED: &[&str] = &[
     "no-appendfsync-on-rewrite",
     "oom-score-adj",
     "oom-score-adj-values",
-    "pidfile",
     "prefetch-batch-max-size",
     "priority-preemptive-poll-interval-us",
     "proc-title-template",

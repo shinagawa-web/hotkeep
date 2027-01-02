@@ -3,7 +3,8 @@ use std::borrow::Cow;
 use crate::measures::SETTINGS;
 use crate::server::is_wanted;
 use crate::{
-    Key, bulk, bulks, calls, cluster, ending, limits, source, valkey_format, write_integer, zone,
+    Key, bulk, bulks, calls, cluster, ending, limits, pid_file, source, valkey_format,
+    write_integer, zone,
 };
 
 const POLICIES: [&str; 8] = [
@@ -97,6 +98,7 @@ const OTHERS: &[(&str, &str, &[&str])] = &[
     ("unixsocket", "string", &["immutable"]),
     ("unixsocketgroup", "string", &["immutable"]),
     ("unixsocketperm", "numeric", &["immutable"]),
+    (pid_file::SETTING, "string", &["immutable"]),
 ];
 
 /// The newer name of a setting that has two.
