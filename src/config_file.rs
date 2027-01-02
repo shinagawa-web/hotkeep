@@ -26,6 +26,7 @@ const PLAIN: &[&str] = &[
     "lazyfree-lazy-expire",
     "lazyfree-lazy-server-del",
     "protected-mode",
+    "replica-serve-stale-data",
     "stop-writes-on-bgsave-error",
     valkey_format::SETTING,
 ];

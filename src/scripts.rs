@@ -58,6 +58,7 @@ const NOT_LOCAL: &str = "ERR Attempted to access a non local key in a cluster no
 const ONLY_READS: &str = "ERR Write commands are not allowed from read-only scripts.";
 const WRONG_NUMBER: &str = "ERR Wrong number of args calling command from script";
 const OTHER_SLOT: &str = "ERR Script attempted to access keys that do not hash to the same slot";
+const TOO_STALE: &str = "ERR Can not execute the command on a stale replica";
 const WRONG_NUMBER_START: &[u8] = b"-ERR wrong number of arguments for '";
 const LATE_SPINS: usize = 10_000_000;
 const TOO_DEEP: &str = "-ERR reached lua stack limit\r\n";
@@ -234,6 +235,7 @@ pub struct Script {
     in_one_slot: bool,
     not_in_cluster: bool,
     ignores_limit: bool,
+    runs_when_stale: bool,
     adds_data: bool,
     names_all_keys: bool,
     habit: AtomicU8,
@@ -342,6 +344,7 @@ impl Script {
             in_one_slot: has_flags && !has("allow-cross-slot-keys"),
             not_in_cluster: has("no-cluster"),
             ignores_limit: has("allow-oom"),
+            runs_when_stale: has("allow-stale"),
             adds_data: has_flags && !has("allow-oom") && !has("no-writes"),
             names_all_keys: script_keys::keeps_to_keys(skip_first_line(text), function),
             habit: AtomicU8::new(UNKNOWN),
@@ -1086,6 +1089,10 @@ pub fn run(
         replies.extend(functions::NOT_READ_ONLY.as_bytes());
         return Some(());
     }
+    if !script.runs_when_stale && replicas::is_stale() {
+        replies.extend(replicas::STALE.as_bytes());
+        return Some(());
+    }
     if script.not_in_cluster && cluster::is_on() {
         replies.extend(NO_CLUSTER.as_bytes());
         return Some(());
@@ -1498,6 +1505,9 @@ impl Run<'_> {
         }
         if is_write && !commands::is_help(name, request) {
             self.check_write(name, request)?;
+        }
+        if replicas::find_stale_refusal(name, request).is_some() {
+            return Err(TOO_STALE.into());
         }
         if self.held.turn.is_some() && OPENING_COMMANDS.contains(&name) {
             keys::lock_tables([0].into(), self.held).ok_or(LOCK_MISSED)?;

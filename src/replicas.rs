@@ -41,6 +41,8 @@ use crate::{
 const REPLICAS_THERE: u8 = 1;
 const SAVE_FAILED: u8 = 2;
 const READ_ONLY: &str = "-READONLY You can't write against a read only replica.\r\n";
+pub const STALE: &str = "-MASTERDOWN Link with MASTER is down and replica-serve-stale-data \
+    is set to 'no'.\r\n";
 const TOO_FEW: &str = "-NOREPLICAS Not enough good replicas to write.\r\n";
 const NOT_IN_CLUSTER: &str = "-ERR REPLICAOF not allowed in cluster mode.\r\n";
 const FAILING_OVER: &str = "-ERR REPLICAOF not allowed while failing over.\r\n";
@@ -644,7 +646,7 @@ pub fn note_there() {
 }
 
 pub fn are_noted() -> bool {
-    NOTED.load(Relaxed) != 0
+    NOTED.load(Relaxed) != 0 || !cluster::SERVES_STALE.is_on()
 }
 
 fn needs_good() -> bool {
@@ -682,6 +684,18 @@ pub fn find_refusal() -> Option<&'static str> {
     }
     let is_short = needs_good() && (count_good() as i64) < SETTINGS[FEWEST_REPLICAS].get();
     saving::find_refusal().or(is_short.then_some(TOO_FEW))
+}
+
+pub fn is_stale() -> bool {
+    !cluster::SERVES_STALE.is_on()
+        && !is_applying()
+        && hold(&PRIMARY)
+            .as_ref()
+            .is_some_and(|primary| !primary.is_linked())
+}
+
+pub fn find_stale_refusal(name: &[u8], request: &[Key]) -> Option<&'static str> {
+    (is_stale() && !commands::runs_when_stale(name, request)).then_some(STALE)
 }
 
 pub fn were_there() -> bool {
@@ -806,7 +820,7 @@ fn count_confirmed(position: u64, offset: u64) -> Option<usize> {
     let replicas = REPLICAS.lock().ok()?;
     let same = replicas
         .values()
-        .filter(|replica| replica.has_all(position));
+        .filter(|replica| replica.has_all(position.max(1)));
     Some(same.count() + valkey_feed::count_confirmed(offset))
 }
 

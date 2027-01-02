@@ -413,8 +413,8 @@ pub fn find_subcommand(name: &str) -> Option<&'static Subcommand> {
     known.find(|(known, ..)| known == name)
 }
 
-pub fn is_read(name: &str) -> bool {
-    find_group(name).is_some_and(|[flags, ..]| flags.split(' ').any(|flag| flag == "readonly"))
+pub fn has_flag(name: &str, wanted: &str) -> bool {
+    find_group(name).is_some_and(|[flags, ..]| flags.split(' ').any(|flag| flag == wanted))
 }
 
 pub fn find_group(name: &str) -> Option<&'static Group> {

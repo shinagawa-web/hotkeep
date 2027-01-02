@@ -108,6 +108,10 @@ pub static PROTECTS: Switch = Switch {
     name: "protected-mode",
     is_on: AtomicBool::new(true),
 };
+pub static SERVES_STALE: Switch = Switch {
+    name: "replica-serve-stale-data",
+    is_on: AtomicBool::new(true),
+};
 pub static JOINS_TAKERS: Switch = Switch {
     name: "cluster-allow-replica-migration",
     is_on: AtomicBool::new(true),
@@ -254,15 +258,15 @@ impl Switch {
 }
 
 pub fn find_switch(name: &str) -> Option<&'static Switch> {
-    let mut switches = [
+    let switches = [
         &NEEDS_ALL_SLOTS,
         &JOINS_TAKERS,
         &FORWARDS,
+        &SERVES_STALE,
         &STOPS_WRITES,
         &PROTECTS,
-    ]
-    .into_iter();
-    switches.find(|switch| switch.name == name)
+    ];
+    switches.into_iter().find(|switch| switch.name == name)
 }
 
 pub fn read_switch(text: &[u8]) -> Result<bool, &'static str> {
