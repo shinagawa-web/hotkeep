@@ -191,7 +191,10 @@ fn tell_change(table: usize, key: &[u8]) {
 
 fn tell_readers(readers: &[u64], key: &[u8], own: Option<u64>) {
     let key = Key::from(key);
-    for (tracker, id) in readers.iter().filter_map(|id| find_tracker(*id).zip(Some(*id))) {
+    for (tracker, id) in readers
+        .iter()
+        .filter_map(|id| find_tracker(*id).zip(Some(*id)))
+    {
         let is_skipped = tracker.options.skips_own && own == Some(id);
         if !tracker.options.is_broadcast && !is_skipped {
             tracker.tell_keys([&key].into_iter());
@@ -274,7 +277,11 @@ pub fn forget_some() {
     loop {
         let mut read = hold(&READ);
         let count = read.keys.len();
-        let excess = if most == 0 { 0 } else { count.saturating_sub(most) };
+        let excess = if most == 0 {
+            0
+        } else {
+            count.saturating_sub(most)
+        };
         let mut taken = Vec::new();
         for _ in 0..excess.min(FORGOTTEN_TOGETHER) {
             let key = read.next_key();
@@ -504,7 +511,11 @@ pub fn describe(client: &Client, replies: &mut Vec<u8>) -> Option<()> {
     let tracker = client.tracker.as_ref();
     let flags = tracker.map_or(vec!["off"], |tracker| tracker.show(client.is_chosen));
     let prefixes = tracker.map_or(&[][..], |tracker| &tracker.options.prefixes);
-    let start: &[u8] = if client.protocol == 3 { b"%3\r\n" } else { b"*6\r\n" };
+    let start: &[u8] = if client.protocol == 3 {
+        b"%3\r\n"
+    } else {
+        b"*6\r\n"
+    };
     replies.extend(start);
     bulk(b"flags", replies)?;
     let kind = set_kind(client.protocol);
