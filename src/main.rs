@@ -180,6 +180,7 @@ type Filled = [AtomicU64; SHARDS / 64];
 type Outcome<T> = std::result::Result<T, &'static str>;
 
 const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <address> ...] \
+    [--protected-mode yes|no] \
     [--cluster-enabled yes|no] [--cluster-port <port>] [--cluster-config-file <name>] \
     [--cluster-node-timeout <milliseconds>] [--cluster-require-full-coverage yes|no] \
     [--cluster-announce-hostname <name>] \
@@ -2983,9 +2984,11 @@ fn find_shard(hash: u64) -> usize {
 async fn accept(listener: tokio::net::TcpListener) {
     loop {
         if let Ok((stream, address)) = listener.accept().await {
-            match Client::new(&stream, address, false) {
+            let client = Client::new(&stream, address, false);
+            let is_full = client.is_none();
+            match client.filter(|_| !listening::denies(address.ip())) {
                 Some(client) => start(stream, client),
-                None => drop(tokio::spawn(limits::refuse(stream, address))),
+                None => drop(tokio::spawn(limits::refuse(stream, address, is_full))),
             }
         } else {
             sleep(ACCEPT_PAUSE).await;

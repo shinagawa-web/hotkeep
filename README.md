@@ -4,6 +4,7 @@ Unlike in Redis, writes of other clients may come in between while an MGET reads
 
 hotkeep listens on 127.0.0.1, or on the addresses given with `--bind`, as in `hotkeep --port 6379 --bind 127.0.0.1 192.0.2.1`.
 With any address that is not loopback it starts only if the environment variable `PASSWORD` is set, and clients must log in with that password.
+If that password is taken away while hotkeep runs, clients that connect from other machines are refused, unless `protected-mode` is `no`.
 
 `SAVE`, `BGSAVE` and `SHUTDOWN SAVE` write the data to the file `hotkeep.data` in the directory where hotkeep was started, and it is loaded at the next start; without one of these commands nothing is saved, unless the setting `save` has save points.
 With `--save "3600 1 300 100"` or `CONFIG SET save "3600 1 300 100"` hotkeep saves by itself when more than 3600 seconds have passed since the last save and there is 1 change, or 300 seconds and 100 changes, and `SHUTDOWN` without words and the signal TERM save as well; `""`, the usual value, turns this off.

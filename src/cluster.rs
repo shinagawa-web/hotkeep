@@ -104,6 +104,10 @@ pub static STOPS_WRITES: Switch = Switch {
     name: "stop-writes-on-bgsave-error",
     is_on: AtomicBool::new(true),
 };
+pub static PROTECTS: Switch = Switch {
+    name: "protected-mode",
+    is_on: AtomicBool::new(true),
+};
 pub static JOINS_TAKERS: Switch = Switch {
     name: "cluster-allow-replica-migration",
     is_on: AtomicBool::new(true),
@@ -250,7 +254,14 @@ impl Switch {
 }
 
 pub fn find_switch(name: &str) -> Option<&'static Switch> {
-    let mut switches = [&NEEDS_ALL_SLOTS, &JOINS_TAKERS, &FORWARDS, &STOPS_WRITES].into_iter();
+    let mut switches = [
+        &NEEDS_ALL_SLOTS,
+        &JOINS_TAKERS,
+        &FORWARDS,
+        &STOPS_WRITES,
+        &PROTECTS,
+    ]
+    .into_iter();
     switches.find(|switch| switch.name == name)
 }
 

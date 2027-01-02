@@ -72,6 +72,7 @@ const OTHER_SETTINGS: &[&str] = &[
     "primaryauth",
     "primaryuser",
     "priority-subnets",
+    "protected-mode",
     valkey_format::SETTING,
     "repl-ping-slave-period",
     "requirepass",

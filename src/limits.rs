@@ -16,7 +16,8 @@ use crate::measures::{
     CLIENT_MEMORY, MOST_CLIENTS, MOST_UNREAD, RESERVED, SETTINGS, Setting, hold,
 };
 use crate::{
-    MEMORY_LIMIT, Outcome, cluster, is_same, mode, parse_number, read_memory_limit, start,
+    MEMORY_LIMIT, Outcome, cluster, is_same, listening, mode, parse_number, read_memory_limit,
+    start,
 };
 
 const OWN_FILES: i64 = 32;
@@ -189,9 +190,10 @@ async fn is_link(stream: &TcpStream) -> bool {
     })
 }
 
-pub async fn refuse(mut stream: TcpStream, address: SocketAddr) -> io::Result<()> {
+pub async fn refuse(mut stream: TcpStream, address: SocketAddr, is_full: bool) -> io::Result<()> {
     let turn = LOOKS.try_acquire();
-    if turn.is_ok()
+    if !listening::denies(address.ip())
+        && turn.is_ok()
         && is_link(&stream).await
         && let Some(client) = Client::new(&stream, address, true)
     {
@@ -201,10 +203,11 @@ pub async fn refuse(mut stream: TcpStream, address: SocketAddr) -> io::Result<()
     drop(turn);
     counts::add(REJECTED, 1);
     counts::add(REJECTED_PREFERRED, is_preferred(address.ip()).into());
-    let error = match mode() {
+    let full = match mode() {
         "cluster" => TOO_MANY_WITH_LINKS,
         _ => TOO_MANY,
     };
+    let error = [listening::DENIED, full][usize::from(is_full)];
     stream.write_all(error.as_bytes()).await?;
     stream.shutdown().await?;
     let _ = timeout(LOOK_LIMIT, copy(&mut stream, &mut sink())).await;
