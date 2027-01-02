@@ -62,9 +62,6 @@ cluster/consistency-check: Slave expired keys is loaded when restarted: appendon
 cluster/diskless-load-swapdb: Main db not affected when fail to diskless load
 cluster/replica-in-sync: Replica in loading state is hidden
 
-# Other reply: hotkeep does not let a script call MIGRATE
-commandlog: COMMANDLOG slow - Redaction is applied to commands executed from scripts
-
 # Needs PFDEBUG or PFSELFTEST
 hyperloglog: HyperLogLogs are promote from sparse to dense
 hyperloglog: Change hll-sparse-max-bytes
@@ -126,9 +123,6 @@ scripting: EVAL does not leak in the Lua stack
 scripting: EVAL does not leak in the Lua stack #2
 scripting: EVAL does not leak in the Lua stack #3
 scripting: EVAL does not leak in the Lua stack #4
-
-# Not run: wants a cycle that ends keys to take long, which hotkeep does by chance only
-latency-monitor: LATENCY of expire events are correctly collected
 
 # Needs the summaries of COMMAND DOCS
 type/path_hash: Path Hash commands are registered with the PH prefix
