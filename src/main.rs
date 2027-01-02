@@ -208,6 +208,7 @@ const USAGE: &str = "usage: hotkeep [<file of settings>] --port <port> [--bind <
     [--replica-announce-port <number>] \
     [--replica-announced yes|no] \
     [--replica-read-only yes|no] \
+    [--replica-ignore-maxmemory yes|no] \
     [--shutdown-timeout <seconds>] [--stop-writes-on-bgsave-error yes|no] \
     [--client-query-buffer-limit <bytes>] \
     [--maxmemory-clients <bytes>|<percent>%] \

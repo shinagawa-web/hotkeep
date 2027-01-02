@@ -31,9 +31,9 @@ use crate::writer::Writer;
 use crate::{
     BULK_EXTRA, Item, Key, Locks, NEVER, Outcome, PIECE, REQUEST_LIMIT, Result, SHARDS, Table,
     Transaction, View, backlog, blocking, bulk, bulks, cluster, commands, database_count, failover,
-    find_shard, functions, hash_key, hold, importing, keys, limits, measures, now, operating,
-    parse_number, pause, random, read_buffered, read_line, read_request, room, saving, send,
-    shard_count, slot_stats, valkey_copy, valkey_feed, valkey_words, values, write_integer,
+    find_shard, functions, hash_key, hold, importing, keys, limits, make_room, measures, now,
+    operating, parse_number, pause, random, read_buffered, read_line, read_request, room, saving,
+    send, shard_count, slot_stats, valkey_copy, valkey_feed, valkey_words, values, write_integer,
 };
 
 const REPLICAS_THERE: u8 = 1;
@@ -362,7 +362,7 @@ impl Changes {
             }
             self.count = 0;
             let bytes = mem::take(&mut self.bytes);
-            if is_following() && takes_writes() && !is_applying() {
+            if is_following() && !is_applying() && changes_alone() {
                 return;
             }
             let sent = send_to_all(bytes, for_valkey, databases);
@@ -758,6 +758,10 @@ pub fn leaves_ended() -> bool {
 
 pub fn is_following() -> bool {
     ROUND.load(Relaxed) != 0
+}
+
+fn changes_alone() -> bool {
+    takes_writes() || !cluster::IGNORES_LIMIT.is_on()
 }
 
 pub fn takes_writes() -> bool {
@@ -1350,6 +1354,7 @@ async fn follow_hotkeep(link: Link<'_>) -> Result<()> {
                 arrived.apply_whole(round, &mut client);
             }
             request = next??;
+            make_room().await;
             yield_now().await;
         }
         match &*request {

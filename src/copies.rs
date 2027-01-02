@@ -11,7 +11,7 @@ use crate::measures::{LOAD_DELAY, SETTINGS};
 use crate::replicas::Arrived;
 use crate::valkey_file::Entry;
 use crate::{
-    BESIDE, DATA, DATABASES, Key, Locks, blocking, database_count, hash_key, hold, keys,
+    BESIDE, DATA, DATABASES, Key, Locks, blocking, cluster, database_count, hash_key, hold, keys,
     lock_shard, migrate, open, parse_number, replicas, run,
 };
 
@@ -151,7 +151,7 @@ pub fn is_beside(database: usize) -> bool {
 }
 
 pub fn holds_data() -> bool {
-    replicas::is_following() || IS_USED.load(Relaxed)
+    replicas::is_following() && cluster::IGNORES_LIMIT.is_on() || IS_USED.load(Relaxed)
 }
 
 pub fn databases_beside(database: usize) -> Range<usize> {

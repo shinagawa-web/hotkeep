@@ -123,6 +123,10 @@ pub static READS_ONLY: Switch = Switch {
     name: "replica-read-only",
     is_on: AtomicBool::new(true),
 };
+pub static IGNORES_LIMIT: Switch = Switch {
+    name: "replica-ignore-maxmemory",
+    is_on: AtomicBool::new(true),
+};
 pub static JOINS_TAKERS: Switch = Switch {
     name: "cluster-allow-replica-migration",
     is_on: AtomicBool::new(true),
@@ -298,6 +302,7 @@ pub fn find_switch(name: &str) -> Option<&'static Switch> {
         &SERVES_STALE,
         &IS_ANNOUNCED,
         &READS_ONLY,
+        &IGNORES_LIMIT,
         &STOPS_WRITES,
         &PROTECTS,
     ];
